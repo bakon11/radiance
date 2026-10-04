@@ -87,6 +87,7 @@ set(R4D_UNITS
   # copy of it, which is the one thing it must not have.
   "r4d_ar_entry|"
   "r4d_ar_gather_2rank|"
+  "r4d_ar_gather_Nrank|"
   "r4d_ar_oneshot_2rank_exact|"
   "r4d_ar_oneshot_2rank_wht6|"
   "r4d_ar_oneshot_Nrank_exact|"
