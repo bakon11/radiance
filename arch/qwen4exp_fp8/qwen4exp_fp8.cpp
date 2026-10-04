@@ -304,7 +304,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.nm = Names(ctx->scope ? ctx->scope : "");
     Names& nm = m.nm;
 
-    RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16));
+    /* arch_splits_ff: the routed experts' 640 columns are five fp8 blocks, split by parity below
+     * (MoeFP8::Config::ff_lo) rather than divided here -- 5 does not divide by 3. */
+    RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16, /*arch_splits_ff=*/true));
     Geom& g = m.g;
 
     /* Qwen4-Exp's norms are all `x_hat * (1 + w)` -- `Qwen3NextRMSNorm.forward` is
@@ -396,8 +398,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* ---- the routed feed-forward.
      *
-     * n_ff is `moe_intermediate_size` and geom_from already divided it by world_size -- and that
-     * division is exactly what the header's tensor-parallel section is about. */
+     * n_ff is `moe_intermediate_size`. geom_from divided it by world_size where it divides; where
+     * it does not (five blocks over three ranks) it is the whole width here and the parity split
+     * below (ff_lo / ff_hi) is what the header's tensor-parallel section is about. */
     {
         MoeFP8::Config& mc = m.moecfg;
         mc.n_expert    = meta_int2(meta, "qwen4exp.expert_count",      "num_experts", 0);
@@ -532,11 +535,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             const int64_t nb = g.n_ff_all / RAD_FP8_BLOCK;
             if (nb % g.world == 0) {
                 mc.n_ff_exp = g.n_ff_all / g.world;
-            } else if (g.world == 2) {
-                const int64_t base = nb / 2, extra = nb % 2;
+            } else if (nb >= g.world) {
+                /* UNEVEN, BY EXPERT PARITY, AT ANY WIDTH OF RANKS. The blocks go to the ranks as
+                 * evenly as whole blocks allow (base each, the first `extra` positions one more),
+                 * and a rank's POSITION in that order rotates with the expert's parity, so the
+                 * ranks taking the extra block alternate between the even experts and the odd
+                 * ones. Two ranks (the pair this was written for: 3 + 2 of 5) come out of the
+                 * same arithmetic as three (2 + 2 + 1, rotated: ranks carry 3, 4 and 3 blocks per
+                 * even/odd pair against an ideal of 3.33) or four (2 + 1 + 1 + 1: 3, 3, 2, 2).
+                 * Two classes cannot balance more than two ranks exactly; what they do is spare
+                 * the checkpoint a padded expert (5 -> 6 blocks is +20 % of the model's bytes on
+                 * disk, in the expert cache, and over PCIe) at the same slowest-rank width Rob's
+                 * padded layout has at three. The MoE block takes the two slices by parity
+                 * (Config::ff_lo) and never sees the world size. */
+                const int64_t base = nb / g.world, extra = nb % g.world;
                 for (int q = 0; q < 2; ++q) {
                     /* This rank's place in expert parity q's split: first for its own parity. */
-                    const int64_t p = (g.rank - q + 2) % 2;
+                    const int64_t p = (g.rank - q + g.world) % g.world;
                     const int64_t b0 = p * base + std::min<int64_t>(p, extra);
                     const int64_t b1 = b0 + base + (p < extra ? 1 : 0);
                     mc.ff_lo[q] = b0 * RAD_FP8_BLOCK;
@@ -545,16 +560,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 mc.n_ff_exp = std::max(mc.ff_hi[0] - mc.ff_lo[0], mc.ff_hi[1] - mc.ff_lo[1]);
                 rad_note(b, "routed experts: rank %d computes columns [%lld, %lld) of each even "
                             "expert and [%lld, %lld) of each odd one, of %lld. The width is %lld "
-                            "blocks of %d, which two ranks split unevenly, so the rank taking the "
-                            "extra block alternates with the expert's parity; the block's "
+                            "blocks of %d, which %d ranks split unevenly, so the ranks taking the "
+                            "extra blocks rotate with the expert's parity; the block's "
                             "all-reduce sums the partials.",
                          g.rank, (long long)mc.ff_lo[0], (long long)mc.ff_hi[0],
                          (long long)mc.ff_lo[1], (long long)mc.ff_hi[1], (long long)g.n_ff_all,
-                         (long long)nb, RAD_FP8_BLOCK);
+                         (long long)nb, RAD_FP8_BLOCK, g.world);
             } else {
                 fprintf(stderr, "radiance: qwen4exp: an expert is %lld blocks of %d, which %d ranks "
-                                "cannot split into two slices; the uneven split alternates by "
-                                "parity and so serves two ranks.\n",
+                                "cannot split: every rank needs at least one whole block of each "
+                                "expert.\n",
                         (long long)nb, RAD_FP8_BLOCK, g.world);
                 return RAD_E_INVAL;
             }

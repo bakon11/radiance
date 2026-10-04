@@ -695,8 +695,12 @@ inline long long meta_int2(const RadModelMeta* m, const char* gguf_key, const ch
     return v == sentinel ? dflt : v;
 }
 
+/* `arch_splits_ff`: the plugin divides the feed-forward width across ranks ITSELF (qwen4exp: whole
+ * fp8 scale blocks by expert parity, so 5 blocks serve 2, 3 or 4 ranks). Such a plugin gets
+ * g.n_ff = the whole width when it does not divide, and owns the slice from there; every other
+ * plugin keeps the refusal, because for them g.n_ff IS the per-rank width. */
 inline int geom_from(Geom& g, const RadModelMeta* m, const RadBuildCtx* c,
-                     const char* dtype, uint32_t act_dtype) {
+                     const char* dtype, uint32_t act_dtype, bool arch_splits_ff = false) {
     if (!m || !c) return RAD_E_INVAL;
     if (c->is_draft) {
         /* A drafter declared into this plugin would need a second set of per-rank handles and a
@@ -764,7 +768,11 @@ inline int geom_from(Geom& g, const RadModelMeta* m, const RadBuildCtx* c,
      * than split, which is a different attention declaration and not a rounding decision. Refuse
      * it here rather than have the block quietly produce a zero-width KV projection. */
     if ((s = divide_or_fail(g.n_head_kv_all, g.world, "n_head_kv", &g.n_head_kv)) < 0) return s;
-    if ((s = divide_or_fail(g.n_ff_all,      g.world, "n_ff",      &g.n_ff))      < 0) return s;
+    if (arch_splits_ff && g.world > 1 && g.n_ff_all % g.world != 0) {
+        g.n_ff = g.n_ff_all;   /* the plugin slices it (see the parameter's comment) */
+    } else if ((s = divide_or_fail(g.n_ff_all, g.world, "n_ff", &g.n_ff)) < 0) {
+        return s;
+    }
     /* THE VOCABULARY IS SPLIT. r4d_sample_topk_f32 takes a vocabulary offset and packs its
      * candidates as (u32 GLOBAL id, f32 logit) pairs, and the all-gather places every rank's
      * pairs for one sampled position side by side, which is the layout sample_merge_topk reads.
