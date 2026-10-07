@@ -45,6 +45,8 @@
 
 #include "rad_abi.h"
 #include "rad_plugin.h"
+#include "../vendor/nlohmann/json.hpp"
+#include <fstream>
 #include "r4d_args.h"
 #include "r4d_hc_fp8.h"
 #include "r4d_fp8_frag.h"
@@ -1195,7 +1197,7 @@ static bool restores(const RadKernelInfo* r, const std::vector<RadParam>& lp, in
  * The q side reads a STRIDED view in the engine (the [q|gate] projection is interleaved per head)
  * and the unfused norm cannot, so the reference is fed a contiguous copy of the same numbers. The
  * arithmetic does not depend on the stride; the values are what is being compared. */
-static void qk_prologue_case(const Plugin& pl, uint32_t gain_dt) {
+static void qk_prologue_case(const Plugin& pl, uint32_t gain_dt, bool yarn = false, int64_t rot = 64) {
     if (!sel("qk_norm_rope_gate") && !sel("rope_table_f32")) return;
     /* THE GAIN'S WIDTH IS RUN BOTH WAYS, because the two callers differ: every architecture plugin
      * here declares an f32 norm gain and vLLM's declares bf16, and one flag inside the kernel picks
@@ -1213,7 +1215,12 @@ static void qk_prologue_case(const Plugin& pl, uint32_t gain_dt) {
      * one k buffer does, and 4 query heads is not 12: the wave count the launcher picks is a
      * function of nq + nkv, so a head count the model does not have exercises a launch it does not
      * make. */
-    const int64_t M = 512, nq = 12, nkv = 2, hd = 256, rot = 64, ctx = 4096;
+    const int64_t M = 512, nq = 12, nkv = 2, hd = 256, ctx = yarn ? 524288 : 4096;
+    auto add_yarn = [&](std::vector<RadParam>& ps) {
+        if (!yarn) return;
+        ps.push_back(PF("yarn_factor", 2)); ps.push_back(PF("yarn_low", rot == 64 ? 14 : 28));
+        ps.push_back(PF("yarn_high", rot == 64 ? 22 : 43)); ps.push_back(PF("yarn_magnitude", 1.069314718));
+    };
     const double  theta = 1e7, eps = 1e-6, wadd = 1.0;
     /* MANY ROWS, because the difference this case is hunting is one bf16 in tens of thousands: two
      * summation orders for the same mean-square agree to a ULP in f32 and that ULP almost never
@@ -1222,6 +1229,10 @@ static void qk_prologue_case(const Plugin& pl, uint32_t gain_dt) {
      * near the top. */
     std::vector<int32_t> pos((size_t)M);
     for (int64_t i = 0; i < M; ++i) pos[(size_t)i] = (int32_t)((i * 7 + i * i) % ctx);
+    if (yarn) {
+        const int32_t edges[] = {0, 1, 4096, 262143, 262144, 500000, 524287};
+        std::copy(std::begin(edges), std::end(edges), pos.begin());
+    }
 
     auto rnd = [](int64_t i) {                       /* deterministic, and spans the exponent */
         const uint32_t x = (uint32_t)(i * 2654435761u + 12345u);
@@ -1311,6 +1322,7 @@ static void qk_prologue_case(const Plugin& pl, uint32_t gain_dt) {
         std::vector<RadParam> ps = { PI("M", M), PI("head_dim", hd), PI("n_head", nh),
                                      PI("n_head_kv", 0), PF("theta", theta), PF("scale", 1.0),
                                      PS("mode", "neox"), PI("rotary_dim", rot) };
+        add_yarn(ps);
         run_case(rr, ts, ps);
     }
 
@@ -1319,7 +1331,26 @@ static void qk_prologue_case(const Plugin& pl, uint32_t gain_dt) {
         std::vector<RadTensor> ts = { T(d_p, RAD_I32, { M }), T(d_cs, RAD_F32, { ctx, rot }) };
         std::vector<RadParam> ps = { PI("M", M), PI("rot", rot), PF("theta", theta),
                                      PF("scale", 1.0), PS("dtype", "f32") };
+        add_yarn(ps);
         run_case(rt, ts, ps);
+        if (yarn) {
+            const std::string here = __FILE__;
+            std::ifstream input(here.substr(0, here.find_last_of('/')) + "/../tests/data/yarn_reference_rocm.json");
+            if (!input) { ok("YaRN independent vectors", false, "fixture missing"); return; }
+            const auto fixture = nlohmann::json::parse(input);
+            const auto& c = fixture["cases"][rot == 64 ? 0 : 1];
+            std::vector<float> row(rot);
+            double worst = 0.0;
+            for (size_t m = 0; m < fixture["positions"].size(); ++m) {
+                st_memcpy(row.data(), (float*)d_cs + (size_t)pos[m] * rot, rot * sizeof(float), hipMemcpyDeviceToHost);
+                for (int i = 0; i < rot / 2; ++i) {
+                    worst = std::max(worst, std::abs((double)row[i] - c["cos"][m][i].get<double>()));
+                    worst = std::max(worst, std::abs((double)row[rot/2+i] - c["sin"][m][i].get<double>()));
+                }
+            }
+            ok("YaRN GPU table vs independent vLLM through 524287", worst <= 0.004,
+               ("worst absolute error " + std::to_string(worst)).c_str());
+        }
     }
     {
         std::vector<RadTensor> ts = {
@@ -1381,7 +1412,7 @@ static void qk_prologue_case(const Plugin& pl, uint32_t gain_dt) {
                         " vs " + std::to_string(h_bf16(want[i]));
             }
         }
-        const std::string tag = std::string(gf32 ? "f32 gain, " : "bf16 gain, ") + what;
+        const std::string tag = std::string(yarn ? "YaRN, " : "") + (gf32 ? "f32 gain, " : "bf16 gain, ") + what;
         char rate[128];
         std::snprintf(rate, sizeof rate, "%lld of %zu differ, worst %.2e of full scale",
                       (long long)n_off, got.size(), worst);
@@ -8627,6 +8658,51 @@ static void qsa_score_rows_case(const Plugin& pl) {
  * block's worth of angle, which is the mistake a reader makes when they take the position of the
  * block's LAST token instead of its first, and it is invisible in magnitude: the vectors stay the
  * same length and point somewhere else. rel_l2 is what sees it. */
+static void qsa_block_key_yarn_case(const Plugin& pl) {
+    const char* what = "qsa_block_key YaRN vs independent ROCm vectors through 524287";
+    const RadKernelInfo* r = find(pl, "qsa_block_key_bf16");
+    if (!r) { ok(what, false, "row absent"); return; }
+    const std::string here = __FILE__;
+    std::ifstream input(here.substr(0, here.find_last_of('/')) + "/../tests/data/yarn_reference_rocm.json");
+    if (!input) { ok(what, false, "fixture absent"); return; }
+    const auto fixture = nlohmann::json::parse(input);
+    const auto positions = fixture["positions"].get<std::vector<int32_t>>();
+    const auto& c = fixture["cases"][0];
+    const int64_t M = positions.size(), n = 128, ratio = 4;
+    /* Identical unit keys make the block mean exactly one. Unit gain and eps=0
+     * make the norm exactly one too, isolating the compressed-key rotation. */
+    std::vector<uint16_t> keys(M * ratio * n, h_to_bf16(1.0f));
+    std::vector<float> gains(n, 1.0f);
+    void* dk = dalloc(keys.size()*2), *dw = dalloc(gains.size()*4);
+    void* dp = dalloc(M*4), *dout = dalloc(M*n*2);
+    st_memcpy(dk, keys.data(), keys.size()*2, hipMemcpyHostToDevice);
+    st_memcpy(dw, gains.data(), gains.size()*4, hipMemcpyHostToDevice);
+    st_memcpy(dp, positions.data(), M*4, hipMemcpyHostToDevice);
+    std::vector<RadTensor> ts = {T(dk, RAD_BF16, {M*ratio,n}), T(dw, RAD_F32, {n}),
+        T(nullptr, RAD_I32, {M}), T(dp, RAD_I32, {M}), T(dout, RAD_BF16, {M,n})};
+    std::vector<RadParam> ps = {PI("M",M), PI("n",n), PI("ratio",ratio), PI("rotary_dim",64),
+        PF("eps",0), PF("theta",1e7), PF("scale",1), PF("wadd",0), PS("dtype","bf16"),
+        PF("yarn_factor",2), PF("yarn_low",14), PF("yarn_high",22), PF("yarn_magnitude",1.069314718)};
+    RadArgs a{}; a.t=ts.data(); a.n_t=ts.size(); a.p=ps.data(); a.n_p=ps.size();
+    bool passed = r->launch(&a,nullptr) == RAD_OK;
+    st_stream_sync(nullptr);
+    std::vector<uint16_t> got(M*n);
+    st_memcpy(got.data(),dout,got.size()*2,hipMemcpyDeviceToHost);
+    double worst=0;
+    for (int64_t m=0;m<M;++m) for (int i=0;i<n;++i) {
+        double expected=1;
+        if (i<64) {
+            const int j=i%32;
+            const double cosine=c["cos"][m][j], sine=c["sin"][m][j];
+            expected=i<32 ? cosine-sine : cosine+sine;
+        }
+        const double actual=h_bf16(got[m*n+i]);
+        passed = passed && std::isfinite(actual);
+        worst=std::max(worst,std::abs(actual-expected));
+    }
+    ok(what,passed && worst<=0.008,"worst absolute BF16 error "+std::to_string(worst));
+}
+
 static void qsa_block_key_case(const Plugin& pl) {
     const char* what = "qsa_block_key vs an f64 evaluation of the same formula";
     const RadKernelInfo* r = find(pl, "qsa_block_key_bf16");
@@ -10945,6 +11021,8 @@ static void device_phase(const Plugin& pl) {
         }
         qk_prologue_case(pl, RAD_BF16);
         qk_prologue_case(pl, RAD_F32);
+        qk_prologue_case(pl, RAD_F32, true);
+        qk_prologue_case(pl, RAD_F32, true, 128);
         qk_kv_fold_case(pl, false);
         qk_kv_fold_case(pl, true);
         qsa_qprep_case(pl);
@@ -11024,6 +11102,7 @@ static void device_phase(const Plugin& pl) {
     if (sel("qsa_block_key_bf16")) {
         if (!g_case) std::printf("\nthe QSA compressed key, against the formula it implements\n");
         qsa_block_key_case(pl);
+        qsa_block_key_yarn_case(pl);
     }
 
     if (sel("moe_gemm_w4a8")) {
