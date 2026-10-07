@@ -53,6 +53,10 @@ struct Deps {
 
 struct ServerOptions {
     std::string model_id = "radiance";
+    /* What --model named, reported as the model entry's `root` the way vLLM reports the path it
+     * loaded: a served name chosen for clients says nothing about which file is behind it. Empty
+     * leaves the field out. */
+    std::string model_path;
     std::string host = "0.0.0.0";
     int         port = 8000;
     int         n_threads = 0;
