@@ -578,6 +578,27 @@ radiance --model m.rad --max-model-len 200000 --kv-cache-dtype fp8 --max-num-seq
 `--max-model-len` does not reserve anything per request — it sets the worst case the pool is sized
 against. `0` takes the model's training context.
 
+**Past the training context: `--rope-scaling yarn:FACTOR[:ORIG]`.** A model reaches past the
+context it was trained on only the way its card says. Qwen3.8's is YaRN: 262144 native, factor 4.0
+to about a million. The flag writes that over the container's own rotary keys — no reconvert —
+and every rotary op then carries the ramp (`abi/rad_rope.h`, [`OPS.md`](OPS.md) "YaRN"): the
+frequencies that turn many times inside the trained length keep their value, the slow ones are
+divided by the factor, the band between is ramped, and the attention temperature
+`0.1 ln(factor) + 1` scales the rotated dims. `ORIG` defaults to the container's trained length. A
+checkpoint that ships its own YaRN `rope_scaling` gets it without the flag; `none` takes it off.
+
+```sh
+radiance --model m.rad --rope-scaling yarn:2 --max-model-len 524288 --kv-cache-dtype fp8
+```
+
+Two costs, both the method's and not the engine's. The scaling applies to EVERY request, so a
+short prompt is computed with stretched low frequencies too — the reason model cards say to turn it
+on only when sessions actually run past the native length, and to pick the smallest factor that
+covers them. And `--max-model-len` past what the rotary covers (the trained length, or
+`ORIG x FACTOR` with YaRN) is warned about at startup: positions past it are extrapolated, which
+reads as fluent text with a broken sense of where things are. A persisted prefix cache written
+under another `--rope-scaling` is refused, because every cached key was rotated differently.
+
 `--kv-cache-dtype fp8` is an E4M3 cache with per-(sequence, head) descales. It halves what a token
 of context costs, which at a production context is most of the pool. It is a real quantisation and
 the model computes a slightly different function with it, so it is stated rather than inferred.
@@ -915,6 +936,7 @@ one line naming each one the command line moved.
 | `--max-num-batched-tokens N` | 8192 | largest token count one step may carry |
 | `--max-num-seqs N` | 256 | largest number of sequences one step may carry |
 | `--max-model-len N` | 0 | context bound; 0 takes the model's training context |
+| `--rope-scaling SPEC` | — | `yarn:FACTOR[:ORIG]` extends the rotary past the trained context the way a model card's YaRN does; `none` takes a checkpoint's YaRN off (§4.4) |
 
 **Memory**
 

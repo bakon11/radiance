@@ -32,6 +32,7 @@
  * -- the comment above kv_store shows where that shortcut is wrong. */
 #include "ref_gemm.h"
 #include "ref_ops.h"
+#include "rad_rope.h"
 
 using namespace ref;
 
@@ -380,15 +381,31 @@ namespace {
 enum { ROPE_NEOX = 0, ROPE_GPTJ = 1, ROPE_MROPE = 2, ROPE_IMROPE = 3, ROPE_AXIAL = 4 };
 
 struct RopeFreq {
-    int   comp[REF_HD_MAX / 2];
-    float inv[REF_HD_MAX / 2];
+    int     comp[REF_HD_MAX / 2];
+    float   inv[REF_HD_MAX / 2];
+    RadYarn yarn;   /* rad_rope.h; the identity unless the op carries yarn_* */
 };
+
+/* The op's YaRN parameters (rad_rope.h), or the identity. */
+static RadYarn rope_yarn(const RadArgs* a) {
+    RadYarn y = rad_yarn_off();
+    const float f = p_f32(a, "yarn_factor", 1.0f);
+    if (!(f > 1.0f)) return y;
+    y.factor = f;
+    y.low    = p_f32(a, "yarn_low", 0.0f);
+    y.high   = p_f32(a, "yarn_high", 0.0f);
+    y.attn   = p_f32(a, "yarn_attn", 1.0f);
+    return y;
+}
 
 /* Which component and inverse frequency each of the rot/2 frequencies uses. */
 static int rope_freqs(int mode, int64_t rot, float theta, const int64_t* sec, int n_sec,
-                      RopeFreq* f) {
+                      RadYarn yarn, RopeFreq* f) {
     const int64_t half = rot / 2;
     if (half > REF_HD_MAX / 2) return RAD_E_UNSUPPORTED;
+    /* YaRN ramps over ONE ladder; axial restarts it every section. */
+    if (rad_yarn_on(yarn) && mode == ROPE_AXIAL) return RAD_E_UNSUPPORTED;
+    f->yarn = yarn;
     int64_t start[8] = {}, total = 0;
     for (int c = 0; c < n_sec; ++c) { start[c] = total; total += sec[c]; }
     if ((mode == ROPE_MROPE || mode == ROPE_AXIAL) && n_sec > 0 && total != half) return RAD_E_SHAPE;
@@ -406,7 +423,7 @@ static int rope_freqs(int mode, int64_t rot, float theta, const int64_t* sec, in
             else if (i % 3 == 2 && i < 3 * sec[2]) c = 2;
         }
         f->comp[i] = c;
-        f->inv[i] = inv;
+        f->inv[i] = rad_yarn_inv(inv, (int)i, yarn);
     }
     return RAD_OK;
 }
@@ -416,7 +433,8 @@ static void rope_head(const RadTensor* t, int64_t base, int64_t ds, int64_t rot,
     const int64_t half = rot / 2;
     for (int64_t i = 0; i < half; ++i) {
         const float ang = pos[f.comp[i]] * f.inv[i];
-        const float c = std::cos(ang), s = std::sin(ang);
+        float c = std::cos(ang), s = std::sin(ang);
+        rad_yarn_cs(&c, &s, f.yarn);
         const int64_t i0 = (mode == ROPE_GPTJ) ? 2 * i : i;
         const int64_t i1 = (mode == ROPE_GPTJ) ? 2 * i + 1 : i + half;
         const float x0 = ldt(t, base + i0 * ds), x1 = ldt(t, base + i1 * ds);
@@ -470,7 +488,7 @@ int ref_rope(const RadArgs* a, RadStream) {
         if (n_comp < need || n_comp > 8) return RAD_E_SHAPE;
     }
     RopeFreq f;
-    RAD_REF_TRY(rope_freqs(mode, rot, theta, sec, multi ? n_sec : 0, &f));
+    RAD_REF_TRY(rope_freqs(mode, rot, theta, sec, multi ? n_sec : 0, rope_yarn(a), &f));
 
     const int64_t stride_row = (n_head + 2 * n_head_kv) * head_dim;
     if (M <= 0 || numel(qkv) < M * stride_row) return RAD_E_SHAPE;
@@ -530,7 +548,7 @@ int ref_qk_norm_rope(const RadArgs* a, RadStream) {
     const int64_t rs = qkv->rank >= 2 ? qkv->stride[qkv->rank - 2] : stride_row;
     const int64_t ds = laststride(qkv);
     RopeFreq f;
-    RAD_REF_TRY(rope_freqs(mode, rot, theta, nullptr, 0, &f));
+    RAD_REF_TRY(rope_freqs(mode, rot, theta, nullptr, 0, rad_yarn_off(), &f));
 
     #pragma omp parallel for schedule(static)
     for (int64_t m = 0; m < M; ++m) {
@@ -571,6 +589,7 @@ int ref_rope_table(const RadArgs* a, RadStream) {
     const int64_t rot   = p_int(a, "rot", 0);
     const float   theta = p_f32(a, "theta", 10000.0f);
     const float   rscale = p_f32(a, "scale", 1.0f);
+    const RadYarn yarn = rope_yarn(a);
     if (rot < 2 || (rot & 1)) return RAD_E_SHAPE;
     const int64_t M = numel(pos);
     if (M <= 0 || numel(cs) % rot) return RAD_E_SHAPE;
@@ -583,10 +602,13 @@ int ref_rope_table(const RadArgs* a, RadStream) {
         if (pp < 0 || pp >= rows) continue;
         const float p = (float)pp / (rscale != 0.0f ? rscale : 1.0f);
         for (int64_t i = 0; i < half; ++i) {
-            const float inv = 1.0f / std::pow(theta, (float)(2 * i) / (float)rot);
+            const float inv = rad_yarn_inv(1.0f / std::pow(theta, (float)(2 * i) / (float)rot),
+                                           (int)i, yarn);
             const float ang = p * inv;
-            stt(cs, offlin(cs, pp * rot + i),        std::cos(ang));
-            stt(cs, offlin(cs, pp * rot + half + i), std::sin(ang));
+            float c = std::cos(ang), s = std::sin(ang);
+            rad_yarn_cs(&c, &s, yarn);
+            stt(cs, offlin(cs, pp * rot + i),        c);
+            stt(cs, offlin(cs, pp * rot + half + i), s);
         }
     }
     return RAD_OK;

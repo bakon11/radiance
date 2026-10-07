@@ -1195,7 +1195,15 @@ static bool restores(const RadKernelInfo* r, const std::vector<RadParam>& lp, in
  * The q side reads a STRIDED view in the engine (the [q|gate] projection is interleaved per head)
  * and the unfused norm cannot, so the reference is fed a contiguous copy of the same numbers. The
  * arithmetic does not depend on the stride; the values are what is being compared. */
-static void qk_prologue_case(const Plugin& pl, uint32_t gain_dt) {
+/* YaRN (rad_rope.h) at Flash-Next's card numbers: factor 4 over 262144, the ramp 14..22. */
+static void add_yarn(std::vector<RadParam>& ps) {
+    ps.push_back(PF("yarn_factor", 4.0));
+    ps.push_back(PF("yarn_low", 14.0));
+    ps.push_back(PF("yarn_high", 22.0));
+    ps.push_back(PF("yarn_attn", 1.1386294361119890));
+}
+
+static void qk_prologue_case(const Plugin& pl, uint32_t gain_dt, bool yarn = false) {
     if (!sel("qk_norm_rope_gate") && !sel("rope_table_f32")) return;
     /* THE GAIN'S WIDTH IS RUN BOTH WAYS, because the two callers differ: every architecture plugin
      * here declares an f32 norm gain and vLLM's declares bf16, and one flag inside the kernel picks
@@ -1311,6 +1319,7 @@ static void qk_prologue_case(const Plugin& pl, uint32_t gain_dt) {
         std::vector<RadParam> ps = { PI("M", M), PI("head_dim", hd), PI("n_head", nh),
                                      PI("n_head_kv", 0), PF("theta", theta), PF("scale", 1.0),
                                      PS("mode", "neox"), PI("rotary_dim", rot) };
+        if (yarn) add_yarn(ps);
         run_case(rr, ts, ps);
     }
 
@@ -1319,6 +1328,7 @@ static void qk_prologue_case(const Plugin& pl, uint32_t gain_dt) {
         std::vector<RadTensor> ts = { T(d_p, RAD_I32, { M }), T(d_cs, RAD_F32, { ctx, rot }) };
         std::vector<RadParam> ps = { PI("M", M), PI("rot", rot), PF("theta", theta),
                                      PF("scale", 1.0), PS("dtype", "f32") };
+        if (yarn) add_yarn(ps);
         run_case(rt, ts, ps);
     }
     {
@@ -1381,7 +1391,8 @@ static void qk_prologue_case(const Plugin& pl, uint32_t gain_dt) {
                         " vs " + std::to_string(h_bf16(want[i]));
             }
         }
-        const std::string tag = std::string(gf32 ? "f32 gain, " : "bf16 gain, ") + what;
+        const std::string tag = std::string(gf32 ? "f32 gain, " : "bf16 gain, ") +
+                                (yarn ? "YaRN, " : "") + what;
         char rate[128];
         std::snprintf(rate, sizeof rate, "%lld of %zu differ, worst %.2e of full scale",
                       (long long)n_off, got.size(), worst);
@@ -1397,6 +1408,51 @@ static void qk_prologue_case(const Plugin& pl, uint32_t gain_dt) {
     cmp("k", gk, wk_, hd);
     cmp("gate", gg, hgate, hd);
 }
+/* ---------------------------------------- the YaRN table against a host transcription, out to 1M
+ * Positions past the trained 262144 are the point of YaRN, so the table is filled there and read
+ * back against the same float arithmetic done on the host -- rad_rope.h is one header for both, so
+ * what this compares is the kernel's use of it, at angles of up to a million radians. The bound is
+ * a few ULP of sincos at those arguments, not a model-level tolerance. Off, the same launch must be
+ * bit-identical to the table built with no yarn_* parameter at all. */
+static void rope_table_yarn_case(const Plugin& pl) {
+    if (!sel("rope_table_f32")) return;
+    const RadKernelInfo* rt = find(pl, "rope_table_f32");
+    if (!rt) { ok("rope_table YaRN", false, "row absent"); return; }
+    const int64_t M = 64, rot = 64, rows = 1048576;
+    const double theta = 1e7;
+    std::vector<int32_t> pos((size_t)M);
+    for (int64_t i = 0; i < M; ++i) pos[(size_t)i] = (int32_t)((i * 16411 + i * i * 97) % rows);
+    pos[0] = 0; pos[1] = 262143; pos[2] = 262144; pos[3] = (int32_t)(rows - 1);
+    void* d_p  = dalloc(pos.size() * 4);
+    void* d_cs = dalloc((size_t)rows * rot * 4);
+    st_memcpy(d_p, pos.data(), pos.size() * 4, hipMemcpyHostToDevice);
+    std::vector<RadTensor> ts = { T(d_p, RAD_I32, { M }), T(d_cs, RAD_F32, { rows, rot }) };
+    std::vector<RadParam> ps = { PI("M", M), PI("rot", rot), PF("theta", theta),
+                                 PF("scale", 1.0), PS("dtype", "f32") };
+    add_yarn(ps);
+    run_case(rt, ts, ps);
+    std::vector<float> got((size_t)M * rot);
+    for (int64_t m = 0; m < M; ++m)
+        st_memcpy(got.data() + m * rot, (char*)d_cs + (size_t)pos[(size_t)m] * rot * 4,
+                  (size_t)rot * 4, hipMemcpyDeviceToHost);
+    RadYarn y;
+    rad_yarn_derive(4.0, 262144.0, theta, (int)rot, 32.0, 1.0, 0.0, &y);
+    double worst = 0.0;
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t i = 0; i < rot / 2; ++i) {
+            const float inv = rad_yarn_inv(1.0f / powf((float)theta, (float)(2 * i) / (float)rot),
+                                           (int)i, y);
+            float c = cosf((float)pos[(size_t)m] * inv), sn = sinf((float)pos[(size_t)m] * inv);
+            rad_yarn_cs(&c, &sn, y);
+            worst = std::max(worst, (double)std::fabs(got[(size_t)(m * rot + i)] - c));
+            worst = std::max(worst, (double)std::fabs(got[(size_t)(m * rot + rot / 2 + i)] - sn));
+        }
+    char msg[96];
+    std::snprintf(msg, sizeof msg, "worst |table - host| %.2e over %lld positions to %lld",
+                  worst, (long long)M, (long long)rows - 1);
+    ok("rope_table YaRN matches the host out to 1M positions", worst < 1e-5, msg);
+}
+
 /* ------------------------------------ the prologue with the cache store folded on, against the pair
  *
  * `qk_norm_rope_gate_kv_store` is `qk_norm_rope_gate` followed by `kv_store` into the E4M3 or the
@@ -10945,6 +11001,8 @@ static void device_phase(const Plugin& pl) {
         }
         qk_prologue_case(pl, RAD_BF16);
         qk_prologue_case(pl, RAD_F32);
+        qk_prologue_case(pl, RAD_F32, true);
+        rope_table_yarn_case(pl);
         qk_kv_fold_case(pl, false);
         qk_kv_fold_case(pl, true);
         qsa_qprep_case(pl);

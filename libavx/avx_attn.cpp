@@ -54,6 +54,7 @@
  */
 #include "avx_vec.h"
 #include "avx_common.h"
+#include "rad_rope.h"
 
 using namespace avx;
 
@@ -769,11 +770,29 @@ static void rope_head(const RadTensor* t, int64_t base, int64_t ds, int64_t rot,
     }
 }
 
-static float* inv_freqs(int64_t half, int64_t rot, float theta) {
+static float* inv_freqs(int64_t half, int64_t rot, float theta, RadYarn yarn) {
     float* f = (float*)scratch_raw((size_t)half * sizeof(float));
     for (int64_t i = 0; i < half; ++i)
-        f[i] = 1.0f / std::pow(theta, (float)(2 * i) / (float)rot);
+        f[i] = rad_yarn_inv(1.0f / std::pow(theta, (float)(2 * i) / (float)rot), (int)i, yarn);
     return f;
+}
+
+/* The op's YaRN parameters (rad_rope.h), or the identity. */
+static RadYarn op_yarn(const RadArgs* a) {
+    RadYarn y = rad_yarn_off();
+    const float f = p_f32(a, "yarn_factor", 1.0f);
+    if (!(f > 1.0f)) return y;
+    y.factor = f;
+    y.low    = p_f32(a, "yarn_low", 0.0f);
+    y.high   = p_f32(a, "yarn_high", 0.0f);
+    y.attn   = p_f32(a, "yarn_attn", 1.0f);
+    return y;
+}
+
+/* YaRN's attention temperature on a row of cos then sin, as libref and libr4d apply it per pair. */
+static void yarn_temper(float* cs, int64_t rot, RadYarn yarn) {
+    if (!rad_yarn_on(yarn)) return;
+    for (int64_t i = 0; i < rot; ++i) cs[i] *= yarn.attn;
 }
 
 AVX_KERNEL(rope) {
@@ -814,7 +833,10 @@ AVX_KERNEL(rope) {
     const int64_t rs = qkv->rank >= 2 ? qkv->stride[qkv->rank - 2] : stride_row;
     const int64_t ds = laststride(qkv);
     const int64_t half = rot / 2;
-    float* invf = inv_freqs(half, rot, theta);
+    const RadYarn yarn = op_yarn(a);
+    /* YaRN ramps over ONE ladder; axial restarts it every section. */
+    if (rad_yarn_on(yarn) && mode == ROPE_AXIAL) return RAD_E_UNSUPPORTED;
+    float* invf = inv_freqs(half, rot, theta, yarn);
     int comp[512] = {};
     if (half > 512) return RAD_E_UNSUPPORTED;
     if (multi) {
@@ -851,6 +873,7 @@ AVX_KERNEL(rope) {
         } else {
             angles(cs, invf, half, (float)ldi(pos, offlin(pos, m)) / div);
         }
+        yarn_temper(cs, rot, yarn);
         /* Q heads then K heads. The V heads that follow are left alone, which is the whole reason
          * this op takes the fused qkv rather than two tensors. */
         for (int64_t h = 0; h < n_head + n_head_kv; ++h)
@@ -953,7 +976,8 @@ AVX_KERNEL(rope_table) {
     if (M <= 0 || numel(cs) % rot) return RAD_E_SHAPE;
     const int64_t rows = numel(cs) / rot;
     const int64_t half = rot / 2;
-    const float* invf = inv_freqs(half, rot, theta);
+    const RadYarn yarn = op_yarn(a);
+    const float* invf = inv_freqs(half, rot, theta, yarn);
 
     AVX_PARALLEL_FOR_IF(M * rot >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
@@ -962,6 +986,7 @@ AVX_KERNEL(rope_table) {
         const float p = (float)pp / (rscale != 0.0f ? rscale : 1.0f);
         float* buf = scratch_f32((size_t)rot);
         angles(buf, invf, half, p);
+        yarn_temper(buf, rot, yarn);
         /* `cs` may be strided, and offlin has to be evaluated per element there -- which is what
          * libref does unconditionally. The dense case is one row store. */
         if (rad_tensor_is_contiguous(cs)) {

@@ -1000,10 +1000,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * one step; the symptom is fluent output with one arm of the model reading the other's
      * leftovers, which nothing downstream flags.
      */
-    m.op_rope_cs = rw(b, RAD_OP(b, "rope_table",
-                         RAD_PARAMS(RAD_RANGE("M", 1, qk_fuse_rows(g)),
-                                    RAD_INT("rot", m.n_rot), RAD_F64("theta", g.theta),
-                                    RAD_F64("scale", g.rope_scale), RAD_STR("dtype", "f32")),
+    m.op_rope_cs = rw(b, rope_op(b, "rope_table", g, m.n_rot,
+                         { RAD_RANGE("M", 1, qk_fuse_rows(g)),
+                           RAD_INT("rot", m.n_rot), RAD_F64("theta", g.theta),
+                           RAD_F64("scale", g.rope_scale), RAD_STR("dtype", "f32") },
                          RAD_NOWEIGHTS),
                      {}, {m.b_rope_cs = decl_b(b, nm.f("rope_cs"), RAD_F32,
                                                {rope_table_rows(g), m.n_rot})});

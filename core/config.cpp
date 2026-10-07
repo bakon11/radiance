@@ -45,6 +45,8 @@ static const Flag g_flags[] = {
     { "--max-num-batched-tokens", "N",  "the largest token count one step may carry" },
     { "--max-num-seqs",       "N",      "the largest number of sequences one step may carry" },
     { "--max-model-len",      "N",      "context bound; 0 takes the model's training context" },
+    { "--rope-scaling",       "SPEC",   "yarn:FACTOR[:ORIG] extends the rotary past the trained context\n"
+                                        "the way a model card's rope_scaling does (none: off)" },
 
     { "--gpu-headroom-mib",   "N",      "VRAM left unclaimed on every card (default 96)" },
     { "--vram-weights-mib",   "N",      "the resident weight slab; 0 derives it from the card" },
@@ -376,6 +378,30 @@ int config_parse(int argc, char** argv, Config* c) {
         else if (S("--max-num-batched-tokens")){ if (!(v = need(i))) return RAD_E_INVAL; c->max_tok = atoll(v); }
         else if (S("--max-num-seqs"))          { if (!(v = need(i))) return RAD_E_INVAL; c->max_seqs = atoll(v); }
         else if (S("--max-model-len"))         { if (!(v = need(i))) return RAD_E_INVAL; c->max_ctx = atoll(v); }
+        else if (S("--rope-scaling")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            /* Checked here, so a typo is a refusal at the command line and not a model served
+             * with its trained rotary. */
+            bool ok = !std::strcmp(v, "none");
+            if (!ok && !std::strncmp(v, "yarn:", 5)) {
+                char* e = nullptr;
+                const double f = std::strtod(v + 5, &e);
+                ok = e != v + 5 && f > 1.0;
+                if (ok && *e == ':') {
+                    char* e2 = nullptr;
+                    const long long orig = std::strtoll(e + 1, &e2, 10);
+                    ok = e2 != e + 1 && !*e2 && orig > 0;
+                } else if (ok) {
+                    ok = !*e;
+                }
+            }
+            if (!ok) {
+                RAD_ERR("--rope-scaling takes yarn:FACTOR (above 1) with an optional :ORIG trained "
+                        "length, or none -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+            c->rope_scaling = v;
+        }
         else if (S("--vram-weights-mib"))      { if (!(v = need(i))) return RAD_E_INVAL; c->vram_weights_mib = atoll(v); }
         else if (S("--vram-kv-mib"))           { if (!(v = need(i))) return RAD_E_INVAL; c->vram_kv_mib = atoll(v); }
         /* --gpu-headroom takes the short name too: it is the flag an operator reaches for and
