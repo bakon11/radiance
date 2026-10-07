@@ -952,10 +952,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * which is why `aw.cos_sin` is cleared rather than left pointing at a plane nothing fills. Its
      * band is the fused prologue's (qk_fuse_rows), so a step the prologue does not serve -- a
      * prefill chunk, where the fill's grid is one block a TOKEN -- issues no fill either. */
-    m.op_rope_cs = rw(b, RAD_OP(b, "rope_table",
-                         RAD_PARAMS(RAD_RANGE("M", 1, qk_fuse_rows(g)), RAD_INT("rot", m.n_rot),
-                                    RAD_F64("theta", g.theta), RAD_F64("scale", g.rope_scale),
-                                    RAD_STR("dtype", "f32")),
+    m.op_rope_cs = rw(b, rope_op(b, "rope_table", g, m.n_rot,
+                         { RAD_RANGE("M", 1, qk_fuse_rows(g)), RAD_INT("rot", m.n_rot),
+                           RAD_F64("theta", g.theta), RAD_F64("scale", g.rope_scale),
+                           RAD_STR("dtype", "f32") },
                          RAD_NOWEIGHTS),
                      {}, {m.b_rope_cs});
 

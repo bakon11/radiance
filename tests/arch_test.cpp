@@ -18,6 +18,7 @@
 #include "rad_builder.h"
 #include "rad_runtime.h"
 
+#include <cmath>
 #include <cstdarg>
 #include <cstring>
 #include <map>
@@ -2966,4 +2967,106 @@ TEST(the_per_expert_tap_keeps_each_experts_gram_whole) {
         for (int64_t x = 0; x < k * k; ++x) bad += got[(size_t)x] != want[(size_t)(e * k * k + x)];
     }
     CHECK_EQ(bad, 0);
+}
+
+/* YaRN (rad_rope.h). THE RAMP IS THE REFERENCES' RAMP: vLLM's YaRNScalingRotaryEmbedding, written
+ * out here in double, at Qwen3.8-Flash-Next's numbers -- a 64-wide rotary of 1e7, 262144 trained
+ * positions, the card's factor 4. Off, every function hands back its input bit for bit, which is
+ * what keeps a model that never asked for YaRN the model it was. */
+TEST(yarn_is_the_references_ramp_and_the_identity_when_off) {
+    RadYarn y;
+    REQUIRE_EQ(rad_yarn_derive(4.0, 262144.0, 1e7, 64, 32.0, 1.0, 0.0, &y), 0);
+    CHECK_NEAR(y.factor, 4.0, 1e-9);
+    CHECK_NEAR(y.low, 14.0, 1e-9);    /* floor(64 ln(262144 / 64pi) / 2 ln 1e7) */
+    CHECK_NEAR(y.high, 22.0, 1e-9);   /* ceil (64 ln(262144 / 2pi)  / 2 ln 1e7) */
+    CHECK_NEAR(y.attn, 0.1 * std::log(4.0) + 1.0, 1e-6);
+    int bad = 0;
+    for (int i = 0; i < 32; ++i) {
+        const double base = 1.0 / std::pow(1e7, (2.0 * i) / 64.0);
+        double r = (i - 14.0) / (22.0 - 14.0);
+        r = r < 0 ? 0 : (r > 1 ? 1 : r);
+        const double want = base / 4.0 * r + base * (1.0 - r);   /* interp * ramp + extrap * (1-ramp) */
+        const float inv = 1.0f / powf(1e7f, (float)(2 * i) / 64.0f);
+        const double got = rad_yarn_inv(inv, i, y);
+        if (std::fabs(got - want) > 1e-6 * want) ++bad;
+    }
+    CHECK_EQ(bad, 0);
+    /* The ends: a high frequency is kept, a low one divided by the factor. */
+    const float i0 = 1.0f, i31 = 1.0f / powf(1e7f, 62.0f / 64.0f);
+    CHECK_EQ(rad_yarn_inv(i0, 0, y), i0);
+    CHECK_NEAR(rad_yarn_inv(i31, 31, y), i31 / 4.0f, 1e-12);
+    /* Off is the identity, to the bit. */
+    const RadYarn off = rad_yarn_off();
+    for (int i = 0; i < 32; ++i) {
+        const float inv = 1.0f / powf(1e7f, (float)(2 * i) / 64.0f);
+        CHECK_EQ(rad_yarn_inv(inv, i, off), inv);
+    }
+    float c = 0.25f, s = -0.75f;
+    rad_yarn_cs(&c, &s, off);
+    CHECK_EQ(c, 0.25f);
+    CHECK_EQ(s, -0.75f);
+    rad_yarn_cs(&c, &s, y);
+    CHECK_NEAR(c, 0.25 * y.attn, 1e-7);
+    CHECK_NEAR(s, -0.75 * y.attn, 1e-7);
+    /* A checkpoint's own temperature wins, and a factor not above one is off. */
+    REQUIRE_EQ(rad_yarn_derive(4.0, 262144.0, 1e7, 64, 32.0, 1.0, 1.25, &y), 0);
+    CHECK_NEAR(y.attn, 1.25, 1e-7);
+    REQUIRE_EQ(rad_yarn_derive(1.0, 262144.0, 1e7, 64, 32.0, 1.0, 0.0, &y), 0);
+    CHECK(!rad_yarn_on(y));
+    CHECK(rad_yarn_derive(4.0, 0.0, 1e7, 64, 32.0, 1.0, 0.0, &y) != 0);
+}
+
+namespace {
+bool any_yarn(const RadBuilder& b) {
+    for (const RecOp& o : b.ops)
+        for (const auto& p : o.p)
+            if (p.key.rfind("yarn_", 0) == 0) return true;
+    return false;
+}
+std::vector<const char*> q4y_keys, q4y_vals;
+RadModelMeta qwen4exp_yarn_meta() {
+    RadModelMeta m = qwen4exp_meta();
+    if (q4y_keys.empty()) {
+        q4y_keys.assign(m.kv_key, m.kv_key + m.n_kv);
+        q4y_vals.assign(m.kv_val, m.kv_val + m.n_kv);
+        const char* const k[] = { "rope_parameters.rope_type", "rope_parameters.factor",
+                                  "rope_parameters.original_max_position_embeddings" };
+        const char* const v[] = { "yarn", "4", "262144" };
+        for (int i = 0; i < 3; ++i) { q4y_keys.push_back(k[i]); q4y_vals.push_back(v[i]); }
+    }
+    m.n_kv   = (int)q4y_keys.size();
+    m.kv_key = q4y_keys.data();
+    m.kv_val = q4y_vals.data();
+    m.rope_scale = 4.0f;   /* an older container's linear misreading of the same factor */
+    return m;
+}
+}  /* namespace */
+
+/* A CHECKPOINT THAT SAYS YaRN GETS IT ON EVERY ROTARY OP, and one that does not gets none: the
+ * unscaled declare carries no yarn_* key at all, so its graph is the one it always was. The linear
+ * `scale` is 1 under YaRN even when the container's rope_scale holds the factor. */
+TEST(a_yarn_checkpoint_carries_the_ramp_on_every_rotary_op_and_no_other_does) {
+    RadBuildCtx c = build_ctx(0, 1);
+    c.max_tok = 2048; c.max_seqs = 8; c.max_spec = 3; c.max_ctx = 524288;
+    {
+        RadModelMeta meta = qwen4exp_meta();
+        RadBuilder b;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+        CHECK(!any_yarn(b));
+    }
+    RadModelMeta meta = qwen4exp_yarn_meta();
+    RadBuilder b;
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+    int rotary = 0, carried = 0;
+    for (const RecOp& o : b.ops) {
+        if (o.op != "rope" && o.op != "rope_table" && o.op != "qsa_block_key") continue;
+        ++rotary;
+        if (pflt(&o, "yarn_factor") == 4.0 && pflt(&o, "yarn_low") == 14.0 &&
+            pflt(&o, "yarn_high") == 22.0 &&
+            std::fabs(pflt(&o, "yarn_attn") - (0.1 * std::log(4.0) + 1.0)) < 1e-6 &&
+            pflt(&o, "scale") == 1.0)
+            ++carried;
+    }
+    CHECK(rotary > 0);
+    CHECK_EQ(carried, rotary);
 }

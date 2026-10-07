@@ -253,7 +253,15 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
     m.n_expert_shared = gi("shared_expert_intermediate_size", 0) ? 1 : 0;
     m.rms_eps     = (float)gf("rms_norm_eps", 1e-6);
     m.rope_theta  = (float)gf("rope_parameters.rope_theta", gf("rope_theta", 10000.0));
-    m.rope_scale  = (float)gf("rope_scaling.factor", 1.0);
+    /* A LINEAR scale only. YaRN states its factor under the same key, and that factor is a ramp
+     * the plugin builds from the free-form keys (rad_rope.h) -- read as a position divisor too, the
+     * model would be scaled twice. */
+    {
+        const char* rt = gs("rope_scaling.rope_type");
+        if (!rt) rt = gs("rope_scaling.type");
+        m.rope_scale = (rt && !std::strcmp(rt, "yarn")) ? 1.0f
+                                                         : (float)gf("rope_scaling.factor", 1.0);
+    }
 
     /* The quantisation descriptor, which with the architecture selects the plugin (spec §2.4).
      * "fp8" plus its format, so qwen35_fp8 and qwen35_bf16 are told apart by the checkpoint

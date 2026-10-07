@@ -276,6 +276,12 @@ static const RadParamSpec pRopeTable[] = {
     P_F64("theta"),
     P_F64("scale"),
     { "dtype", RAD_P_STR, RAD_REQUIRED },
+    /* YaRN (rad_rope.h): the caller's derived ramp and temperature, all four or none. Absent is
+     * the rotary as it always was. */
+    P_F64O("yarn_factor"),
+    P_F64O("yarn_low"),
+    P_F64O("yarn_high"),
+    P_F64O("yarn_attn"),
 };
 static const RadOperandSpec oRopeTable[] = {
     { "positions", RAD_OPD_IN,  0 },
@@ -1096,6 +1102,12 @@ static const RadParamSpec pQsaBlockKey[] = {
      * its `sections`, read against a [3, M] component-major `pos` list. Absent is NeoX. */
     { "mode",       RAD_P_STR, RAD_OPTIONAL },
     { "sections",   RAD_P_STR, RAD_OPTIONAL },
+    /* YaRN (rad_rope.h): the caller's derived ramp and temperature, all four or none. Absent is
+     * the rotary as it always was. */
+    P_F64O("yarn_factor"),
+    P_F64O("yarn_low"),
+    P_F64O("yarn_high"),
+    P_F64O("yarn_attn"),
 };
 static const RadOperandSpec oQsaBlockKey[] = {
     { "k",    RAD_OPD_IN,     0 },
@@ -1574,6 +1586,12 @@ static const RadParamSpec pRope[] = {
     { "mode",       RAD_P_STR, RAD_REQUIRED },
     { "rotary_dim", RAD_P_INT, RAD_OPTIONAL },
     { "sections",   RAD_P_STR, RAD_OPTIONAL },
+    /* YaRN (rad_rope.h): the caller's derived ramp and temperature, all four or none. Absent is
+     * the rotary as it always was. */
+    P_F64O("yarn_factor"),
+    P_F64O("yarn_low"),
+    P_F64O("yarn_high"),
+    P_F64O("yarn_attn"),
 };
 
 /* ---------------------------------------------------------------------- the vision tower */

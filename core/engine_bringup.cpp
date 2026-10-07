@@ -707,6 +707,7 @@ int Engine::read_metadata() {
             default:         meta_kv_v_.push_back(file_->str(kv.v.s)); break;
         }
     }
+    RAD_TRY(apply_rope_scaling());
     meta_kv_kp_.clear(); meta_kv_vp_.clear();
     for (auto& s : meta_kv_k_) meta_kv_kp_.push_back(s.c_str());
     for (auto& s : meta_kv_v_) meta_kv_vp_.push_back(s.c_str());
@@ -741,6 +742,7 @@ int Engine::read_checkpoint_metadata() {
     }
     meta_kv_k_ = mo.keys;
     meta_kv_v_ = mo.vals;
+    RAD_TRY(apply_rope_scaling());
     meta_kv_kp_.clear(); meta_kv_vp_.clear();
     for (auto& k : meta_kv_k_) meta_kv_kp_.push_back(k.c_str());
     for (auto& v : meta_kv_v_) meta_kv_vp_.push_back(v.c_str());
@@ -751,6 +753,82 @@ int Engine::read_checkpoint_metadata() {
              "served as it stands)", meta_.name, meta_.arch_id,
              meta_.quant && *meta_.quant ? meta_.quant : "bf16", (long long)meta_.n_layers,
              (long long)meta_.n_ctx_train, ckpt_->tensors().size());
+    return RAD_OK;
+}
+
+/* YaRN, the model card's way past its trained context (rad_rope.h). The plugin reads it from the
+ * free-form keys -- `rope_parameters.*`, `rope_scaling.*`, either under `text_config.` -- so
+ * `--rope-scaling yarn:F[:ORIG]` writes it there, over whatever the checkpoint said, and an existing
+ * container serves at the extended length with no reconvert. `none` takes a checkpoint's YaRN off.
+ * Then one line says what the rotary is, and a context past what it covers is named. */
+int Engine::apply_rope_scaling() {
+    auto set_key = [&](const std::string& k, const std::string& v) {
+        for (size_t i = 0; i < meta_kv_k_.size(); ++i)
+            if (meta_kv_k_[i] == k) { meta_kv_v_[i] = v; return; }
+        meta_kv_k_.push_back(k);
+        meta_kv_v_.push_back(v);
+    };
+    auto get_key = [&](const std::string& k) -> const std::string* {
+        for (size_t i = 0; i < meta_kv_k_.size(); ++i)
+            if (meta_kv_k_[i] == k) return &meta_kv_v_[i];
+        return nullptr;
+    };
+    static const char* const kPre[] = { "rope_parameters.", "rope_scaling.",
+                                        "text_config.rope_parameters.",
+                                        "text_config.rope_scaling." };
+    const std::string& spec = cfg_.rope_scaling;
+    if (!spec.empty()) {
+        /* Any spelling that says yarn is turned off first, so the override is the only YaRN the
+         * plugin can find -- it takes the first prefix that says yarn. */
+        bool had_yarn = false;
+        for (const char* pre : kPre)
+            for (const char* t : { "rope_type", "type" }) {
+                const std::string k = std::string(pre) + t;
+                const std::string* v = get_key(k);
+                if (v && *v == "yarn") { set_key(k, "default"); had_yarn = true; }
+            }
+        /* A container an older rad-convert wrote may carry a yarn factor as the linear
+         * rope_scale too; with YaRN taken off it must not stay behind as a position divisor. */
+        if (had_yarn) meta_.rope_scale = 1.0f;
+        if (spec != "none") {
+            const double f = std::strtod(spec.c_str() + 5, nullptr);
+            const size_t c = spec.find(':', 5);
+            const long long orig = c != std::string::npos ? std::atoll(spec.c_str() + c + 1)
+                                                          : (long long)meta_.n_ctx_train;
+            set_key("rope_parameters.rope_type", "yarn");
+            set_key("rope_parameters.factor", fmt("%.17g", f));
+            set_key("rope_parameters.original_max_position_embeddings", fmt("%lld", orig));
+            meta_.rope_scale = 1.0f;
+        }
+    }
+
+    /* What the rotary now is, read the way the plugin will read it. */
+    double f = 1.0, orig = 0.0;
+    for (const char* pre : kPre) {
+        const std::string* t = get_key(std::string(pre) + "rope_type");
+        if (!t) t = get_key(std::string(pre) + "type");
+        if (!t || *t != "yarn") continue;
+        const std::string* fv = get_key(std::string(pre) + "factor");
+        const std::string* ov = get_key(std::string(pre) + "original_max_position_embeddings");
+        f    = fv ? std::strtod(fv->c_str(), nullptr) : 1.0;
+        orig = ov ? std::strtod(ov->c_str(), nullptr) : (double)meta_.n_ctx_train;
+        break;
+    }
+    const long long want = cfg_.max_ctx > 0 ? (long long)cfg_.max_ctx : (long long)meta_.n_ctx_train;
+    if (f > 1.0) {
+        const long long reach = (long long)(orig * f);
+        RAD_INFO("rope: YaRN factor %g over %lld trained positions -- the rotary reaches %lld; "
+                 "--max-model-len %lld%s", f, (long long)orig, reach, want,
+                 spec.empty() ? " (the checkpoint's own rope scaling)" : "");
+        if (want > reach)
+            RAD_WARN("--max-model-len %lld is past the %lld positions YaRN factor %g covers; "
+                     "positions beyond it are extrapolated", want, reach, f);
+    } else if (meta_.n_ctx_train > 0 && want > meta_.n_ctx_train && !(meta_.rope_scale > 1.0f)) {
+        RAD_WARN("--max-model-len %lld is past the %lld positions the model was trained on and "
+                 "nothing scales its rotary, so positions beyond them are extrapolated; a model "
+                 "card's YaRN extension is --rope-scaling yarn:FACTOR", want,
+                 (long long)meta_.n_ctx_train);
+    }
     return RAD_OK;
 }
 
@@ -2754,7 +2832,11 @@ int Engine::configure_kv() {
                             std::to_string(ranks_[0]->prefix.block_size()) + "|" +
                             std::to_string(slot_bytes) + "|" + std::to_string(ck_slot_bytes) + "|" +
                             cfg_.kv_cache_dtype + "|" +
-                            std::to_string((long long)ranks_.size()) + "|" + RAD_VERSION;
+                            std::to_string((long long)ranks_.size()) + "|" + RAD_VERSION +
+                            /* --rope-scaling rotates every cached key differently. Appended only
+                             * when given, so a store written without it keeps its fingerprint. */
+                            (cfg_.rope_scaling.empty() ? std::string()
+                                                       : "|rope=" + cfg_.rope_scaling);
                         uint64_t h = 1469598103934665603ull;
                         for (char c : id) { h ^= (unsigned char)c; h *= 1099511628211ull; }
                         sc.fingerprint = h;

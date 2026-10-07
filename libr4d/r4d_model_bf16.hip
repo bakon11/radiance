@@ -356,7 +356,7 @@ __global__ __launch_bounds__(kThreads) void rope_kernel(
     uint16_t* __restrict__ qkv, const int32_t* __restrict__ pos,
     uint32_t head_dim, uint32_t n_rope_heads, uint32_t rot, int gptj,
     float theta, float rscale, uint32_t row_pitch,
-    int mode, int s0, int s1, int s2, int n_sec, uint32_t plane) {
+    int mode, int s0, int s1, int s2, int n_sec, uint32_t plane, RadYarn yarn) {
     const uint32_t m = blockIdx.x;
     const uint32_t half = rot / 2;
     const float div = rscale != 0.0f ? rscale : 1.0f;
@@ -376,9 +376,13 @@ __global__ __launch_bounds__(kThreads) void rope_kernel(
             if (mode == 4)
                 inv = 1.0f / powf(theta, (float)(2 * j) / (float)(2 * sec[c]));
         }
+        // YaRN (rad_rope.h) is on the frequency index over the whole rotary; the entry refuses it
+        // with axial, whose ladder restarts every section. The identity when off.
+        inv = rad_yarn_inv(inv, (int)i, yarn);
         const float ang = p * inv;
         float c, s;
         sincosf(ang, &s, &c);
+        rad_yarn_cs(&c, &s, yarn);
         const uint32_t i0 = gptj ? 2 * i : i;
         const uint32_t i1 = gptj ? 2 * i + 1 : i + half;
         const float x0 = bf2f(hd[i0]), x1 = bf2f(hd[i1]);
@@ -773,9 +777,22 @@ extern "C" int r4d_rope_bf16(long qkv, long pos, int M, int head_dim, int n_rope
 
 // The multi-component form: `mode` 2 mrope, 3 imrope, 4 axial, `sec[0..n_sec)` the sections and
 // `plane` the component pitch of `pos`; plane 0 is the one-component rotary above.
+static int rope_mc_launch(long qkv, long pos, int M, int head_dim, int n_rope_heads, int rot,
+                          int gptj, float theta, float rscale, int row_pitch, int mode,
+                          const int* sec, int n_sec, int plane, RadYarn yarn, long stream);
+
 extern "C" int r4d_rope_mc_bf16(long qkv, long pos, int M, int head_dim, int n_rope_heads,
                                 int rot, int gptj, float theta, float rscale, int row_pitch,
                                 int mode, const int* sec, int n_sec, int plane, long stream) {
+    return rope_mc_launch(qkv, pos, M, head_dim, n_rope_heads, rot, gptj, theta, rscale, row_pitch,
+                          mode, sec, n_sec, plane, rad_yarn_off(), stream);
+}
+
+// The same launch with the rotary's YaRN parameters (rad_rope.h); the C entry points above keep
+// their signatures and pass the identity.
+static int rope_mc_launch(long qkv, long pos, int M, int head_dim, int n_rope_heads, int rot,
+                          int gptj, float theta, float rscale, int row_pitch, int mode,
+                          const int* sec, int n_sec, int plane, RadYarn yarn, long stream) {
     if (!qkv || !pos) return -1;
     if (M <= 0 || head_dim <= 0 || n_rope_heads <= 0) return -2;
     if (rot <= 0 || rot > head_dim || (rot & 1)) return -3;
@@ -787,7 +804,7 @@ extern "C" int r4d_rope_mc_bf16(long qkv, long pos, int M, int head_dim, int n_r
     hipLaunchKernelGGL(rope_kernel, dim3((uint32_t)M, gy), dim3(kThreads), 0, (hipStream_t)stream,
                        (uint16_t*)qkv, (const int32_t*)pos, (uint32_t)head_dim,
                        (uint32_t)n_rope_heads, (uint32_t)rot, gptj, theta, rscale,
-                       (uint32_t)row_pitch, mode, s0, s1, s2, n_sec, (uint32_t)plane);
+                       (uint32_t)row_pitch, mode, s0, s1, s2, n_sec, (uint32_t)plane, yarn);
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
@@ -1384,12 +1401,16 @@ extern "C" int r4d_rad_rope(const RadArgs* a, RadStream s) {
 
     const float theta  = (float)r4d_getf(a, "theta", 10000.0);
     const float rscale = (float)r4d_getf(a, "scale", 1.0);
+    /* YaRN is a ramp over ONE frequency ladder; axial restarts the ladder every section, so the
+     * pair has no meaning and is refused by name rather than applied to the wrong index. */
+    const RadYarn yarn = r4d_yarn(a);
+    if (rad_yarn_on(yarn) && mc == 4) return R4D_NO(RAD_E_UNSUPPORTED);
     /* The Q heads and the K heads rotate; the V heads that follow them do not, which is the whole
      * reason this op takes the fused projection rather than two tensors. */
-    return r4d_rope_mc_bf16(r4d_addr(qkv), r4d_addr(pos), (int)Mp, (int)head_dim,
-                            (int)(n_head + n_head_kv), (int)rot, gptj, theta, rscale, (int)pitch,
-                            mc, sec, n_sec, plane, (long)(uintptr_t)s) == 0 ? RAD_OK
-                                                                            : RAD_E_DEVICE;
+    return rope_mc_launch(r4d_addr(qkv), r4d_addr(pos), (int)Mp, (int)head_dim,
+                          (int)(n_head + n_head_kv), (int)rot, gptj, theta, rscale, (int)pitch,
+                          mc, sec, n_sec, plane, yarn, (long)(uintptr_t)s) == 0 ? RAD_OK
+                                                                                 : RAD_E_DEVICE;
 }
 
 /* ------------------------------------------------------------------ kv_store */

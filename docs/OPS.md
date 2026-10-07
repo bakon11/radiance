@@ -371,9 +371,20 @@ that folds dequantisation into its epilogue still receives them.
 | `attn_paged` | `q_len`(range) `head_dim` `gqa` `block_size`/der `causal` `window` `q_dtype` `kv_dtype` `scale`:f64/opt `max_ctx`/opt `n_head`/opt `max_seqs`/opt | `q`, `kv_cache`, `block_table`, `seqused`, `k_descale`?, `v_descale`?, `cu_seqlens`? → `out` |
 | `attn_dense` | `M`(range) `head_dim` `gqa` `causal` `dtype` `scale`:f64/opt `max_seqlen`/opt | `q`, `k`, `v`, `cu_seqlens` → `out` |
 | `kv_store` | `M`(range) `head_dim` `n_head_kv` `block_size` `kv_dtype` `k_scale`:f64/opt `v_scale`:f64/opt | `k`, `v`, `slot_mapping`, `kv_cache`:inout |
-| `rope` | `M`(range) `head_dim` `n_head` `n_head_kv` `theta`:f64 `scale`:f64 `mode` `rotary_dim`/opt `sections`/opt | `qkv`:inout, `positions` |
-| `rope_table` | `M`(range) `rot` `theta`:f64 `scale`:f64 `dtype` | `positions` → `cos_sin` |
+| `rope` | `M`(range) `head_dim` `n_head` `n_head_kv` `theta`:f64 `scale`:f64 `mode` `rotary_dim`/opt `sections`/opt `yarn_factor`:f64/opt `yarn_low`:f64/opt `yarn_high`:f64/opt `yarn_attn`:f64/opt | `qkv`:inout, `positions` |
+| `rope_table` | `M`(range) `rot` `theta`:f64 `scale`:f64 `dtype` `yarn_factor`:f64/opt `yarn_low`:f64/opt `yarn_high`:f64/opt `yarn_attn`:f64/opt | `positions` → `cos_sin` |
 | `qk_norm_rope` | `M`(range) `head_dim` `n_head` `n_head_kv` `theta`:f64 `eps`:f64 `scale`:f64/opt `mode`/opt `rotary_dim`/opt `wadd`:f64/opt | `qkv`:inout, `positions`, `q_w`w, `k_w`w |
+
+**YaRN** (`abi/rad_rope.h`). `rope`, `rope_table` and `qsa_block_key` take four optional
+parameters, all four or none: `yarn_factor`, `yarn_low`, `yarn_high`, `yarn_attn`. Absent, the
+rotary is exactly what it is without them. Present, rotary frequency `i`'s inverse frequency
+`inv_i = 1 / theta^(2i/rot)` becomes `inv_i / yarn_factor * r_i + inv_i * (1 - r_i)` with
+`r_i = clamp((i - yarn_low) / (yarn_high - yarn_low), 0, 1)`, and cos and sin are multiplied by
+`yarn_attn` -- vLLM's `YaRNScalingRotaryEmbedding` and transformers' `_compute_yarn_parameters`.
+The CALLER derives `yarn_low`, `yarn_high` and `yarn_attn` (`rad_yarn_derive`) from the
+checkpoint's factor, trained length, betas and temperature; a kernel only applies them, so a fused
+path and an unfused one cannot disagree about the ramp. `rope` refuses them with `mode` `axial`,
+whose frequency ladder restarts every section.
 
 `attn_paged` is the ranged op whose band is `q_len`, not `M`: one query row at decode, up to 64 at
 a speculative verify, thousands in a prefill chunk, and libr4d has a different kernel for each
@@ -1165,7 +1176,7 @@ hands it unsorted runs gets a wrong order, not a slow one.
 
 | op | params | operands |
 |---|---|---|
-| `qsa_block_key` | `M`(range) `n` `ratio` `rotary_dim` `pos0`/opt `block_size`/opt `eps`:f64 `theta`:f64 `scale`:f64/opt `wadd`:f64/opt `dtype` `mode`/opt `sections`/opt | `k`, `w`w, `page`?, `pos`? → `out` |
+| `qsa_block_key` | `M`(range) `n` `ratio` `rotary_dim` `pos0`/opt `block_size`/opt `eps`:f64 `theta`:f64 `scale`:f64/opt `wadd`:f64/opt `dtype` `mode`/opt `sections`/opt `yarn_factor`:f64/opt `yarn_low`:f64/opt `yarn_high`:f64/opt `yarn_attn`:f64/opt | `k`, `w`w, `page`?, `pos`? → `out` |
 | `qsa_score` | `M`(range) `n` `heads` `blocks` `seqs` `dtype` | `q`, `bk`, `bt`, `cu`, `nc` → `score` |
 | `qsa_select` | `M`(range) `blocks` `topk` `ratio` `seqs` | `score`, `bt`, `nc`, `pos`, `cu` → `sel`, `nsel`, `seqused` |
 | `qsa_tail_store` | `M`(range) `n` `ratio` `ring` `seqs` `dtype` | `k`, `pos`, `cu`, `state`:inout, `sidx` |

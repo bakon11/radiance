@@ -206,6 +206,19 @@ std::vector<Case> build_cases() {
     }
     add("rope_table", { HI("M", 12), HI("rot", 64), HF("theta", 10000.0), HF("scale", 1.0),
                         HS("dtype", "f32") });
+    /* YaRN (rad_rope.h): Flash-Next's card numbers, the ramp from 14 to 22 and the temperature, on
+     * both the in-place rotary (its interleaved M-RoPE form included) and the table. */
+    add("rope_table", { HI("M", 12), HI("rot", 64), HF("theta", 1e7), HF("scale", 1.0),
+                        HS("dtype", "f32"), HF("yarn_factor", 4.0), HF("yarn_low", 14.0),
+                        HF("yarn_high", 22.0), HF("yarn_attn", 1.1386294361119890) });
+    add("rope", { HI("M", 12), HI("head_dim", 128), HI("n_head", 4), HI("n_head_kv", 2),
+                  HF("theta", 1e7), HF("scale", 1.0), HS("mode", "neox"), HI("rotary_dim", 64),
+                  HF("yarn_factor", 4.0), HF("yarn_low", 14.0), HF("yarn_high", 22.0),
+                  HF("yarn_attn", 1.1386294361119890) });
+    add("rope", { HI("M", 12), HI("head_dim", 128), HI("n_head", 4), HI("n_head_kv", 2),
+                  HF("theta", 1e7), HF("scale", 1.0), HS("mode", "imrope"), HI("rotary_dim", 64),
+                  HS("sections", "11 11 10"), HF("yarn_factor", 4.0), HF("yarn_low", 14.0),
+                  HF("yarn_high", 22.0), HF("yarn_attn", 1.1386294361119890) });
     /* The multi-component forms: Qwen3-VL's interleaved M-RoPE over a partial rotary, and a vision
      * tower's 2-D axial rotary over a whole 72-wide head. */
     for (const char* dt : { "f32", "bf16" }) {

@@ -19,6 +19,7 @@
 
 #include "rad_abi.h"
 #include "rad_plugin.h"
+#include "rad_rope.h"
 
 #include <cmath>
 #include <cstdio>
@@ -61,6 +62,19 @@ static inline double r4d_getf(const RadArgs* a, const char* k, double dflt) {
         return dflt;
     }
     return dflt;
+}
+
+/* The rotary's YaRN parameters (rad_rope.h): all four, or the identity when `yarn_factor` is absent
+ * or not above one. A kernel applies what arrives and derives nothing. */
+static inline RadYarn r4d_yarn(const RadArgs* a) {
+    RadYarn y = rad_yarn_off();
+    const double f = r4d_getf(a, "yarn_factor", 1.0);
+    if (!(f > 1.0)) return y;
+    y.factor = (float)f;
+    y.low    = (float)r4d_getf(a, "yarn_low", 0.0);
+    y.high   = (float)r4d_getf(a, "yarn_high", 0.0);
+    y.attn   = (float)r4d_getf(a, "yarn_attn", 1.0);
+    return y;
 }
 
 /* An enumerated parameter. `act` is "silu" or "sigmoid" and NOT 0 or 1: a --debug-graph dump

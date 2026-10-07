@@ -16,6 +16,7 @@
 #include "rad_builder.h"
 #include "rad_device.h"
 #include "rad_runtime.h"
+#include "rad_rope.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -626,6 +627,16 @@ struct Geom {
     float   wadd_qk    = 0.0f;
     float   theta      = 1e6f;
     float   rope_scale = 1.0f;
+    /* YaRN (rad_rope.h), from the checkpoint's own `rope_scaling` / `rope_parameters` -- or the
+     * `--rope-scaling` override the core writes over them. A factor not above one is off, and then
+     * no rope op carries a yarn_* parameter: the graph is the one it always was. The ramp's ends
+     * depend on the rotary width, which belongs to each op, so they are derived where the op is
+     * declared (rope_op below), from these. `yarn_attn` 0 is the default temperature. */
+    double  yarn_factor    = 1.0;
+    double  yarn_orig      = 0.0;
+    double  yarn_beta_fast = 32.0;
+    double  yarn_beta_slow = 1.0;
+    double  yarn_attn      = 0.0;
     /* M-RoPE: the checkpoint's `mrope_section`, when it has one. A model whose rotary has several
      * position components declares `rope` with `rope_mode` and these sections and hands it
      * RadBatch::rope_pos; empty, the rotary is one-component NeoX over `positions`. Stored here
@@ -804,6 +815,45 @@ inline int geom_from(Geom& g, const RadModelMeta* m, const RadBuildCtx* c,
             g.rope_mc = true;
             std::snprintf(g.rope_mode, sizeof g.rope_mode, "%s", inter ? "imrope" : "mrope");
             std::snprintf(g.rope_sections, sizeof g.rope_sections, "%s", sec);
+        }
+    }
+    {
+        /* YaRN, under any of the spellings a checkpoint uses: transformers' `rope_parameters`, the
+         * older `rope_scaling` with `rope_type` or `type`, each also under `text_config` for a
+         * model that wraps its language model. The first that says "yarn" is the one. */
+        static const char* const kPre[] = { "rope_parameters.", "rope_scaling.",
+                                            "text_config.rope_parameters.",
+                                            "text_config.rope_scaling." };
+        for (const char* pre : kPre) {
+            const std::string k(pre);
+            const char* t = rad_meta_gets(m, (k + "rope_type").c_str(),
+                                          rad_meta_gets(m, (k + "type").c_str(), ""));
+            if (!t || std::strcmp(t, "yarn") != 0) continue;
+            const double f = rad_meta_getf(m, (k + "factor").c_str(), 1.0);
+            if (!(f > 1.0)) break;
+            g.yarn_factor    = f;
+            g.yarn_orig      = rad_meta_getf(m, (k + "original_max_position_embeddings").c_str(),
+                                             (double)m->n_ctx_train);
+            g.yarn_beta_fast = rad_meta_getf(m, (k + "beta_fast").c_str(), 32.0);
+            g.yarn_beta_slow = rad_meta_getf(m, (k + "beta_slow").c_str(), 1.0);
+            /* The temperature: stated outright, or DeepSeek's mscale pair, or 0.1 ln f + 1 --
+             * transformers' _compute_yarn_parameters order. */
+            const double af  = rad_meta_getf(m, (k + "attention_factor").c_str(), 0.0);
+            const double ms  = rad_meta_getf(m, (k + "mscale").c_str(), 0.0);
+            const double msa = rad_meta_getf(m, (k + "mscale_all_dim").c_str(), 0.0);
+            if (af > 0.0) g.yarn_attn = af;
+            else if (ms > 0.0 && msa > 0.0)
+                g.yarn_attn = (0.1 * ms * std::log(f) + 1.0) / (0.1 * msa * std::log(f) + 1.0);
+            /* A yarn factor is never ALSO a position divisor: an older container that turned
+             * `rope_scaling.factor` into rope_scale would otherwise divide and ramp both. */
+            g.rope_scale = 1.0f;
+            if (!(g.yarn_orig > 0.0) || !(g.yarn_beta_fast > 0.0) || !(g.yarn_beta_slow > 0.0)) {
+                fprintf(stderr, "radiance: YaRN factor %g needs the trained length and both betas "
+                        "(got original_max_position_embeddings=%g beta_fast=%g beta_slow=%g)\n",
+                        f, g.yarn_orig, g.yarn_beta_fast, g.yarn_beta_slow);
+                return RAD_E_INVAL;
+            }
+            break;
         }
     }
 
@@ -1023,24 +1073,43 @@ inline RadOperand rope_posmc(const Geom& g, const RadBatch* b, int64_t T) {
  * cannot rotate. */
 inline bool rope_mixed(const RadBatch* b) { return b->rope_pos && b->rope_mixed; }
 
+/* An op of the geometry's rotary -- `rope`, `rope_table`, `qsa_block_key` -- declared with YaRN's
+ * four parameters appended when the geometry has YaRN (rad_rope.h), and ONLY then: a model without
+ * it declares exactly the list it always did, so its graph and its tune-cache keys are unchanged.
+ * `rot` is the op's rotary width, which is what the ramp's ends are counted in. */
+inline rad_op rope_op(RadBuilder* b, const char* op, const Geom& g, int64_t rot,
+                      std::initializer_list<RadParam> ps, const rad_weight* w, int nw) {
+    std::vector<RadParam> v(ps);
+    RadYarn y = rad_yarn_off();
+    if (g.yarn_factor > 1.0 &&
+        rad_yarn_derive(g.yarn_factor, g.yarn_orig, g.theta, (int)rot, g.yarn_beta_fast,
+                        g.yarn_beta_slow, g.yarn_attn, &y) == 0 && rad_yarn_on(y)) {
+        v.push_back(RAD_F64("yarn_factor", y.factor));
+        v.push_back(RAD_F64("yarn_low", y.low));
+        v.push_back(RAD_F64("yarn_high", y.high));
+        v.push_back(RAD_F64("yarn_attn", y.attn));
+    }
+    return rad_decl_op(b, op, v.data(), (int)v.size(), w, nw);
+}
+
 /* `rope` declared for the geometry's rotary: M-RoPE's mode and sections when the model has them,
  * `mode` otherwise. */
 inline rad_op decl_rope(RadBuilder* b, const Geom& g, int64_t rows, int64_t head_dim,
                         int64_t n_head, int64_t n_head_kv, int64_t rot, const char* mode) {
     if (g.rope_mc)
-        return RAD_OP(b, "rope",
-                      RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("head_dim", head_dim),
-                                 RAD_INT("n_head", n_head), RAD_INT("n_head_kv", n_head_kv),
-                                 RAD_F64("theta", g.theta), RAD_F64("scale", g.rope_scale),
-                                 RAD_STR("mode", g.rope_mode), RAD_INT("rotary_dim", rot),
-                                 RAD_STR("sections", g.rope_sections)),
-                      RAD_NOWEIGHTS);
-    return RAD_OP(b, "rope",
-                  RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("head_dim", head_dim),
-                             RAD_INT("n_head", n_head), RAD_INT("n_head_kv", n_head_kv),
-                             RAD_F64("theta", g.theta), RAD_F64("scale", g.rope_scale),
-                             RAD_STR("mode", mode), RAD_INT("rotary_dim", rot)),
-                  RAD_NOWEIGHTS);
+        return rope_op(b, "rope", g, rot,
+                       { RAD_RANGE("M", 1, rows), RAD_INT("head_dim", head_dim),
+                         RAD_INT("n_head", n_head), RAD_INT("n_head_kv", n_head_kv),
+                         RAD_F64("theta", g.theta), RAD_F64("scale", g.rope_scale),
+                         RAD_STR("mode", g.rope_mode), RAD_INT("rotary_dim", rot),
+                         RAD_STR("sections", g.rope_sections) },
+                       RAD_NOWEIGHTS);
+    return rope_op(b, "rope", g, rot,
+                   { RAD_RANGE("M", 1, rows), RAD_INT("head_dim", head_dim),
+                     RAD_INT("n_head", n_head), RAD_INT("n_head_kv", n_head_kv),
+                     RAD_F64("theta", g.theta), RAD_F64("scale", g.rope_scale),
+                     RAD_STR("mode", mode), RAD_INT("rotary_dim", rot) },
+                   RAD_NOWEIGHTS);
 }
 
 
