@@ -827,7 +827,7 @@ void Scheduler::set_stage_rows(int64_t rows) {
  * remainder the interval is split into two chunks each at or above the floor instead: two staged
  * steps, each with room for the rest of the step's work. */
 int64_t Scheduler::busy_cap(int64_t n_computed, int64_t n_target, int64_t budget,
-                            int64_t reserve, bool shared) const {
+                            int64_t reserve, bool shared, bool rows_only) const {
     const int64_t mode = cfg_.busy_prefill_chunk;
     if (mode == 0 || budget <= 0) return budget;
     /* auto holds a chunk back only for work that would otherwise get NOTHING this step -- rows
@@ -853,7 +853,14 @@ int64_t Scheduler::busy_cap(int64_t n_computed, int64_t n_target, int64_t budget
             const int64_t I = geo_.checkpoint_interval;
             span = std::min(span, ((n_computed / I) + 1) * I - n_computed);
         }
-        if (cap < span && span - cap < floor && span - floor >= floor)
+        /* ...but not for decode rows alone. Their reserve is a few tokens, the chunk ends a
+         * quantum short of the boundary and the next step finishes the interval: the same pair of
+         * steps a prefill already runs whenever decode rows are planned AHEAD of it, so it adds
+         * no step shape the engine does not already pay for. Halving instead would hold a long
+         * prompt to half-interval chunks for as long as any request decodes behind it -- measured
+         * as the larger cost (NOTES: prefill-share run 2). The split is for a share (a request
+         * waiting to start, another prefill), which lasts a step or two. */
+        if (!rows_only && cap < span && span - cap < floor && span - floor >= floor)
             cap = span - floor;
     }
     cap = std::min(cap, budget);
@@ -1138,9 +1145,10 @@ const RadBatch* Scheduler::step() {
         int64_t ckpt = -1;
         int64_t want;
         if (prefill) {
-            const int64_t reserve = share_step
-                ? behind_dec + share_tok * (behind_pf + (admit_waits ? 1 : 0)) : 0;
-            const int64_t cap = busy_cap(r.n_computed, target, budget, reserve, !plan_.e.empty());
+            const int64_t shares = share_step ? behind_pf + (admit_waits ? 1 : 0) : 0;
+            const int64_t reserve = share_step ? behind_dec + share_tok * shares : 0;
+            const int64_t cap = busy_cap(r.n_computed, target, budget, reserve, !plan_.e.empty(),
+                                         /*rows_only=*/shares == 0);
             want = plan_chunk(r.n_computed, target, cap, &ckpt);
             if (cap < budget && want > 0 && capped_at < 0) {
                 const int64_t full = plan_chunk(r.n_computed, target, budget, nullptr);

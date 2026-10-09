@@ -728,9 +728,11 @@ room: one row plus the draft window for every decode row behind it, and a share 
 (an eighth, at least one quantum) for each prefill behind it and for the next request waiting to
 start. It never drops under the smallest step the prefill stager overlaps (1025 tokens by
 default), because under that every routed layer reads its pooled experts synchronously and the
-prefill slows far more than the shared step saves; and where holding a chunk back would leave a
-short remainder before the checkpoint boundary, the interval is split into two staged halves
-instead. A prompt with nothing beside it is planned exactly as before. `off` restores the old
+prefill slows far more than the shared step saves; and where holding a chunk back for a waiting
+request or another prefill would leave a short remainder before the checkpoint boundary, the
+interval is split into two staged halves instead. Decode rows alone only take their few tokens: the
+chunk ends a quantum short of the boundary and the next step finishes it, the same pair of steps a
+prefill already runs when decode rows are ahead of it. A prompt with nothing beside it is planned exactly as before. `off` restores the old
 behaviour; `--busy-prefill-chunk N` holds a shared chunk to N tokens (the startup line warns when
 N is under the stager's step). `radiance:engine_prefill_chunks_capped_total` counts the chunks
 held back.

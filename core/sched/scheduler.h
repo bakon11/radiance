@@ -474,7 +474,7 @@ public:
      * and `shared` says rows are already planned ahead of it. Returns `budget` when
      * --busy-prefill-chunk is off, or when auto has nothing to reserve. */
     int64_t busy_cap(int64_t n_computed, int64_t n_target, int64_t budget, int64_t reserve,
-                     bool shared = false) const;
+                     bool shared = false, bool rows_only = false) const;
 
 private:
     Program*      prog_ = nullptr;

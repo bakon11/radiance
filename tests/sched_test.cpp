@@ -1708,6 +1708,13 @@ TEST(busy_cap_keeps_the_stager_floor_and_never_leaves_a_runt) {
     CHECK_EQ(f.sch.plan_chunk(0, 1500, f.sch.busy_cap(0, 1500, 2048, 272), nullptr), 1500);
     /* a budget already under the floor: never more than the budget */
     CHECK_EQ(f.sch.busy_cap(0, 100000, 512, 64), 512);
+    /* decode rows alone behind it (2 rows x (1 + 3 drafts)): no split -- the chunk ends a quantum
+     * short of the boundary (1984) and the next step takes the remaining 64, the pair a prefill
+     * already runs with decode rows AHEAD of it */
+    CHECK_EQ(f.sch.busy_cap(0, 100000, 2048, 8, false, /*rows_only=*/true), 2040);
+    CHECK_EQ(f.sch.plan_chunk(0, 100000, f.sch.busy_cap(0, 100000, 2048, 8, false, true), nullptr), 1984);
+    /* the same reserve with a share in it splits the interval */
+    CHECK_EQ(f.sch.busy_cap(0, 100000, 2048, 8 + 256, false, false), 1024);
 }
 
 /* The share left for a request that then does not start (here its context is still being read
