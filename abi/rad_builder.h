@@ -240,6 +240,23 @@ typedef struct RadBuildCtx {
      *
      * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */
     int      draft_coupling;
+
+    /* ---- appended in ABI 27 (expert parallelism) */
+    /* Nonzero: a MoE model's routed experts are owned whole by the ranks, `n_expert / world_size`
+     * each in model order, instead of every rank holding a slice of every expert. The router stays
+     * replicated, each rank runs the slots routed to its own experts, and the block's all-reduce
+     * sums the partials, so the model computes the same function (up to summation order). What it
+     * changes is placement: a whole expert is stored in the container exactly as it is read, so the
+     * file tier (--weights-disk-tier) can read it in place at any world, which a slice cannot be.
+     * The cost is balance: a rank whose experts a step routes more slots to is waited for.
+     *
+     * A plugin that does not support it ignores it (zero = the slice of every expert); one that
+     * does may refuse a world that does not divide its experts.
+     *
+     * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. Eight
+     * bytes, so it starts past the older struct's last byte: the four after draft_coupling are
+     * tail padding, which an engine built against the older struct does not write. */
+    int64_t expert_parallel;
 } RadBuildCtx;
 
 /* ================================================================== control vectors */

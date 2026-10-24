@@ -1601,6 +1601,39 @@ TEST(the_file_stager_reads_only_the_experts_a_small_pass_routes_to) {
     CHECK_EQ(state(1, 1), 1);
     CHECK_OK(fs.end_pass(s));
 
+    /* Under expert parallelism a rank's counts row covers only its own experts, so it adds up to
+     * at most the pass's routes (FileStager::counts_are_a_subset). A row under the routes is then
+     * read as routed; one over them still reads the whole layer. Layer 0 routes 2 of 2 (expert 1
+     * read, 3 aliased); layer 1's row says 3 of a 1-token top_k-2 pass, which no pass routes, so
+     * the whole layer; layer 2's says 1 of 2, which the exact check above read whole and a subset
+     * reads as routed: neither file-tier expert has a slot, so both are aliased and none is read. */
+    counts[1][0] = 0; counts[1][1] = 1; counts[1][2] = 1; counts[1][3] = 1;
+    FileStager sub;
+    CHECK_OK(sub.init(f.prog, p, &m, [&](int32_t layer, int64_t* ne, int64_t* top_k) {
+        *ne = 4;
+        *top_k = 2;
+        return (layer >= 0 && layer < L) ? (const int32_t*)counts[layer] : nullptr;
+    }));
+    sub.counts_are_a_subset(true);
+    const uint64_t units0 = m.stats().file_units, aliased0 = m.stats().file_aliased;
+    CHECK(sub.begin_pass(&b));
+    CHECK_OK(sub.before_op(0, s, &resync));
+    CHECK_OK(sub.before_op(1, s, &resync));    /* layer 0: as routed */
+    CHECK_EQ(state(0, 1), 1);
+    CHECK_EQ(state(0, 3), 2);
+    CHECK_OK(sub.before_op(2, s, &resync));
+    CHECK_OK(sub.before_op(3, s, &resync));    /* layer 1: 3 > 2 routes, the whole layer */
+    CHECK_EQ(state(1, 1), 1);
+    CHECK_EQ(state(1, 3), 1);
+    CHECK_OK(sub.before_op(4, s, &resync));
+    CHECK_OK(sub.before_op(5, s, &resync));    /* layer 2: 1 <= 2, as routed: nothing to read */
+    CHECK_EQ(state(2, 1), 2);
+    CHECK_EQ(state(2, 3), 2);
+    CHECK_OK(sub.before_op(6, s, &resync));
+    CHECK_OK(sub.end_pass(s));
+    CHECK_EQ(m.stats().file_units - units0, (uint64_t)3);
+    CHECK_EQ(m.stats().file_aliased - aliased0, (uint64_t)3);
+
     rad_stream_sync(m.transfer_stream());
     rad_stream_destroy(s);
     std::remove(path.c_str());
