@@ -257,6 +257,10 @@ public:
      * top_k, a layer with no live row, or a second issue of the layer's first op (a block that
      * slices the pass) falls back to reading the whole layer. */
     int init(const Program& prog, const Plan& plan, Mover* mover, CountsRow counts = nullptr);
+    /* Under expert parallelism (--expert-parallel at a world above one) a rank's counts row
+     * covers only the experts it owns, so it adds up to the slots routed to them: at most the
+     * pass's tokens times top_k rather than exactly that. Set before the first pass. */
+    void    counts_are_a_subset(bool on) { counts_subset_ = on; }
 
     bool    enabled() const { return !layers_.empty(); }
     size_t  n_layers() const { return layers_.size(); }
@@ -296,7 +300,7 @@ private:
     RadEvent  counts_ev_ = nullptr;
     bool      routed_ = false;                   /* this pass reads routed experts only */
     int64_t   pass_tok_ = 0;
-    bool      warned_sum_ = false, told_ = false;
+    bool      warned_sum_ = false, told_ = false, counts_subset_ = false;
     std::vector<int32_t> want_, skip_;
 
     bool     armed_ = false;

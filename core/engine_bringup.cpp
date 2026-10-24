@@ -906,6 +906,7 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
                 : cfg_.kv_cache_dtype == "k6_v4"  ? RAD_KVQ_K6V4 : RAD_KVQ_NONE;
     bc.attn_prefill_fp8 = cfg_.attn_prefill_fp8;
     bc.tp_wire_min_bytes = cfg_.tp_wire_min_kb * 1024;
+    bc.expert_parallel = cfg_.expert_parallel ? 1 : 0;
     bc.scope      = "";
     bc.max_enc_patches = cfg_.mm_max_patches > 0 ? cfg_.mm_max_patches : 0;
     bc.max_audio_frames = cfg_.mm_audio_frames > 0 ? cfg_.mm_audio_frames : 0;
@@ -3487,6 +3488,7 @@ int Engine::start() {
                                 [rctx](int32_t layer, int64_t* ne, int64_t* top_k) {
                                     return rctx->route_counts_live(layer, ne, top_k);
                                 }));
+        r->fstager.counts_are_a_subset(cfg_.expert_parallel && cfg_.tp > 1);
         if (r->fstager.enabled() && r->index == 0)
             RAD_INFO("file stager: %zu routed layers hold experts read from the container; each "
                      "pass reads a layer's (up to %s) into one of two VRAM buffers before its "

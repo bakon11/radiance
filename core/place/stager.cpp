@@ -496,12 +496,13 @@ int FileStager::start_routed(int32_t li, RadStream s, bool* read) {
     RAD_TRY(rad_event_sync(counts_ev_));
     int64_t sum = 0;
     for (int64_t e = 0; e < ne; ++e) sum += counts_host_[e];
-    if (sum != pass_tok_ * top_k) {
+    const int64_t routes = pass_tok_ * top_k;
+    if (counts_subset_ ? sum > routes : sum != routes) {
         if (!warned_sum_) {
             RAD_WARN("file stager: layer %d's routing counts add up to %lld where a pass of %lld "
-                     "token(s) at top_k %lld routes %lld; such passes read the whole layer",
+                     "token(s) at top_k %lld routes %s%lld; such passes read the whole layer",
                      L.layer, (long long)sum, (long long)pass_tok_, (long long)top_k,
-                     (long long)(pass_tok_ * top_k));
+                     counts_subset_ ? "at most " : "", (long long)routes);
             warned_sum_ = true;
         }
         return RAD_OK;

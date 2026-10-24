@@ -56,6 +56,9 @@ static const Flag g_flags[] = {
                                         "lossy wire: rotated 6-bit at 2 ranks, tiered int8 at 3\n"
                                         "and 4, none at 8" },
     { "--tp-wire-min-kb",     "N",      "smallest all-reduce, in KiB, the lossy wire is used for" },
+    { "--expert-parallel",    nullptr,  "a MoE model's ranks own whole routed experts, n_expert / tp\n"
+                                        "each, instead of a slice of every one: the file tier can then\n"
+                                        "read them in place at any --tp (architectures that support it)" },
     { "--p2p",                "MODE",   "how the collectives reach the other cards: auto (default)\n"
                                         "asks the driver, on requires peer access and stops without\n"
                                         "it, off exchanges through pinned host memory" },
@@ -537,6 +540,7 @@ int config_parse(int argc, char** argv, Config* c) {
             c->tower_placement = p;
         }
         else if (S("--weights-disk-tier"))     { c->weights_disk_tier = true; }
+        else if (S("--expert-parallel"))       { c->expert_parallel = true; }
         else if (S("--prefix-cache-mib"))      { if (!num(0, INT32_MAX, &c->prefix_cache_mib)) return RAD_E_INVAL; }
         else if (S("--prefix-cache-ttl"))      { if (!num(0, INT32_MAX, &c->prefix_cache_ttl)) return RAD_E_INVAL; }
         else if (S("--lora")) {
@@ -1035,6 +1039,7 @@ const ShowRow kShow[] = {
     { "--tp",                 [](const Config& c) { return num(c.tp); } },
     { "--tp-wire",            [](const Config& c) { return std::string(c.tp_wire_exact ? "exact" : "wht6"); } },
     { "--tp-wire-min-kb",     [](const Config& c) { return num(c.tp_wire_min_kb); } },
+    { "--expert-parallel",    [](const Config& c) { return onoff(c.expert_parallel); } },
     { "--p2p",                [](const Config& c) {
           return std::string(c.p2p == RAD_P2P_ON ? "on" : c.p2p == RAD_P2P_OFF ? "off" : "auto"); } },
     { "--max-num-batched-tokens", [](const Config& c) { return num(c.max_tok); } },

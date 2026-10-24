@@ -63,6 +63,10 @@ struct Model {
     /* The draft head and its layer, declared only when the deployment speculates. */
     bool have_mtp = false;
     GlmMtp mtp{};
+    /* RadBuildCtx::expert_parallel at a world above one: this rank owns routed experts
+     * [expert_base, expert_base + n_local) whole; otherwise every rank holds a slice of all 288. */
+    bool    ep = false;
+    int64_t n_local = GlmTp::kExperts, expert_base = 0;
     Layer draft{};
     /* Media: the tower, and its rows over the trunk's embedding (the draft head scatters its own). */
     bool media = false;
@@ -206,7 +210,10 @@ static int indexer_buffers(RadBuilder* b, Model& m) {
 static int ffn_buffers(RadBuilder* b, Model& m) {
     auto& g = m.g;
     auto& nm = m.nm;
-    const int64_t T = g.max_tok, F = GlmTp::expert_width(g.world);
+    /* F: a routed expert's width on this rank (whole under expert parallelism); Fs: the shared
+     * expert's, a slice at any world. */
+    const int64_t T = g.max_tok, Fs = GlmTp::expert_width(g.world);
+    const int64_t F = m.ep ? GlmTp::kExpertFF : Fs, E = m.n_local;
     auto bf = [&](const char* n, int64_t width) {
         return decl_b(b, nm.f("%s", n), RAD_BF16, { T, width });
     };
@@ -222,17 +229,17 @@ static int ffn_buffers(RadBuilder* b, Model& m) {
     mw.logits = decl_b(b, nm.f("router_logits"), RAD_F32, { T, 288 });
     mw.ids = decl_b(b, nm.f("expert_ids"), RAD_I32, { T, 8 });
     mw.ew = decl_b(b, nm.f("expert_weights"), RAD_F32, { T, 8 });
-    mw.eoff = decl_b(b, nm.f("expert_offsets"), RAD_I32, { 289 });
-    mw.ecnt = decl_b(b, nm.f("expert_counts"), RAD_I32, { 288 });
+    mw.eoff = decl_b(b, nm.f("expert_offsets"), RAD_I32, { E + 1 });
+    mw.ecnt = decl_b(b, nm.f("expert_counts"), RAD_I32, { E });
     mw.sorted = decl_b(b, nm.f("expert_sorted"), RAD_I32, { T * 8 });
     mw.inv = decl_b(b, nm.f("expert_inverse"), RAD_I32, { T * 8 });
     mw.egu = decl_b(b, nm.f("expert_gate_up"), RAD_BF16, { T * 8, 2 * F });
     mw.eff.x = decl_b(b, nm.f("expert_ff"), RAD_BF16, { T * 8, F });
     RAD_ARCH_TRY(mw.eff.declare_qs(b, nm, g, "expert_ff", F, T * 8));
     mw.edn = decl_b(b, nm.f("expert_down"), RAD_BF16, { T * 8, 4096 });
-    mw.sgu = bf("shared_gate_up", 2 * F);
-    mw.sff.x = bf("shared_ff", F);
-    RAD_ARCH_TRY(mw.sff.declare_qs(b, nm, g, "shared_ff", F));
+    mw.sgu = bf("shared_gate_up", 2 * Fs);
+    mw.sff.x = bf("shared_ff", Fs);
+    RAD_ARCH_TRY(mw.sff.declare_qs(b, nm, g, "shared_ff", Fs));
     mw.sout = bf("shared_out", 4096);
     mw.sgate = bf("shared_one", 1);
     return RAD_OK;
@@ -334,9 +341,12 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, Names& nm, int l, bool dra
         s.router_bias = nm.ckpt("%s.mlp.gate.e_score_correction_bias", pre);
         s.experts = nm.ckpt("%s.mlp.experts", pre);
         s.shared = nm.ckpt("%s.mlp.shared_experts", pre);
-        s.cfg.n_expert = s.cfg.n_expert_all = 288;
+        s.cfg.n_expert = m.n_local;
+        s.cfg.n_expert_all = GlmTp::kExperts;
+        s.cfg.expert_base = m.expert_base;
         s.cfg.top_k = 8;
-        s.cfg.n_ff_exp = s.cfg.n_ff_shared = GlmTp::expert_width(g.world);
+        s.cfg.n_ff_exp = m.ep ? GlmTp::kExpertFF : GlmTp::expert_width(g.world);
+        s.cfg.n_ff_shared = GlmTp::expert_width(g.world);
         s.cfg.rows = g.max_tok;
         s.cfg.sigmoid_router = 1;
         s.cfg.route_scale = 2.5;
@@ -344,7 +354,9 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, Names& nm, int l, bool dra
         s.cfg.shared_ungated = 1;
         s.cfg.router_fuse = 1;
         s.cfg.swiglu_quant = 1;
-        for (int q = 0; q < 2; ++q) {
+        /* A slice of every expert unless this rank owns whole ones: under expert parallelism the
+         * routed widths are not split (MoeFP8 refuses both at once). */
+        for (int q = 0; q < 2 && !m.ep; ++q) {
             s.cfg.ff_lo[q] = g.rank * GlmTp::expert_width(g.world);
             s.cfg.ff_hi[q] = (g.rank + 1) * GlmTp::expert_width(g.world);
         }
@@ -430,6 +442,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.nm = Names(ctx->scope);
     auto& nm = m.nm;
     RAD_ARCH_TRY(geometry(g, meta, ctx, world));
+    if (ctx->expert_parallel && world > 1) {
+        if (!GlmTp::expert_world_ok(world)) {
+            fprintf(stderr, "radiance: glm5next: --expert-parallel at --tp %d; the %lld routed "
+                            "experts do not divide over %d ranks\n",
+                    world, (long long)GlmTp::kExperts, world);
+            return RAD_E_UNSUPPORTED;
+        }
+        m.ep = true;
+        m.n_local = GlmTp::kExperts / world;
+        m.expert_base = (int64_t)ctx->rank * m.n_local;
+    }
     RAD_ARCH_TRY(stream_buffers(b, m));
     RAD_ARCH_TRY(kda_buffers(b, m));
     RAD_ARCH_TRY(mla_buffers(b, m));

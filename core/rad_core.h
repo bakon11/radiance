@@ -760,6 +760,7 @@ struct Config {
      * Decode message size scales with batch size; 128 KiB is the smallest floor that compresses
      * every message that benefits while keeping single-sequence decode exact. */
     int64_t tp_wire_min_kb = 128;     /* --tp-wire-min-kb */
+    bool  expert_parallel = false;    /* --expert-parallel (RadBuildCtx::expert_parallel) */
     /* How the collectives reach the other cards. Auto takes the P2P kernels only if the driver
      * reports peer access for every ordered pair of the ranks' cards. `off` forces the
      * host-mailbox collectives, for boards where the driver says yes but peer traffic is broken or

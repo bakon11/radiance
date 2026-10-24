@@ -28,7 +28,10 @@ struct GlmTp {
     /* The model's widths a rank's shard divides: 64 heads of 128 (KDA) and 256 (MLA), experts of
      * 2048 and a dense feed-forward of 12288. */
     static constexpr int64_t kHeads = 64, kKdaDim = 128, kMlaDim = 256, kExpertFF = 2048,
-                             kDenseFF = 12288;
+                             kDenseFF = 12288, kExperts = 288;
+    /* Under expert parallelism (RadBuildCtx::expert_parallel) a rank owns kExperts / world whole
+     * routed experts instead of a slice of each; the shared expert stays a slice. */
+    static bool expert_world_ok(int world) { return world >= 1 && kExperts % world == 0; }
     static bool world_ok(int world) { return world == 1 || world == 2 || world == 4 || world == 8; }
     static int64_t heads(int world) { return kHeads / world; }
     static int64_t kda_width(int world) { return heads(world) * kKdaDim; }
