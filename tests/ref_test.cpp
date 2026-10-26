@@ -9347,6 +9347,8 @@ std::vector<Geo> geometries() {
         G("mhc_collapse", "M", 3, a.i("M", R).i("n", 8).i("hc", 4).s("dtype", "f32")),
         G("mhc_collapse_rmsnorm", "M", 3, a.i("M", R).i("n", 8).i("hc", 4).d("eps", 1e-6)
                                           .s("dtype", "f32")),
+        G("mhc_post_collapse_rmsnorm", "M", 3, a.i("M", R).i("n", 8).i("hc", 4).d("eps", 1e-6)
+                                               .s("dtype", "f32")),
         G("kda_update", "M", 3, a.i("M", R).i("heads", 2).i("head_k", 8).i("head_v", 8)
                                 .d("lower_bound", -5.0).d("scale", 0.35).d("l2_eps", 1e-6)
                                 .s("mode", "prefill").s("dtype", "f32")),
