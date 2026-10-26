@@ -102,7 +102,8 @@ Tools and images are not covered.
 
 ## Not done
 
-- **Rebase:** the branch sits 62 commits behind `main`.
+- **`main` does not compile here:** the branch is rebased on `main` at 341cedf, and `main` there includes the
+  `core/kvstream/` headers, never committed (#242; the directory is part of #240): neither builds without them.
 - **Family gating:** the kernels use RDNA4 WMMA and FP8; each has to be selected on gfx12 only, with the existing op as
   the fallback, and rebased after the RDNA3.5 `libr4d` port lands.
 - **This head on cards:** the numbers above are from the commit before the environment switches went. Since then
@@ -114,7 +115,7 @@ Tools and images are not covered.
 
 ## Planned split
 
-1. `rad-convert --imatrix` name fix (standalone, with its test).
+1. `rad-convert --imatrix` name fix (standalone, with its test): open upstream as #267.
 2. Long host gather read-ahead beside its kernel (standalone, measured above).
 3. DeepSeek-V4 release reader (`F8_E8M0`, 32×32 e8m0 fp8 blocks, MXFP4 experts, `RAD_MAP_MUL`, `rad-convert --sources`).
 4. `deepseek41` model support on existing kernels + docs + TP3/TP4 serve configurations.
