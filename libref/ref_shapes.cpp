@@ -1680,6 +1680,23 @@ int ref_mhc_collapse_rmsnorm_shape(const RadParam* p, int n_p, int operand, RadO
     return o.finish("mhc_collapse_rmsnorm", operand, out);
 }
 
+int ref_mhc_post_collapse_rmsnorm_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0);
+    if (M <= 0 || n <= 0 || hc < 2 || hc > 8) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t(D, { M, n });                               /* x */
+    o.t(D, { M, hc * n });                          /* h */
+    o.t((uint32_t)RAD_F32, { M, hc });              /* post */
+    o.t((uint32_t)RAD_F32, { M, hc * hc });         /* comb */
+    o.t(D, { M, hc * n });                          /* out */
+    o.t((uint32_t)RAD_F32, { M, hc });              /* pre */
+    o.t(D, { M, n });                               /* xc */
+    o.t((uint32_t)RAD_F32, { n });                  /* w */
+    o.t(D, { M, n });                               /* y */
+    return o.finish("mhc_post_collapse_rmsnorm", operand, out);
+}
+
 int ref_softmax_pool_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), ratio = gi(p, n_p, "ratio", 0);
     if (M <= 0 || n < 1 || ratio < 1 || ratio > 64) return RAD_E_UNSUPPORTED;
