@@ -5,7 +5,7 @@
  * into llama.cpp's native blocks by r4d_ds41_ggml_layout.cpp (libref's bytes, tag "ggml_mxfp4"): rows back to back,
  * K / 32 * 17 bytes a row, handed as u8 at the DECLARED shape [N, K], so the row stride comes from the type. A
  * float [N, K] weight is the logical form (rad-kbench's random operands) and is read as it is. The DeepSeek-V4.1
- * DSpark drafter's experts are these (ref/dspark_graft.py --experts mxfp4); so are gpt-oss's in a GGUF.
+ * DSpark drafter's experts are these in a GGUF that carries them as MXFP4; so are gpt-oss's in a GGUF.
  *
  * Arithmetic, as libref: each weight value is dequantised to f32 as llama.cpp's dequantize_row_mxfp4 does,
  * kvalues_mxfp4[nibble] * 2^(e - 128) (the doubled e2m1 at half the scale; an integer times a power of two, so

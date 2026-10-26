@@ -234,7 +234,7 @@ TEST(bit_exact_against_llama_cpp) {
     /* FNV-1a of every plane's bytes, in plane order, for the [8 x 512] weight below without (0)
      * and with (1) the importances below; each confirmed equal to llama.cpp's own blocks and
      * dequantisation (see the file header); mxfp4's by llama.cpp's own ggml_quantize_chunk through
- * libggml-base (ref/mxfp4_pins.py). */
+     * libggml-base on the same draw. */
     struct Pin { const char* type; int imatrix; uint64_t fnv; };
     const Pin kPins[] = {
         { "q4_0", 0, 0xafebf0225eb23c08ull },    { "q4_0", 1, 0x249e07415953dc83ull },
@@ -357,7 +357,7 @@ TEST(the_imatrix_types_refuse_to_run_without_one) {
  * the doubled table at half the scale), the core's decode of the planes (fp4_e2m1 codes times the
  * e8m0 plane) and e2m1 * 2^(e - 127) worked here in double all agree bit for bit, with value j
  * of a block the low nibble of qs[j] and value j + 16 the high one; and the dequantised bytes hash
- * to what gguf-py's MXFP4.dequantize_blocks gives for the same blocks (ref/mxfp4_pins.py). The
+ * to what gguf-py's MXFP4.dequantize_blocks gives for the same blocks. The
  * exponents cover the two subnormal scales (e = 0, 1) and 100..154; 255 is the one exponent where
  * ggml (2^127) and OCP (NaN) part, and no quantiser writes it. (3) Without an imatrix the codes
  * are llama.cpp's round to nearest at e = floor(log2 amax) - 2 + 127. */
