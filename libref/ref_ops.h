@@ -168,6 +168,10 @@ int ref_index_score        (const RadArgs*, RadStream);
 int ref_index_candidates   (const RadArgs*, RadStream);
 int ref_index_topk         (const RadArgs*, RadStream);
 int ref_entry_store        (const RadArgs*, RadStream);
+/* Fused chains, their steps' reference functions in order (ref_sparse_kv.cpp). */
+int ref_rmsnorm_rope_roundtrip(const RadArgs*, RadStream);
+int ref_rope_rows_roundtrip   (const RadArgs*, RadStream);
+int ref_mhc_collapse_rmsnorm  (const RadArgs*, RadStream);
 #ifdef REF_HAVE_GGML
 int ref_gemm_nt_ggml       (const RadArgs*, RadStream);
 int ref_moe_gemm_ggml      (const RadArgs*, RadStream);
@@ -438,6 +442,9 @@ REF_SHAPE_FN(ref_rope);
 REF_SHAPE_FN(ref_rope_table);
 REF_SHAPE_FN(ref_rope_rows);
 REF_SHAPE_FN(ref_quant_roundtrip);
+REF_SHAPE_FN(ref_rmsnorm_rope_roundtrip);
+REF_SHAPE_FN(ref_rope_rows_roundtrip);
+REF_SHAPE_FN(ref_mhc_collapse_rmsnorm);
 REF_SHAPE_FN(ref_softmax_pool);
 REF_SHAPE_FN(ref_attn_sparse_sink);
 REF_SHAPE_FN(ref_index_score);
