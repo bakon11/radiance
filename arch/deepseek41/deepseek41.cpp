@@ -1253,8 +1253,8 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
  * drafter cannot run as asked. The checkpoint states it by `nextn_predict_layers` (the stages ship as
  * blk.{n_layer}.. ) beside the 1017's `dspark.*` keys; the published UD GGUFs carry the keys but no
  * stages, and get no drafter. The official checkpoint's own stages (mtp.*, fp8 / MXFP4) reach a GGUF
- * trunk as one more split shard in these names, re-spelled value for value (BF16 linears, Q8_0 experts:
- * the port's ref/dspark_graft.py), so they arrive here as any GGUF weight does. */
+ * trunk as one more split shard in these names, re-spelled value for value (BF16 linears, Q8_0 experts)
+ * by a graft outside the tree, so they arrive here as any GGUF weight does. */
 static int dsp_config(RadBuilder* b, Model& m, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     auto& d = m.dsp;
     const auto& c = m.c;
