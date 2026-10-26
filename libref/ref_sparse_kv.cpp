@@ -447,7 +447,7 @@ int ref_stream_gate_add(const RadArgs* a, RadStream) {
 }
 
 /* ------------------------------------------------------------------ fused chains */
-/* rmsnorm_rope_roundtrip, rope_rows_roundtrip and mhc_collapse_rmsnorm: the chains a kernel library
+/* rmsnorm_rope_roundtrip, rope_rows_roundtrip, mhc_collapse_rmsnorm and mhc_post_collapse_rmsnorm: the chains a kernel library
  * may serve in one launch (docs/OPS.md). Each runs its steps through those ops' own reference
  * functions, on the fused op's operands and parameters, so it is the chain by construction. */
 namespace {
@@ -502,4 +502,12 @@ int ref_mhc_collapse_rmsnorm(const RadArgs* a, RadStream s) {
     if (!have(a, 5)) return RAD_E_INVAL;
     const int rc = chain_step(ref_mhc_collapse, a, s, { 0, 1, 2 });
     return rc == RAD_OK ? chain_step(ref_rmsnorm, a, s, { 2, 3, 4 }) : rc;
+}
+
+/* x, h, post, comb -> out; out, pre -> xc; xc, w -> y. */
+int ref_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream s) {
+    if (!have(a, 9)) return RAD_E_INVAL;
+    int rc = chain_step(ref_mhc_post, a, s, { 0, 1, 2, 3, 4 });
+    if (rc == RAD_OK) rc = chain_step(ref_mhc_collapse, a, s, { 4, 5, 6 });
+    return rc == RAD_OK ? chain_step(ref_rmsnorm, a, s, { 6, 7, 8 }) : rc;
 }
