@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <initializer_list>
 #include <vector>
 
 using namespace ref;
@@ -443,4 +444,62 @@ int ref_stream_gate_add(const RadArgs* a, RadStream) {
         }
     }
     return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ fused chains */
+/* rmsnorm_rope_roundtrip, rope_rows_roundtrip and mhc_collapse_rmsnorm: the chains a kernel library
+ * may serve in one launch (docs/OPS.md). Each runs its steps through those ops' own reference
+ * functions, on the fused op's operands and parameters, so it is the chain by construction. */
+namespace {
+/* One step: operands `opds` of the fused op in the step op's schema order, its parameters plus
+ * `extra` (found first). */
+int chain_step(int (*fn)(const RadArgs*, RadStream), const RadArgs* a, RadStream s,
+               std::initializer_list<int> opds, std::initializer_list<RadParam> extra = {}) {
+    RadTensor t[8];
+    int k = 0;
+    for (int i : opds) t[k++] = a->t[i];
+    std::vector<RadParam> p(extra.begin(), extra.end());
+    p.insert(p.end(), a->p, a->p + a->n_p);
+    RadArgs st = *a;
+    st.t = t;
+    st.n_t = k;
+    st.p = p.data();
+    st.n_p = (int)p.size();
+    return fn(&st, s);
+}
+RadParam int_param(const char* k, long long v) {
+    RadParam p;
+    std::memset(&p, 0, sizeof p);
+    p.key = k;
+    p.kind = RAD_P_INT;
+    p.ival = v;
+    return p;
+}
+}  // namespace
+
+/* x, w -> y; rope and the round trip over y. n = n_head * head_dim. */
+int ref_rmsnorm_rope_roundtrip(const RadArgs* a, RadStream s) {
+    if (!have(a, 5)) return RAD_E_INVAL;
+    const int64_t n = p_int(a, "n", 0);
+    if (n < 1 || n != p_int(a, "n_head", 0) * p_int(a, "head_dim", 0)) return RAD_E_SHAPE;
+    int rc = chain_step(ref_rmsnorm, a, s, { 0, 1, 2 });
+    if (rc == RAD_OK) rc = chain_step(ref_rope_rows, a, s, { 2, 3, 4 });
+    if (rc == RAD_OK) rc = chain_step(ref_quant_roundtrip, a, s, { 2 });
+    return rc;
+}
+
+/* x in place: rope, then the round trip over its n_head * head_dim columns. */
+int ref_rope_rows_roundtrip(const RadArgs* a, RadStream s) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const int64_t n = p_int(a, "n_head", 0) * p_int(a, "head_dim", 0);
+    if (n < 1) return RAD_E_SHAPE;
+    const int rc = chain_step(ref_rope_rows, a, s, { 0, 1, 2 });
+    return rc == RAD_OK ? chain_step(ref_quant_roundtrip, a, s, { 0 }, { int_param("n", n) }) : rc;
+}
+
+/* h, pre -> x; x, w -> y. */
+int ref_mhc_collapse_rmsnorm(const RadArgs* a, RadStream s) {
+    if (!have(a, 5)) return RAD_E_INVAL;
+    const int rc = chain_step(ref_mhc_collapse, a, s, { 0, 1, 2 });
+    return rc == RAD_OK ? chain_step(ref_rmsnorm, a, s, { 2, 3, 4 }) : rc;
 }
