@@ -9220,6 +9220,13 @@ std::vector<Geo> geometries() {
                                      .s("dtype", "bf16")),
         G("rope_rows", "M", 3, a.i("M", R).i("n_head", 2).i("head_dim", 12).i("rot", 8).i("off", 4)
                                .s("mode", "gptj").i("inverse", 0).s("dtype", "f32")),
+        G("rope_rows_roundtrip", "M", 3, a.i("M", R).i("n_head", 2).i("head_dim", 32).i("rot", 8)
+                                         .i("off", 24).s("mode", "gptj").i("inverse", 0).i("block", 32)
+                                         .s("format", "fp8_e4m3").s("scale", "ue8m0").s("dtype", "bf16")),
+        G("rmsnorm_rope_roundtrip", "M", 3, a.i("M", R).i("n", 64).d("eps", 1e-6).i("n_head", 1)
+                                            .i("head_dim", 64).i("rot", 8).i("off", 56).s("mode", "gptj")
+                                            .i("inverse", 0).i("block", 32).s("format", "fp4_e2m1")
+                                            .s("scale", "ue8m0").s("dtype", "bf16")),
         G("qsa_block_key", "M", 2, a.i("M", R).i("n", 32).i("ratio", 4).i("rotary_dim", 8)
                                    .d("eps", 1e-6).d("theta", 1e4).s("dtype", "bf16")),
         G("qsa_score", "M", 4, a.i("M", R).i("n", 32).i("heads", 2).i("blocks", 6).i("seqs", 2)
@@ -9338,6 +9345,8 @@ std::vector<Geo> geometries() {
         G("mhc_mix", "M", 3, a.i("M", R).i("n", 8).i("hc", 4).i("iterations", 20).d("eps", 1e-5)
                              .d("hc_eps", 1e-6).s("dtype", "f32")),
         G("mhc_collapse", "M", 3, a.i("M", R).i("n", 8).i("hc", 4).s("dtype", "f32")),
+        G("mhc_collapse_rmsnorm", "M", 3, a.i("M", R).i("n", 8).i("hc", 4).d("eps", 1e-6)
+                                          .s("dtype", "f32")),
         G("kda_update", "M", 3, a.i("M", R).i("heads", 2).i("head_k", 8).i("head_v", 8)
                                 .d("lower_bound", -5.0).d("scale", 0.35).d("l2_eps", 1e-6)
                                 .s("mode", "prefill").s("dtype", "f32")),
