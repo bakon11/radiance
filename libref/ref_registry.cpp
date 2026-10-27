@@ -445,21 +445,6 @@ static const RadOperandSpec oRopeRows[] = { INOUT("x"), OPD("cos_sin"), OPD("pos
 static const RadParamSpec pQuantRoundtrip[] = { P_INT("M"), P_INT("n"), P_INT("block"),
     P_STR("format"), P_STR("scale"), P_STR("dtype") };
 static const RadOperandSpec oQuantRoundtrip[] = { INOUT("x") };
-/* The fused chains (docs/OPS.md): their steps' parameters and operands. */
-static const RadParamSpec pNormRopeRt[] = { P_INT("M"), P_INT("n"), P_F64("eps"), P_INT("n_head"),
-    P_INT("head_dim"), P_INT("rot"), P_INT("off"), P_STR("mode"), P_INT("inverse"), P_INT("block"),
-    P_STR("format"), P_STR("scale"), P_STR("dtype"), P_F64O("wadd"), P_F64O("mult") };
-static const RadOperandSpec oNormRopeRt[] = { OPD("x"), WGT("w"), OUT("y"), OPD("cos_sin"),
-                                              OPD("positions") };
-static const RadParamSpec pRopeRt[] = { P_INT("M"), P_INT("n_head"), P_INT("head_dim"), P_INT("rot"),
-    P_INT("off"), P_STR("mode"), P_INT("inverse"), P_INT("block"), P_STR("format"), P_STR("scale"),
-    P_STR("dtype") };
-static const RadOperandSpec oRopeRt[] = { INOUT("x"), OPD("cos_sin"), OPD("positions") };
-static const RadParamSpec pCollapseNorm[] = { P_INT("M"), P_INT("n"), P_INT("hc"), P_F64("eps"),
-    P_STR("dtype"), P_F64O("wadd"), P_F64O("mult") };
-static const RadOperandSpec oCollapseNorm[] = { OPD("h"), OPD("pre"), OUT("x"), WGT("w"), OUT("y") };
-static const RadOperandSpec oPostCollapseNorm[] = { OPD("x"), OPD("h"), OPD("post"), OPD("comb"), OUT("out"),
-    OPD("pre"), OUT("xc"), WGT("w"), OUT("y") };
 static const RadParamSpec pSoftmaxPool[] = { P_INT("M"), P_INT("n"), P_INT("ratio"), P_STR("dtype") };
 static const RadOperandSpec oSoftmaxPool[] = { OPD("stage"), OUT("out"), OPD_O("page") };
 static const RadParamSpec pAttnSparseSink[] = { P_INT("M"), P_INT("heads"), P_INT("dim"),
@@ -1546,20 +1531,6 @@ static const RadOpSchema kSchemas[] = {
   "rope from a rope_table plane over columns [off, off+rot) of each head_dim-wide head of x, in "
   "place: gptj pairs adjacent columns, neox i with i+rot/2; (a,b)(c+is) in f32, rounded once; "
   "inverse 1 conjugates the rotation. A negative or out-of-table position leaves its row." },
-{ "rmsnorm_rope_roundtrip", ARR(pNormRopeRt), ARR(oNormRopeRt),
-  "rmsnorm (x, w -> y), then rope_rows over y, then quant_roundtrip over y: y as the three ops "
-  "leave it, each step rounded to dtype where that op stores. n = n_head * head_dim. A key "
-  "normalised, rotated and quantise-dequantised before its cache (DeepSeek-V4.1)." },
-{ "rope_rows_roundtrip", ARR(pRopeRt), ARR(oRopeRt),
-  "rope_rows then quant_roundtrip over the n_head * head_dim columns of x, in place: x as the "
-  "two ops leave it, each step rounded to dtype where that op stores." },
-{ "mhc_collapse_rmsnorm", ARR(pCollapseNorm), ARR(oCollapseNorm),
-  "mhc_collapse (h, pre -> x), then rmsnorm (x, w -> y): x and y as the two ops leave them, x "
-  "rounded to dtype before the norm reads it." },
-{ "mhc_post_collapse_rmsnorm", ARR(pCollapseNorm), ARR(oPostCollapseNorm),
-  "mhc_post (x, h, post, comb -> out), then mhc_collapse (out, pre -> xc), then rmsnorm (xc, "
-  "w -> y): out, xc and y as the three ops leave them, each rounded to dtype before the next "
-  "step reads it. out must not alias h." },
 { "rope_table", ARR(pRopeTable), ARR(oRopeTable),
   "cos/sin for the positions a step names, at each position's own row of a [max_ctx, rot] plane: "
   "rot values a row, cos for the first half and sin for the second. The angles are `rope`'s "
@@ -2509,18 +2480,6 @@ SIMPLE("ref_moe_gather", "moe_gather", "moe", "weighted scatter back to token or
        ref_moe_gather),
 SIMPLE("ref_rope_table", "rope_table", "attn", "cos/sin at each position's own row", DT_FLOAT, ref_rope_table),
 SIMPLE("ref_rope_rows", "rope_rows", "attn", "rope from a cos/sin plane over a window of each head", DT_FLOAT, ref_rope_rows),
-SIMPLE("ref_rmsnorm_rope_roundtrip", "rmsnorm_rope_roundtrip", "norm",
-       "rmsnorm, rope_rows and quant_roundtrip, the three reference ops in order", DT_FLOAT,
-       ref_rmsnorm_rope_roundtrip),
-SIMPLE("ref_rope_rows_roundtrip", "rope_rows_roundtrip", "attn",
-       "rope_rows then quant_roundtrip, the two reference ops in order", DT_FLOAT,
-       ref_rope_rows_roundtrip),
-SIMPLE("ref_mhc_collapse_rmsnorm", "mhc_collapse_rmsnorm", "norm",
-       "mhc_collapse then rmsnorm, the two reference ops in order", DT_FLOAT,
-       ref_mhc_collapse_rmsnorm),
-SIMPLE("ref_mhc_post_collapse_rmsnorm", "mhc_post_collapse_rmsnorm", "norm",
-       "mhc_post, mhc_collapse and rmsnorm, the three reference ops in order", DT_FLOAT,
-       ref_mhc_post_collapse_rmsnorm),
 SIMPLE("ref_quant_roundtrip", "quant_roundtrip", "quant", "block-scaled fp8/fp4 quantise-dequantise in place", DT_FLOAT, ref_quant_roundtrip),
 SIMPLE("ref_softmax_pool", "softmax_pool", "attn", "channel-wise softmax pooling of ratio rows", DT_FLOAT, ref_softmax_pool),
 SIMPLE("ref_token_map", "token_map", "embed", "ids through an id table", DT_ANY, ref_token_map),

@@ -582,10 +582,10 @@ static rad_op entry_store(RadBuilder* b, int64_t rows, int64_t n, int64_t bs, ra
 
 /* ---- fused chains (docs/OPS.md rmsnorm_rope_roundtrip, rope_rows_roundtrip,
  * mhc_collapse_rmsnorm): one launch for a chain of two or three dependent ops on the same rows,
- * the same bytes as the chain (a kernel library's `replaces`; libref runs the chain itself). A
- * decode step pays a fixed cost per dependent launch, so this is most of what the small ops cost
- * there. Each declares the fused op only where a loaded library declares and serves it, and
- * returns 0 otherwise: the caller then declares the chain as before. */
+ * the same bytes as the chain (a kernel library's `replaces`). A decode step pays a fixed cost per
+ * dependent launch, so this is most of what the small ops cost there. They are device-only (libr4d
+ * declares them; libref has no row): each declares the fused op only where a loaded library
+ * declares and serves it, and returns 0 otherwise, and the caller then declares the chain. */
 static rad_op fused(RadBuilder* b, const char* name, std::vector<RadParam> ps,
                     std::vector<rad_weight> ws, std::initializer_list<rad_buf> rd,
                     std::initializer_list<rad_buf> wr) {

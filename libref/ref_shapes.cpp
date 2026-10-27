@@ -1634,69 +1634,6 @@ int ref_quant_roundtrip_shape(const RadParam* p, int n_p, int operand, RadOpdDes
     return o.finish("quant_roundtrip", operand, out);
 }
 
-/* The fused chains: their steps' operands, as those ops describe them (the gains f32, as plugins
- * declare norm gains). */
-int ref_rmsnorm_rope_roundtrip_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), nh = gi(p, n_p, "n_head", 0);
-    const int64_t hd = gi(p, n_p, "head_dim", 0), rot = gi(p, n_p, "rot", 0), off = gi(p, n_p, "off", -1);
-    const int64_t block = gi(p, n_p, "block", 0);
-    if (M <= 0 || nh < 1 || rot < 2 || (rot & 1) || off < 0 || off + rot > hd || n != nh * hd ||
-        block < 1 || n % block)
-        return RAD_E_UNSUPPORTED;
-    const uint32_t D = act_dt(p, n_p);
-    Opd o;
-    o.t(D, { M, n });                               /* x */
-    o.t((uint32_t)RAD_F32, { n });                  /* w */
-    o.t(D, { M, n });                               /* y */
-    o.t((uint32_t)RAD_F32, { M, rot });             /* cos_sin */
-    o.t_idx({ M }, M, -1, 0);                       /* positions */
-    return o.finish("rmsnorm_rope_roundtrip", operand, out);
-}
-
-int ref_rope_rows_roundtrip_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t M = gi(p, n_p, "M", 0), nh = gi(p, n_p, "n_head", 0), hd = gi(p, n_p, "head_dim", 0);
-    const int64_t rot = gi(p, n_p, "rot", 0), off = gi(p, n_p, "off", -1), block = gi(p, n_p, "block", 0);
-    if (M <= 0 || nh < 1 || rot < 2 || (rot & 1) || off < 0 || off + rot > hd || block < 1 ||
-        (nh * hd) % block)
-        return RAD_E_UNSUPPORTED;
-    const uint32_t D = act_dt(p, n_p);
-    Opd o;
-    o.t(D, { M, nh * hd });                         /* x, in place */
-    o.t((uint32_t)RAD_F32, { M, rot });             /* cos_sin */
-    o.t_idx({ M }, M, -1, 0);                       /* positions */
-    return o.finish("rope_rows_roundtrip", operand, out);
-}
-
-int ref_mhc_collapse_rmsnorm_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const uint32_t D = act_dt(p, n_p);
-    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0);
-    if (M <= 0 || n <= 0 || hc < 2 || hc > 8) return RAD_E_UNSUPPORTED;
-    Opd o;
-    o.t(D, { M, hc * n });                          /* h */
-    o.t((uint32_t)RAD_F32, { M, hc });              /* pre */
-    o.t(D, { M, n });                               /* x */
-    o.t((uint32_t)RAD_F32, { n });                  /* w */
-    o.t(D, { M, n });                               /* y */
-    return o.finish("mhc_collapse_rmsnorm", operand, out);
-}
-
-int ref_mhc_post_collapse_rmsnorm_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const uint32_t D = act_dt(p, n_p);
-    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0);
-    if (M <= 0 || n <= 0 || hc < 2 || hc > 8) return RAD_E_UNSUPPORTED;
-    Opd o;
-    o.t(D, { M, n });                               /* x */
-    o.t(D, { M, hc * n });                          /* h */
-    o.t((uint32_t)RAD_F32, { M, hc });              /* post */
-    o.t((uint32_t)RAD_F32, { M, hc * hc });         /* comb */
-    o.t(D, { M, hc * n });                          /* out */
-    o.t((uint32_t)RAD_F32, { M, hc });              /* pre */
-    o.t(D, { M, n });                               /* xc */
-    o.t((uint32_t)RAD_F32, { n });                  /* w */
-    o.t(D, { M, n });                               /* y */
-    return o.finish("mhc_post_collapse_rmsnorm", operand, out);
-}
-
 int ref_softmax_pool_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), ratio = gi(p, n_p, "ratio", 0);
     if (M <= 0 || n < 1 || ratio < 1 || ratio > 64) return RAD_E_UNSUPPORTED;
