@@ -81,6 +81,17 @@ int         avx_par_force(int threads);
     X(mla_project)                                                                                \
     X(dsa_score)                                                                                  \
     X(mla_attn)                                                                                   \
+    X(mhc_mix)              X(mhc_collapse)                                                       \
+    X(router_scored_topk)                                                                         \
+    X(rope_rows)                                                                                  \
+    X(quant_roundtrip)      X(softmax_pool)                                                       \
+    X(attn_sparse_sink)                                                                           \
+    X(index_score)          X(index_candidates)     X(index_topk)                                 \
+    X(entry_store)                                                                                \
+    X(token_map)            X(stream_gate_add)                                                    \
+    X(gemm_nt_ggml)                                                                               \
+    X(moe_gemm_ggml)                                                                              \
+    X(logits_gemm_ggml)     X(embed_lookup_ggml)                                          \
     X(add)                  X(grid_embed)           X(grid_embed_aa)        X(causal_conv1d)      \
     X(mul)                  X(silu_mul)             X(gelu_mul)             X(gelu)               \
     X(silu)                 X(sigmoid)              X(logit_softcap)        X(gather_rows)        \

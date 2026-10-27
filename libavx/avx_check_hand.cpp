@@ -4832,6 +4832,176 @@ void audio_cases(std::vector<Hand>& hs) {
     }
 }
 
+/* ================================================================== DeepSeek-V4.1
+ *
+ * The ops' descriptions draw what the model hands them, but not llama.cpp's native blocks (the
+ * weight is described in its float logical form), nor the optional operands and the negative ids
+ * that skip a row. */
+void ds41_cases(std::vector<Hand>& hs) {
+    /* ---- the GEMMs and the lookup over native blocks ------------------------------------ */
+    /* Random blocks, each f16 scale set to a finite value near 1 and each E8M0 exponent near 2^0,
+     * so every dequantised value is a number of the size the type stores. The offsets are the
+     * types' llama.cpp block layouts (libquant/lq_ggml_port.h). */
+    struct Ty { const char* name; int64_t block, bytes; std::vector<int64_t> f16_at, e8_at; };
+    const Ty types[] = {
+        { "q8_0",    32,  34,  { 0 },    {} },
+        { "q5_K",    256, 176, { 0, 2 }, {} },
+        { "q6_K",    256, 210, { 208 },  {} },
+        { "iq4_nl",  32,  18,  { 0 },    {} },
+        { "iq2_xxs", 256, 66,  { 0 },    {} },
+        { "iq1_s",   256, 50,  { 0 },    {} },
+        { "mxfp4",   32,  17,  {},       { 0 } },
+    };
+    uint64_t seed = 0x2545F4914F6CDD1Dull;
+    auto rnd = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
+    auto blocks = [&](const Ty& ty, int64_t rows, int64_t K) {
+        const int64_t nb = K / ty.block;
+        std::vector<uint8_t> b((size_t)(rows * nb * ty.bytes));
+        for (uint8_t& v : b) v = (uint8_t)rnd();
+        for (int64_t i = 0; i < rows * nb; ++i) {
+            for (int64_t off : ty.f16_at) {
+                const uint16_t h = (uint16_t)((rnd() & 0x8000u) | ((8u + rnd() % 8u) << 10) | (rnd() & 0x3FFu));
+                std::memcpy(b.data() + i * ty.bytes + off, &h, 2);
+            }
+            for (int64_t off : ty.e8_at) b[(size_t)(i * ty.bytes + off)] = (uint8_t)(122u + rnd() % 8u);
+        }
+        return b;
+    };
+    for (const Ty& ty : types) {
+        for (const char* dt : { "f32", "bf16" }) {
+            const uint32_t D = std::strcmp(dt, "f32") ? RAD_BF16 : RAD_F32;
+            const double tol = D == RAD_F32 ? 2e-5 : 8e-3;
+            const int64_t K = 2 * ty.block, N = 37, M = 5, rb = K / ty.block * ty.bytes;
+            {
+                const std::vector<uint8_t> w = blocks(ty, N, K);
+                std::string nm = std::string("native ") + ty.name + " blocks, " + dt;
+                Hand h(nm.c_str(), "gemm_nt_ggml", tol);
+                h.dense(D, { M, K }, hfill(51))
+                 .raw(RAD_U8, { N, rb }, w.data())
+                 .dense(D, { M, N }, hfill(52), true)
+                 .pi("M", M).pi("N", N).pi("K", K).ps("type", ty.name).ps("dtype", dt);
+                hs.push_back(std::move(h));
+            }
+            {
+                /* The engine's form: the stored bytes at the declared shape [N, K]. */
+                const std::vector<uint8_t> w = blocks(ty, N, K);
+                std::string nm = std::string("native ") + ty.name + " blocks at the declared shape, " + dt;
+                Hand h(nm.c_str(), "logits_gemm_ggml", tol);
+                h.dense(D, { 1, K }, hfill(53))
+                 .bytes(RAD_U8, { N, K }, { K, 1 }, N * rb, w, false)
+                 .dense(RAD_F32, { 1, N }, hfill(54), true)
+                 .pi("M", 1).pi("n_vocab", N).pi("n_embd", K).ps("type", ty.name).ps("dtype", dt);
+                hs.push_back(std::move(h));
+            }
+            {
+                const int64_t V = 11;
+                const std::vector<uint8_t> w = blocks(ty, V, K);
+                std::string nm = std::string("native ") + ty.name + " rows, a padded id, mult, " + dt;
+                Hand h(nm.c_str(), "embed_lookup_ggml", D == RAD_F32 ? 0.0 : 4e-3);
+                h.idx({ 3, 10, -1, 0, 7, 3 })
+                 .raw(RAD_U8, { V, rb }, w.data())
+                 .dense(D, { 6, K }, hfill(55), true)
+                 .pi("M", 6).pi("n_embd", K).pi("n_vocab", V).ps("type", ty.name).ps("dtype", dt)
+                 .pf("mult", 1.75);
+                hs.push_back(std::move(h));
+            }
+            {
+                /* Five tokens, top 2, four experts stacked; one dropped slot, one expert idle. */
+                const int64_t NE = 4, TK = 2, T = M * TK, NN = 24;
+                const std::vector<uint8_t> w = blocks(ty, NE * NN, K);
+                std::string nm = std::string("native ") + ty.name + " experts stacked, " + dt;
+                Hand h(nm.c_str(), "moe_gemm_ggml", tol);
+                h.dense(D, { M, K }, hfill(56))
+                 .raw(RAD_U8, { NE, NN, rb }, w.data())
+                 .idx({ 7, 0, 4, 9, -1, 2, 5, 1, 8, 3 })
+                 .idx({ 0, 4, 4, 7, T })
+                 .dense(D, { T, NN }, hfill(57), true)
+                 .pi("M", M).pi("N", NN).pi("K", K).pi("n_expert", NE).pi("top_k", TK)
+                 .ps("a_order", "token").ps("type", ty.name).ps("dtype", dt);
+                hs.push_back(std::move(h));
+            }
+        }
+    }
+
+    /* ---- the selections' optional operands and skipped rows ------------------------------ */
+    {
+        /* keep from index_candidates' shape: two blocks of four kept a row, one row keeping none
+         * it can reach. Positions past the width, before it and at its edge. */
+        const int64_t M = 4, C = 16, K = 5;
+        std::vector<float> keep((size_t)(M * C));
+        for (int64_t m = 0; m < M; ++m)
+            for (int64_t j = 0; j < C; ++j)
+                keep[(size_t)(m * C + j)] = m == 3 ? (j >= 12 ? 1.0f : 0.0f)
+                                                   : (((j / 4) + m) % 2 == 0 ? 1.0f : 0.0f);
+        Hand h("keep given; reach 0, 8, 5 and past the width", "index_topk", 0.0);
+        h.dense(RAD_F32, { M, C }, hfill(61))
+         .dense(RAD_I32, { M, C }, [keep](int64_t i) { return keep[(size_t)i]; })
+         .idx({ 0, 15, 40, 9 })
+         .dense(RAD_I32, { M, K }, [](int64_t) { return 7.0f; }, true)
+         .pi("M", M).pi("width", C).pi("topk", K).pi("ratio", 2);
+        hs.push_back(std::move(h));
+    }
+    {
+        /* Ties: equal scores in a block and across blocks pick the lower index. */
+        const int64_t M = 2, C = 12;
+        Hand h("tied block maxima, the newest reachable block pinned", "index_candidates", 0.0);
+        h.dense(RAD_F32, { M, C }, [](int64_t i) { return (float)((i % 5) == 0 ? 2 : (i % 3)); })
+         .idx({ 11, 2 })
+         .dense(RAD_I32, { M, C }, [](int64_t) { return 9.0f; }, true)
+         .pi("M", M).pi("width", C).pi("block", 3).pi("topk_blocks", 2).pi("ratio", 1);
+        hs.push_back(std::move(h));
+    }
+    {
+        Hand h("a negative page skips its entry", "softmax_pool", 1e-6);
+        h.dense(RAD_F32, { 3 * 4, 2 * 40 }, hfill(62, 2.0f))
+         .dense(RAD_BF16, { 3, 40 }, hfill(63), true)
+         .idx({ 2, -1, 0 })
+         .pi("M", 3).pi("n", 40).pi("ratio", 4).ps("dtype", "bf16");
+        hs.push_back(std::move(h));
+    }
+    {
+        Hand h("a negative page writes nothing", "entry_store", 0.0);
+        h.dense(RAD_BF16, { 3, 32 }, hfill(64))
+         .idx({ 4, -1, 1 })
+         .dense(RAD_BF16, { 6, 1, 4, 8 }, hfill(65), true)
+         .pi("M", 3).pi("n", 32).pi("block_size", 4).ps("dtype", "bf16");
+        hs.push_back(std::move(h));
+    }
+    {
+        Hand h("a page past the cache is refused before any write", "entry_store", 0.0);
+        h.dense(RAD_BF16, { 2, 32 }, hfill(66))
+         .idx({ 6, 1 })
+         .dense(RAD_BF16, { 6, 1, 4, 8 }, hfill(67), true)
+         .pi("M", 2).pi("n", 32).pi("block_size", 4).ps("dtype", "bf16")
+         .refuses(RAD_E_INVAL);
+        hs.push_back(std::move(h));
+    }
+    {
+        /* Two sequences, the second's window partly evicted (window_used short of its length),
+         * absent selections (-1) and a selection past the compressed table. */
+        const int64_t M = 6, H = 2, Dm = 16, win = 4, ratio = 4, topk = 3, bs = 2, nb = 6, ncb = 4;
+        Hand h("two sequences, a short window, absent and out-of-table selections",
+               "attn_sparse_sink", 1e-4);
+        h.dense(RAD_F32, { M, H * Dm }, hfill(71))
+         .dense(RAD_F32, { nb, 1, bs, Dm }, hfill(72))
+         .dense(RAD_I32, { 2, 3 }, [](int64_t i) { const float t[6] = { 0, 1, 2, 3, 5, -1 }; return t[i]; })
+         .idx({ 3, 2 })
+         .dense(RAD_F32, { ncb, 1, ratio, Dm / ratio }, hfill(73))
+         .dense(RAD_I32, { 2, 2 }, [](int64_t i) { const float t[4] = { 1, 0, 3, 2 }; return t[i]; })
+         .dense(RAD_I32, { M, topk }, [](int64_t i) { const float t[18] = { 0, 1, -1, 1, 0, 7,
+                                                                         -1, -1, -1, 0, 1, 2,
+                                                                         1, -1, 0, 3, 2, 1 };
+                                                     return t[i]; })
+         .idx({ 0, 1, 2, 0, 1, 2 })
+         .idx({ 0, 3, 6 })
+         .dense(RAD_F32, { H }, hfill(74))
+         .dense(RAD_F32, { M, H * Dm }, hfill(75), true)
+         .pi("M", M).pi("heads", H).pi("dim", Dm).pi("window", win).pi("ratio", ratio)
+         .pi("topk", topk).pf("scale", 0.25).ps("dtype", "f32");
+        hs.push_back(std::move(h));
+    }
+}
+
 }  // namespace
 
 bool hand_cases(const Check& ck) {
@@ -4850,6 +5020,7 @@ bool hand_cases(const Check& ck) {
     kvstream_cases(hs);
     encoder_cases(hs);
     audio_cases(hs);
+    ds41_cases(hs);
     Broken broken;
     planes_cases(ck, hs, broken);
 
