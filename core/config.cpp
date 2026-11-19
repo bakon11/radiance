@@ -82,7 +82,7 @@ static const Flag g_flags[] = {
                                         "completed mixed steps; 0 (default) is off" },
     { "--long-prefill-token-threshold", "N", "cap a long prefill's chunk at N tokens when other\n"
                                         "requests exist; adaptive floor budget/eligible; 0 (default) off" },
-    { "--prefill-room-gate",  "MODE",   "a fresh prefill starts only when its whole prompt plus one\n                                        decode position fits beside every runner (on, the default);\n                                        off admits the first chunk alone, as before the gate" },
+    { "--prefill-room-gate",  "MODE",   "on: a fresh prefill starts only when its whole prompt plus\n                                        one decode position fits beside every runner; off (the default)\n                                        admits the first chunk alone, as before the gate" },
     { "--preempt-wait-ms",    "N",      "how long a preempted prefill may wait for the whole-\n"
                                         "recompute gate before reclaiming cache blocks and\n"
                                         "preempting the lowest-priority running request; 0\n"
