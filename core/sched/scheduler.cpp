@@ -1630,6 +1630,7 @@ bool Scheduler::preempt_back() {
  * blocks to run would be preempted on its first step, a full recompute for nothing. */
 int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
                          int64_t mixed_target_shares) {
+    idle_refuse_ = false;
     Request& r = *s.req;
 
     /* A REQUEST THAT WAS PREEMPTED WAITS FOR ROOM FOR THE WHOLE RECOMPUTE, plus one block of
@@ -1853,7 +1854,18 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
              * (spec §17) like the preempted path, rather than waiting forever. */
             if (!kv_->can_ever_fit(s.seq_len() + 1))
                 ;   /* fall through: ensure_from() reports the shortfall */
-            else
+            else if (running_.empty() && took_.empty()) {
+                /* Nothing is running, so the next step will not free a block or a slot. A hit
+                 * kept from the previous bounce (n_computed > 0) can be what can_grow refuses;
+                 * drop it once. Still short: refuse, and the step loop fails this request
+                 * instead of parking every waiter behind kAdmitWait. */
+                if (r.n_computed > 0) undo_hit(s);
+                (void)kv_->release_idle_states();
+                if (!fresh_prefill_can_fit(s)) {
+                    idle_refuse_ = true;
+                    return RAD_E_NOMEM;
+                }
+            } else
                 return kAdmitWait;
         }
     }
@@ -2555,6 +2567,20 @@ const RadBatch* Scheduler::step() {
                 : 0;
             const int as = admit_one(s, budget, areserve,
                                      std::max<int64_t>(0, mixed_target_shares));
+            /* An idle engine that cannot start this request will not be able to on the next
+             * step either: nothing is running to free a block or a slot. Fail it and ask the
+             * next, instead of returning an empty plan forever (every waiter stays Waiting,
+             * the GPU idles). A refusal that is only a wait for a deferred restore
+             * (admit_next_step_) still waits. */
+            if (idle_refuse_ && as < 0 && running_.empty() && took_.empty() && plan_.e.empty() &&
+                !admit_next_step_ && s.req) {
+                idle_refuse_ = false;
+                RAD_WARN("request %llu failed: could not be admitted with nothing running (%s)",
+                         (unsigned long long)s.req->id, rad_strerror(as));
+                close_request(s, ReqState::Failed, "idle_admission", false, true, as,
+                              "could not be admitted with nothing running");
+                continue;
+            }
             /* A preempted request waiting for its whole-recompute gate lets the next one be asked;
              * an overdue one does not. The room the overdue path made this step is for it, and a
              * request queued behind it would take that room back: a victim just forced off for it,
