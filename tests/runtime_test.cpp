@@ -310,7 +310,7 @@ TEST(bucket_table_indexes_at_band_boundaries) {
         }
     }));
 
-    CHECK_EQ(g_rec.size(), sizeof(probes) / sizeof(probes[0]));
+    REQUIRE_EQ(g_rec.size(), sizeof(probes) / sizeof(probes[0]));
     for (size_t i = 0; i < g_rec.size() && i < sizeof(want) / sizeof(want[0]); ++i) {
         CHECK_EQ(std::string(g_rec[i].kernel), std::string(want[i]));
         /* The geometry the kernel sees is the band's, collapsed to its upper bound. */
@@ -323,7 +323,7 @@ TEST(bucket_table_indexes_at_band_boundaries) {
         RadOperand opd[3] = { RAD_B(x), RAD_W(w), RAD_B(y) };
         CHECK_OK(c.issue(op, opd, 3, RAD_N_BATCH));
     }));
-    CHECK_EQ(g_rec.size(), (size_t)1);
+    REQUIRE_EQ(g_rec.size(), (size_t)1);
     CHECK_EQ(std::string(g_rec[0].kernel), std::string("m64"));
 
     /* The rank's identity reaches the kernel, since collectives need it (spec §9). */
@@ -363,7 +363,7 @@ TEST(arena_offsets_and_operand_offsets) {
         RadOperand opd[3] = { RAD_B(x), RAD_W(w), RAD_B_N(y, 8, 63) };
         CHECK_OK(c.issue(op, opd, 3, RAD_N_BATCH));
     }));
-    CHECK_EQ(g_rec.size(), (size_t)1);
+    REQUIRE_EQ(g_rec.size(), (size_t)1);
     CHECK_EQ(g_rec[0].n_t, 3);
     CHECK(g_rec[0].t[0].data == base + 0);
     CHECK(g_rec[0].t[1].data == (void*)g_weight_bytes);
@@ -377,6 +377,53 @@ TEST(arena_offsets_and_operand_offsets) {
     CHECK_EQ(g_rec[0].t[1].shape[0], (int64_t)8);
     CHECK_EQ(g_rec[0].t[1].shape[1], (int64_t)4);
     CHECK_EQ((int)g_rec[0].t[1].dtype, (int)RAD_BF16);
+}
+
+
+/* Check the operand delivered to a kernel, rather than only its replacement descriptor. */
+TEST(generator_replacement_slots_bind_without_changing_the_base_weight) {
+    Fixture f;
+    uint16_t base[4] = {0x3f80,0x4000,0x4040,0x4080}; // BF16 1,2,3,4.
+    const uint16_t slot_values[8] = {0x4120,0x4130,0x4140,0x4150,
+                                     0x41a0,0x41a8,0x41b0,0x41b8};
+    const rad_weight w = f.add_weight("projector.weight", RAD_BF16, 1, 4, base);
+    const rad_buf x = f.add_buffer("x", RAD_BF16, 1, 4, 0);
+    const rad_buf y = f.add_buffer("y", RAD_BF16, 1, 1, 128);
+    const rad_buf slots = f.add_buffer("replacement.slots", RAD_BF16, 2, 4, 256);
+    auto& replacement = f.P.lora_replacements[w];
+    replacement.slots = slots; replacement.rows = 4; replacement.row_mixer = true;
+    const rad_op op = f.add_op("gemm_nt", "M", {16}, {k_m16}, {"replacement"},
+                               &g_gemm_schema, {w});
+    f.P.ops[op].base.set_i("N", 1);
+    f.P.ops[op].bands[0].dom[RAD_DOMAIN_DEVICE].geom.set_i("N", 1);
+    REQUIRE_EQ(f.start(), RAD_OK);
+    auto* packed = static_cast<uint16_t*>(f.ctx.buf_ptr(slots));
+    REQUIRE(packed);
+    std::memcpy(packed, slot_values, sizeof(slot_values));
+    f.batch.gen = 1;
+    int tick = 0;
+    for (const int slot : {-1,0,1,-1}) {
+        f.ctx.set_gen_lora_slot(slot);
+        g_rec.clear();
+        CHECK_OK(f.step(1, tick++, [&](Ctx& ctx) {
+            RadOperand operands[3] = {RAD_B(x), RAD_W(w), RAD_B(y)};
+            CHECK_OK(ctx.issue(op, operands, 3, RAD_N_BATCH));
+        }));
+        REQUIRE_EQ(g_rec.size(), size_t(1));
+        const uint16_t* expected = slot < 0 ? base : slot_values + 4 * slot;
+        REQUIRE(g_rec[0].t[1].data == (slot < 0 ? base : packed + 4 * slot));
+        CHECK_EQ(g_rec[0].t[1].dtype, uint32_t(RAD_BF16));
+        auto* actual = static_cast<const uint16_t*>(g_rec[0].t[1].data);
+        for (int i = 0; i < 4; ++i) CHECK_EQ(actual[i], expected[i]);
+        CHECK(f.ctx.weight_ptr(w) == base);
+        CHECK_EQ(base[0], uint16_t(0x3f80));
+    }
+    f.ctx.set_gen_lora_slot(2);
+    CHECK_EQ(f.step(1, tick, [&](Ctx& ctx) {
+        RadOperand operands[3] = {RAD_B(x), RAD_W(w), RAD_B(y)};
+        ctx.issue(op, operands, 3, RAD_N_BATCH);
+    }), RAD_E_STATE);
+    f.ctx.set_gen_lora_slot(-1);
 }
 
 /* rows > 0 narrows dim 0 and leaves every stride alone. That is how a prefill chunk of `rows`
@@ -395,7 +442,7 @@ TEST(rows_narrows_dim0_and_keeps_strides) {
         RadOperand opd[3] = { RAD_B_N(x, 0, 7), RAD_W(w), RAD_B_N(y, 0, 7) };
         CHECK_OK(c.issue(op, opd, 3, RAD_N_BATCH));
     }));
-    CHECK_EQ(g_rec.size(), (size_t)1);
+    REQUIRE_EQ(g_rec.size(), (size_t)1);
     CHECK_EQ(g_rec[0].t[0].shape[0], (int64_t)7);
     CHECK_EQ(g_rec[0].t[0].shape[1], (int64_t)4);
     CHECK_EQ(g_rec[0].t[0].stride[0], (int64_t)4);   /* unchanged: it is a product of dims 1.. */
@@ -432,7 +479,7 @@ TEST(negative_launch_aborts_the_step_by_name) {
 
     CHECK_EQ(s, RAD_E_SHAPE);
     CHECK_EQ(second, RAD_E_SHAPE);
-    CHECK_EQ(g_rec.size(), (size_t)1);              /* only the failing kernel ever ran */
+    REQUIRE_EQ(g_rec.size(), (size_t)1);              /* only the failing kernel ever ran */
     CHECK_EQ(std::string(g_rec[0].kernel), std::string("bad"));
 
     const char* msg = f.ctx.step_error();
@@ -489,7 +536,7 @@ TEST(pending_weight_waits_on_the_stream_not_the_host) {
     CHECK_EQ(f.ctx.host_syncs(), (int64_t)0);
     CHECK_EQ(rad::rad_dev_host_blocks() - blocks0, (int64_t)0);
     /* The residency table, not WeightInfo, decided where the bytes are. */
-    CHECK_EQ(g_rec.size(), (size_t)2);
+    REQUIRE_EQ(g_rec.size(), (size_t)2);
     CHECK(g_rec[0].t[1].data == (void*)g_moved_bytes);
     CHECK(g_rec[0].t[1].data != (void*)g_weight_bytes);
 
@@ -1029,8 +1076,7 @@ TEST(scratch_users_on_two_lanes_are_ordered_one_behind_the_other) {
 
     g_scr_src = (uint8_t*)rad_dev_alloc(kScrBytes, RAD_MEM_DEVICE);
     g_scr_dst = (uint8_t*)rad_dev_alloc(kScrBytes, RAD_MEM_DEVICE);
-    CHECK(g_scr_src && g_scr_dst);
-    if (!g_scr_src || !g_scr_dst) return;
+    REQUIRE(g_scr_src && g_scr_dst);
 
     for (int round = 0; round < 4; ++round) {
         const int first = round & 1;   /* which lane writes; the other reads */
@@ -1228,7 +1274,7 @@ TEST(raw_operand_carries_the_pointer_and_refuses_an_offset) {
         opd[1].rows = 4;
         CHECK_OK(c.issue(op, opd, 2, RAD_N_BATCH));
     }));
-    CHECK_EQ(g_rec.size(), (size_t)1);
+    REQUIRE_EQ(g_rec.size(), (size_t)1);
     CHECK(g_rec[0].t[1].data == (void*)positions);
     CHECK_EQ(g_rec[0].t[1].shape[0], (int64_t)4);
 
@@ -1772,7 +1818,7 @@ TEST(a_buffer_operand_reaching_past_its_declaration_is_refused_by_name) {
     CHECK_OK(f.start());
     /* The last four columns of every row: inside, though it starts four elements in. */
     CHECK_OK(issue_once(f, 0, op, { RAD_B_COL(y, 4, 4) }));
-    CHECK_EQ(g_rec.size(), (size_t)1);
+    REQUIRE_EQ(g_rec.size(), (size_t)1);
     CHECK_EQ(g_rec[0].t[0].shape[1], (int64_t)4);
     CHECK_EQ(g_rec[0].t[0].stride[0], (int64_t)8);
     int step = 1;
@@ -1965,7 +2011,7 @@ TEST(kv_pools_bind_each_layer_to_its_place_in_the_group) {
     }, &b);
     REQUIRE_EQ(b.size(), (size_t)4);
     CHECK(b[0].base == nullptr);
-    CHECK_EQ(b[1].layer_slot.size(), (size_t)12);
+    REQUIRE_EQ(b[1].layer_slot.size(), (size_t)12);
     CHECK_EQ(b[1].layer_slot[3], 0);
     CHECK_EQ(b[1].layer_slot[7], 1);
     CHECK_EQ(b[1].layer_slot[11], 2);
@@ -3382,10 +3428,11 @@ TEST(a_host_gather_from_the_mapped_tier_reads_its_rows_ahead_of_its_kernel) {
 }
 
 /* A read-ahead longer than kRowAheadInline (a prefill chunk's gather) samples its rows' residency:
- * cold, it runs in front of the kernel as before (the rows arrive without the kernel touching
- * them, a row nobody named stays out); warm, it runs beside the kernel, and when the kernel
- * returns before the helper is through, the helper has stopped by the time the issue returns (it
- * reads the ids, which the next step rewrites). One sampled page out sends it in front again. */
+ * cold, it runs in front of the kernel as a short one does (the rows arrive without the kernel
+ * touching them, a row nobody named stays out); warm, it runs beside the kernel, and when the
+ * kernel returns before the helper is through, the helper has stopped by the time the issue
+ * returns (it reads the ids, which the next step rewrites). One sampled page out sends it in front
+ * again. */
 TEST(a_long_host_gather_reads_its_rows_ahead_beside_its_kernel_when_they_are_resident) {
     if (!rad::device_is_host()) SKIP("the probe kernel runs on the host backend's host domain");
     const int64_t rows = 8192, rb = 4096;   /* a page a row, 32 MiB */

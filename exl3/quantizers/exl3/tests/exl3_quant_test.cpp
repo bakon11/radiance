@@ -5,7 +5,7 @@
  *
  * What it holds the plugin to: the encoding comes from name + shape + options alone; the import is EXACT (the
  * codes plane re-tiled is the source trellis byte for byte, suh/svh are the source's); the decode equals the
- * fixture's dense experts -- computed independently, by common/exl3_ref.py -- to bf16 rounding; every R12
+ * fixture's dense experts -- computed independently, by common/exl3_ref.py -- to bf16 rounding; every documented
  * refusal returns its status AND says what it refused, each beside a positive control that succeeds. */
 #include "rad_quant.h"
 
@@ -124,7 +124,7 @@ Result quantise(Opts o, const std::string& name, int64_t rows, int64_t cols, boo
         r.planes.emplace_back((size_t)rad_enc_plane_bytes(&r.enc.plane[i], rows, cols), 0);
         ptr.push_back(r.planes.back().data());
     }
-    std::vector<float> src((size_t)(rows * cols), NAN);   /* ignored (D2): NaN shows it */
+    std::vector<float> src((size_t)(rows * cols), NAN);   /* ignored (the planes come from src=): NaN shows it */
     auto call = [&] { r.status = Q->quantize(o.data(), o.n(), &w, src.data(), 0, rows, ptr.data()); };
     if (capture) r.said = captured(call);
     else call();
@@ -341,7 +341,7 @@ TEST(decode_reads_any_rows_and_only_its_own_scheme) {
     CHECK(st == RAD_E_SHAPE);                      /* past the end */
 }
 
-/* ------------------------------------------------------------------ R12: refused by name, each */
+/* ------------------------------------------------------------------ the refusals, each by name */
 
 TEST(refuses_a_k_other_than_the_recipes) {
     Result r = quantise(std_opts(exl3_dir(), 3), gu_name(0, 0), 2 * W, H);

@@ -1,12 +1,10 @@
-/* r4d_ds41_walk_shapes.inc -- operand descriptions of dspark_walk_step (lever W1); included at the end of
+/* r4d_ds41_walk_shapes.inc -- operand descriptions of dspark_walk_step (the DSpark walk); included at the end of
  * r4d_shapes.cpp for its helpers (opd, opd_idx, R4D_PICK, pi).
  *
  * In schema order: logits [M * steps, N] f32, anchor (ids < n_vocab at anchor_stride), prev [M, 4 * world]
  * (the previous step's gathered key slots: a u64 key and 8 bytes of padding each), pred / succ [n_vocab, rank] bf16, keys [M, 4] (this
  * step's key slot a sequence, its u64 max-ed into), tokens [M, steps] i32. Random keys are legal input:
- * a key decodes to some id, and an id outside [0, n_vocab) contributes zeros.
- *
- * Ported from mikoskinen/r9700-exact-serving (Apache-2.0), deepseek/current f28b8139 / 0281f7cc (lever W1). */
+ * a key decodes to some id, and an id outside [0, n_vocab) contributes zeros. */
 extern "C" int r4d_shape_dspark_walk_step(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), steps = pi(p, n_p, "steps"), R = pi(p, n_p, "rank");
     const int64_t V = pi(p, n_p, "n_vocab"), N = pi(p, n_p, "N"), voff = pi(p, n_p, "vocab_off", 0);

@@ -321,8 +321,8 @@ bool ggml_quantize_requires_imatrix(enum ggml_type type);
 
 /* The search tables an I type needs (the lattice, its index map and each off-grid point's
  * neighbours), after ggml_quantize_init. `grid_size`, `map_size` and `neighbours_size` are the
- * number of elements, not bytes. Only IQ2_XXS and IQ3_XXS have an entry today; the other I types
- * keep their tables host-side. */
+ * number of elements, not bytes. Only IQ2_XXS and IQ3_XXS have an entry; the other I types keep
+ * their tables host-side. */
 struct SearchTables {
     const void * grid;
     const int  * map;

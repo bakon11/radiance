@@ -172,7 +172,7 @@ routed GEMM. `a_rot` is fixed per declared op, like every parameter but `M`, so 
 wants the split at decode and gate_up's own rotation above it declares gate_up TWICE — `a_rot = 1`
 beside `moe_exl3_prep_gu`, both ranged over the decode band, and `a_rot = 0` — and chooses at issue
 by the pass's row count, the way the in-tree block chooses its router form
-(`arch/common/rad_block_moe_fp8.h:1438-1447, 1527-1551`). Both gate_up declarations read the same
+(`arch/common/rad_block_moe_q.h:1438-1447, 1527-1551`). Both gate_up declarations read the same
 weights, so their rows must ask the same stored form of `codes`.
 
 ### `moe_exl3_gate_up_down` (version 5)

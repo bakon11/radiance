@@ -1,11 +1,9 @@
-/* r4d_ds41_ggml_mr.h -- lever D2: the entry of the decode band's multi-row form (r4d_ds41_ggml_mr.hip),
+/* r4d_ds41_ggml_mr.h -- the entry of the decode band's multi-row form (r4d_ds41_ggml_mr.hip),
  * called by gg_gemm (r4d_ds41_ggml.hip) for gemm_nt_ggml / logits_gemm_ggml at M <= kGgDecodeRows.
  *
- * Ported from mikoskinen/r9700-exact-serving (Apache-2.0), deepseek/ds41-mr efc420da / deepseek/ds41-gg fbd4c8ac.
- *
- * On by default where the measured table (r4d_ds41_gg_mr_forms.h) has the call's (type, N, K, M): the stock
- * kernel everywhere else. RADIANCE_DS41_GG_GEMV=0 at plugin load is the stock kernel throughout; r4d_gg_mr_pin
- * (bench / test hook, exported) forces a form. Off, gg_gemm runs today's kernel untouched. */
+ * Taken where the measured table (r4d_ds41_gg_mr_forms.h) has the call's (type, N, K, M): the stock kernel
+ * everywhere else. r4d_gg_mr_set(0) (exported, r4d_selftest's stock reference) is the stock kernel throughout;
+ * r4d_gg_mr_pin (bench / test hook, exported) forces a form. */
 #ifndef R4D_DS41_GGML_MR_H
 #define R4D_DS41_GGML_MR_H
 
@@ -35,7 +33,7 @@ constexpr int R4D_GG_MR_DECLINE = 1;
 int r4d_gg_mr_on();
 /* Launches the form on `s`: RAD_OK, a RAD_E_* launch failure, or R4D_GG_MR_DECLINE. */
 int r4d_gg_mr_gemm(RadStream s, const R4dGgMrCall& c);
-/* The on/off state (0 the stock kernel, 1 the table's forms; RADIANCE_DS41_GG_GEMV at load); a pin overrides it. */
-void r4d_gg_mr_set(int on);
+/* The on/off state (0 the stock kernel, 1 the table's forms, the default); a pin overrides it. */
+extern "C" void r4d_gg_mr_set(int on);
 
 #endif

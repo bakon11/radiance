@@ -1,10 +1,9 @@
 // exl3r4d_common.hip.h -- the device code every kernel of this library shares: types, the trellis decode in
 // registers, the 128-point rotations, WTAB addressing and run finding, the input rotation of one prep task, the LDS
 // split-K reduction and the per-16-row-block epilogue. Included by exl3r4d.hip (the decode band) and by the prefill
-// band's kernel file (P5). Device code only; nothing here launches. Owner: P4 (exl3r4d.hip's owner) -- a change here
-// moves every kernel's bits, so it is re-verified with tests/gpu's device suite and asked for in notes/p4.md.
+// band's kernel file (exl3r4d_prefill.hip). Device code only; nothing here launches. A change here moves every
+// kernel's bits, so it is re-verified with the device suite (kernels/exl3r4d's gpu tests).
 //
-// Provenance of every function: exl3r4d.hip's header (Dylan's exl3_moe_wmma.hip, tcclaviger's libr4d skeleton).
 // Everything is `static __device__ __forceinline__`: each kernel file gets its own copy, so one translation unit's
 // code object is the same whether or not the other includes this.
 #ifndef EXL3R4D_COMMON_HIP_H
@@ -62,24 +61,6 @@ static __host__ __device__ __forceinline__ int32_t exl3r4d_max4(int32_t a, int32
 #define EXL3R4D_BDIM blockDim.x
 #endif
 
-// Deletion-ablation switches of the shared helpers (readings only, never shipped; tests/gpu/build_variant.sh).
-#ifndef EXL3R4D_ABLATE_EPI     // 1: skip the output rotation (had16_lane + had_tiles), store raw sums
-#define EXL3R4D_ABLATE_EPI 0
-#endif
-#ifndef EXL3R4D_ABLATE_PREP    // 1: skip the input rotation (fused prep copies x into LDS unrotated)
-#define EXL3R4D_ABLATE_PREP 0
-#endif
-#ifndef EXL3R4D_ABLATE_DECODE  // 1: skip the trellis decode (the raw words are the fragment)
-#define EXL3R4D_ABLATE_DECODE 0
-#endif
-// DIAGNOSTIC, never shipped (KL decomposition, 2026-10-16): 1 rounds every expert GEMM input -- each rotated
-// 128-feature block of x (gate, up) and of h (down) -- through the baseline's E4M3 quantiser (libr4d
-// r4d_quant_act_fp8.hip: scale amax/448, 1 for a zero block, clamp +-448, v_cvt_pk_fp8_f32) and back, so the KL
-// mode measures what fp8 expert activations would cost EXL3. See diag_fp8act.
-#ifndef EXL3R4D_DIAG_FP8ACT
-#define EXL3R4D_DIAG_FP8ACT 0
-#endif
-
 #define WAVE32 32
 #define EXL3_BLOCK 16
 
@@ -90,12 +71,13 @@ typedef float v4f __attribute__((ext_vector_type(4)));
 typedef unsigned v4u __attribute__((ext_vector_type(4)));
 typedef unsigned v2u __attribute__((ext_vector_type(2)));
 
-// P10-K1 (EXL3R4D_STH_XR / _H / _Y): the gfx12 temporal hint of the routed ops' ROW stores, per buffer -- XR the prep's
+// EXL3R4D_STH_XR / _H / _Y: the gfx12 temporal hint of the routed ops' ROW stores, per buffer -- XR the prep's
 // rotated rows (dead after the GEMM), H gate_up's h (read by down), Y down's y (read by the gather) -- as the th field's
 // code (llvm-mc, gfx1201: 0 RT (plain), 1 NT, 2 HT, 3 WB, 4 NT_RT, 5 RT_NT, 6 NT_HT, 7 NT_WB). Same bytes stored, only
 // the cache policy: bit-identical by construction. EXL3R4D_STH sets all three (the arms). These are the decode band's;
-// exl3r4d_prefill.hip sets its own from EXL3R4D_PF_STH_* before including this header. WHY (P9-L10, P10-K1): the op
-// after ours ran +3..9 us slower than after libr4d's; the lab notes in exl3r4d_prefill.hip have the readings.
+// exl3r4d_prefill.hip sets its own from EXL3R4D_PF_STH_* before including this header. WHY: the op after these ran
+// +3..9 us slower than after the baseline's (libr4d's), which points at the cache state the row stores leave; the
+// measurements at the end of exl3r4d_prefill.hip have the numbers.
 #ifndef EXL3R4D_STH
 #define EXL3R4D_STH 0
 #endif
@@ -136,13 +118,13 @@ static __device__ __forceinline__ void st_row(void* dst, V v) {
   st_th<BUF == kStXr ? EXL3R4D_STH_XR : BUF == kStH ? EXL3R4D_STH_H : EXL3R4D_STH_Y>(dst, v);
 }
 
-// Global-qualified so loads stay global_load (a flat load also bumps dscnt on gfx12; libr4d's note).
+// Global-qualified so loads stay global_load (a flat load also bumps dscnt on gfx12).
 typedef __attribute__((address_space(1))) const unsigned* gu32;
 typedef __attribute__((address_space(1))) const unsigned long long* gu64;
 typedef __attribute__((address_space(1))) const unsigned char* gu8;
 
 static __device__ __forceinline__ void lds_barrier() {
-  // libr4d's lds_barrier: order LDS only, so the barrier does not invalidate the vector cache.
+  // Order LDS only, so the barrier does not invalidate the vector cache.
   __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
   __builtin_amdgcn_s_barrier();
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
@@ -151,7 +133,7 @@ static __device__ __forceinline__ void lds_barrier() {
 // lane ^ 16 for the epilogue's 16-point stage. __shfl_xor compiles to ds_bpermute_b32 (an LDS-crossbar round trip a
 // value, 16 a wave a tile pair); EXL3R4D_EPI_PLX 1 uses v_permlanex16_b32, one VALU op, as rotate128's x16_f does --
 // the same values moved, bit-identical.
-#ifndef EXL3R4D_EPI_PLX  // REFUTED (runs/plx): down 0.00..+0.37 us, gate_up -0.11 at tp2 M=1..16 -- not on the path
+#ifndef EXL3R4D_EPI_PLX  // off: down 0.00..+0.37 us, gate_up -0.11 at tp2 M=1..16 -- the exchange is not on the path
 #define EXL3R4D_EPI_PLX 0
 #endif
 static __device__ __forceinline__ float swap16(float x) {
@@ -161,7 +143,7 @@ static __device__ __forceinline__ float swap16(float x) {
   return __shfl_xor(x, 16, 32);
 }
 
-static __device__ __forceinline__ unsigned short f32_to_bf16(float f) {  // round to nearest even (libr4d)
+static __device__ __forceinline__ unsigned short f32_to_bf16(float f) {  // round to nearest even
   const unsigned u = __builtin_bit_cast(unsigned, f);
   return (unsigned short)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
@@ -182,35 +164,15 @@ static __device__ __forceinline__ void fwht_lane_stage(float (&v)[4], float sgn)
   for (int q = 0; q < 4; q++) v[q] = fmaf(v[q], sgn, dpp_f<CTRL>(v[q]));
 }
 
-// EXL3R4D_DIAG_FP8ACT: one rotated 128-feature block (the wave's, four values a lane, final scale applied) through
-// the baseline's E4M3 activation quantiser and back to f32. The absmax uses the transform's own lane exchanges, so
-// it needs exactly the full wave rotate128_math already needs.
-static __device__ __forceinline__ void diag_fp8act(float (&v)[4]) {
-  float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-  m = fmaxf(m, dpp_f<0x161>(m));
-  m = fmaxf(m, dpp_f<0x162>(m));
-  m = fmaxf(m, dpp_f<0x164>(m));
-  m = fmaxf(m, dpp_f<0x168>(m));
-  m = fmaxf(m, x16_f(m));
-  const float sc = m > 0.0f ? m * (1.0f / 448.0f) : 1.0f, inv = 1.0f / sc;
-#pragma unroll
-  for (int q = 0; q < 4; q += 2) {
-    const int pk = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf(v[q] * inv, -448.0f), 448.0f),
-                                                   fminf(fmaxf(v[q + 1] * inv, -448.0f), 448.0f), 0, false);
-    v[q] = __builtin_amdgcn_cvt_f32_fp8(pk, 0) * sc;
-    v[q + 1] = __builtin_amdgcn_cvt_f32_fp8(pk, 1) * sc;
-  }
-}
-
 // One 128-feature block of one row's input rotation, by one wave: had128(fp16(x * suh)) * 1/sqrt(128) as fp16,
 // four consecutive features per lane (rounding points: x * suh rounded to fp16, the transform in fp32, the result
 // rounded to fp16 -- exl3_abi.h's f16(had(f16(x * suh)))). The stage order is exl3_had128's (h = 1, 2, .. 64) and
 // each stage is exact-sign a +- b. NOT bit-identical to the reference's prologue: the final x 1/sqrt(128) and fp32
-// rounding inside the transform differ in the last place on ~4e-5 of elements (1 f16 ulp, P5's measurement); every
+// rounding inside the transform differ in the last place on ~4e-5 of elements (1 f16 ulp); every
 // device path (prep kernel, in-GEMM rotation, gate_up's h_rot epilogue) uses this same function, so the device's
 // h_rot pair is bit-identical to its h_rot = 0 pair. Feature bits 0, 1
-// in the lane, 2..5 through DPP row_xmask, 6 through v_permlanex16_b32. Verbatim from exl3_moe_wmma.hip:275-306.
-// rotate128 in two halves for a pipelined caller (the staged K loop, lever L11): the lane's loads, then the math on
+// in the lane, 2..5 through DPP row_xmask, 6 through v_permlanex16_b32.
+// rotate128 in two halves for a pipelined caller (the staged K loop's ROT form): the lane's loads, then the math on
 // what they returned. rotate128 itself is the two back to back.
 static __device__ __forceinline__ v2u rotate128_math(v2u xr, v2u sr, bool x_f16, int lane);
 static __device__ __forceinline__ v2u rotate128(const unsigned short* x_blk, bool x_f16, const _Float16* suh_blk,
@@ -229,11 +191,6 @@ static __device__ __forceinline__ v2u rotate128_math(v2u xr, v2u sr, bool x_f16,
     const float xv = x_f16 ? (float)__builtin_bit_cast(_Float16, xb) : __builtin_bit_cast(float, (unsigned)xb << 16);
     v[q] = (float)(_Float16)(xv * (float)__builtin_bit_cast(_Float16, sb));
   }
-#if EXL3R4D_ABLATE_PREP
-  { union { _Float16 h[4]; v2u u; } o;
-    for (int q = 0; q < 4; q++) o.h[q] = (_Float16)v[q];
-    return o.u; }
-#endif
   { const float a = v[0], b = v[1], c = v[2], d = v[3];
     v[0] = a + b; v[1] = a - b; v[2] = c + d; v[3] = c - d;
     const float e0 = v[0], e1 = v[1];
@@ -249,29 +206,21 @@ static __device__ __forceinline__ v2u rotate128_math(v2u xr, v2u sr, bool x_f16,
   }
   constexpr float RS = 0.08838834764831845f;
   union { _Float16 h[4]; v2u u; } o;
-#if EXL3R4D_DIAG_FP8ACT
-#pragma unroll
-  for (int q = 0; q < 4; q++) v[q] *= RS;
-  diag_fp8act(v);
-#pragma unroll
-  for (int q = 0; q < 4; q++) o.h[q] = (_Float16)v[q];
-  return o.u;
-#endif
 #pragma unroll
   for (int q = 0; q < 4; q++) o.h[q] = (_Float16)(v[q] * RS);
   return o.u;
 }
 
-// ----------------------------------------------------------------------------- trellis decode (verbatim)
+// ----------------------------------------------------------------------------- trellis decode (exllamav3's arithmetic)
 
 #ifndef EXL3_MUL24
-#define EXL3_MUL24 0  // 1: the state hash as two v_mul_u32_u24 + v_lshl_add_u32 instead of one v_mul_lo_u32 (lever L7)
+#define EXL3_MUL24 0  // 1: the state hash as two v_mul_u32_u24 + v_lshl_add_u32 instead of one v_mul_lo_u32
 #endif
 static __device__ __forceinline__ unsigned state_hash(unsigned x) {  // x < 2^16
 #if EXL3_MUL24
   // Both products fit v_mul_u32_u24 (x has 16 known bits). Written as plain multiplies -- or with __umul24, which
-  // lowers to masked multiplies -- the combiner folds them straight back into one v_mul_lo_u32 (measured: the same
-  // code object, sha256 06f291ec...), and clang has no 24-bit multiply builtin; so the two are inline assembly.
+  // lowers to masked multiplies -- the combiner folds them straight back into one v_mul_lo_u32 (the build gives the
+  // same code object), and clang has no 24-bit multiply builtin; so the two are inline assembly.
   unsigned lo, hi;
   asm("v_mul_u32_u24 %0, 0xdcd12d, %1" : "=v"(lo) : "v"(x));
   asm("v_mul_u32_u24 %0, 0x83, %1" : "=v"(hi) : "v"(x));
@@ -338,22 +287,22 @@ struct Plan {
   }
 };
 
-#ifndef EXL3R4D_KX_PAIR  // R23: K != 4 states hashed in packed pairs too (1) or one v_mul_lo_u32 each (0)
+#ifndef EXL3R4D_KX_PAIR  // K != 4: states hashed in packed pairs too (1) or one v_mul_lo_u32 each (0)
 #define EXL3R4D_KX_PAIR 1
 #endif
 #ifndef EXL3_HASH
-#define EXL3_HASH 2  // 1: one v_mul_lo_u32 a state (the reference form); 2 (adopted, V1a): states extracted in packed pairs (v_perm_b32) and hashed two at a time (playbook V1a)
+#define EXL3_HASH 2  // 1: one v_mul_lo_u32 a state (the reference form); 2 (the default): states extracted in packed pairs (v_perm_b32) and hashed two at a time
 #endif
 // EXL3_HASH 2: two 16-bit states packed in one dword (a | b << 16) -> their two 32-bit hashes, exactly
 // state * 0x83DCD12D mod 2^32 = state * 0xD12D + (lo16(state * 0x83DC) << 16): one v_pk_mul_lo_u16 for both high
 // parts, then one v_mad_u32_u16 each (op_sel picks the high state). Five full-rate ops for two states against two
 // quarter-rate v_mul_lo_u32 (8 cycles). Inline assembly: the combiner folds the plain-C form back into v_mul_lo_u32.
-// V1CD (second opinion, notes/decode-second-opinion.md): V1c -- the two high products come out of v_pk_mul_lo_u16
-// already in place: against 0x83DC0000 the low lane multiplies by 0, op_sel_hi:[0,1] puts lo16(a 0x83DC) in the high
-// half and the default lo16(b 0x83DC) -- no shift, no mask (the same integers for every input, every K). V1d (K = 4,
-// decode_run): the byte-aligned state pair straight from the two loaded words with one v_perm_b32 (s is 0 or 16 at
+// EXL3R4D_V1CD, two refinements of the packed hash. The two high products come out of v_pk_mul_lo_u16 already in
+// place: against 0x83DC0000 the low lane multiplies by 0, op_sel_hi:[0,1] puts lo16(a 0x83DC) in the high half and
+// the default lo16(b 0x83DC) -- no shift, no mask (the same integers for every input, every K). And at K = 4
+// (decode_run): the byte-aligned state pair straight from the two loaded words with one v_perm_b32 (s is 0 or 16 at
 // K = 4, so the selector is a lane constant) and lo >> 4 as one alignbit at s + 4.
-#ifndef EXL3R4D_V1CD  // ADOPTED (runs/v1cd): 312/312 suite outputs byte-identical; chain tp2 -1.13 / -2.10 / -2.56 us
+#ifndef EXL3R4D_V1CD  // on: every suite output byte-identical; chain tp2 -1.13 / -2.10 / -2.56 us
 #define EXL3R4D_V1CD 1  // at M=1/2/4 (M=8 unchanged); gate_up K loop 405 -> 354 a 8 tiles, down 206 -> 182 a 4
 #endif
 static __device__ __forceinline__ void hash_pair(unsigned ab, unsigned& ha, unsigned& hb) {
@@ -409,7 +358,7 @@ static __device__ __forceinline__ void decode_run(const unsigned (&w)[NW], unsig
     st[i] = off + 16 <= 32 ? __builtin_amdgcn_ubfe(lo, off, 16) : __builtin_amdgcn_ubfe(mid, off - 16, 16);
   }
   if constexpr (EXL3_HASH == 2 && EXL3R4D_KX_PAIR) {
-    // R23, any K: V1a's packed hash on the extracted states -- (s3 | s1 << 16) and (s2 | s0 << 16), one
+    // Any K: the packed hash (EXL3_HASH 2) on the extracted states -- (s3 | s1 << 16) and (s2 | s0 << 16), one
     // v_lshl_or each, then hash_pair and the codebook exactly as the K = 4 form (bit-identical to codebook_pair).
     unsigned h0, h1, h2, h3;
     hash_pair(st[3] | st[1] << 16, h3, h1);
@@ -431,17 +380,12 @@ static __device__ __forceinline__ void decode_run(const unsigned (&w)[NW], unsig
 template <int BITS, int NW>
 static __device__ __forceinline__ v8h decode_frag(const unsigned (&w)[2][NW], const unsigned (&shift)[2]) {
   union { unsigned u[4]; v8h f; } x;
-#if EXL3R4D_ABLATE_DECODE
-  x.u[0] = w[0][0]; x.u[1] = w[1][0]; x.u[2] = w[0][NW - 1]; x.u[3] = w[1][NW - 1];
-  (void)shift;
-  return x.f;
-#endif
   decode_run<BITS, NW>(w[0], shift[0], x.u[0], x.u[2]);  // positions base + 0, 1 | base + 2, 3  -> e 0, 1 | 4, 5
   decode_run<BITS, NW>(w[1], shift[1], x.u[1], x.u[3]);  // positions base + 8, 9 | base + 10, 11 -> e 2, 3 | 6, 7
   return x.f;
 }
 
-// X3D-F (ds41-x3d, 12.11.2026): K = 2's fragment from ONE word pair. A lane's two runs (positions base + 0..3 and
+// The x3d decode: K = 2's fragment from ONE word pair. A lane's two runs (positions base + 0..3 and
 // base + 8..11, Plan) are exactly 16 bits apart at K = 2, and both runs' states lie in the same two ring words for every
 // lane (run 0's and run 1's woff are equal; checked for all 32 lanes, two of them wrap 15 -> 0). So the 32-bit window
 // ending at run 1's state i holds run 1's state i in its low half and run 0's state i in its high half -- hash_pair's
@@ -467,11 +411,11 @@ static __device__ __forceinline__ v8h decode_frag_x3d(unsigned w0, unsigned w1, 
   return x.f;
 }
 
-// X3D-F, phase-ordered (g12b): the NPW tiles' fragments together, each phase over every window before the next phase --
-// 4 NPW alignbits, the 2 x 4 NPW v_pk_mul_lo_u16, the 2 x 4 NPW v_mad_u32_u16, the byte sums, the fmas -- so the hash
-// chains of different windows overlap instead of each pk_mul -> mad -> sad chain stalling on its own latency (the first
-// form's ISA: s_delay_alu before nearly every dependent op, gate_up +30 %). The same instructions and operands as
-// decode_frag_x3d / hash_pair: the same f16 bits.
+// The x3d decode, phase-ordered: the NPW tiles' fragments together, each phase over every window before the next phase
+// -- 4 NPW alignbits, the 2 x 4 NPW v_pk_mul_lo_u16, the 2 x 4 NPW v_mad_u32_u16, the byte sums, the fmas -- so the
+// hash chains of different windows overlap instead of each pk_mul -> mad -> sad chain stalling on its own latency
+// (window by window, the ISA has s_delay_alu before nearly every dependent op and gate_up runs +30 %). The same
+// instructions and operands as decode_frag_x3d / hash_pair: the same f16 bits.
 template <int NPW>
 static __device__ __forceinline__ void decode_frags_x3d(const unsigned (&w0)[NPW], const unsigned (&w1)[NPW],
                                                         const unsigned (&sx)[4], v8h (&out)[NPW]) {
@@ -523,7 +467,7 @@ static __device__ __forceinline__ void decode_frags_x3d(const unsigned (&w0)[NPW
   }
 }
 
-// libr4d's fragA (two 8-byte groups 16 bytes apart) from a uniform base plus a per-lane byte offset.
+// An A fragment (two 8-byte groups 16 bytes apart) from a uniform base plus a per-lane byte offset.
 static __device__ __forceinline__ v8h frag_a8(gu8 base, unsigned off) {
   union { unsigned long long w[2]; v8h f; } x;
   x.w[0] = *(gu64)(base + off);
@@ -542,7 +486,7 @@ static __device__ __forceinline__ v8f mma(v8h wf, v8h af, v8f c) {
   return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wf, af, c);
 }
 
-// ----------------------------------------------------------------------------- epilogue helpers (verbatim)
+// ----------------------------------------------------------------------------- epilogue helpers
 
 static __device__ __forceinline__ void had8(float (&v)[8]) {  // unnormalized natural-order 8-point Hadamard
 #pragma unroll
@@ -595,8 +539,9 @@ static __device__ __forceinline__ void load_h8(const _Float16* p, float (&v)[8])
 
 // ----------------------------------------------------------------------------- radiance's routing
 
-// An entry of a weight-table operand (libr4d's wtab_at): the pointer array when s0 is 0, a stacked plane otherwise.
-// The table lives in device memory and the index is workgroup-uniform, so this is one scalar load.
+// An entry of a weight-table operand (the engine's table form, as libr4d's wtab_at reads it): the pointer array when
+// s0 is 0, a stacked plane otherwise. The table lives in device memory and the index is workgroup-uniform, so this is
+// one scalar load.
 static __device__ __forceinline__ const unsigned char* entry_at(const void* tab, long long s0, int j) {
   if (s0 == 0) return (const unsigned char*)((const void* const*)tab)[j];
   return (const unsigned char*)tab + (size_t)j * (size_t)s0;
@@ -614,7 +559,7 @@ struct Run {
 // thread; the same answer in every workgroup of the column (it is arithmetic on the same table).
 static __device__ __forceinline__ int clamp_row(int v, int T) { return v < 0 ? 0 : (v > T ? T : v); }
 
-// EXL3R4D_FR_LDSB (radiance 1.4.0's lever 2; the default since engine v14): the run search's two barriers exchange LDS
+// EXL3R4D_FR_LDSB (on by default): the run search's two barriers exchange LDS
 // only, so they need not be __syncthreads() (on gfx12 also a wait for every load and a vector-cache invalidate at
 // kernel start). 0: __syncthreads().
 #ifndef EXL3R4D_FR_LDSB
@@ -662,9 +607,9 @@ static __device__ Run find_run(const Exl3r4dGemm& p, int slot, int* sh) {
 
 // FRW: the same answer as find_run with no LDS and no barrier, for n_expert <= 512 -- every wave on its own: lane l
 // loads expert_offset[16 l .. 16 l + 16] (one round trip), counts its live experts, a wave prefix numbers them, the
-// lane whose range holds `slot` (a ballot) picks the expert from its registers, readlane hands it to the wave. The
-// old chain is two global round trips and two barriers before the first weight load can issue. Callers opt in
-// (find_run_any); P5's prefill keeps find_run.
+// lane whose range holds `slot` (a ballot) picks the expert from its registers, readlane hands it to the wave.
+// find_run's chain is two global round trips and two barriers before the first weight load can issue. Callers opt in
+// (find_run_any); the prefill band keeps find_run.
 static __device__ __forceinline__ Run find_run_wave(const Exl3r4dGemm& p, int slot) {
   const int lane = (int)(threadIdx.x % WAVE32), n = p.n_expert, e0 = lane * 16;
   int o[17];
@@ -701,7 +646,7 @@ static __device__ __forceinline__ Run find_run_wave(const Exl3r4dGemm& p, int sl
   return r;
 }
 
-#ifndef EXL3R4D_FRW  // REFUTED (runs/frw): gate_up +1.5..+2.4 us, down +0.4..+3.9 at tp2 M=1..16
+#ifndef EXL3R4D_FRW  // off: slower -- gate_up +1.5..+2.4 us, down +0.4..+3.9 at tp2 M=1..16
 #define EXL3R4D_FRW 0
 #endif
 
@@ -757,7 +702,7 @@ static __device__ __forceinline__ Run find_run_regs(const Exl3r4dGemm& p, int sl
   r.r1 = r.e >= 0 ? sh[34] : 0;
   return r;
 }
-#ifndef EXL3R4D_FRS  // REFUTED (runs/frs): gate_up -0.02..-0.41 us, down -0.3..-0.7 / +0.8 at M=16: the search is
+#ifndef EXL3R4D_FRS  // off: gate_up -0.02..-0.41 us, down -0.3..-0.7 / +0.8 at M=16 -- no gain, the search is
 #define EXL3R4D_FRS 0   // already off the critical path
 #endif
 
@@ -797,42 +742,19 @@ struct Planes {
   int rows, cols;
 };
 
-// P10 L1 (EXL3R4D_KARG_PF, four-class build only): the class records into the scalar cache at every kernel's entry.
-// planes_of reads record c only after the expert search names the expert, so without it that read is a dependent
-// memory round trip on each kernel's critical path -- measured on the same work against the two-class twins (P10 R1,
-// 0000:13:00.0, M=1, rocprofv3): +0.96 / +1.00 / +0.92 us in prep / gate_up / down, +2.8..+4.3 us a chain at M=1..4.
-// The prefetch issues at entry and the search hides it. Bit-identical: it moves no data.
-// REFUTED, OFF (P10 R2, 0000:13:00.0, ABAB x3 against the RC library): the four-class chain 2.5x SLOWER -- tp4 rank 0
-// M=1 38.25 -> 99.35 us, M=4 G4 62.12 -> 172.33, M=16 176.16 -> 391.88; the two-class control unchanged (35.15 / 35.07).
-// The prefetch takes the kernarg pointer as an operand, after which the class fields' loads are no longer invariant
-// scalar loads (+8 VGPRs a GEMM kernel, twin_check 54 costlier): the divergent-pointer waterfall d02fd56 removed. Reopen
-// only with a prefetch the compiler does not treat as an escape of the kernarg pointer.
-#ifndef EXL3R4D_KARG_PF
-#define EXL3R4D_KARG_PF 0
-#endif
-// P10 L2 (EXL3R4D_KARG_TOUCH, four-class build only) -- ADOPTED: one plain scalar load a 64-byte line of the four class
-// records at every kernel's entry, so the lines planes_of reads after the search are in the scalar cache by then. A
-// dispatch's argument block is fresh memory: without it the four-class planes_of meets each line as a cold miss, one
-// after another behind the field-by-field loads (the two-class kernels load their records' fields in one clause) --
-// the four-class kernels' ~1 us each (P10 R1, H1). Not the indexed read (class 0 at a constant index, EXL3R4D_ABL_CLS0:
-// -0.1..-0.4 us of it), not where HIP keeps kernargs (HIP_FORCE_DEV_KERNARG=1: no change), not the data's placement
-// (perfmoe --alias2: the same +2.7 us on the two-class run's very buffers). Measured (P10 R6, 0000:13:00.0, ABAB x3,
-// tp4 rank 0 split chain, us): equal-width twin M=1/2/4 37.67/42.57/63.82 -> 35.75/39.79/61.68 against the two-class
-// 34.9/38.5/60.5; real widths M=1 38.02 -> 35.95, M=4 G4 61.81 -> 59.82, M=16 174.02 -> 172.59. Bit-identical: it moves
-// no data. The values' sink must not be a volatile asm: that is a memory write to LLVM, after which no global load
-// keeps its no-clobber mark -- the pointer-table loads go vector (+6..+13 VGPRs, twin_check 54 costlier; L1's failure
-// too). So they meet in a non-volatile asm whose output is its tied zero input -- 0 at run time, unknown to the
-// compiler -- and the kernel returns on it: one clause of five loads and one wait at entry, beside the entry's own
-// argument loads. (P10 L3, the record itself read in one clause as four 16-byte loads, REFUTED statically: twin_check
-// 103 costlier, uniform fields moved to VGPRs.)
-#ifndef EXL3R4D_KARG_TOUCH
-#define EXL3R4D_KARG_TOUCH 1
-#endif
-#if EXL3R4D_NCLS == 4 && EXL3R4D_KARG_PF
-#define EXL3R4D_KARG_PREFETCH()                                                                                          \
-  __builtin_amdgcn_s_prefetch_data((const __attribute__((address_space(4))) void*)__builtin_amdgcn_kernarg_segment_ptr(), \
-                                   offsetof(Exl3r4dGemm4, cls) + sizeof(((Exl3r4dGemm4*)0)->cls))
-#elif EXL3R4D_NCLS == 4 && EXL3R4D_KARG_TOUCH
+// KARG touch (four-class build only): one plain scalar load a 64-byte line of the four class records at every
+// kernel's entry, so the lines planes_of reads after the expert search are already in the scalar cache. A dispatch's
+// argument block is fresh memory: without it the four-class planes_of meets each line as a cold miss, one after
+// another behind the field-by-field loads (the two-class kernels load their records' fields in one clause). It
+// moves no data: bit-identical.
+// The values' sink must not be a volatile asm: that is a memory write to LLVM, after which no global load keeps its
+// no-clobber mark and the pointer-table loads go vector (+6..+13 VGPRs). So they meet in a non-volatile asm whose
+// output is its tied zero input -- 0 at run time, unknown to the compiler -- and the kernel returns on it: one
+// clause of five loads and one wait at entry, beside the entry's own argument loads. (An s_prefetch_data of the
+// record block takes the kernarg pointer as an operand, after which the class fields' loads are no longer invariant
+// scalar loads and the divergent-pointer waterfall planes_of avoids comes back; reading the record in one clause as
+// four 16-byte loads moves the uniform fields to VGPRs.)
+#if EXL3R4D_NCLS == 4
 #define EXL3R4D_KARG_PREFETCH()                                                                                          \
   do {                                                                                                                   \
     typedef const __attribute__((address_space(4))) char KargByte_;                                                      \
@@ -867,10 +789,7 @@ static __device__ __forceinline__ Planes planes_of(const Exl3r4dGemm& p, int e) 
   // kernels' Exl3r4dPrefill4 whose first member it is), so its records start where the segment does.
   (void)p;
   const int c = e & 3, j = e >> 2;   // the four-class blocks always carry four classes (launch.c)
-#ifndef EXL3R4D_ABL_CLS0   // P10 reading only (TIMING, WRONG OUTPUT): class 0's record at a constant index, every
-#define EXL3R4D_ABL_CLS0 0   // expert -- the four-class kernels' extra time not the indexed read (P10 R3, see KARG_TOUCH)
-#endif
-  const KargCls4& C = exl3r4d_karg_cls(EXL3R4D_ABL_CLS0 ? 0 : c);
+  const KargCls4& C = exl3r4d_karg_cls(c);
   q.codes = (const unsigned*)entry_at(C.codes, C.codes_s0, j);
   q.suh = (const _Float16*)entry_at(C.suh, C.suh_s0, j);
   q.suh1 = C.suh1 ? (const _Float16*)entry_at(C.suh1, C.suh1_s0, j) : q.suh;
@@ -895,22 +814,23 @@ static __device__ __forceinline__ Planes planes_of(const Exl3r4dGemm& p, int e) 
   return q;
 }
 
-// L7-2 (EXL3R4D_FRP): find_run_regs's search -- every offset of a thread's range loaded once, before any use -- with the
+// EXL3R4D_FRP: find_run_regs's search -- every offset of a thread's range loaded once, before any use -- with the
 // chosen expert's PLANE POINTERS requested during it: each thread with a live expert loads that range's first live
 // expert's table entries (planes_of) before the first barrier, the thread whose range holds the slot hands them through
 // LDS with the id and [r0, r1) (loading them then only when the slot is not its range's first live expert), and the
 // workgroup reads them back as uniform values. find_run then planes_of is the search's round trips and, after them, one
-// more dependent round trip for the table entries before the first weight load can issue (P9-L7 H6, sH-1: ex2 - ex1 =
-// 0.7-1.1 us a down dispatch, paid by every unit of both rounds). The same expert, rows and pointers: bit-identical.
-// REFUTED (P9-L7 sJ-1, 0000:03:00.0, frp vs the same tree without it, ABAB x3; y byte-identical at tp1/tp2 M=1..4):
-// SLOWER everywhere -- gate_up +0.2..+0.8 us, down +0.2..+0.6, split chain tp2 M=1/2/3 +1.1/+1.2/+1.0, tp1 M=1/2
-// +1.1/+2.2. The round trip it removes is not on the dispatch's critical path (as FRS found: the search overlaps the
-// other workgroups' streams); every live expert's thread now issues five table loads and the kernel grows ~1150
-// instructions. Off. Reopen only with a reading that shows units waiting on their first weight load.
+// more dependent round trip for the table entries before the first weight load can issue (an estimated 0.7-1.1 us a
+// down dispatch, paid by every unit of both rounds). The same expert, rows and pointers: bit-identical.
+// OFF: SLOWER everywhere (y byte-identical at tp1/tp2 M=1..4) -- gate_up +0.2..+0.8 us, down +0.2..+0.6, split chain
+// tp2 M=1/2/3 +1.1/+1.2/+1.0, tp1 M=1/2 +1.1/+2.2. The round trip it removes is not on the dispatch's critical path
+// (as with FRS: the search overlaps the other workgroups' streams); every live expert's thread now issues five table
+// loads and the kernel grows ~1150 instructions. Reopen only with a measurement that shows units waiting on their
+// first weight load.
 #ifndef EXL3R4D_FRP
 #define EXL3R4D_FRP 0
 #endif
-static __device__ __forceinline__ const void* ptr_uniform(const void* v) {   // both halves unsigned (WGB's fault)
+static __device__ __forceinline__ const void* ptr_uniform(const void* v) {   // both halves unsigned: readfirstlane is
+                                                                               // int, and a sign-extended low half is a wild pointer
   const unsigned long long x = (unsigned long long)v;
   const unsigned lo = (unsigned)__builtin_amdgcn_readfirstlane((int)(unsigned)x);
   const unsigned hi = (unsigned)__builtin_amdgcn_readfirstlane((int)(unsigned)(x >> 32));
@@ -1007,26 +927,19 @@ static __device__ __forceinline__ void had128_f32(float (&v)[4], int lane) {
 // (a_order token), down the sorted row itself (a_order sorted); the token row is clamped, so a bad table never reads
 // past `a`. The lane's 4 fp16 values packed in two dwords (rotate128's).
 template <int MATS>
-#ifndef EXL3R4D_XROW0
-#define EXL3R4D_XROW0 0
-#endif
 static __device__ __forceinline__ v2u prep_rotate(const Exl3r4dGemm& p, const Planes& w, int r, int m, int blk,
                                                   int lane) {
   const int t = p.sorted[r];
   v2u o = {0u, 0u};
   if (t >= 0) {
-#if EXL3R4D_XROW0  // reading only (wrong output): the token -> row arithmetic deleted, to test its effect on the schedule
-    const int xrow = 0;
-#else
     const int xrow = MATS == 2 ? min(t / p.top_k, p.n_tok - 1) : r;
-#endif
     o = rotate128((const unsigned short*)p.x + (size_t)xrow * p.x_pitch + blk * 128, p.x_bf16 == 0,
                   (m ? w.suh1 : w.suh) + blk * 128, lane);
   }
   return o;
 }
 
-// libr4d's LDS split-K: the partials of waves ksplit > 0 through LDS into the ksplit-0 waves, summed in wave order
+// The LDS split-K reduction: the partials of waves ksplit > 0 through LDS into the ksplit-0 waves, summed in wave order
 // (deterministic). Workgroup-wide (two barriers); every wave calls it. Needs (SK - 1) * NPW * 256 floats a column
 // group of LDS at `lds`.
 template <int NPW>
@@ -1053,7 +966,7 @@ static __device__ __forceinline__ void splitk_reduce(v8f (&acc)[NPW], float* lds
   lds_barrier();
 }
 
-// The split epilogue's raw store (lever L8): this lane's NPW tiles of sums, row-major at raw[row][col0 + 16 j ..],
+// The split epilogue's raw store: this lane's NPW tiles of sums, row-major at raw[row][col0 + 16 j ..],
 // col0 = the first tile's column + 8 h within the row's [MATS * width] sums.
 template <int NPW>
 static __device__ __forceinline__ void raw_store(const Exl3r4dGemm& p, const v8f (&acc)[NPW], int row, int col0) {
@@ -1083,7 +996,7 @@ constexpr int kHrotStage = 16384;
 template <int NPW, int MATS>
 static __host__ __device__ constexpr int epi_opw() { return 8 * MATS / NPW >= 8 ? 1 : 8 / (8 * MATS / NPW); }
 
-// Playbook E1 (EXL3R4D_SVH_EARLY): the epilogue's svh loads issued in the prologue, before the K loop, and carried
+// EXL3R4D_SVH_EARLY: the epilogue's svh loads issued in the prologue, before the K loop, and carried
 // as raw f16 (svp[o][m]: output tile o of the wave, matrix m), instead of a global round trip after the reduction
 // barrier on every workgroup's tail. A wave past the block's 8 tiles (WV 16) loads tile 7's: never used.
 template <int NPW, int MATS>
@@ -1107,7 +1020,7 @@ static __device__ __forceinline__ void svh_early(const Planes& w, int col_local,
 // - mine). 48 adds and 2 x 32 floats of LDS a lane instead of 128 FMAs and 16 + 128; each wave stores its own tiles.
 // The sums are in the butterfly order (exllamav3's, the transcription's), not had_tiles' sequential one: bits move
 // inside the tolerance (a numerics decision). LDS: two [8][32][8] f32 exchange buffers, 16 KB (exl3r4d_gemm_lds).
-// Callers that do not ask (P5's prefill) keep had_tiles.
+// Callers that do not ask (the prefill band) keep had_tiles.
 // EPIC (opt-in, `EPIC`; down, two output tiles a wave): the wave's tiles 2c and 2c + 1 differ only in tile bit 0, so
 // both come from ONE pass over the 8 staged tiles -- E = the even tiles' signed sum, O = the odd tiles', out(2c) =
 // E + O, out(2c + 1) = E - O: 16 LDS loads and 64 FMAs + 16 adds a lane instead of had_tiles twice (32 and 128).
@@ -1185,9 +1098,7 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
       float v[8];
 #pragma unroll
       for (int e = 0; e < 8; e++) v[e] = acc[j][e];
-#if !EXL3R4D_ABLATE_EPI
       had16_lane(v, sgn_h);
-#endif
       lds_put(xs + (col_local * NPW + j) * 256 + lane * 8, v);
     }
   }
@@ -1200,12 +1111,8 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
       const int n0 = cb * 128 + 16 * t + 8 * h;
       if constexpr (MATS == 2) {  // EPI 1: h = f16(silu(gate) * up), gate rows [0, width), up rows [width, 2 width)
         float g[8], u[8], sg[8], su[8];
-#if EXL3R4D_ABLATE_EPI
-        for (int e = 0; e < 8; e++) { g[e] = xs[t * 256 + lane * 8 + e]; u[e] = xs[(8 + t) * 256 + lane * 8 + e]; }
-#else
         had_tiles(xs, t, lane, g);
         had_tiles(xs + 8 * 256, t, lane, u);
-#endif
         if constexpr (PRE) {
 #pragma unroll
           for (int e = 0; e < 8; e++) { sg[e] = (float)svp[o][0][e]; su[e] = (float)svp[o][1][e]; }
@@ -1227,9 +1134,6 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
           st_row<kStH>((_Float16*)p.y + (size_t)row * p.y_pitch + n0, out.u);
       } else {  // EPI 2: y = bf16((had * 1/sqrt(128)) * svh)
         float r[8], sv[8];
-#if EXL3R4D_ABLATE_EPI
-        for (int e = 0; e < 8; e++) r[e] = xs[t * 256 + lane * 8 + e];
-#else
         if constexpr (EPIC && OPW == 2) {  // both of the wave's tiles from one pass (o = 0 computes, o = 1 reuses)
           if (o == 0) {
 #pragma unroll
@@ -1252,7 +1156,6 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
         } else {
           had_tiles(xs, t, lane, r);
         }
-#endif
         if constexpr (PRE) {
 #pragma unroll
           for (int e = 0; e < 8; e++) sv[e] = (float)svp[o][0][e];

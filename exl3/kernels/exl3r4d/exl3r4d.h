@@ -22,8 +22,8 @@ extern "C" {
  * layout hook); the logical [rows, cols] stays the shape. */
 enum { EXL3R4D_DT_TRELLIS = RAD_DT_PLUGIN_BASE + 0 };
 
-/* The K the device code is built for (R23: exl3k2 .. exl3k6, codebook mul1; and the half-integer exl3k2h = 2.5,
- * a TAGGED bits EXL3_HALF(2) = 21, common/exl3_decode.h). Every other is refused by name (R12). */
+/* The K the device code is built for (exl3k2 .. exl3k6, codebook mul1; and the half-integer exl3k2h = 2.5,
+ * a TAGGED bits EXL3_HALF(2) = 21, common/exl3_decode.h). Every other is refused by name. */
 enum { EXL3R4D_BITS_MIN = 2, EXL3R4D_BITS_MAX = 6, EXL3R4D_BITS_H25 = EXL3_HALF(2) };
 static inline int exl3r4d_bits_ok(int bits) {
     return (bits >= EXL3R4D_BITS_MIN && bits <= EXL3R4D_BITS_MAX) || bits == EXL3R4D_BITS_H25;

@@ -21,11 +21,11 @@
     int32_t        h_rot;    /* v3 EPI 1: gate_up writes h rotated for down (dn_suh); down reads it so */
     int32_t        a_rot;    /* v4: gate_up's `a` is moe_exl3_prep_gu's xr (sorted rows, already rotated) */
     float          limit;    /* v8: gate_up's SwiGLU clamp (gate <= limit, |up| <= limit), 0 none */
-    unsigned*      ctr;      /* D18 single launch (gate_up): this launch's counter block -- [0] tickets, [1] done,
+    unsigned*      ctr;      /* single launch (gate_up, EXL3R4D_FUSE1): this launch's counter block -- [0] tickets, [1] done,
                               * [2 + slot] slot ready -- zero at entry, reset to zero by the last workgroup; null:
                               * the prep kernel and the GEMM as two dispatches */
     int32_t        tpw;      /* split epilogue: 16-column tiles a GEMM workgroup owns (of one matrix) */
-    float*         raw;      /* split epilogue (lever L8): the GEMM's raw f32 sums [T][raw_pitch] (scratch), which
+    float*         raw;      /* split epilogue: the GEMM's raw f32 sums [T][raw_pitch] (scratch), which
                               * the finisher rotates, scales and writes out; null: the GEMM's own epilogue */
     int64_t        raw_pitch;
 #if EXL3R4D_SUHC  /* (two fields: the argument block grows 16 B; gate_up_down's 744 B < 768) -- with it on */
@@ -39,9 +39,9 @@
     const int*     wq_map;   /* WGQ: HW_ID1 key (exl3r4d.hip, wgp_key) -> dense WGP id, or -1; probed at instance init */
     int32_t        wq_nl;    /* WGQ: WGPs (lists) */
 #endif
-    int32_t        x3d;      /* X3D-F (ds41-x3d): 1 = K = 2's decode from one word pair (fill(): bits 2 and the fn4 switch
-                              * exl3_x3d); appended after every other field, so no earlier field moves. K25U (ds41-k25u):
-                              * 2 / 3 / 4 at bits 2.5 = the unpacked decode, gate_up G3 / G2D / UB96 (down U4 at each) */
-    int32_t        dng;      /* SPB-G (ds41-etp-spb-plug; fn4 exl3_dng): the x3d / k25 down's 128-column blocks a
+    int32_t        x3d;      /* 1 = K = 2's decode from one word pair (fill(): bits 2 and the fn4 switch exl3_x3d);
+                              * appended after every other field, so no earlier field moves. 2 / 3 / 4 at bits 2.5 =
+                              * the unpacked K = 2.5 decode, gate_up G3 / G2D / UB96 (down U4 at each) */
+    int32_t        dng;      /* multi-block down (fn4 exl3_dng): the x3d / k25 down's 128-column blocks a
                               * workgroup, 2 / 4 / 8, else 1 (0 = as 1). In x3d's tail padding: the block's size and every
                               * other field's offset are what they were. */

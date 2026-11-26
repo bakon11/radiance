@@ -1,8 +1,8 @@
 /* exl3_decode.c -- the oracle. See exl3_decode.h for the format and the conventions.
  *
  * Bit-level and scalar on purpose: this file is what every faster path is checked against, so it is
- * written to be read against exllamav3's codebook.cuh and Dylan's trellis.py line by line, not to
- * be fast. Compile with -ffp-contract=off (an FMA would change W's f32 roundings; W_hat is exact
+ * written to be read against exllamav3's codebook.cuh and its host-side trellis decode line by line,
+ * not to be fast. Compile with -ffp-contract=off (an FMA would change W's f32 roundings; W_hat is exact
  * either way).
  */
 #include "exl3_decode.h"

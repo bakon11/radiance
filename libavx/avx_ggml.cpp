@@ -17,7 +17,6 @@
 #include "lq_ggml_dequant.h"
 #include "lq_ggml_planes.h"
 
-#include <algorithm>
 #include <vector>
 
 using namespace avx;
@@ -29,7 +28,8 @@ const lq::ggml::PlaneKind* kind_of(const RadArgs* a) {
     if (!s) return nullptr;
     for (uint32_t t = 0; t < 64; ++t) {
         const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(t);
-        if (k && !std::strcmp(k->name, s) && lq::ggml::pack_of(t) && lq::ggml::dequant_of(t)) return k;
+        if (k && !std::strcmp(k->name, s) && lq::ggml::pack_of(t) && lq::ggml::dequant_of(t))
+            return k;
     }
     return nullptr;
 }
@@ -223,7 +223,8 @@ AVX_KERNEL(moe_gemm_ggml) {
     }
     for (int64_t e = 0; e < ne; ++e) {
         dec[(size_t)e] = make_dec(k, we[(size_t)e].data, K);
-        mw[(size_t)e] = native ? Mat{ &we[(size_t)e], K, 1, &dec[(size_t)e] } : as_mat(&we[(size_t)e], K);
+        mw[(size_t)e] = native ? Mat{ &we[(size_t)e], K, 1, &dec[(size_t)e] }
+            : as_mat(&we[(size_t)e], K);
     }
     /* Each row's activation row (-1: zeros) and expert. */
     std::vector<int64_t> atok((size_t)T), aexp((size_t)T);

@@ -204,9 +204,6 @@ struct CtxDesc {
     /* --row-prefetch: a host gather's rows on the mapped tier are read ahead of (or beside) its
      * kernel (runtime/rowprefetch.h). */
     bool            row_prefetch = true;
-    /* --debug-tape-dump: the first recording of each draft pass kind lists its dispatches on
-     * stderr (TAPEDUMP lines) and which of them start unordered behind the one before. */
-    bool            tape_dump = false;
     /* Whether a repeated pass may be recorded and played back. False for a caller whose pass
      * issues work the batch does not describe (e.g. a test driving another component through
      * run_step), since a recording keyed on the batch would replay the wrong pass. */
@@ -232,6 +229,8 @@ public:
 
     int  init(const CtxDesc& d);
     void shutdown();
+    /* Both compute lanes must finish before their operands may be reassigned. */
+    int quiesce();
 
     /* ---------------------------------------------------------- the hot path */
     int issue(rad_op h, const RadOperand* opd, int n_opd, int64_t n);
@@ -437,9 +436,9 @@ public:
     int64_t     ar_calls() const { return ar_calls_.load(std::memory_order_relaxed); }
     int64_t     ar_bytes() const { return ar_bytes_.load(std::memory_order_relaxed); }
 
-    /* Card to card (local, 2026-11-11): what this rank's collectives sent to each rank, by the route
-     * the kernel library took for each message, which only it knows. The library counts a pass that
-     * is issued in full (its export r4d_ar_traffic_rank, handed in once by set_traffic_source); a
+    /* Card to card: what this rank's collectives sent to each rank, by the route the kernel
+     * library took for each message, which only it knows. The library counts a pass that is issued
+     * in full (its export r4d_ar_traffic_rank, handed in once by set_traffic_source); a
      * pass played from a tape never reaches the library, so record_pass keeps the difference its
      * recording made and play adds it again. `to` is bytes to each rank; a route's `calls` and
      * `bytes` are messages and their payload; `uncounted` is the library's fused collectives, which
@@ -813,7 +812,7 @@ private:
      *    per-block `seq & 1`, so collectives that race differently on two ranks pick different
      *    slots for the same message and deadlock or corrupt.
      *
-     * 2. A device-wide arrival counter must be per stream. `split_ctr` in r4d_gemm_fp8a8.hip (the
+     * 2. A device-wide arrival counter must be per stream. `split_ctr` in r4d_gemm_i8a8.hip (the
      *    self-resetting split-K finisher counter) is sound only because its launches are ordered
      *    by one stream, so there is one counter block per stream. Any other plugin kernel with a
      *    device-wide counter must do the same or stay off lane 1; nothing here can check it.

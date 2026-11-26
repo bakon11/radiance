@@ -5,17 +5,17 @@
  * WHAT IT IS FOR. Decisions the plugin must make where no ABI field names the device or its link, and that every rank
  * must make identically (each computes the same answer from the same files, so no rank tells another): the prefill
  * stager's on/off (the architecture, at declare) and the per-card expert split (decode). A shipped plugin may not
- * bake a machine's link into a build define (PLAN §0: TP size, PCIe links, RAM vary; users do not rebuild).
+ * bake a machine's link into a build define (TP size, PCIe links and RAM vary between machines; users do not rebuild).
  *
  * A CARD'S LINK IS ITS PATH'S NARROWEST HOP, NOT ITS ENDPOINT. An R9700 behind an x4 slot reports Gen5 x16 at its
- * endpoint and at its board switch; the x4 shows only at the upstream and root ports (the development box:
+ * endpoint and at its board switch; the x4 shows only at the upstream and root ports (for example
  * 0000:13:00.0 -> 0000:11:00.0 Gen4 x4 -> 0000:00:02.2 Gen4 x4). So every hop from the device up to the host bridge
  * is read -- its capability, max_link_speed / _width -- and the minimum taken: speed (GT/s) x width x line code
  * (128/130 from Gen3, 8/10 below) / 8 = GB/s each
  * way. `link_capped` says a hop above the device is narrower than the device's own link.
  *
  * DISCRETE ONLY. An APU's graphics is an amdgpu PCI device too, with an internal "link" that is not one (Gen4 x16
- * on the development box's gfx1036); the engine drops it by HIP's integrated attribute, which cannot be asked at
+ * on a gfx1036 APU); the engine drops it by HIP's integrated attribute, which cannot be asked at
  * declare. amdgpu's sysfs tells them apart: a discrete card names its VRAM's vendor (mem_info_vram_vendor) or holds
  * at least 4 GiB of VRAM; an APU's carve-out has no vendor and is small.
  *
@@ -61,7 +61,7 @@ static inline int exl3_link_gpus(const char* sysfs, Exl3Link* out, int cap);
 /* The narrowest path over every discrete AMD GPU, or EXL3_LINK_UNKNOWN. */
 static inline double exl3_link_min_gbps(const char* sysfs);
 
-/* THE CARDS AN ENGINE OF `world_size` RANKS SERVES ON, in rank order, as radiance 1.4.0 picks them
+/* THE CARDS AN ENGINE OF `world_size` RANKS SERVES ON, in rank order, as the engine picks them
  * (core/engine_bringup.cpp usable_devices): the runtime's GPU agents -- KFD topology nodes with SIMDs, in node order --
  * narrowed by ROCR_VISIBLE_DEVICES, then HIP_VISIBLE_DEVICES (each an index list; the caller passes the variables'
  * values, NULL when unset); integrated graphics dropped when a discrete card is there; then only the cards of the
@@ -90,7 +90,7 @@ static inline void exl3l_join(char* out, size_t cap, const char* a, const char* 
 }
 
 /* A hop's CAPABILITY (max_link_speed / _width), not its current state: link power management drops an idle link to
- * 2.5 GT/s (the development box's x4 card read 1.0 GB/s at server start). The path's minimum still finds a narrow
+ * 2.5 GT/s (an idle Gen4 x4 card reads 1.0 GB/s at server start). The path's minimum still finds a narrow
  * slot -- its root port's capability is the slot's (0000:00:02.2: Gen4 x4). current_link_* only where max_* is absent. */
 static inline double exl3_link_hop_gbps(const char* dev_dir) {
     char p[PATH_MAX], s[64], w[64];

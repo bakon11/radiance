@@ -303,7 +303,8 @@ static int gemm_q_drive(const Mat& ma, const Mat& mb, const Scales* SA, const Sc
  * each step read from and stored to the output's dtype (the unfused chain, as in libref). */
 static void gemm_epilogue(const RadTensor* Y, const RadTensor* res, int act, int64_t M, int64_t N) {
     const int64_t ys = laststride(Y), yr = Y->rank >= 2 ? Y->stride[Y->rank - 2] : N;
-    const int64_t rs = res ? laststride(res) : 0, rr = res && res->rank >= 2 ? res->stride[res->rank - 2] : N;
+    const int64_t rs = res ? laststride(res) : 0;
+    const int64_t rr = res && res->rank >= 2 ? res->stride[res->rank - 2] : N;
     AVX_PARALLEL_FOR_IF(M * N >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m)
         for (int64_t n = 0; n < N; ++n) {
@@ -1253,7 +1254,8 @@ AVX_KERNEL(embed_lookup)   { return embed_impl<false>(a); }
  * other form, and every level below, takes the element loop. The row's pages are libref's either
  * way: the core reads them ahead (core/runtime/rowprefetch.cpp). */
 static int embed_planes_impl(const RadArgs* a) {
-    if (a->n_t < 5 || !rad_arg_in(a, 0) || !rad_arg_in(a, 1) || !rad_arg_in(a, 2) || !rad_arg_in(a, 4))
+    if (a->n_t < 5 || !rad_arg_in(a, 0) || !rad_arg_in(a, 1) || !rad_arg_in(a, 2) ||
+        !rad_arg_in(a, 4))
         return RAD_E_INVAL;
     const RadTensor* tok = &a->t[0];
     const RadTensor* cd  = &a->t[1];
@@ -1268,10 +1270,12 @@ static int embed_planes_impl(const RadArgs* a) {
         cd->shape[1] != E || sc->rank != 2 || sc->shape[0] < V || sc->shape[1] != E / G)
         return RAD_E_SHAPE;
     const uint32_t cdt = cd->dtype;
-    const int bits = (cdt == RAD_U4 || cdt == RAD_I4) ? 4 : (cdt == RAD_U8 || cdt == RAD_I8) ? 8 : 0;
+    const int bits = (cdt == RAD_U4 || cdt == RAD_I4) ? 4 : (cdt == RAD_U8 || cdt == RAD_I8) ? 8
+        : 0;
     if (!bits) return RAD_E_DTYPE;
     /* A table is indexed by an unsigned code and must hold every one of them. */
-    if (tab && (cdt == RAD_I4 || cdt == RAD_I8 || numel(tb) < (int64_t)1 << bits)) return RAD_E_DTYPE;
+    if (tab && (cdt == RAD_I4 || cdt == RAD_I8 || numel(tb) < (int64_t)1 << bits))
+        return RAD_E_DTYPE;
     const int64_t rb = rad_dtype_bytes(cdt, E);
     const int64_t M = numel(x) / E;
     if (rb <= 0 || M <= 0 || numel(tok) < M) return RAD_E_SHAPE;

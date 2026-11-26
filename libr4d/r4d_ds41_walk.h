@@ -1,9 +1,7 @@
-/* r4d_ds41_walk.h -- lever W1, the DSpark Markov walk over the whole vocabulary (op dspark_walk_step): the
+/* r4d_ds41_walk.h -- the DSpark Markov walk over the whole vocabulary (op dspark_walk_step): the
  * launch and the shape hook; included by r4d_plugin.h inside its extern "C".
  *
- * Kernel in r4d_ds41_walk.hip, specs and row in r4d_ds41_walk.inc, operands in r4d_ds41_walk_shapes.inc.
- *
- * Ported from mikoskinen/r9700-exact-serving (Apache-2.0), deepseek/current f28b8139 / 0281f7cc (lever W1). */
+ * Kernel in r4d_ds41_walk.hip, specs and row in r4d_ds41_walk.inc, operands in r4d_ds41_walk_shapes.inc. */
 #ifndef R4D_DS41_WALK_H
 #define R4D_DS41_WALK_H
 

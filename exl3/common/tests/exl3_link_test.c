@@ -1,4 +1,4 @@
-/* exl3_link_test.c -- exl3_link.c against a fake sysfs tree shaped like the development box: 0000:03:00.0 Gen5 x16 at
+/* exl3_link_test.c -- exl3_link.h against a fake sysfs tree of a two-card machine: 0000:03:00.0 Gen5 x16 at
  * every hop, 0000:13:00.0 Gen5 x16 at its endpoint and board switch but Gen4 x4 upstream, an APU's graphics at
  * 0000:14:00.0 (internal Gen4 x16, no VRAM vendor, 2 GiB carve-out) and another vendor's card. One line a case. */
 #define _XOPEN_SOURCE 700
@@ -110,7 +110,7 @@ int main(void) {
     snprintf(none, sizeof none, "%s/nothing", g_root);
     check("no sysfs tree -> EXL3_LINK_UNKNOWN, and no GPU list",
           exl3_link_min_gbps(none) == EXL3_LINK_UNKNOWN && exl3_link_gpus(none, l, 8) < 0);
-    /* KFD topology: node 0 the CPU, then the cards in the runtime's order, the APU last (the box's own order) */
+    /* KFD topology: node 0 the CPU, then the cards in the runtime's order, the APU last, as on a real machine */
     struct { const char* props; } nodes[4] = {
         {"cpu_cores_count 16\nsimd_count 0\nlocation_id 0\ndomain 0\ngfx_target_version 0"},
         {"simd_count 128\nlocation_id 768\ndomain 0\ngfx_target_version 120001"},

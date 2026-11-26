@@ -53,7 +53,6 @@ const std::string& calib_dir() {
     static const struct Dir {
         TempDir t{ "rad_tcq_gpu" };
         Dir() {
-            if (t.path.empty()) return;
             for (int64_t K : { 128, 256, 320, 384, 512 }) {
                 const std::string stem = "blk.0.k" + std::to_string(K);
                 write_gram(t.path + "/gram.r0." + stem + ".bin", K, 2048, gram(K, 2048, 300 + K));

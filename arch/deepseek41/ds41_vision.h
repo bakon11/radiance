@@ -5,7 +5,7 @@
  *
  * Geometry is fixed by config.json: 32 blocks, width 1024 = 16 heads x 64, SwiGLU 2816, patch
  * 14, theta 10000, RMSNorm eps 1e-6 with an F32 gain, 3x3 aligner into 5120. Nothing here
- * carries this lab's shape: P (patches a pass), depth and widths all come from vision_config.
+ * hard-codes those numbers: P (patches a pass), depth and widths all come from vision_config.
  *
  * Unlike the text path, no kernel normalises the weightless RMS with a separate gain: the tower
  * weight is F32, so `rmsnorm` carries the gain itself (it reads the gain in f32 and rounds the
@@ -41,7 +41,7 @@ struct Ds41Vision {
      * [4, n_embd]: 0, 3, 2; slot 1 is unused (the encoder's own rows). */
     rad_weight start_w = 0, end_w = 0, nl_w = 0;
     rad_buf span_rows = 0;
-    rad_op op_start = 0, op_end = 0, op_nl = 0;
+    rad_op op_start = 0;
     rad_op stem = 0, pack = 0, project1 = 0, gelu = 0, project2 = 0;
     Norm post;
     std::vector<Layer> layers;

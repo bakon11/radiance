@@ -44,7 +44,10 @@ struct Parser {
     static void utf8(uint32_t c, std::string* s) {
         if (c < 0x80) { s->push_back((char)c); return; }
         if (c < 0x800) { s->push_back((char)(0xC0 | (c >> 6))); }
-        else if (c < 0x10000) { s->push_back((char)(0xE0 | (c >> 12))); s->push_back((char)(0x80 | ((c >> 6) & 0x3F))); }
+        else if (c < 0x10000) {
+            s->push_back((char)(0xE0 | (c >> 12)));
+            s->push_back((char)(0x80 | ((c >> 6) & 0x3F)));
+        }
         else {
             s->push_back((char)(0xF0 | (c >> 18)));
             s->push_back((char)(0x80 | ((c >> 12) & 0x3F)));
@@ -57,9 +60,11 @@ struct Parser {
         *v = 0;
         for (int i = 0; i < 4; ++i, ++p) {
             const char c = *p;
-            *v = *v * 16 + (uint32_t)(c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10
-                                      : c >= 'A' && c <= 'F' ? c - 'A' + 10 : 99);
-            if (*v > 0xFFFF) return false;
+            const int d = c >= '0' && c <= '9' ? c - '0'
+                        : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                        : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+            if (d < 0) return false;
+            *v = *v * 16 + (uint32_t)d;
         }
         return true;
     }
@@ -149,8 +154,12 @@ struct Parser {
     }
 };
 
+/* A JSON number holding an integer that fits int64 (the range test keeps the cast defined). */
 bool as_int(const Json* j, int64_t* out) {
-    if (!j || j->kind != Json::Num || j->num != (double)(int64_t)j->num) return false;
+    if (!j || j->kind != Json::Num || !(j->num >= -9223372036854775808.0 &&
+                                         j->num < 9223372036854775808.0) ||
+        j->num != (double)(int64_t)j->num)
+        return false;
     *out = (int64_t)j->num;
     return true;
 }
@@ -194,7 +203,8 @@ Source* Source::open(const std::string& dir, std::string* why) {
     static std::map<std::string, std::unique_ptr<Source>> opened;
     const uint16_t one = 1;
     if (*(const uint8_t*)&one != 1) {
-        if (why) *why = "this host is big-endian; safetensors are little-endian and are read as stored";
+        if (why)
+            *why = "this host is big-endian; safetensors are little-endian and are read as stored";
         return nullptr;
     }
     std::lock_guard<std::mutex> lk(mu);
@@ -214,16 +224,18 @@ Source* Source::open(const std::string& dir, std::string* why) {
     const Json* qm = qc ? qc->get("quant_method") : nullptr;
     if (!qm || qm->kind != Json::Str || qm->str != "exl3") {
         if (why)
-            *why = "src=" + dir + " is not an EXL3 checkpoint: its config.json has quantization_config." +
-                   "quant_method " + (qm && qm->kind == Json::Str ? "'" + qm->str + "'" : "absent") +
-                   ", not 'exl3'";
+            *why = "src=" + dir + " is not an EXL3 checkpoint: its config.json has "
+                   "quantization_config.quant_method " +
+                   (qm && qm->kind == Json::Str ? "'" + qm->str + "'" : "absent") + ", not 'exl3'";
         return nullptr;
     }
     const Json* tc = cfg.get("text_config");
     {
         const Json* mt = cfg.get("model_type");
         const Json* tmt = tc ? tc->get("model_type") : nullptr;
-        const auto is_ds = [](const Json* j) { return j && j->kind == Json::Str && j->str.rfind("deepseek_v4", 0) == 0; };
+        const auto is_ds = [](const Json* j) {
+            return j && j->kind == Json::Str && j->str.rfind("deepseek_v4", 0) == 0;
+        };
         s->deepseek_ = is_ds(mt) || is_ds(tmt);
     }
     if (!as_int((tc ? tc : &cfg)->get("num_hidden_layers"), &s->n_layers_) || s->n_layers_ < 1) {
@@ -233,7 +245,8 @@ Source* Source::open(const std::string& dir, std::string* why) {
     const std::string index = dir + "/model.safetensors.index.json";
     if (exists(index)) {
         Json ix;
-        if (!read_file(index, &text, why) || !parse_json(text.data(), text.data() + text.size(), &ix, why)) {
+        if (!read_file(index, &text, why) ||
+            !parse_json(text.data(), text.data() + text.size(), &ix, why)) {
             if (why) *why = index + ": " + *why;
             return nullptr;
         }
@@ -244,7 +257,9 @@ Source* Source::open(const std::string& dir, std::string* why) {
         }
         for (const auto& kv : wm->obj) {
             if (kv.second.kind != Json::Str || kv.second.str.find('/') != std::string::npos) {
-                if (why) *why = index + ": weight_map['" + kv.first + "'] is not a file in the directory";
+                if (why)
+                    *why = index + ": weight_map['" + kv.first +
+                           "'] is not a file in the directory";
                 return nullptr;
             }
             s->where_[kv.first] = dir + "/" + kv.second.str;
@@ -252,9 +267,11 @@ Source* Source::open(const std::string& dir, std::string* why) {
     } else if (exists(dir + "/model.safetensors")) {
         std::lock_guard<std::mutex> sl(s->mu_);
         if (!s->load_shard(dir + "/model.safetensors", why)) return nullptr;
-        for (const auto& kv : s->shards_[dir + "/model.safetensors"]) s->where_[kv.first] = kv.second.file;
+        for (const auto& kv : s->shards_[dir + "/model.safetensors"])
+            s->where_[kv.first] = kv.second.file;
     } else {
-        if (why) *why = "src=" + dir + " has neither model.safetensors.index.json nor model.safetensors";
+        if (why)
+            *why = "src=" + dir + " has neither model.safetensors.index.json nor model.safetensors";
         return nullptr;
     }
     Source* raw = s.get();
@@ -276,14 +293,17 @@ bool Source::load_shard(const std::string& file, std::string* why) {
     struct stat st {};
     if (::stat(file.c_str(), &st) != 0 || n > (uint64_t)st.st_size - 8 || n > (1ull << 30)) {
         std::fclose(f);
-        if (why) *why = file + ": a safetensors header length of " + std::to_string(n) + " bytes does not fit";
+        if (why)
+            *why = file + ": a safetensors header length of " + std::to_string(n) +
+                   " bytes does not fit";
         return false;
     }
     std::string head((size_t)n, '\0');
     const bool got = std::fread(&head[0], 1, (size_t)n, f) == (size_t)n;
     std::fclose(f);
     Json h;
-    if (!got || !parse_json(head.data(), head.data() + head.size(), &h, why) || h.kind != Json::Obj) {
+    if (!got || !parse_json(head.data(), head.data() + head.size(), &h, why) ||
+        h.kind != Json::Obj) {
         if (why) *why = file + ": " + (got ? *why : std::string("short read"));
         return false;
     }
@@ -296,8 +316,9 @@ bool Source::load_shard(const std::string& file, std::string* why) {
         Tensor t;
         int64_t b = 0, e = 0;
         t.file = file;
-        if (!dt || dt->kind != Json::Str || !sh || sh->kind != Json::Arr || !off || off->kind != Json::Arr ||
-            off->arr.size() != 2 || !as_int(&off->arr[0], &b) || !as_int(&off->arr[1], &e) || b < 0 || e < b) {
+        if (!dt || dt->kind != Json::Str || !sh || sh->kind != Json::Arr || !off ||
+            off->kind != Json::Arr || off->arr.size() != 2 || !as_int(&off->arr[0], &b) ||
+            !as_int(&off->arr[1], &e) || b < 0 || e < b) {
             shards_.erase(file);
             if (why) *why = file + ": header entry '" + kv.first + "' is malformed";
             return false;
@@ -332,7 +353,9 @@ int Source::find(const std::string& name, Tensor* out, std::string* why) {
     auto& tensors = shards_[w->second];
     auto t = tensors.find(name);
     if (t == tensors.end()) {
-        if (why) *why = "the index puts '" + name + "' in " + w->second + ", whose header does not have it";
+        if (why)
+            *why = "the index puts '" + name + "' in " + w->second +
+                   ", whose header does not have it";
         return -1;
     }
     *out = t->second;
@@ -347,7 +370,9 @@ bool Source::read(const Tensor& t, void* dst, std::string* why) const {
         return false;
     }
     while (done < t.bytes()) {
-        const ssize_t r = ::pread(fd, (char*)dst + done, (size_t)(t.bytes() - done), (off_t)(t.begin + done));
+        const ssize_t r =
+            ::pread(fd, (char*)dst + done, (size_t)(t.bytes() - done), (off_t)(t.begin + done));
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;
         done += (uint64_t)r;
     }

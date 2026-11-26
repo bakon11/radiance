@@ -1,16 +1,13 @@
-// r4d_ds41_walk.hip -- lever W1: DeepSeek-V4.1's DSpark Markov walk over the whole vocabulary, one walk step on
+// r4d_ds41_walk.hip -- DeepSeek-V4.1's DSpark Markov walk over the whole vocabulary, one walk step on
 // one rank's vocabulary shard (op dspark_walk_step; specs and row r4d_ds41_walk.inc, operands
 // r4d_ds41_walk_shapes.inc).
-//
-// Ported from mikoskinen/r9700-exact-serving (Apache-2.0), deepseek/current f28b8139, be5bf4c3, 0281f7cc and eecd93af
-// (lever W1 and W1b's form 1).
 //
 // The DSpark head proposes a block of `steps` tokens; position l's token is
 //
 //   tok[l] = argmax_v  logits[l][v] + sum_r pred[prev][r] * succ[v][r]       prev = anchor (l = 0), tok[l-1]
 //
-// over the WHOLE vocabulary (the reference, exllamav3 and vLLM), ties to the lower id. Today's walk
-// (dflash_select over row_topk's candidates) re-ranks only the head's top 32. Under tensor parallelism the
+// over the WHOLE vocabulary (the reference, exllamav3 and vLLM), ties to the lower id. The walk without
+// `dspark-walk` (dflash_select over row_topk's candidates) re-ranks only the head's top 32. Under tensor parallelism the
 // head's logits are vocabulary-sharded, so each step is a per-rank partial argmax and a cross-rank max:
 //
 //   dspark_walk_step(step l):  prev = the max of step l-1's gathered keys (the anchor at l = 0); the rank's
@@ -35,7 +32,7 @@
 //
 // One thread a vocabulary column, 128 a block, every sequence of the call in passes of eight (their
 // predecessor rows staged in LDS as f32); form 0: a thread reads its succ row once a pass in 16-byte pieces; form 1
-// (`form` 1, lever W1b): the block's rows come through LDS as whole 128-byte lines, the same chain a thread.
+// (`form` 1): the block's rows come through LDS as whole 128-byte lines, the same chain a thread.
 #include <hip/hip_runtime.h>
 #include <climits>
 #include <cstdint>
@@ -77,7 +74,7 @@ __device__ __forceinline__ unsigned long long walk_wave_max(unsigned long long k
     return k;
 }
 
-/* STAGED (form 1, lever W1b): the block's 128 succ rows go through LDS in 64-element chunks, each chunk read from
+/* STAGED (form 1): the block's 128 succ rows go through LDS in 64-element chunks, each chunk read from
  * global memory as whole 128-byte lines (16 bytes a lane, eight lanes a row) one chunk ahead in registers, then
  * every thread runs ITS id's fma chain over the chunk from LDS: the same chain, r ascending, as form 0 (which reads
  * its own row in 16-byte pieces, 512 bytes apart across a wave's lanes), so the same bits. The LDS rows are 33 dwords
@@ -244,8 +241,8 @@ extern "C" int r4d_rad_dspark_walk_step(const RadArgs* a, RadStream stream) {
     const long long R = r4d_geti_or(a, "rank", 0), V = r4d_geti_or(a, "n_vocab", 0);
     const long long N = r4d_geti_or(a, "N", 0), voff = r4d_geti_or(a, "vocab_off", 0);
     const long long world = r4d_geti_or(a, "world", 1), astride = r4d_geti_or(a, "anchor_stride", 1);
-    /* form 0: a thread reads its own succ row (16-byte pieces); 1: the block's rows staged through LDS as whole lines
-     * (lever W1b). The same fma chain a id, the same bits. */
+    /* form 0: a thread reads its own succ row (16-byte pieces); 1: the block's rows staged through LDS as whole lines.
+     * The same fma chain a id, the same bits. */
     const long long form = r4d_geti_or(a, "form", 0);
     if (form < 0 || form > 1) return R4D_NO(RAD_E_INVAL);
     if (steps < 1 || steps > INT_MAX || step < 0 || step > steps || R < 32 || R > kWalkMaxRank || R % 32 ||

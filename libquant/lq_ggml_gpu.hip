@@ -36,18 +36,17 @@ constexpr int kWgThreads = kBlocksPerWg * kGroups;
 
 #define DMAX(a, b) ((a) > (b) ? (a) : (b))
 #define FDIV(a, b) __fdiv_rn((a), (b))
-#define DMIN(a, b) ((a) < (b) ? (a) : (b))
 
 __device__ __forceinline__ int dmin_i(int a, int b) { return a < b ? a : b; }
 __device__ __forceinline__ int dmax_i(int a, int b) { return a > b ? a : b; }
 
-/* ggml-quants.c's nearest_int: the magic-number round the host port uses. */
+/* ggml-quants.c's nearest_int: the magic-number round lq_ggml_port.cpp uses. */
 __device__ __forceinline__ int nearest_int_d(float fval) {
     const int i = __float_as_int(fval + 12582912.0f);
     return (i & 0x007fffff) - 0x00400000;
 }
 
-/* ggml-impl.h's fp32->fp16 round-to-nearest-even conversion, copied from the host port. */
+/* ggml-impl.h's fp32->fp16 round-to-nearest-even conversion, the same as lq_ggml_port.cpp's. */
 __device__ __forceinline__ uint16_t fp16_d(float f) {
     const float scale_to_inf = 0x1.0p+112f;
     const float scale_to_zero = 0x1.0p-110f;

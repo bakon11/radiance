@@ -1,5 +1,6 @@
-/* r4d_ds41_ggml.hip -- DeepSeek-V4.1's GEMMs over llama.cpp's own GGUF blocks: gemm_nt_ggml,
- * moe_gemm_ggml, logits_gemm_ggml and embed_lookup_ggml (libref/ref_ggml.cpp is the oracle).
+/* r4d_ds41_ggml.hip -- the GEMMs over llama.cpp's own GGUF blocks, which a model whose weights are
+ * GGUF blocks declares (deepseek41, nemotronh): gemm_nt_ggml, moe_gemm_ggml, logits_gemm_ggml and
+ * embed_lookup_ggml (libref/ref_ggml.cpp is the oracle).
  *
  * The weight is the type's native blocks, rows back to back as r4d_ds41_ggml_layout.cpp (libref's
  * layout) writes them, K / block * block_bytes bytes a row; the engine hands it as u8 with the
@@ -17,7 +18,7 @@
  *         row's 32-value units (lane = unit mod 32), each unit decoded into registers and dotted
  *         with every activation row, the activation chunk staged once a block in LDS as f32. A
  *         wave butterfly closes each sum. Up to 8 activation rows a pass, 16 in two.
- *   WMMA  (above the decode bands; every block type DeepSeek-V4.1 uses): gg_wm_kernel, RDNA4's
+ *   WMMA  (above the decode bands; every block type but iq4_nl): gg_wm_kernel, RDNA4's
  *         v_wmma_f32_16x16x16_bf16 on bf16-exact unscaled grid values with each scale group's f32
  *         scale applied once to the group's f32 partial (see its section): libref's weight values,
  *         another summation order.
@@ -1248,7 +1249,7 @@ __global__ __launch_bounds__(kGgThreads) void gg_gemv_kernel(GgGemvArgs A) {
     }
 }
 
-/* r4d_ds41_ggml_mr.hip (lever D2, the decode band's multi-row form) includes this file up to here with
+/* r4d_ds41_ggml_mr.hip (the decode band's multi-row form) includes this file up to here with
  * R4D_GG_BLOCKS_ONLY: the tables, the block types and their decoders, the activation loads and the stock gemv
  * kernel, so both units dequantise from one source. */
 #ifdef R4D_GG_BLOCKS_ONLY
@@ -1271,8 +1272,8 @@ __global__ __launch_bounds__(kGgThreads) void gg_gemv_kernel(GgGemvArgs A) {
  * loads its units of all RPW rows at once (one round trip a task), and decodes them against the
  * staged rows, the grid table in LDS. Per output the arithmetic is gg_gemv_kernel's to the bit:
  * lane = unit mod 32, the lane's units in order, the same butterfly, and the same dequantised
- * values (the I-quants by an exact rearrangement, md_unit_iq1s / md_unit_iq2xxs), so this path,
- * the old one and gemm_nt_ggml's gemv agree on every bit. */
+ * values (the I-quants by an exact rearrangement, md_unit_iq1s / md_unit_iq2xxs), so this path
+ * and gemm_nt_ggml's gemv agree on every bit. */
 constexpr int kMdMaxT = 288;             /* sorted rows a launch: 48 tokens at top-6 */
 constexpr int kMdXM = 4;                 /* rows a segment at most (the sums a lane keeps a row) */
 constexpr long long kMdLds = 65536;      /* LDS a block at most */
@@ -2584,13 +2585,6 @@ __device__ __forceinline__ const uint8_t* gg_sptr(const uint8_t* p) {
 }
 /* libref's products with an infinite d mix signs (and zeros): NaN. */
 __device__ __forceinline__ float gg_wm_fin(float s) { return __builtin_isinf(s) ? __builtin_nanf("") : s; }
-/* Four selector dwords against a pool (lo: low bytes, hi: high bytes of the values). */
-__device__ __forceinline__ r4d_u32x4 gg_wm_perm4(uint32_t hi, uint32_t lo, r4d_u32x4 sel) {
-    r4d_u32x4 b;
-#pragma unroll
-    for (int p = 0; p < 4; ++p) b[p] = __builtin_amdgcn_perm(hi, lo, sel[p]);
-    return b;
-}
 
 template <int T> struct Wq;
 
@@ -3671,6 +3665,14 @@ int gg_weight2(const RadTensor* w, const GgType* gt, long long N, long long K, i
     return R4D_NO(RAD_E_DTYPE);
 }
 
+/* r4d_ggml_wmma.hip: the decode band over IQ2_XXS and Q8_0 with the bf16 WMMA; 1 = not served. */
+extern "C" int r4d_ggml_wmma_gemm(int iq2, const void* w, long long w_ld, const void* x, long long x_ld,
+                                  void* y, long long y_ld, int f32out, int M, int N, int K, RadStream s);
+extern "C" int r4d_ggml_wmma_moe(const void* W, const void* const* Wtab, long long w_ld, long long w_es,
+                                 const void* x, long long x_ld, const int32_t* sorted, const int32_t* off,
+                                 int T, int ne, int top_k, int a_sorted, int AR, void* y, long long y_ld,
+                                 int N, int K, RadStream s);
+
 /* gemm_nt_ggml and logits_gemm_ggml: y[M, N] = x[M, K] . w[N, K]^T. */
 int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool logits, bool gemv) {
     if (!a || a->n_t < 3) return R4D_NO(RAD_E_INVAL);
@@ -3698,9 +3700,17 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
      * (decode, a speculative verify pass and a short prefill agree); the tiled kernel sums in
      * another order. */
     (void)gemv;
+    /* IQ2_XXS and Q8_0 over the whole decode band: the bf16 WMMA of r4d_ggml_wmma.hip (exact
+     * products, a sum order that depends on K alone, so a row keeps its bits at every M here). */
+    if (M <= kGgDecodeRows && x_al && (ty == GG_IQ2_XXS || ty == GG_Q8_0)) {
+        const int wr = r4d_ggml_wmma_gemm(ty == GG_IQ2_XXS, w->data, w_ld, x->data, x_ld, y->data, y_ld,
+                                          logits ? 1 : 0, (int)M, (int)N, (int)K, s);
+        if (wr != 1) return wr;
+    }
     if (M <= kGgDecodeRows) {
-        /* lever D2 (r4d_ds41_ggml_mr.hip): the multi-row form at the shapes its measured table names (on unless
-         * RADIANCE_DS41_GG_GEMV=0) or when pinned; it declines the rest to the stock kernel below; the same bits. */
+        /* The multi-row form (r4d_ds41_ggml_mr.hip) at the shapes its measured table names (unless
+         * r4d_gg_mr_set(0) turned it off) or when pinned; it declines the rest to the stock kernel below; the
+         * same bits. */
         if (r4d_gg_mr_on()) {
             const R4dGgMrCall c{ ty, logits, (const uint16_t*)x->data, x_ld, x_al, (const uint8_t*)w->data, w_ld,
                                  y->data, y_ld, (int)M, (int)N, (int)K };
@@ -3720,8 +3730,8 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
         A.x_al = x_al;
         A.live_off = (int)tb; A.x_off = (int)tb;
         const long long lds = tb + xbuf * 4;
-        /* A block per row group, not capped: a pass over more blocks ran up to 1.5% faster on 2x R9700
-         * (decode, DS4.1 mix; a cap of 64 lost 5.6%). The rows are independent, so the bits do not change. */
+        /* A block per row group, not capped: a decode pass over more blocks is faster than one capped at 256
+         * blocks, and a cap of 64 is clearly slower. The rows are independent, so the bits do not change. */
         const unsigned grid = (unsigned)nrg;
         return gg_launch_gemv(s, ty, rpw, false, logits, A, grid, (unsigned)lds);
     }
@@ -3731,7 +3741,7 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
     A.y = y->data; A.y_ld = y_ld;
     A.M = (int)M; A.N = (int)N; A.K = (int)K;
     A.x_al = x_al; A.tab_bytes = (int)tb;
-    /* The WMMA kernel (factored scales) for every block type DeepSeek-V4.1 uses. */
+    /* The WMMA kernel (factored scales) for every block type but iq4_nl and the float form. */
     if (x_al && ty != GG_F32 && ty != GG_IQ4_NL && K % (2 * kWmS) == 0 && (N + kWmBN - 1) / kWmBN <= 65535) {
         const int bmw = 16 * gg_wm_mt(ty);
         const long long gx = (M + bmw - 1) / bmw, gyw = (N + kWmBN - 1) / kWmBN;
@@ -3797,6 +3807,15 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
     /* Every pass whose sorted rows fit the decode kernels' lists takes them, whichever row (gemv or
      * tiled) the engine picked: a token's outputs are then the same bits whatever else is in the
      * pass (decode, a speculative verify pass and a short prefill agree). */
+    /* IQ2_XXS experts over the decode band: the bf16 WMMA of r4d_ggml_wmma.hip. An expert's row has
+     * the bits of gemm_nt_ggml's for that row (the same tile code), whatever the pass holds. */
+    if (T <= kMdMaxT && ty == GG_IQ2_XXS && gg_al16(A_->data, x_ld)) {
+        const int wr = r4d_ggml_wmma_moe(table ? nullptr : W->data, table ? (const void* const*)W->data : nullptr,
+                                         w_ld, w_es, A_->data, x_ld, (const int32_t*)so->data,
+                                         (const int32_t*)of->data, (int)T, (int)ne, (int)top_k,
+                                         a_sorted ? 1 : 0, (int)AR, Y->data, y_ld, (int)N, (int)K, s);
+        if (wr != 1) return wr;
+    }
     if (T <= kMdMaxT && (ty == GG_IQ1_S || ty == GG_IQ2_XXS)) {
         const long long tbd = gg_r16(ty == GG_IQ1_S ? kMddTab1 : kMddTab2);
         const long long meta = gg_r16(8LL * kMdMaxT + 4LL * (3 * kMdMaxT + 1 + 3));
@@ -3832,9 +3851,9 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
             long long bpc = 131072 / lds;
             if (bpc > 2) bpc = 2;
             if (bpc < 1) bpc = 1;
-            /* One token's routed rows: one block a CU, measured +3.7% decode against two on 2x R9700, with
-             * 1.25 and 1.5 a CU both slower than either. A verify or prefill pass has more rows and keeps
-             * the second block, which it uses (a single block cost edits 3-4%). */
+            /* One token's routed rows: one block a CU is faster than two (1.25 and 1.5 a CU are slower than
+             * either). A verify or prefill pass has the rows to use the second block and keeps it; one block a
+             * CU slows it. */
             const long long gq = (long long)gg_cu_count() * (tokens <= 1 ? 1 : bpc);
             return gg_launch_mdd(s, ty, (int)(K / 32), xmx, A, (unsigned)gq, lds);
         }
@@ -3930,7 +3949,7 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
     A.n_expert = (int)ne; A.top_k = (int)top_k; A.a_sorted = a_sorted ? 1 : 0; A.AR = (int)AR;
     A.x_al = gg_al16(A_->data, x_ld) ? 1 : 0;
     A.tab_bytes = (int)tb;
-    /* The WMMA kernel for the I-quants (every DeepSeek-V4.1 expert): 16 MT-row tiles. */
+    /* The WMMA kernel for the I-quants (DeepSeek-V4.1's experts among them): 16 MT-row tiles. */
     if (A.x_al && (ty == GG_IQ1_S || ty == GG_IQ2_XXS || ty == GG_IQ3_XXS) && K % (2 * kWmS) == 0) {
         const int bmw = 16 * gg_wm_mt(ty);
         const long long gx = (T + bmw - 1) / bmw + L, gy = (N + kWmBN - 1) / kWmBN;

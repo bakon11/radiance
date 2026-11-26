@@ -1,6 +1,6 @@
 /* exl3_abi.h -- the interface between the EXL3 plugins: the two routed-expert GEMM ops, the routing
  * contract they read, the weight planes they read, and one parse of their geometry.
- * Header-only C; owner R (PLAN.md §2). The encoding itself is include/exl3_encoding.h (owner Q).
+ * Header-only C. The encoding itself is include/exl3_encoding.h.
  *
  * Every library that implements `moe_exl3_gate_up` / `moe_exl3_down` exports exl3_schema_at() as its
  * schemas -- the reference (kernels/exl3ref) and the device library (kernels/exl3r4d) -- so the two
@@ -11,39 +11,39 @@
  * Both sides check EXL3_IFACE_VERSION. Bump it on ANY change below: a schema, an operand position,
  * the routing contract, the planes' forms or the geometry rule.
  *
- * VERSION 2 (2026-10-11, PLAN.md D15): ONE WEIGHT-TABLE OPERAND PER PLANE PER PARITY CLASS. Version 1
- * carried all of an expert's planes in one table operand (D6), and at radiance 1.3.0 that weight
- * could be served by no host row without a layout hook (core/build/rad_builder.cpp:1385, 1453-1460)
- * and handed to the per-op oracle only decoded to dense W (core/runtime/oracle.cpp:425-560), which
- * a reference computing in exllamav3's rounding order cannot read. One plane an operand is stored as
- * it is wherever no kernel re-lays it, and the oracle passes a single-plane selection through
- * unchanged (core/format/encoding.cpp:306-321). See "THE PLANES" below.
+ * VERSION 2: ONE WEIGHT-TABLE OPERAND PER PLANE PER PARITY CLASS. Version 1 carried all of an
+ * expert's planes in one table operand, and at radiance 1.3.0 that weight could be served by no host
+ * row without a layout hook (core/build/rad_builder.cpp:1385, 1453-1460) and handed to the per-op
+ * oracle only decoded to dense W (core/runtime/oracle.cpp:425-560), which a reference computing in
+ * exllamav3's rounding order cannot read. One plane an operand is stored as it is wherever no kernel
+ * re-lays it, and the oracle passes a single-plane selection through unchanged
+ * (core/format/encoding.cpp:306-321). See "THE PLANES" below.
  *
- * VERSION 3 (2026-10-11, requested by P4, approved by the orchestrator): "EPI 1", Dylan's original
- * design. Both ops take a REQUIRED flag `h_rot`. With h_rot = 1, gate_up also reads down's input
- * scales (`dn_suh`, `dn_suh_odd`) and writes h ALREADY ROTATED for down -- exactly down's step 1,
- * so the pair is bit-identical to the h_rot = 0 pair -- and down reads it as rotated and skips that
- * step. Down's operands are unchanged; gate_up's operands after `svh` move by one (and by two after
- * `svh_odd`). With h_rot = 0 both ops compute what version 2 computed, to the bit.
+ * VERSION 3: "EPI 1", gate_up's epilogue doing down's first step. Both ops take a REQUIRED flag
+ * `h_rot`. With h_rot = 1, gate_up also reads down's input scales (`dn_suh`, `dn_suh_odd`) and writes
+ * h ALREADY ROTATED for down -- exactly down's step 1, so the pair is bit-identical to the h_rot = 0
+ * pair -- and down reads it as rotated and skips that step. Down's operands are unchanged; gate_up's
+ * operands after `svh` move by one (and by two after `svh_odd`). With h_rot = 0 both ops compute what
+ * version 2 computed, to the bit.
  *
- * VERSION 4 (2026-10-11, requested by P4, approved by the orchestrator): gate_up's input rotation as an
- * op of its own, so an architecture can issue independent work between the rotation and the routed
- * GEMM. A third op, `moe_exl3_prep_gu`, writes xr -- every sorted row's input rotated for gate and for
- * up, exactly the prologue gate_up runs -- and gate_up takes a REQUIRED flag `a_rot`: with a_rot = 1
- * its `a` IS that xr and it does not rotate (nor read suh / suh.1). prep_gu -> gate_up(a_rot = 1) gives
- * the bits gate_up(a_rot = 0) gives. With a_rot = 0 gate_up is version 3's, to the bit. Operand lists
- * of gate_up and down are unchanged; prep_gu is schema 2, after them.
+ * VERSION 4: gate_up's input rotation as an op of its own, so an architecture can issue independent
+ * work between the rotation and the routed GEMM. A third op, `moe_exl3_prep_gu`, writes xr -- every
+ * sorted row's input rotated for gate and for up, exactly the prologue gate_up runs -- and gate_up
+ * takes a REQUIRED flag `a_rot`: with a_rot = 1 its `a` IS that xr and it does not rotate (nor read
+ * suh / suh.1). prep_gu -> gate_up(a_rot = 1) gives the bits gate_up(a_rot = 0) gives. With a_rot = 0
+ * gate_up is version 3's, to the bit. Operand lists of gate_up and down are unchanged; prep_gu is
+ * schema 2, after them.
  *
- * VERSION 5 (2026-10-12, P4b, ownership extended by the orchestrator): a FOURTH op,
- * `moe_exl3_gate_up_down`, the whole routed-expert chain of a decode pass as one op -- prep_gu's rotation,
- * gate_up with h_rot = 1, down with h_rot = 1 -- so a library can run it as ONE launch (exl3r4d's fused
- * kernel: no dispatch boundaries, down's work fills gate_up's tail). Its output is exactly down's y from
- * gate_up(a_rot = 0, h_rot = 1) -> down(h_rot = 1) on the same operands, to the bit; h and xr are the
- * op's own scratch. Operands: gate_up's planes, then down's codes and svh (down's suh is gate_up's
- * dn_suh, the same weight), per class (THE OPS below). The three earlier ops are unchanged; the planes
- * enumeration gains EXL3_P_DN_CODES and EXL3_P_DN_SVH (-1 for the earlier ops). Schema 3, after them.
+ * VERSION 5: a FOURTH op, `moe_exl3_gate_up_down`, the whole routed-expert chain of a decode pass as
+ * one op -- prep_gu's rotation, gate_up with h_rot = 1, down with h_rot = 1 -- so a library can run it
+ * as ONE launch (exl3r4d's fused kernel: no dispatch boundaries, down's work fills gate_up's tail). Its
+ * output is exactly down's y from gate_up(a_rot = 0, h_rot = 1) -> down(h_rot = 1) on the same
+ * operands, to the bit; h and xr are the op's own scratch. Operands: gate_up's planes, then down's
+ * codes and svh (down's suh is gate_up's dn_suh, the same weight), per class (THE OPS below). The
+ * three earlier ops are unchanged; the planes enumeration gains EXL3_P_DN_CODES and EXL3_P_DN_SVH (-1
+ * for the earlier ops). Schema 3, after them.
  *
- * VERSION 6 (2026-10-14, P8): FOUR-CLASS FORMS of gate_up, down and prep_gu -- `moe_exl3_gate_up_mod4`,
+ * VERSION 6: FOUR-CLASS FORMS of gate_up, down and prep_gu -- `moe_exl3_gate_up_mod4`,
  * `moe_exl3_down_mod4`, `moe_exl3_prep_gu_mod4` -- the experts as four classes by number mod 4, radiance's
  * `moe_gemm_q_mod4` beside `moe_gemm_q` (its docs/OPS.md, "moe_gemm_q_mod4"): four ranks splitting a five-block
  * expert give the extra block four places to go instead of two. Separate ops, because the declaration divides a
@@ -52,7 +52,7 @@
  * ops are unchanged, to the schema; the new ones are schemas 4, 5, 6, after them. No four-class gate_up_down: its
  * fused launch's two views do not fit the engine's kernel-argument slot at four classes (docs/OPS-exl3.md).
  *
- * VERSION 7 (2026-10-15, P10-TP4): the four-class gate_up_down, `moe_exl3_gate_up_down_mod4` -- version 5's op over
+ * VERSION 7: the four-class gate_up_down, `moe_exl3_gate_up_down_mod4` -- version 5's op over
  * version 6's four classes: gate_up_down's parameters with N_q / K_q for N_odd / K_odd, its operands with classes
  * 1..3's seven tables after the routing. Its output is exactly moe_exl3_down_mod4(h_rot = 1) of
  * moe_exl3_gate_up_mod4(a_rot = 0, h_rot = 1) on the same operands, to the bit. Version 6's reason against it was the
@@ -75,21 +75,19 @@ extern "C" {
 /* THE FEWEST TOKENS a pass issues moe_exl3_gate_up_down for, and exl3r4d fuses it from -- one build-time value for
  * the architecture's issue band (QWEN4EXP_EXL3_GD) and the library's fused launch (EXL3R4D_GD_MIN_TOK's default), so
  * both move together. Not an interface fact: below it the same bits come from the other forms (3 tokens already take
- * gate_up's split-K 1, so the fused launch at 3 is the split chain's bits). 3 since 2026-10-15 (P10-K2; it was 4,
- * and 6 before the co-residency fix f30ee0c): perfmoe tp2 M=3 fused 75.9 vs split 82.1 (libr4d 78.9) us a layer, tp1
- * 137.8 / 145.8 / 143.0; link-free mini engine (8 layers, tp1 all_vram, distinct prompts, 3 rounds) C=3 4.18 vs 4.23
- * ms a step, other levels unchanged; full model tp2 production flags, radiance 1.6.0, distinct prompts: MTP-off C=3
- * 12.77 vs 13.11 ms a step (round 1). P9-L7's tp2 startup refusal of an architecture built at 3 (radiance 1.5.0,
- * "1 rows do not divide into 2 parts") does not reproduce on radiance 1.6.0: archs at 3 and at 1 load and serve at tp2
- * (P10-K2 sP-2). From 1-2 tokens the fused launch is not taken (gate_up runs split-K 2 there, the fused launch split-K
- * 1; EXL3R4D_GD_SK2 is a bit-identical split-K-2 arm) and in the engine it did not pay anyway (mini C=1 3.27 vs 3.25). */
+ * gate_up's split-K 1, so the fused launch at 3 is the split chain's bits). Why 3: at 3 tokens the fused launch beats
+ * the split chain on gfx1201 (tp2 about 76 vs 82 us a layer, tp1 about 138 vs 146), and a whole decode step at 3
+ * concurrent streams is about 1-3% faster with every other concurrency unchanged. An architecture built with 3 (or 1)
+ * loads and serves at tp2. At 1-2 tokens the fused launch is not taken: gate_up runs split-K 2 there and the fused
+ * launch split-K 1 (EXL3R4D_GD_SK2 is a bit-identical split-K-2 arm), and at one stream the fused launch does not make
+ * the engine's step faster. */
 #ifndef EXL3_GD_MIN_ROWS
 #define EXL3_GD_MIN_ROWS 3
 #endif
 
-/* ===================================================================== THE ROUTING CONTRACT (S0.8)
+/* ===================================================================== THE ROUTING CONTRACT
  *
- * What the in-tree router hands a routed-expert GEMM, read at radiance 1.3.0 (89cee7c). Both ops
+ * What the in-tree router hands a routed-expert GEMM, as read in radiance 1.3.0. Both ops
  * below consume it exactly as `moe_gemm_q` does, so the in-tree router, scatter and gather serve
  * them unchanged. Every claim cites the line that makes it.
  *
@@ -127,7 +125,7 @@ extern "C" {
  * that keeps a few experts at bf16 sorts them last (`protect`, docs/OPS.md:646-651) and hands the
  * quantised GEMMs n_expert = the regular count, so off[n_expert] stops short of the protected
  * rows, which hold valid flat indices; the protected pair writes those rows AFTER the quantised
- * down GEMM zeroed them (arch/common/rad_block_moe_fp8.h:1611-1622). libr4d zeroes every row past
+ * down GEMM zeroed them (arch/common/rad_block_moe_q.h:1611-1622). libr4d zeroes every row past
  * the live count (libr4d/r4d_moe.hip:83-86, 1834-1841, 2221-2222); libref zeroes a row only when
  * sorted_tok is negative (libref/ref_moe.cpp:285-288), which agrees on dropped slots and not on
  * protected rows. These ops follow libr4d: row i is zero when i >= off[n_expert] OR
@@ -136,7 +134,7 @@ extern "C" {
  * WHICH EXPERT OWNS ROW i: the e with off[e] <= i < off[e+1] (experts with no rows have
  * off[e] == off[e+1] and own nothing). Under `protect` the offsets are in SORT order, not id
  * order -- the regular experts closed up, then the protected ones (docs/OPS.md:646-651) -- and the
- * weight tables are declared in the same order (rad_block_moe_fp8.h:831-834), so "expert e" below
+ * weight tables are declared in the same order (rad_block_moe_q.h:831-834), so "expert e" below
  * always means offsets index e.
  *
  * TWO EXPERT COUNTS. The router's n_expert is the model's; the sort's (`n_local`, or the
@@ -152,7 +150,7 @@ extern "C" {
  * every slot of a token the first slot's intermediate and stays fluent -- the failure the
  * parameter exists to prevent (docs/OPS.md:713-721) -- so the order is part of each op's name.
  *
- * `M` IS THE TOKEN COUNT OF A PASS, not the sorted row count (rad_block_moe_fp8.h:1052-1054): the
+ * `M` IS THE TOKEN COUNT OF A PASS, not the sorted row count (rad_block_moe_q.h:1052-1054): the
  * kernels read the row count T off the output and M is what the scratch hook and the operand
  * descriptions size from. T = M * top_k at every issue the in-tree block makes.
  */
@@ -186,8 +184,9 @@ extern "C" {
  * THE EXPERTS ARE TWO CLASSES BY PARITY, as `moe_gemm_q`'s are (docs/OPS.md:677-688): the even
  * experts at [N, K], the odd ones at [N_odd, K_odd] (each defaulting to N, K), expert e at entry
  * e / 2 of class e % 2 -- because a rank holding 3 of an expert's five 128-column blocks for one
- * parity and 2 for the other (PLAN.md D7) has two geometries. Each class is one table operand per
- * plane. The output is the WIDER class's width and a narrower class writes zeros past its own.
+ * parity and 2 for the other (a rank holds whole 128-blocks) has two geometries. Each class is one
+ * table operand per plane. The output is the WIDER class's width and a narrower class writes zeros
+ * past its own.
  *
  * THE ODD CLASS ABSENT (every one of its tables a null RadTensor.data) means ONE class: expert e at
  * entry e of the even tables, every expert at [N, K]; N_odd / K_odd, if given, must equal N / K. A
@@ -269,8 +268,8 @@ extern "C" {
  * per SORTED row (row i is slot sorted_tok[i], like the outputs). Row i of expert e (class c, input
  * width K_c) holds columns [0, K_c) the gate half's rotated input (suh) and [K_c, 2 * K_c) the up
  * half's (suh.1) -- a narrower class uses the first 2 * K_c of the row. It is the layout exl3r4d's
- * prep kernels write today in both bands (xr[row][m * K_c + k], row pitch 2 * x_cols;
- * kernels/exl3r4d/exl3r4d.hip, exl3r4d_prefill.hip), agreed with P4 (decode) and P5 (prefill).
+ * prep kernels write in both bands, decode and prefill (xr[row][m * K_c + k], row pitch 2 * x_cols;
+ * kernels/exl3r4d/exl3r4d.hip, exl3r4d_prefill.hip).
  * WHAT IS NOT WRITTEN, and is left as it was: every row outside the experts' runs [off[0],
  * off[n_expert]) -- dropped slots, protected experts' rows -- and the columns past 2 * K_c. gate_up
  * reads none of them (its output rows there are zero whatever xr holds). A row inside a run whose
@@ -284,7 +283,7 @@ extern "C" {
  * band, and a_rot = 0 -- and picks at issue by the pass's row count. That is how the in-tree block
  * already chooses its router form: `router_gemm_topk_scatter` declared for M in [1,
  * router_fused_rows] and issued only when rows <= router_fused_rows, else the separate pair or the
- * split router (arch/common/rad_block_moe_fp8.h:1438-1447, 1527-1551). Both gate_up declarations
+ * split router (arch/common/rad_block_moe_q.h:1438-1447, 1527-1551). Both gate_up declarations
  * read the same weights, so their rows must ask the same stored form of `codes`.
  */
 
@@ -388,12 +387,12 @@ static inline const RadOpSchema* exl3_schema_at(int i) {
         /* v8: the SwiGLU clamp (DeepSeek's swiglu_limit): gate = min(gate, limit), up = clamp(up, -limit, limit)
          * before silu(gate) * up; absent or 0 is none */
         { "limit",    RAD_P_F64, RAD_OPTIONAL, RAD_PROLE_NONE },
-        /* v9 (DeepSeek's lever 1U-ETP, ds41-etp-plug): 1 = a row's bytes do not depend on the launch's token count -- a
+        /* v9, the token-count-invariant form: 1 = a row's bytes do not depend on the launch's token count -- a
          * library whose decode band picks a form by the token count (exl3r4d: split-K 2 at <= 2 tokens where the grid
          * fits, split-K 1 above) takes the one form at every count; absent or 0 is the library's own rule. The
          * result is defined as without it (a summation order, not a different product). */
         { "bi",       RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
-        /* v10 (DeepSeek's lever XR, ds41-etp-xr-plug): MiB of the prefill band's scratch for a copy ring -- in the map
+        /* v10, the in-launch copy ring: MiB of the prefill band's scratch for a copy ring -- in the map
          * form the launch may copy the routed experts whose codes sit in a host pool (rad_host_pool_ranges) onto the
          * card inside the GEMM launch, while the resident experts compute, and read the copies (the same bytes);
          * absent or 0 is no ring. A placement of the same bytes, not a different product. */
@@ -556,7 +555,7 @@ static inline const RadOpSchema* exl3_schema_at(int i) {
         { "expert_offset", RAD_OPD_IN,   0 },
         EXL3_PG_CLASS(1), EXL3_PG_CLASS(2), EXL3_PG_CLASS(3),
         { "xr",            RAD_OPD_OUT,  0 },
-        { "topk_ids",      RAD_OPD_IN,   1 },   /* optional (P10-TP4S): the router's [M, top_k] expert ids */
+        { "topk_ids",      RAD_OPD_IN,   1 },   /* optional: the router's [M, top_k] expert ids */
     };
 #undef EXL3_PG_CLASS
     static const RadParamSpec p_gd4[] = {
@@ -640,14 +639,14 @@ static inline const RadOpSchema* exl3_schema_at(int i) {
     return i >= 0 && i < 8 ? &s[i] : 0;
 }
 
-/* Lever P (ds41-p1pass, 13.11.2026): THE DECODE BAND'S ARITHMETIC ABOVE THE DECODE BAND. Two more op names,
+/* THE DECODE BAND'S ARITHMETIC ABOVE THE DECODE BAND (the "dk" ops). Two more op names,
  * moe_exl3_gate_up_dk / moe_exl3_down_dk, with moe_exl3_gate_up's / moe_exl3_down's parameters, operands and result
  * definition to the letter -- what they add is a PROMISE about the bytes: a library's row for them writes, for every
  * (token, slot), exactly the bytes its DECODE-BAND row of moe_exl3_gate_up / moe_exl3_down writes for that token in a
  * pass of at most 16 tokens, whatever the pass's other tokens (the decode band is M-invariant per row, and a run longer
  * than a pass's 16 rows is taken 16 at a time). An architecture that must give a decode row the same bytes at any
- * step height (batch invariance) and today cuts a decode segment into passes of <= 16 tokens declares them over the
- * heights above 16 it wants as ONE pass and issues them for decode rows only; a prefill segment of the same height keeps
+ * step height (batch invariance), and would otherwise have to cut a decode segment into passes of <= 16 tokens,
+ * declares them over the heights above 16 it wants as ONE pass and issues them for decode rows only; a prefill segment of the same height keeps
  * moe_exl3_gate_up / moe_exl3_down (whose M > 16 rows are free to round differently: exl3r4d's MTX form does). Names of
  * their own, not a parameter of the old ops, so the eight schemas above stay what every other library exports (a
  * loader refuses a library whose schema for a shared name differs). Two-class form only. exl3_dk_schema_at(0 / 1). */
@@ -775,7 +774,7 @@ static inline int exl3_geom_parse(const RadParam* p, int n_p, int op_in, int two
     g->bits     = exl3_gemm_bits(dt);
     g->codebook = prep ? -1 : exl3_codebook_from_name(cb);
     if (g->bits < 0 || (!prep && g->codebook < 0)) return RAD_E_DTYPE;
-    if (exl3_bits_half(g->bits) && !prep && g->codebook != EXL3_CB_MUL1) return RAD_E_DTYPE;   /* 1.6: mul1 only */
+    if (exl3_bits_half(g->bits) && !prep && g->codebook != EXL3_CB_MUL1) return RAD_E_DTYPE;   /* exllamav3 1.6: half-integer K is mul1 only */
     if ((g->h_rot != 0 && g->h_rot != 1) || (g->a_rot != 0 && g->a_rot != 1)) return RAD_E_INVAL;
     g->limit = op == EXL3_GATE_UP ? rad_param_getf(p, n_p, "limit", 0.0) : 0.0;
     if (!(g->limit >= 0.0) || g->limit > 65504.0) return RAD_E_INVAL;   /* NaN, negative or past f16 */

@@ -1,12 +1,12 @@
 /* exl3r4d_prefill.h -- the prefill band (M > 16) of exl3r4d: what its host adapter (prefill.c) hands its device code
- * (exl3r4d_prefill.hip), and the row hooks rows.c registers. Owner: P5. The decode band's interface is
- * exl3r4d_dev.h (P4); this one only adds to it.
+ * (exl3r4d_prefill.hip), and the row hooks rows.c registers. The decode band's interface is exl3r4d_dev.h; this one
+ * only adds to it.
  *
  * TWO FORMS IN ONE BAND, chosen at launch by SLOTS PER EXPERT, not by M (prefill.c exl3r4d_pf_decode_like):
- *   decode-like  runs of a row or two an expert (decode at C >= 5 with MTP depth 3 lands at M = 20..64): P4's decode
- *                kernels (exl3r4d_launch, MTX 1, one workgroup an expert's run);
+ *   decode-like  runs of a row or two an expert (decode at C >= 5 with MTP depth 3 lands at M = 20..64): the decode
+ *                band's kernels (exl3r4d_launch, MTX 1, one workgroup an expert's run);
  *   prefill      runs of tens of rows: the run-aligned map in scratch, one workgroup a map entry of up to 16 * MTX
- *                rows of one expert, one decoded weight fragment feeding MTX WMMAs (Dylan's MTX 4 / 8). */
+ *                rows of one expert, one decoded weight fragment feeding MTX WMMAs (MTX 4 or 8). */
 #ifndef EXL3R4D_PREFILL_H
 #define EXL3R4D_PREFILL_H
 
@@ -21,17 +21,18 @@ extern "C" {
 /* The prefill form's argument block: the decode band's (operands, routing, the prep's rows in g.xr) plus the
  * run map. Passed by value to every kernel of the form; ~260 bytes, under the 768-byte kernel-argument limit
  * (docs/PLUGIN.md §5). */
-/* LEVER XR's pool ranges in the two-class block (the four-class block has no room: 504 of 512 explicit bytes). */
+/* The copy ring's host-pool ranges in the two-class block (the four-class block has no room: 504 of 512 explicit
+ * bytes). */
 #ifndef EXL3R4D_XR_ARGPOOLS
 #define EXL3R4D_XR_ARGPOOLS 6
 #endif
 typedef struct Exl3r4dPrefill {
     Exl3r4dGemm g;      /* g.xr: the prep kernel's rotated rows (scratch); g.sk is 1 */
 #include "exl3r4d_prefill_fields.h"
-    /* LEVER XR (two-class block only, after the shared fields; prefill.c copies the shared part into the four-class
-     * block): this rank's host pools [lo, hi) as the cards address them (rad_host_pool_ranges), and the rank's device
-     * counters (a reading; null: none). The kernels run on the engine's own AQL queues, which load the code objects
-     * themselves, so the pools travel in the arguments rather than in device globals HIP would write. */
+    /* The copy ring (two-class block only, after the shared fields; prefill.c copies the shared part into the
+     * four-class block): this rank's host pools [lo, hi) as the cards address them (rad_host_pool_ranges), and the
+     * rank's device counters (a reading; null: none). The kernels run on the engine's own AQL queues, which load the
+     * code objects themselves, so the pools travel in the arguments rather than in device globals HIP would write. */
     unsigned long long  xr_lo[EXL3R4D_XR_ARGPOOLS], xr_hi[EXL3R4D_XR_ARGPOOLS];
     unsigned long long* xr_cnt;
     int32_t             xr_n, xr_pad2;
@@ -42,7 +43,7 @@ typedef struct Exl3r4dPrefill4 {
 #include "exl3r4d_prefill_fields.h"
 } Exl3r4dPrefill4;
 
-/* LEVER XR's word (exl3r4d_prefill_fields.h `xr`). */
+/* The copy ring's word (exl3r4d_prefill_fields.h `xr`). */
 #define xr_mode_of(a) ((int)((a).xr & 0xff))
 #define xr_k2_of(a) ((int)(((a).xr >> 8) & 0xff))
 #define xr_ring_of(a) ((int)((unsigned)(a).xr >> 16))
@@ -51,15 +52,15 @@ typedef struct Exl3r4dPrefill4 {
 #define EXL3R4D_PF_ZERO 0xffffffffu
 
 /* THE CONFIGURATION, read by both sides (prefill.c and exl3r4d_prefill.hip instantiate the same kernels):
- *   MTX, NPW   16-row blocks a workgroup owns at most (Dylan's MTX 4 / 8), column tiles a wave
+ *   MTX, NPW   16-row blocks a workgroup owns at most (MTX 4 or 8), column tiles a wave
  *   AM_RUN,    the GEMM's A operand in the run form / the map form, a digit per op (gate_up + 8 * down):
  *   AM_MAP       0 fragments from the prep's rows in global memory each K step; 1 the rows rotated into LDS in the
- *                K loop, no prep (Q3's arm); 2 the prep's rows staged through LDS once a workgroup; 3 AM 1 pipelined;
+ *                K loop, no prep; 2 the prep's rows staged through LDS once a workgroup; 3 AM 1 pipelined;
  *                4 gate_up's map form fused: a workgroup an entry across every column, each row rotated once
  *   PREP       the map form's prep, a digit per op (gate_up + 4 * down): 1 by map entry, 2 the map and the prep by row
- *              in one launch, 0 P4's prep kernel (one workgroup a live expert); the launch passes 3 (none) for down
- *              with h_rot = 1 (interface v3: gate_up's epilogue already did down's step 1)
- * Every value here is a measured choice; the lab notes in exl3r4d_prefill.hip have the numbers. */
+ *              in one launch, 0 the decode band's prep kernel (one workgroup a live expert); the launch passes 3
+ *              (none) for down with h_rot = 1 (interface v3: gate_up's epilogue already did down's step 1)
+ * Every value here is a measured choice; the measurements at the end of exl3r4d_prefill.hip have the numbers. */
 #ifndef EXL3R4D_PF_MTX
 #define EXL3R4D_PF_MTX 4
 #endif
@@ -85,12 +86,15 @@ typedef struct Exl3r4dPrefill4 {
  * rows fit R + fm rows), prep then GEMM a chunk, each chunk's rows from the start of the same scratch. The weights are
  * still read once (a chunk is a range of experts). WHY A CAP: the scratch is charged to the card's VRAM budget at the
  * band top (M = the batched-token budget: 200 MiB at 2048 tokens, x 2 arenas), and that VRAM is expert slots the KV
- * cache would have lent the slab (P6's server log, 2026-10-11): 46 keeps this op at or under the baseline's 47 MiB. */
+ * cache would otherwise lend the slab: 46 keeps this op at or under the baseline's 47 MiB, and below ~46 the chunking
+ * costs more (exl3r4d_prefill.hip's measurements). */
 #ifndef EXL3R4D_PF_SCRATCH_MB
 #define EXL3R4D_PF_SCRATCH_MB 46
 #endif
-/* LPT (P10-K3, gate_up's map form): each GEMM launch takes its entries longest first, through an order array the map
- * kernel writes after the map (scratch: 4 bytes an entry); 0: the map's order (expert by expert). */
+/* LPT (gate_up's map form): each GEMM launch takes its entries longest first, through an order array the map kernel
+ * writes after the map (scratch: 4 bytes an entry); 0: the map's order (expert by expert). 1 orders single entries,
+ * 2 (the default) whole experts, so an expert's entries stay together and share its weight tile in cache: a launch's
+ * tail of long workgroups shrinks (tp2 -2.0..-4.35% at M = 512..2048). */
 #ifndef EXL3R4D_PF_LPT
 #define EXL3R4D_PF_LPT 2
 #endif
@@ -100,12 +104,12 @@ typedef struct Exl3r4dPrefill4 {
 #endif
 
 /* The device side, on `stream`. run 1 (the run form): one workgroup a (column block, live expert) found by a scan of
- * expert_offset (P4's find_run), passes of 16 * MTX rows over its run, no map; P4's prep kernel unless am is 1.
- * run 0 (the map form): the map kernel, the prep (prep 1 by map entry, 0 P4's), one workgroup a (column block, map
- * entry). am as above (g.xr is not read at am 1). bits: the codes' K (R23: 2..6; the A arms are K = 4's). RAD_OK
- * or a negative RAD_E_*; must not allocate, must not synchronise. */
+ * expert_offset (the decode band's find_run), passes of 16 * MTX rows over its run, no map; the decode band's prep
+ * kernel unless am is 1. run 0 (the map form): the map kernel, the prep (prep 1 by map entry, 0 the decode band's),
+ * one workgroup a (column block, map entry). am as above (g.xr is not read at am 1). bits: the codes' K (2..6; the A
+ * arms are K = 4's). RAD_OK or a negative RAD_E_*; must not allocate, must not synchronise. */
 int exl3r4d_launch_prefill(const Exl3r4dPrefill* a, int gate_up, int bits, int am, int prep, int run, void* stream);
-#if EXL3R4D_OPSTAMP   /* P10-K5 reading only (exl3r4d_prefill.hip) */
+#if EXL3R4D_OPSTAMP   /* a timing reading only (exl3r4d_prefill.hip) */
 int exl3r4d_opstamp(int site, long long T, void* stream);   /* site: op * 2 + phase */
 #endif
 int exl3r4d_launch_prefill4(const Exl3r4dPrefill4* a, int gate_up, int bits, int am, int prep, int run,

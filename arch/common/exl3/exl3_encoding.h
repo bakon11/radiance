@@ -1,7 +1,7 @@
-/* exl3_encoding.h -- THE canonical EXL3 encoding (PLAN.md D4), as radiance encoding data, and the
- * GEMM dtype strings the architecture and kernels name it by. Header-only; owner Q.
+/* exl3_encoding.h -- THE canonical EXL3 encoding, as radiance encoding data, and the
+ * GEMM dtype strings the architecture and kernels name it by. Header-only.
  *
- * include/exl3_abi.h (owner R) includes this file; nothing else defines the encoding. A weight in it:
+ * include/exl3_abi.h includes this file; nothing else defines the encoding. A weight in it:
  *
  *   scheme     "exl3"                           a quantiser's own scheme: the core checks plane 0 and
  *                                               role uniqueness only (rad_enc_valid) and decodes it
@@ -85,7 +85,7 @@ static inline int exl3_bits_of_plane(uint32_t dtype, int64_t block_cols) {
 
 /* The GEMM dtype string an op constraint names for K-bit EXL3 weights; null when K has none. It
  * names K only: the codebook is in the encoding, and a kernel's layout hook refuses a codebook it
- * does not decode (RAD_E_DTYPE) -- the gfx1201 rows decode mul1 alone (PLAN.md D9). */
+ * does not decode (RAD_E_DTYPE) -- the gfx1201 rows decode mul1 alone. */
 static inline const char* exl3_gemm_dtype(int bits) {
     static const char* const s[9] = { 0, 0, "exl3k2", "exl3k3", "exl3k4",
                                       "exl3k5", "exl3k6", "exl3k7", "exl3k8" };

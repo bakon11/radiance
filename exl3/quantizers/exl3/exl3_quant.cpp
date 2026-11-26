@@ -1,5 +1,5 @@
 /* exl3_quant.cpp -- the `exl3` quantiser: IMPORTS turboderp's EXL3 routed experts into the canonical EXL3
- * encoding (include/exl3_encoding.h). PLAN.md D2: nothing is quantised here -- exllamav3's quantiser is
+ * encoding (include/exl3_encoding.h). Nothing is quantised here -- exllamav3's quantiser is
  * CUDA/torch -- so the f32 weight rad-convert hands over is ignored and the planes come from `src=DIR`.
  *
  *   blk.*.ffn_*_exps.*.weight   exl3   src=$EXL3_SRC bits=4 codebook=mul1
@@ -9,9 +9,9 @@
  * {trellis, suh, svh} and a codebook marker. <P> is the checkpoint prefix radiance's qwen4exp architecture
  * maps the block's experts from (arch/qwen4exp_fp8: `model.language_model.layers.L.mlp.experts` for a trunk
  * layer, `mtp.layers.0.mlp.experts` for the MTP head, which it declares at layer index num_hidden_layers).
- * The real names were confirmed against turboderp/Qwen3.8-Flash-Next-exl3 @ 55a732e's index.
+ * These are the names a published exllamav3 conversion's index uses (turboderp/Qwen3.8-Flash-Next-exl3).
  *
- * WHAT IS REFUSED, BY NAME (REQUIREMENTS R12) -- each has a test (tests/exl3_quant_test.cpp):
+ * WHAT IS REFUSED, BY NAME -- each has a test (tests/exl3_quant_test.cpp):
  *   a source tensor of another K than bits=            RAD_E_DTYPE
  *   a codebook marker other than codebook= (mcg, none) RAD_E_DTYPE
  *   a marker scalar with the wrong value, or two       RAD_E_FORMAT
@@ -265,7 +265,7 @@ int import_part(exl3::Source* s, const std::string& prefix, const Part& p, const
     return RAD_OK;
 }
 
-int quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* /* ignored: D2 */, int64_t row0,
+int quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* /* ignored: src= */, int64_t row0,
              int64_t rows, void* const* planes) {
     Name nm;
     Opts op;
@@ -351,7 +351,7 @@ const RadPluginInfo kInfo = {
 
 extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
 #include "rad_abi_layout.h"
-RAD_PLUGIN_ABI_LAYOUT_EXPORT   /* ABI 32+: the layout fingerprint the loader checks */
+RAD_PLUGIN_ABI_LAYOUT_EXPORT   /* the layout fingerprint the loader checks */
 extern "C" const RadPluginInfo* rad_plugin_info(void) { return &kInfo; }
 extern "C" int rad_quant_count(void) { return 1; }
 extern "C" const RadQuantizerInfo* rad_quant_at(int i) { return i == 0 ? &kQuant[0] : nullptr; }

@@ -106,6 +106,8 @@ set(R4D_UNITS
   "r4d_vit_bf16|"
   # Muse Glimmer's vision-tower coordinate ops: grid_embed_pad, window_order.
   "r4d_vit_muse|"
+  # The position table resampled to a grid as a table of its own (the vision tower's grid change).
+  "r4d_posemb|"
   # The same biased GEMM over f32 operands (a diffusion transformer's patch projections and heads,
   # a video decoder's 1x1 projections), on the f32 FMA tile r4d_audio's f32 convolutions share.
   "r4d_gemm_f32_nt_bias|"
@@ -128,6 +130,7 @@ set(R4D_UNITS
   "r4d_ngram_ids|"
   "r4d_ple_gate_bf16|"
   "r4d_ple_conv_bf16|"
+  "r4d_l2_clip_bf16|"
   # The all-reduce kernels share one instance (peer scratch, IPC-equivalent pointers, per-block
   # flags, device sequence counters) set up by one rendezvous across ranks, so all entry points
   # live in r4d_ar_entry. Spreading them across the kernel units would give each its own copy.
@@ -160,10 +163,10 @@ set(R4D_UNITS
   "r4d_gemm_mxfp4a8_tiled|"
   "r4d_gemm_mxfp4a8_decode|"
   "r4d_gemm_mxfp4a8_gemv|"
-  # Block-scaled FP8 (the format Qwen3.8-27B-FP8 ships in). The 128x128 block is fixed by the
-  # checkpoint, and the entry points reject a mismatch.
-  "r4d_gemm_fp8a16_nt_m1|"
-  "r4d_gemm_fp8a8|"
+  # The int8 fragment-order GEMMs and the 8-bit lm_head. The scale group is fixed at 128 (256 at
+  # IQ8R), and the entry points reject a mismatch.
+  "r4d_logits_gemm_i8|"
+  "r4d_gemm_i8a8|"
   "r4d_gemm_iqr|"
   "r4d_gemm_iqr_p1|"
   "r4d_gemm_iqr_p2|"
@@ -172,8 +175,8 @@ set(R4D_UNITS
   "r4d_iqr_embed|"
   "r4d_logits_vocab|"
   "r4d_quant_act_fp8|"
-  "r4d_fused_quant_fp8|"
-  "r4d_gram_accum_fp8|"
+  "r4d_fused_quant|"
+  "r4d_gram_accum|"
   "r4d_qsa_block_key_bf16|"
   "r4d_qsa_score_bf16|"
   "r4d_qsa_select_bf16|"
@@ -206,6 +209,13 @@ set(R4D_UNITS
   "r4d_pair_argmax_f32|"
   # LiLiCorr's correlator: candidates, lattice attention, factor input, walk.
   "r4d_lili|"
+  # Inkling 2's attention (attn_paged_rel): the relative-position bias and the row sinks at head_dim
+  # 128, any gqa, a plain kernel for every band.
+  "r4d_attn_rel|"
+  # Block attention residuals (Inkling 2): a softmax over depth, one workgroup a row.
+  "r4d_attn_res|"
+  # SiTU, Inkling 2's expert activation over a fused gate_up.
+  "r4d_situ|"
   # Gemma 4's sandwich-norm joins (norm_add_norm, norm_add_norm_route, join_add_scale) and
   # expert_scale, each one kernel for a chain of small ones.
   "r4d_norm_join_bf16|"
@@ -216,28 +226,29 @@ set(R4D_UNITS
   "r4d_dflash_select_bf16|"
   "r4d_dflash_markov_bf16|"
   "r4d_dflash_tree_bf16|"
-  # Routed MoE: router, scatter, the grouped block-scaled fp8 GEMM and gather, in one unit because
+  # Routed MoE: router, scatter, the grouped expert GEMM and gather, in one unit because
   # the other three only feed the GEMM.
   "r4d_moe|"
+  # Inkling 2 loop controller and plane-copy fusions (device-only).
+  "r4d_inkling|"
+  # The GEMMs over llama.cpp's native blocks (GGUF imports): gemm_nt_ggml, moe_gemm_ggml,
+  # logits_gemm_ggml and embed_lookup_ggml.
+  "r4d_ds41_ggml|"
+  # gemm_nt_ggml / logits_gemm_ggml at decode heights over IQ2_XXS and Q8_0 blocks: the bf16 WMMA
+  # with the weight as the B operand (called from r4d_ds41_ggml's gg_gemm).
+  "r4d_ggml_wmma|"
   # Blocks a row keeps for an output buffer, freed with the memory they serve (r4d_keyed.h).
   "r4d_keyed|"
-  # DeepSeek-V4.1-Flash: the elementwise and small ops, the sparse attention and its indexer, and
-  # the GEMMs over llama.cpp's native blocks (GGUF imports), MXFP4's in a unit of their own.
+  # DeepSeek-V4.1-Flash: the elementwise and small ops, and the sparse attention and its indexer.
   "r4d_ds41_elem|"
   "r4d_ds41_sparse|"
-  "r4d_ds41_ggml|"
-  # Lever D2: gemm_nt_ggml / logits_gemm_ggml's decode band in the multi-row form (every weight block dequantised
-  # once for all the call's rows, the stock kernel's bits), on at the measured table's shapes; the wave64 unit is the same
-  # source compiled -mwavefrontsize64, reached only through its bench pin.
+  # gemm_nt_ggml / logits_gemm_ggml's decode band in the multi-row form (every weight block dequantised once for
+  # all the call's rows, the stock kernel's bits), taken at the shapes of the measured table where it is faster; the
+  # wave64 unit is the same source compiled -mwavefrontsize64, reached only through its bench pin.
   "r4d_ds41_ggml_mr|"
   "r4d_ds41_ggml_mr64|-mwavefrontsize64"
-  # GGUF MXFP4 blocks (type=mxfp4) for gemm_nt_ggml and moe_gemm_ggml: the DSpark drafter's experts.
-  "r4d_ds41_mxfp4|"
-  # drafter_mx (port of mikoskinen 61815e67): the MXFP4 grouped GEMM's multi-row forms, the stock kernels' bits;
-  # off unless RADIANCE_DS41_DRAFTER_MX=1 at load.
-  "r4d_ds41_mxfp4_mr|"
-  # Lever W1 (port of mikoskinen f28b8139..eecd93af): the DSpark Markov walk over the whole vocabulary, a step on
-  # a vocabulary shard (dspark_walk_step); declared by deepseek41 only under RADIANCE_DS41_DSPARK_WALK.
+  # The DSpark Markov walk over the whole vocabulary, a step on a vocabulary shard (dspark_walk_step); declared by
+  # deepseek41 only with the `dspark-walk` setting on.
   "r4d_ds41_walk|"
 )
 

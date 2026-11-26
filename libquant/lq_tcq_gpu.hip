@@ -685,7 +685,7 @@ int gptq_tcq_gpu(const Grid& g, float* w, int32_t* codes, Scales& scales, int64_
     /* A stacked expert tensor may hold more rows than one card's free VRAM can buffer. Run each
      * card's slice in chunks whose dw/dcodes/derr/du fit, with a row window of the scales; the
      * chunk boundaries are multiples of tcq_rows, so each run's seam is unchanged. */
-    /* The chunk is sized from the card's free VRAM, not from a comment's guess: a Hessian chunk
+    /* The chunk is sized from the card's free VRAM, not from a fixed estimate: a Hessian chunk
      * carries du (K*K*4) once per chunk, so one-run chunks re-upload the factor thousands of times
      * on an MoE tensor. Reserve a margin for the driver's own allocations and fit the chunk to
      * what is actually free. A dense weight's own band is smaller than this and bounds the chunk

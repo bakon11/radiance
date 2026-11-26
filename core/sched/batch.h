@@ -85,7 +85,7 @@ struct StepPlan {
      * is a history pass. */
     int     draft_pass = 0;
     /* How far past its position a row reads its token. The MTP head pairs hidden state i with
-     * the token at i + 1 (rad_block_mtp_fp8.h), so its passes use 1. Do not derive this from
+     * the token at i + 1 (rad_block_mtp_q.h), so its passes use 1. Do not derive this from
      * `draft_pass`: DFlash2's query block embeds the token at its own position and uses 0. */
     int     tok_shift = 0;
     int     n_spec = 0;               /* the batch-wide speculative window */

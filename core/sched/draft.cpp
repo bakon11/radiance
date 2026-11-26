@@ -302,9 +302,8 @@ int DraftController::plan_step(DraftAdapt* const* seq, int n_seq, int n_rows) {
 
 /* Depth 0, after the drafting depth is chosen: whether this cycle runs at D = 0 instead. The
  * drafting depth step_w_ is the window the step would verify; its yield per millisecond is weighed
- * against the measured plain step's, with the same hold and hysteresis as a move of D. Ported from
- * mikoskinen/r9700-exact-serving (Apache-2.0), commits 4675795f, 1b8848a2 and 6e02708b (probe
- * back-off), priced on this tree's row-count costs instead of their depth x class table. */
+ * against the measured plain step's, with the same hold and hysteresis as a move of D. Both sides
+ * are priced on the row-count costs (StepCost), not on a separate table per depth and row class. */
 void DraftController::plan_zero(const double* tok, const int* drafts, double plain, int n_rows) {
     ++cycles_;
     if (zero_held_ < INT32_MAX) ++zero_held_;

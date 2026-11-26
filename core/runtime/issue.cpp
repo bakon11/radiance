@@ -44,8 +44,7 @@ static inline void narrow_cols(const RadOperand& o, RadTensor* t) {
  * buffer read at 160 columns is legitimately T*16 rows of 160 (the PLE gather does this).
  *
  * An empty extent reaches nothing; the kernel's own bounds decide. `decl_numel` is the declared
- * tensor's element count, snapshotted at bind (Ctx::buf_numel_ / w_numel_) where this used to
- * recompute rad_tensor_numel(&decl) per operand per issue. */
+ * tensor's element count, snapshotted at bind (Ctx::buf_numel_ / w_numel_). */
 static inline bool operand_fits(const RadTensor& t, int64_t offset, int64_t decl_numel) {
     if (offset < 0) return false;
     int64_t span = offset;
@@ -321,13 +320,9 @@ int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n
     auto it = ce.key == key ? wtab_of_.end() : wtab_of_.find(key);
     if (ce.key == key) {
         slot = ce.slot;
-        if (wtabs_[slot].first != first || wtabs_[slot].n != n)
-            return abort_step_msg(h, RAD_E_INVAL,
-                                  fmt("operand %d named weights [%u, +%lld) and now names "
-                                      "[%u, +%lld). A table's run is fixed by the declaration",
-                                      operand, wtabs_[slot].first, (long long)wtabs_[slot].n,
-                                      first, (long long)n));
-    } else if (it == wtab_of_.end()) {
+    } else if (it != wtab_of_.end()) {
+        slot = it->second;
+    } else {
         /* A plugin issued a table at an operand position its declaration did not name. Legal, but
          * it allocates on the step path. */
         RAD_DEBUG("op %u operand %d issued a weight table of %lld entries that the declaration did "
@@ -338,15 +333,13 @@ int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n
                                   fmt("operand %d is a table of %lld weights and the %lld bytes it "
                                       "needs could not be allocated", operand, (long long)n,
                                       (long long)(n * 2 * (int64_t)sizeof(void*))));
-    } else {
-        slot = it->second;
-        if (wtabs_[slot].first != first || wtabs_[slot].n != n)
-            return abort_step_msg(h, RAD_E_INVAL,
-                                  fmt("operand %d named weights [%u, +%lld) and now names "
-                                      "[%u, +%lld). A table's run is fixed by the declaration",
-                                      operand, wtabs_[slot].first, (long long)wtabs_[slot].n,
-                                      first, (long long)n));
     }
+    if (wtabs_[slot].first != first || wtabs_[slot].n != n)
+        return abort_step_msg(h, RAD_E_INVAL,
+                              fmt("operand %d named weights [%u, +%lld) and now names "
+                                  "[%u, +%lld). A table's run is fixed by the declaration",
+                                  operand, wtabs_[slot].first, (long long)wtabs_[slot].n,
+                                  first, (long long)n));
     ce.key = key;
     ce.slot = slot;
     WeightTable& t = wtabs_[slot];
@@ -878,6 +871,17 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
                                           "returned", i, wh));
             tt      = w_tmpl_[wh];
             tt.data = resolve_weight(wh);
+            if (gen_lora_slot_ >= 0 && !program_->lora_replacements.empty()) {
+                const auto bias = program_->lora_replacements.find(wh);
+                if (bias != program_->lora_replacements.end()) {
+                    const auto& slot = bias->second;
+                    const auto& buffer = buf_tmpl_[slot.slots];
+                    if (!buffer.data || gen_lora_slot_ >= buffer.shape[0])
+                        return abort_step_msg(h, RAD_E_STATE, "generator LoRA replacement slot is unavailable");
+                    tt.data = static_cast<char*>(buffer.data) +
+                              2 * gen_lora_slot_ * slot.rows;
+                }
+            }
             w_direct_[wh] = 1;
             if (!tt.data)
                 return abort_step_msg(h, RAD_E_STATE,
@@ -1318,9 +1322,8 @@ void Ctx::haz_note(const OpPlan& p, const IssuePlan& ip, const RadTensor* t, int
     o.row = ip.row;
     const RadOpSchema* sc = p.info ? p.info->schema : nullptr;
     /* The operand counts issue_body accepts: trailing optional operands may be left out, and an
-     * absent one is a null tensor that reaches nothing (skipped below). Requiring the full schema
-     * count here made every issue that omits one opaque, which orders it behind its neighbours in
-     * a recorded pass (the routed MoE GEMMs without their prefill-only `split`, for example). */
+     * absent one is a null tensor that reaches nothing (skipped below). Requiring the full count
+     * would make every issue that omits one opaque, ordered behind its neighbours. */
     const bool count_ok = sc && n_opd <= sc->n_operands && n_opd >= p.n_opd_required;
     o.opaque = p.collective || !count_ok || !ip.row || !ip.row->concurrent;
     std::pair<uintptr_t, uintptr_t> rd[MAX_OPERANDS + 1], wr[MAX_OPERANDS + 1];

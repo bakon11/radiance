@@ -1,38 +1,39 @@
 // exl3r4d_prefill.hip -- the EXL3 routed-expert GEMMs (moe_exl3_gate_up, moe_exl3_down) on gfx1201, prefill form of
-// the M > 16 band. Owner: P5. The decode band and every shared device helper are P4's (exl3r4d.hip,
-// exl3r4d_common.hip.h); this file adds the run map and the MTX GEMM and nothing else.
+// the M > 16 band. The decode band and every shared device helper are in exl3r4d.hip and exl3r4d_common.hip.h; this
+// file adds the run map and the MTX GEMM and nothing else.
 //
-// LINEAGE. A port of the MTX 4 / 8 path of Dylan's exl3-moe kernel (exl3_moe/kernels/gfx1201/exl3_moe_wmma.hip,
-// moe_body<MT, MTX, ...> and moe_dispatch, :555-967), itself from tcclaviger's libr4d run ownership: a workgroup owns
-// up to MTX consecutive 16-row blocks of ONE expert, so one decoded weight fragment feeds up to MTX WMMAs (the trellis
-// decode costs more than an MXFP4 fragment, hence MTX 8 where Dylan's prefill experts ran ~80 rows, FACTS-exl3 trap
-// 17); NPW column tiles a wave; no split-K (sk 1, Dylan's prefill default). The K loop, the decode, the prefetch and the
-// epilogue are the decode band's (exl3r4d_common.hip.h), with MT A fragments a step instead of one.
+// THE DESIGN. Run ownership: a workgroup owns up to MTX consecutive 16-row blocks of ONE expert, so one decoded weight
+// fragment feeds up to MTX WMMAs. The trellis decode costs more than an MXFP4 fragment, so amortising it over more rows
+// pays more here than in an MXFP4 GEMM (MTX 4 or 8 for prefill runs of tens of rows, ~80 typical). NPW column tiles a
+// wave; no split-K (sk 1). The K loop, the decode, the prefetch and the epilogue are the decode band's
+// (exl3r4d_common.hip.h), with MT A fragments a step instead of one.
 //
-// WHAT CHANGED, AND WHY (radiance's routing contract, include/exl3_abi.h):
+// RADIANCE'S ROUTING CONTRACT (include/exl3_abi.h) shapes the rest:
 //   * OWNERSHIP FROM A RUN-ALIGNED MAP, not vLLM's padded block-16 sort. Radiance hands sorted_tok + expert_offset:
 //     expert e's rows are the contiguous run [off[e], off[e+1]), unpadded. One workgroup of one launch builds the map
-//     in scratch (libr4d's moe_blockmap_kernel pattern, r4d_moe.hip at 1.3.0): an entry {expert, r0, r1} for every
-//     16 * MTX rows of every run, and zero entries for the rows no run owns ([0, off[0]) and [off[n_expert], T): dropped
-//     slots, protected experts' rows -- libr4d's rule). The GEMM's grid is (column block, entry); a workgroup past the
-//     map's count exits at its head. Every row of [0, T) is in exactly one entry, so every output row is written once a
-//     column block. The map is sized at declare from the band top (exl3r4d_pf_map_cap; the scratch hook).
+//     in scratch (libr4d's moe_blockmap_kernel pattern): an entry {expert, r0, r1} for every 16 * MTX rows of every
+//     run, and zero entries for the rows no run owns ([0, off[0]) and [off[n_expert], T): dropped slots, protected
+//     experts' rows -- libr4d's rule). The GEMM's grid is (column block, entry); a workgroup past the map's count exits
+//     at its head. Every row of [0, T) is in exactly one entry, so every output row is written once a column block.
+//     The map is sized at declare from the band top (exl3r4d_pf_map_cap; the scratch hook).
 //   * WEIGHTS ARE TABLES (planes_of): codes / suh / suh.1 / svh per parity class; the narrower class zero-fills its
 //     columns past its width (the grid spans the wider class).
-//   * A = the prep kernel's rows in scratch (P4's exl3r4d_launch_prep: had128(f16(x * suh)) per (row, matrix)), the
-//     arm P4 measured faster at decode (lever L3). Whether to rotate in the K loop instead at prefill is Q3 (lab notes).
+//   * A = the prep kernel's rows in scratch (exl3r4d_launch_prep: had128(f16(x * suh)) per (row, matrix)), the form
+//     measured faster than rotating in the K loop at decode. At prefill the in-loop rotation is AM 1 / 3, measured
+//     slower (the measurements at the end of this file).
 //   * Epilogue per 16-row block = the decode band's epilogue_block (EPI 1: h = f16(silu(gate) * up); EPI 2: y = bf16),
 //     so the two bands produce the same bits for the same row (the order of every sum is the same: one wave owns a
 //     16x16 output tile and walks K in order, whatever MT is).
 //
-// NOT PORTED (each named): skg, the fused top-k sum, down pieces, dual pools, EPI 0, seg, the fused prep (its rows do
-// not fit LDS at MTX > 1), MTX 8 with NPW 4 (its accumulators alone would be 256 VGPRs -- Dylan refused it too).
+// NOT SUPPORTED HERE (each named): skg, the fused top-k sum, down pieces, dual pools, EPI 0, seg, the fused prep (its
+// rows do not fit LDS at MTX > 1), MTX 8 with NPW 4 (its accumulators alone would be 256 VGPRs).
 //
-// READINGS, NUMBERS, REJECTED ARMS: lab notes at the end of this file. Read them before proposing anything here.
-// P10-K1: THIS BAND'S ROW-STORE HINTS (the shared header's st_row; codes there), set before the header is read. The
-// prefill band's kernels -- its GEMM epilogues (h, y) and its map-form prep (xr) -- take EXL3R4D_PF_STH_*; the decode
-// band's translation unit keeps EXL3R4D_STH_* (and with it P4's prep_row kernel, which writes xr for the run form here
-// too). Lab notes: P10-K1.
+// The measured alternatives, readings and rejected forms are at the end of this file ("Measurements behind the
+// defaults"); read them before changing a default here.
+// THIS BAND'S ROW-STORE HINTS (the shared header's st_row; codes there), set before the header is read. The prefill
+// band's kernels -- its GEMM epilogues (h, y) and its map-form prep (xr) -- take EXL3R4D_PF_STH_*; the decode band's
+// translation unit keeps EXL3R4D_STH_* (and with it the decode band's prep_row kernel, which writes xr for the run form
+// here too). All 0 (regular temporal stores): the measurements at the end of this file.
 #ifndef EXL3R4D_PF_STH_XR
 #define EXL3R4D_PF_STH_XR 0
 #endif
@@ -53,20 +54,20 @@
 #include <stdio.h>
 #include <string.h>
 
-// ----------------------------------------------------------------------------- lever XR (ds41-etp-xr-plug)
-// DeepSeek V4.1 under expert tensor parallel: a newcomer's prefill step streams ~5 GiB a rank of expert slices that sit in
-// the engine's pinned host pool, read in place by this GEMM over the link. Measured per layer (fu2-p1, profiled, 32
-// newcomers of ~1.3k rows, the 29 K = 2 layers): gate_up us = ~750 + 5.9 x (slices read from VRAM) + 48.3 x (slices
-// read from the host), i.e. the host part (~2.7 ms of ~4.7) adds to the resident part instead of overlapping it: the
-// longest-first order (EXL3R4D_PF_LPT) puts the host-read experts -- the cold, short ones -- at the end of each launch,
-// where the link runs alone.
-// THE LEVER, all inside the launch and the same bytes: (1) the map kernel orders each chunk's groups VRAM-read first
-// (longest first), then host-read (longest first); (2) the first grid row of the GEMM launch copies the host-read
-// groups' codes, in that order, into a ring in this op's scratch while the rest of the grid computes the resident
-// ones; (3) a host-read group's workgroups wait for their copy's flag and read the copy. A copy that does not fit the
-// ring, or whose flag does not come within EXL3R4D_XR_SPIN polls, is read in place as before. The order of entries
-// does not change a row's bytes (every entry computes the same rows whatever order the workgroups run in: LPT's
-// argument), and a copy is the pool slot's bytes, so the output is identical to the launch without the lever.
+// ----------------------------------------------------------------------------- host-read codes: order and copy ring
+// WHY. Under expert tensor parallel (DeepSeek V4.1), a prefill step over many newly routed experts streams ~5 GiB a
+// rank of expert slices that sit in the engine's pinned host pool, read in place by this GEMM over the link. Per layer
+// (32 new sequences of ~1.3k rows, the K = 2 layers), gate_up us = ~750 + 5.9 x (slices read from VRAM) + 48.3 x
+// (slices read from the host): the host part (~2.7 ms of ~4.7) adds to the resident part instead of overlapping it,
+// because the longest-first order (EXL3R4D_PF_LPT) puts the host-read experts -- the cold, short ones -- at the end of
+// each launch, where the link runs alone.
+// WHAT IT DOES, all inside the launch and the same bytes (fn4 switch "exl3_xr", prefill.c): (1) the map kernel orders
+// each chunk's groups VRAM-read first (longest first), then host-read (longest first); (2) the first grid row of the
+// GEMM launch (the copy row) copies the host-read groups' codes, in that order, into a ring in this op's scratch while
+// the rest of the grid computes the resident ones; (3) a host-read group's workgroups wait for their copy's flag and
+// read the copy. A copy that does not fit the ring, or whose flag does not come within EXL3R4D_XR_SPIN polls, is read
+// in place. The order of entries does not change a row's bytes (every entry computes the same rows whatever order the
+// workgroups run in), and a copy is the pool slot's bytes, so the output is identical to the launch without it.
 // The residency test is the codes pointer against this rank's host pools (rad_host_pool_ranges at start; the launch
 // carries them in its arguments). Two-class build only (the _mod4 forms keep xr_mode 0).
 #define EXL3R4D_XR_ON (EXL3R4D_NCLS == 2)
@@ -74,9 +75,10 @@
 #define EXL3R4D_XR_SPIN 200000
 #endif
 #if EXL3R4D_XR_ON
-// XR's counters (a reading; prefill.c prints them now and then): [0] chunks with a ring, [1] host-read heads in them, [2] heads
-// copied, [3] 256-byte units copied, [4] workgroups that read a copy, [5] workgroups past the spin (read in place), [6]
-// host-read groups the order saw (modes 1 / 2 / 5), [7] groups it saw. In the rank's device buffer (a.xr_cnt).
+// The copy ring's counters (a reading; prefill.c prints them periodically): [0] chunks with a ring, [1] host-read
+// heads in them, [2] heads copied, [3] 256-byte units copied, [4] workgroups that read a copy, [5] workgroups past the
+// spin (read in place), [6] host-read groups the order saw (modes 1 / 2 / 5), [7] groups it saw. In the rank's device
+// buffer (a.xr_cnt).
 #define XR_CNT(i, v) do { if (a.xr_cnt) atomicAdd(&a.xr_cnt[i], (unsigned long long)(v)); } while (0)
 #else
 #define XR_CNT(i, v) ((void)0)
@@ -91,9 +93,9 @@ static __device__ __forceinline__ bool xr_host_codes(const Exl3r4dPrefill& a, co
   (void)a, (void)c;
   return false;
 }
-// The XR tables, after the order array: xoff[cap] (ring offset in 256-byte units + 1, or 0), xhead[cap] (the entry's
-// group head), xflag[cap] (copy workgroups done, by head), xlist[cap] (a chunk's copied heads in copy order, at the
-// chunk's first entry), xcnt[64] (heads copied, by chunk); the ring after them. prefill.c sizes the same layout.
+// The copy ring's tables, after the order array: xoff[cap] (ring offset in 256-byte units + 1, or 0), xhead[cap] (the
+// entry's group head), xflag[cap] (copy workgroups done, by head), xlist[cap] (a chunk's copied heads in copy order, at
+// the chunk's first entry), xcnt[64] (heads copied, by chunk); the ring after them. prefill.c sizes the same layout.
 static __device__ __forceinline__ uint32_t* xr_tab(const Exl3r4dPrefill& a) {
   return (uint32_t*)((char*)a.order + (((size_t)4 * (size_t)a.cap + 255) / 256) * 256);
 }
@@ -105,9 +107,9 @@ static __device__ __forceinline__ char* xr_ring(const Exl3r4dPrefill& a) {
 #define EXL3R4D_PF_STAGES 2  // k steps of weights and activations in flight a wave (2 = double buffering, as decode)
 #endif
 // k steps of WEIGHTS in flight a wave (AM 0), a multiple of EXL3R4D_PF_STAGES (which stays the activations' depth), per
-// op. ADOPTED round 2 [ledger perf-r1, r2, m1..m4]: gate_up 4 (-1.0/-2.4/-4.0/-9.0% at M=512/1024/2048/4096, replicated
-// five sessions; the ATT trace then shows its GEMM issue-bound, load waits 54% -> 7.5%); down stays 2 (4: +0.2..+3.2%,
-// 208 VGPRs). EXL3R4D_PF_WSTAGES, if given, sets both (the arms).
+// op: gate_up 4 (-1.0/-2.4/-4.0/-9.0% at M=512/1024/2048/4096; the thread trace then shows its GEMM issue-bound, load
+// waits 54% -> 7.5%); down stays 2 (4: +0.2..+3.2%, 208 VGPRs). EXL3R4D_PF_WSTAGES, if given, sets both (for
+// measuring).
 #ifdef EXL3R4D_PF_WSTAGES
 #define EXL3R4D_PF_WSTAGES_GU EXL3R4D_PF_WSTAGES
 #define EXL3R4D_PF_WSTAGES_DN EXL3R4D_PF_WSTAGES
@@ -118,44 +120,20 @@ static __device__ __forceinline__ char* xr_ring(const Exl3r4dPrefill& a) {
 #ifndef EXL3R4D_PF_WSTAGES_DN
 #define EXL3R4D_PF_WSTAGES_DN EXL3R4D_PF_STAGES
 #endif
-// Deletion-ablation build (a reading, never shipped): 1 replaces each WMMA by one VALU add that keeps the decoded
-// fragment and the activation live, so the decode and the loads stay in the loop and only the matrix work goes.
-#ifndef EXL3R4D_PF_ABLATE_MMA
-#define EXL3R4D_PF_ABLATE_MMA 0
-#endif
-// 1 replaces the weight loads by register values that vary by step (a reading: the K loop without its memory stream).
 #ifndef EXL3R4D_PF_SGB   // an arm: the K step's schedule pinned with sched_group_barrier (1 grouped, 2 a tile at a time)
 #define EXL3R4D_PF_SGB 0
 #endif
-#ifndef EXL3R4D_PF_ABLATE_EPI   // TIMING ONLY: the GEMM's epilogue deleted (no output)
-#define EXL3R4D_PF_ABLATE_EPI 0
-#endif
-#ifndef EXL3R4D_PF_ABLATE_ALOAD   // TIMING ONLY: the A fragments made from the k-step and the lane's offset, no load
-#define EXL3R4D_PF_ABLATE_ALOAD 0
-#endif
-#ifndef EXL3R4D_PF_ABLATE_WLOAD
-#define EXL3R4D_PF_ABLATE_WLOAD 0
-#endif
-// 1 (P4's V1b, adopted at decode, cc71419): the weight words and the A fragments as BUFFER loads -- a uniform
-// resource, a per-lane offset fixed for the loop, the k-step's offset in an SGPR: no 64-bit address VALU a load.
+// 1 (as in the decode band): the weight words and the A fragments as BUFFER loads -- a uniform resource, a per-lane
+// offset fixed for the loop, the k-step's offset in an SGPR: no 64-bit address VALU a load. -2..-9% at prefill.
 #ifndef EXL3R4D_PF_BUF
 #define EXL3R4D_PF_BUF 1
 #endif
-// A reading, never shipped (wrong output): 1 folds every prep row onto row % 256, so the rotated rows live in a 2.6 MB
-// region that stays cache-resident -- the GEMM's and the prep's time without the round trip of the rows through DRAM.
-#ifndef EXL3R4D_PF_KX_BUF   // R23: K != 4 weight words through the buffer form (1) or the global form (0)
+#ifndef EXL3R4D_PF_KX_BUF   // K != 4 weight words through the buffer form (1) or the global form (0)
 #define EXL3R4D_PF_KX_BUF 1
 #endif
-#ifndef EXL3R4D_PF_ABLATE_ROTMATH   // TIMING ONLY: AM 3 stores x ^ suh in place of the rotation (wrong answers)
-#define EXL3R4D_PF_ABLATE_ROTMATH 0
-#endif
-#ifndef EXL3R4D_PF_ABLATE_XRCACHE
-#define EXL3R4D_PF_ABLATE_XRCACHE 0
-#endif
-#define PF_XR_ROW(r) (EXL3R4D_PF_ABLATE_XRCACHE ? ((r) & 255) : (r))
-// The epilogue's svh loaded before the K loop (P4's E1 in the shared header), per op. ADOPTED round 2 for down
-// [m2-perf: -0.9/-0.4/-0.7/-1.5% at M=512..4096, bit-identical]; gate_up +-0.2% (off). EXL3R4D_PF_SVH_EARLY, if
-// given, sets both (the arms).
+// The epilogue's svh loaded before the K loop (the shared header's early-svh form), per op: on for down
+// (-0.9/-0.4/-0.7/-1.5% at M=512..4096, bit-identical); off for gate_up (+-0.2%). EXL3R4D_PF_SVH_EARLY, if given,
+// sets both (for measuring).
 #ifdef EXL3R4D_PF_SVH_EARLY
 #define EXL3R4D_PF_SVH_EARLY_GU EXL3R4D_PF_SVH_EARLY
 #define EXL3R4D_PF_SVH_EARLY_DN EXL3R4D_PF_SVH_EARLY
@@ -169,10 +147,11 @@ static __device__ __forceinline__ char* xr_ring(const Exl3r4dPrefill& a) {
 #define EXL3R4D_PF_SVH_EARLY_DN 1
 #endif
 #ifndef EXL3R4D_PF_NT
-#define EXL3R4D_PF_NT 1  // 1: the weight words are nontemporal loads (as ported); 0: plain loads
+#define EXL3R4D_PF_NT 1  // 1: the weight words are nontemporal loads (read once a launch); 0: plain loads
 #endif
-// P10-K1: the th code of the GEMM's A-row loads (AM 0: gate_up's prep rows xr, h_rot down's h), gfx12 TH_LOAD_*: 0 RT
-// (as ported), 1 NT, 3 LU (last use). A reading arm; the lab notes.
+// The th code of the GEMM's A-row loads (AM 0: gate_up's prep rows xr, h_rot down's h), gfx12 TH_LOAD_*: 0 RT, 1 NT,
+// 3 LU (last use). A measuring arm; last-use loads did not change what the band leaves in L2 (the measurements at the
+// end of this file), so 0.
 #ifndef EXL3R4D_PF_ATH
 #define EXL3R4D_PF_ATH 0
 #endif
@@ -180,10 +159,11 @@ static __device__ __forceinline__ char* xr_ring(const Exl3r4dPrefill& a) {
 // ----------------------------------------------------------------------------- the run map
 
 // ONE workgroup (1024 threads alone, 256 inside the fused map + prep kernel): each thread owns a contiguous range of
-// expert ids (n_expert <= 4096 by the rows' constraint: at most 4 or 16 a thread), counts the entries its runs need, a wave prefix and a cross-wave prefix in LDS
-// place them, and each thread writes its own. Thread 0 owns the head zero range [0, off[0]) and the last thread the
-// tail [off[n_expert], T). Integers only: the map has one answer whatever order anything runs in. Writes past `cap`
-// are dropped (only a malformed offset table can ask for more; its rows come out wrong, never written out of place).
+// expert ids (n_expert <= 4096 by the rows' constraint: at most 4 or 16 a thread), counts the entries its runs need, a
+// wave prefix and a cross-wave prefix in LDS place them, and each thread writes its own. Thread 0 owns the head zero
+// range [0, off[0]) and the last thread the tail [off[n_expert], T). Integers only: the map has one answer whatever
+// order anything runs in. Writes past `cap` are dropped (only a malformed offset table can ask for more; its rows come
+// out wrong, never written out of place).
 static __device__ void pf_map_build(const Exl3r4dPrefill& a, int* s_w) {
   const Exl3r4dGemm& p = a.g;
   const int tid = threadIdx.x, nt = blockDim.x, lane = tid % WAVE32, wave = tid / WAVE32, nw = nt / WAVE32;
@@ -227,17 +207,19 @@ static __device__ void pf_map_build(const Exl3r4dPrefill& a, int* s_w) {
   if (tid == 0) a.map[0] = (unsigned)min(total, cap);
 }
 
-// P10-K3 EXL3R4D_PF_LPT (exl3r4d_prefill.h; gate_up's map form): the GEMM takes each launch's entries LONGEST FIRST -- a.order[lo..hi) holds
-// chunk [lo, hi)'s entry indices by 16-row blocks, most first (a counting sort, LDS atomics: the order inside a bucket is
-// whatever the atomics gave; every entry computes the same rows whatever order the workgroups run in: the same bits).
-// WHY: the readings (P10-K3) put a width-independent ~240 us into the tp2 M=2048 GEMM -- per launch, its ramp and the
-// last round's tail of long workgroups -- and the grid takes entries in expert order, long and short mixed.
+// EXL3R4D_PF_LPT (exl3r4d_prefill.h; gate_up's map form): the GEMM takes each launch's entries LONGEST FIRST --
+// a.order[lo..hi) holds chunk [lo, hi)'s entry indices by 16-row blocks, most first (a counting sort, LDS atomics: the
+// order inside a bucket is whatever the atomics gave; every entry computes the same rows whatever order the workgroups
+// run in: the same bits).
+// WHY: in expert order the grid mixes long and short entries, and a width-independent ~240 us of the tp2 M=2048 GEMM
+// is per-launch ramp and the last round's tail of long workgroups (the measurements at the end of this file).
 // LPT 1: entries by their own 16-row blocks. LPT 2: GROUPS (an expert's consecutive entries, or a zero range's) by the
 // group's 16-row blocks (capped at 63), the group's entries kept together in map order -- an expert's entries share its
 // weight tile, which a remainder entry then finds in cache.
-// XR's ring for chunk c (xr_mode 5: order 1 + ring): the host-read groups at order positions [hs, hi), heads first in
-// each group; a head's copy takes the next ring bytes while they fit (a prefix of the heads: offsets only grow). Every
-// entry of [lo, hi) gets its xoff (0: read in place) and xhead; the flags start at 0; xlist / xcnt name the copies.
+// The copy ring for chunk c (xr_mode 5: order 1 + ring): the host-read groups at order positions [hs, hi), heads first
+// in each group; a head's copy takes the next ring bytes while they fit (a prefix of the heads: offsets only grow).
+// Every entry of [lo, hi) gets its xoff (0: read in place) and xhead; the flags start at 0; xlist / xcnt name the
+// copies.
 static __device__ void pf_xr_assign(const Exl3r4dPrefill& a, int c, int lo, int hs, int hi) {
   __shared__ unsigned s_u[1024], s_h[1024];
   __shared__ unsigned s_cu, s_ch;
@@ -318,9 +300,9 @@ static __device__ void pf_xr_assign(const Exl3r4dPrefill& a, int c, int lo, int 
 
 static __device__ void pf_order_build(const Exl3r4dPrefill& a) {
   constexpr int NB = 64;
-  __shared__ int s_n[2][NB], s_o[2][NB];   // entries a bucket, then the bucket's next free position; [1]: host-read (XR)
-  __shared__ int s_hs;                     // XR: the chunk's first host-read position
-  __shared__ int s_nv, s_nh;               // SPEED-C (order 3): the chunk's VRAM-read / host-read entries
+  __shared__ int s_n[2][NB], s_o[2][NB];   // entries a bucket, then the bucket's next free position; [1]: host-read
+  __shared__ int s_hs;                     // the chunk's first host-read position
+  __shared__ int s_nv, s_nh;               // order 3: the chunk's VRAM-read / host-read entries
   const int E = (int)a.map[0], nch = a.chunk_n > 1 ? a.chunk_n : 1;
   const uint4* ent = (const uint4*)a.map + 1;
 #if EXL3R4D_XR_ON
@@ -330,10 +312,10 @@ static __device__ void pf_order_build(const Exl3r4dPrefill& a) {
   const int mode = 0, ring = 0;
   const long long f4 = 4;
 #endif
-  // SPEED-C ORDER 3 (interleave): each set longest first as in orders 1 / 2, then the two merged so the host-read entries
-  // sit evenly over the first f4 / 4 of the chunk's positions -- VRAM-read entry i (of nv) at key (i + 1/2) / nv, host-read
-  // entry j (of nh) at f4 / 4 x (j + 1/2) / nh, a tie host first; an entry's position = its rank in the merge. A
-  // permutation of the same entries (each computes its rows alone: the order changes no byte, LPT's argument), so the
+  // ORDER 3 (interleave): each set longest first as in orders 1 / 2, then the two merged so the host-read entries sit
+  // evenly over the first f4 / 4 of the chunk's positions -- VRAM-read entry i (of nv) at key (i + 1/2) / nv,
+  // host-read entry j (of nh) at f4 / 4 x (j + 1/2) / nh, a tie host first; an entry's position = its rank in the
+  // merge. A permutation of the same entries (each computes its rows alone, so the order changes no byte), so the
   // GEMM's workgroups that stream a host pool's codes run beside the resident ones instead of after them.
   auto merged = [&](int h, int q) -> int {
     const long long nv = s_nv, nh = s_nh;
@@ -347,7 +329,7 @@ static __device__ void pf_order_build(const Exl3r4dPrefill& a) {
     return q + (int)min(nv, (r + 1) / 2);
   };
   auto blocks = [&](int i) { return ((int)(ent[i].z - ent[i].y) + 15) / 16; };
-  // XR: whether entry i's expert is read from a host pool (its codes in a pool the engine named); mode 0: never asked
+  // whether entry i's expert is read from a host pool (its codes in a pool the engine named); mode 0: never asked
   auto host = [&](int i) {
     return mode != 0 && ent[i].x != EXL3R4D_PF_ZERO && xr_host_codes(a, planes_of(a.g, (int)ent[i].x).codes) ? 1 : 0;
   };
@@ -462,9 +444,9 @@ static __device__ __forceinline__ void pf_chunk(const Exl3r4dPrefill& a, int c, 
 // ----------------------------------------------------------------------------- gate_up's epilogue, operands early
 // EXL3R4D_PF_EPI_PRE: the shared header's epilogue_block<NPW, 2, PRE = true> (EPI 1, split-K 1, no EPIB / EPIC) copied
 // statement for statement, with down's suh slice for the h_rot rotation passed in like svh (`sr`, loaded before the K
-// loop) instead of a global load after the epilogue's barrier -- each call exposed two dependent round trips. Same
+// loop) instead of a global load after the epilogue's barrier, which exposed two dependent round trips a call. Same
 // helpers, same order of every sum: the same bits (checked by output hash against the shared path). Keep in step with
-// epilogue_block (exl3r4d_common.hip.h, P4's).
+// epilogue_block (exl3r4d_common.hip.h).
 #ifndef EXL3R4D_PF_EPI_PRE
 #define EXL3R4D_PF_EPI_PRE 0
 #endif
@@ -528,11 +510,11 @@ static __device__ __forceinline__ void pf_epi_gu(const Exl3r4dGemm& p, const Pla
   lds_barrier();  // xs (and, next pass, the rotated rows) are rewritten
 }
 constexpr int kGrpEpi = 16384 + 4096;   // bytes of LDS a group's epilogue takes (kHrotStage + the 16x128 h block)
-// EXL3R4D_PF_EPI_DN2 (round 3, radiance-1.4.0-techniques.md): down's epilogue (epilogue_block<NPW, 1, PRE = true>,
-// EPI 2, split-K 1, no EPIB / EPIC) statement for statement, but over one of TWO LDS regions by the block's parity and
-// without its trailing barrier: block i + 1 writes the other region, so the barrier that only kept block i's reads ahead
-// of block i + 1's writes goes (down's GEMM spends 12.5% at barriers, ATT runs/att2); the caller ends with one. The same
-// helpers and order of every sum: the same bits.
+// EXL3R4D_PF_EPI_DN2: down's epilogue (epilogue_block<NPW, 1, PRE = true>, EPI 2, split-K 1, no EPIB / EPIC)
+// statement for statement, but over one of TWO LDS regions by the block's parity and without its trailing barrier:
+// block i + 1 writes the other region, so the barrier that only kept block i's reads ahead of block i + 1's writes goes
+// (down's GEMM spends 12.5% of its cycles at barriers in a thread trace); the caller ends with one. The same helpers
+// and order of every sum: the same bits.
 #ifndef EXL3R4D_PF_EPI_DN2
 #define EXL3R4D_PF_EPI_DN2 0
 #endif
@@ -574,13 +556,14 @@ static __device__ __forceinline__ void pf_epi_dn(const Exl3r4dGemm& p, const Pla
   }
 }
 
-// P10-K1, THE STREAMED y (down's map form, the kernels' YS form; prefill.c chooses it by y's size, EXL3R4D_PF_YNT_MB):
-// down's epilogue (epilogue_block<NPW, 1, PRE = true>, EPI 2, split-K 1, no EPIB / EPIC) statement for statement, but
-// the block's y goes through LDS and is stored a whole 256-byte row (128 bf16 columns) a wave instruction, as v3 EPI 1
-// stores h, with store th code EXL3R4D_PF_YS_TH (1: nontemporal) -- the shipped form stores 32 bytes of a row an
-// instruction, 16 rows at once, each 128-byte line in four pieces from four waves. Same values, same rows (a row not in
-// the run is not written, a dropped row is zeros): the same bits. One more barrier a 16-row block (alone, plain
-// stores: +-0.4 us at tp2, runs/probeB-1 ys0). WHY: the lab notes, P10-K1.
+// THE STREAMED y (down's map form, the kernels' YS form; prefill.c chooses it by y's size, EXL3R4D_PF_YNT_MB): down's
+// epilogue (epilogue_block<NPW, 1, PRE = true>, EPI 2, split-K 1, no EPIB / EPIC) statement for statement, but the
+// block's y goes through LDS and is stored a whole 256-byte row (128 bf16 columns) a wave instruction, as v3 EPI 1
+// stores h, with store th code EXL3R4D_PF_YS_TH (1: nontemporal) -- the regular form stores 32 bytes of a row an
+// instruction, 16 rows at once, each 128-byte line in four pieces from four waves, and nontemporal partial lines cost
+// more than they save. Same values, same rows (a row not in the run is not written, a dropped row is zeros): the same
+// bits. One more barrier a 16-row block (alone, with plain stores: +-0.4 us at tp2). WHY: a large y left dirty in L2
+// slows the next op; the measurements at the end of this file.
 #ifndef EXL3R4D_PF_YS_TH
 #define EXL3R4D_PF_YS_TH 1
 #endif
@@ -648,7 +631,7 @@ static __device__ __forceinline__ v2u pf_dn_suh(const Exl3r4dGemm& p, const Plan
 template <int BITS, int MT, int NPW, int MATS, int AM, bool YS = false>
 static __device__ __forceinline__ void pf_body(const Exl3r4dGemm& p, const Planes& w, int r0, int r1, float* lds,
                                                int rbase) {
-  using P = Plan<BITS>;   // R23: any K the shared decode serves (2..6 at mul1); the buffer form below is K = 4's
+  using P = Plan<BITS>;   // any K the shared decode serves (2..6 at mul1); the buffer form below is K = 4's
   constexpr int NW = P::NW, WORDS = P::WORDS;
   const int tid = threadIdx.x, lane = tid % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32);  // keep tile bases in SGPRs
@@ -660,11 +643,12 @@ static __device__ __forceinline__ void pf_body(const Exl3r4dGemm& p, const Plane
   const int mat = vl / 8, nt0 = cb * 8 + vl % 8;
 
   // THE A OPERAND, three arms (AM):
-  //   0  every wave loads its own fragments of the prep's rows from global memory each K step (as ported: the four
-  //      waves of a matrix load the SAME rows -- ~4.9 GB of L2 traffic at gate_up tp2 M=2048, the cost R2 found);
-  //   1  Q3's arm: the entry's rows rotated into LDS a 128-wide K block at a time (no prep kernel) -- REFUTED;
+  //   0  every wave loads its own fragments of the prep's rows from global memory each K step (the four waves of a
+  //      matrix load the SAME rows -- ~4.9 GB of L2 traffic at gate_up tp2 M=2048, but L2 hits: staging them, AM 2,
+  //      does not pay);
+  //   1  the entry's rows rotated into LDS a 128-wide K block at a time (no prep kernel) -- measured slower;
   //   2  the prep's rows of a 128-wide K block copied ONCE a workgroup into LDS, 16 B a thread-chunk, loaded into
-  //      registers one pass ahead (libr4d's staging, r4d_moe.hip:1381-1403) -- every wave reads its fragments from LDS.
+  //      registers one pass ahead (libr4d's staging pattern) -- every wave reads its fragments from LDS.
   // LDS rows are [row][mat][128 + 8] f16: the 8 halfs of padding put the 16 rows a fragment read touches in 16
   // different bank groups. `aoff` is the lane's offset in halfs.
   unsigned avo[MT];
@@ -682,7 +666,7 @@ static __device__ __forceinline__ void pf_body(const Exl3r4dGemm& p, const Plane
 #pragma unroll
     for (int i = 0; i < MT; i++) {
       const int row = r0 + 16 * i + nl;
-      avo[i] = (unsigned)(((size_t)PF_XR_ROW((row < r1 ? row : r1 - 1) - rbase) * p.xr_pitch + 4 * h) * 2);
+      avo[i] = (unsigned)(((size_t)((row < r1 ? row : r1 - 1) - rbase) * p.xr_pitch + 4 * h) * 2);
     }
     abase = (gu8)(const unsigned char*)((const _Float16*)p.xr + (size_t)mat * w.cols);
   }
@@ -705,8 +689,8 @@ static __device__ __forceinline__ void pf_body(const Exl3r4dGemm& p, const Plane
   for (int j = 0; j < NPW; j++)
 #pragma unroll
     for (int i = 0; i < MT; i++) acc[j][i] = (v8f)(0.f);
-  // P4's E1 (EXL3R4D_PF_SVH_EARLY): the epilogue's svh in registers from the prologue, not a global round trip after
-  // the epilogue's barrier in every 16-row block.
+  // EXL3R4D_PF_SVH_EARLY: the epilogue's svh in registers from the prologue, not a global round trip after the
+  // epilogue's barrier in every 16-row block.
   constexpr bool SVE = MATS == 2 ? EXL3R4D_PF_SVH_EARLY_GU : EXL3R4D_PF_SVH_EARLY_DN;
   [[maybe_unused]] v8h svp[epi_opw<NPW, MATS>()][MATS];
   [[maybe_unused]] v2u dsr = {0u, 0u};
@@ -719,10 +703,11 @@ static __device__ __forceinline__ void pf_body(const Exl3r4dGemm& p, const Plane
   unsigned wb[PW][NPW][2][NW];
   v8h ab[PF][MT];
   // Buffer form (EXL3R4D_PF_BUF): at K = 4 a lane's two runs touch three words of a tile -- woff[1][x] = woff[0][x] +
-  // 1 -- so W[0] = {w-1, w0}, W[1] = {w0, w+1} (P4's V1b, exl3r4d.hip). Descriptor word 3 0x31004000: gfx11/12 raw.
-  // R23: every K takes the buffer form (P4's EXL3R4D_KX_BUF pattern): K = 4 three words a tile (its two runs share the
-  // middle one), any other K four (each run's two), lane offsets fixed, the k-step in an SGPR -- the global form's
-  // 64-bit address VALU a tile is what made K != 4 slow, with the shared header's packed-pair hash (EXL3R4D_KX_PAIR).
+  // 1 -- so W[0] = {w-1, w0}, W[1] = {w0, w+1} (as in exl3r4d.hip). Descriptor word 3 0x31004000: gfx11/12 raw.
+  // Every K takes the buffer form (the decode band's EXL3R4D_KX_BUF pattern): K = 4 three words a tile (its two runs
+  // share the middle one), any other K four (each run's two), lane offsets fixed, the k-step in an SGPR -- the global
+  // form's 64-bit address VALU a tile is what made K != 4 slow, with the shared header's packed-pair hash
+  // (EXL3R4D_KX_PAIR).
   constexpr bool WBUF = EXL3R4D_PF_BUF && NW == 2 && (BITS == 4 || EXL3R4D_PF_KX_BUF);
   [[maybe_unused]] const __amdgpu_buffer_rsrc_t wrs =
       __builtin_amdgcn_make_buffer_rsrc((void*)wexp, (short)0, 0x7fffffff, 0x31004000);
@@ -734,7 +719,7 @@ static __device__ __forceinline__ void pf_body(const Exl3r4dGemm& p, const Plane
 
 #define PF_WLOAD(ks, W_)                                                                             \
   do {                                                                                               \
-    if constexpr (WBUF && !EXL3R4D_PF_ABLATE_WLOAD) {                                                \
+    if constexpr (WBUF) {                                                \
       const unsigned so_ = bso + (unsigned)(ks) * (unsigned)kbytes;                                  \
       _Pragma("unroll") for (int j = 0; j < NPW; j++) {                                              \
         if constexpr (BITS == 4) {                                                                   \
@@ -754,20 +739,13 @@ static __device__ __forceinline__ void pf_body(const Exl3r4dGemm& p, const Plane
       const gu8 tb_ = wt[j] + (size_t)(ks) * kbytes;                                                 \
       _Pragma("unroll") for (int r = 0; r < 2; r++)                                                  \
         _Pragma("unroll") for (int x = 0; x < NW; x++)                                               \
-          W_[j][r][x] = EXL3R4D_PF_ABLATE_WLOAD ? (unsigned)((ks) * 0x9E3779B1u + wvo[r][x] + j)     \
-                      : EXL3R4D_PF_NT ? __builtin_nontemporal_load((gu32)(tb_ + wvo[r][x]))          \
+          W_[j][r][x] = EXL3R4D_PF_NT ? __builtin_nontemporal_load((gu32)(tb_ + wvo[r][x]))          \
                                       : *(gu32)(tb_ + wvo[r][x]);                                    \
     }                                                                                                \
   } while (0)
 #define PF_ALOAD(ks, A_)                                                                             \
   do {                                                                                               \
-    if constexpr (EXL3R4D_PF_ABLATE_ALOAD) {                                                         \
-      _Pragma("unroll") for (int i = 0; i < MT; i++) {                                               \
-        union { unsigned u[4]; v8h f; } x_;                                                          \
-        _Pragma("unroll") for (int q_ = 0; q_ < 4; q_++) x_.u[q_] = (unsigned)(ks) * 0x3C003C00u + avo[i] + q_; \
-        A_[i] = x_.f;                                                                                \
-      }                                                                                              \
-    } else if constexpr (EXL3R4D_PF_BUF) {                                                           \
+    if constexpr (EXL3R4D_PF_BUF) {                                                                  \
       _Pragma("unroll") for (int i = 0; i < MT; i++) {                                               \
         union { v2u w[2]; v8h f; } x_;                                                               \
         x_.w[0] = __builtin_amdgcn_raw_buffer_load_b64(ars, avo[i], (unsigned)(ks) * 32u, EXL3R4D_PF_ATH); \
@@ -789,10 +767,9 @@ static __device__ __forceinline__ void pf_body(const Exl3r4dGemm& p, const Plane
     _Pragma("unroll") for (int j = 0; j < NPW; j++) {                                                \
       const v8h wf = decode_frag<BITS, NW>(W_[j], plan.shift);                                          \
       _Pragma("unroll") for (int i = 0; i < MT; i++)                                                 \
-        acc[j][i] = EXL3R4D_PF_ABLATE_MMA ? acc[j][i] + (float)(wf[i & 7] + A_[i][0])                \
-                                          : mma(wf, A_[i], acc[j][i]);                               \
+        acc[j][i] = mma(wf, A_[i], acc[j][i]);                                                       \
     }                                                                                                \
-    if constexpr (EXL3R4D_PF_SGB == 1) {   /* the step's loads, its decode, its WMMAs (P4's EXL3R4D_SGB) */   \
+    if constexpr (EXL3R4D_PF_SGB == 1) {   /* the step's loads, its decode, its WMMAs (like EXL3R4D_SGB) */   \
       __builtin_amdgcn_sched_group_barrier(0x020, 3 * NPW + 2 * MT, 0);                              \
       __builtin_amdgcn_sched_group_barrier(0x002, 44 * NPW, 0);                                      \
       __builtin_amdgcn_sched_group_barrier(0x008, NPW * MT, 0);                                      \
@@ -806,7 +783,8 @@ static __device__ __forceinline__ void pf_body(const Exl3r4dGemm& p, const Plane
   } while (0)
 
   if constexpr (AM == 0 && PW == PF) {
-    // Unconditional (clamped) loads, PF stages in flight: the decode band's loop (trap 11).
+    // Unconditional (clamped) loads, PF stages in flight: the decode band's loop. With a branch around the prefetch
+    // the compiler cannot count the loads in flight on the join and waits for all of them before the next WMMA.
 #pragma unroll
     for (int u = 0; u < PF - 1; u++) PF_LOAD(u < ksteps ? u : ksteps - 1, wb[u], ab[u]);
     int ks = 0;
@@ -822,9 +800,9 @@ static __device__ __forceinline__ void pf_body(const Exl3r4dGemm& p, const Plane
     for (int u = 0; u < PF - 1; u++)
       if (ks + u < ksteps) PF_COMPUTE(wb[u], ab[u]);
   } else if constexpr (AM == 0) {
-    // EXL3R4D_PF_WSTAGES > PF: the weights PW k-steps ahead, the activations PF (the ATT reading: the K loop waits on
-    // loads issued one step earlier -- too few weight bytes in flight a WGP to cover DRAM's loaded latency). Steps
-    // past the loop's last whole PW run (ksteps % PW of them) take the same body under a uniform guard.
+    // EXL3R4D_PF_WSTAGES > PF: the weights PW k-steps ahead, the activations PF (a thread trace shows the K loop
+    // waiting on loads issued one step earlier -- too few weight bytes in flight a WGP to cover DRAM's loaded latency).
+    // Steps past the loop's last whole PW run (ksteps % PW of them) take the same body under a uniform guard.
 #pragma unroll
     for (int u = 0; u < PW - 1; u++) PF_WLOAD(u < ksteps ? u : ksteps - 1, wb[u]);
 #pragma unroll
@@ -845,7 +823,7 @@ static __device__ __forceinline__ void pf_body(const Exl3r4dGemm& p, const Plane
     for (int u = 0; u < PW - 1; u++)
       if (ks + u < ksteps) step(ks, u);
   } else if constexpr (AM == 3) {
-    // THE ROTATION IN THE K LOOP, PIPELINED (Q3's arm done the way libr4d stages its operands): wave w rotates the
+    // THE ROTATION IN THE K LOOP, PIPELINED (AM 3: AM 1 done the way libr4d stages its operands): wave w rotates the
     // (row, matrix) pairs m = w % MATS, rows i = w / MATS + S j (S = WV / MATS) of every 128-wide K block -- RPW rows a
     // wave, all of one matrix, so its suh slice is one load a pass. The NEXT block's x and suh are loaded into
     // registers right after this block's rotation consumed them, so their round trip runs under the block's 8 K steps
@@ -882,9 +860,7 @@ static __device__ __forceinline__ void pf_body(const Exl3r4dGemm& p, const Plane
       if (kb) lds_barrier();   // every wave is done reading block kb - 1
 #pragma unroll
       for (int j = 0; j < RPW; j++) {
-        const v2u o = !rlive[j]                  ? (v2u)(0u)
-                      : EXL3R4D_PF_ABLATE_ROTMATH ? (xv[j] ^ sv)
-                                                  : rotate128_math(xv[j], sv, p.x_bf16 == 0, lane);
+        const v2u o = !rlive[j] ? (v2u)(0u) : rotate128_math(xv[j], sv, p.x_bf16 == 0, lane);
         *(v2u*)((_Float16*)lds + (ri0 + S * j) * APITCH + rm * 128 + 4 * lane) = o;
       }
       PF_XLOAD(kb + 1 < nkb ? kb + 1 : kb);
@@ -905,7 +881,8 @@ static __device__ __forceinline__ void pf_body(const Exl3r4dGemm& p, const Plane
     // A pass = one 128-wide K block = 8 K steps. Thread t owns chunks c = t + q NTHR of the pass's MT*16 rows x MATS
     // matrices x 16 chunks of 16 B; their global offsets (row clamped into the entry) and LDS offsets are fixed for the
     // whole loop, the pass adds 256 bytes. The stage registers for pass kb + 1 are loaded right after pass kb's are
-    // stored, so the one wait for them lands at the next pass head (clamped, unconditional: trap 11).
+    // stored, so the one wait for them lands at the next pass head (clamped, unconditional: a branch would make the
+    // compiler wait for every load in flight at the join).
     constexpr int NTHR = 8 * MATS / NPW * WAVE32;
     constexpr int CH = MT * 16 * MATS * 16, CPT = CH / NTHR;
     static_assert(CH % NTHR == 0, "a pass's chunks divide over the workgroup");
@@ -915,7 +892,7 @@ static __device__ __forceinline__ void pf_body(const Exl3r4dGemm& p, const Plane
     for (int q = 0; q < CPT; q++) {
       const int c = tid_ + q * NTHR, i = c / (MATS * 16), m = (c / 16) % MATS, part = c % 16;
       const int row = r0 + i < r1 ? r0 + i : r1 - 1;
-      goff[q] = (unsigned)(((size_t)PF_XR_ROW(row - rbase) * p.xr_pitch + (size_t)m * w.cols + part * 8) * 2);
+      goff[q] = (unsigned)(((size_t)(row - rbase) * p.xr_pitch + (size_t)m * w.cols + part * 8) * 2);
       loff[q] = (unsigned)(i * APITCH + m * 128 + part * 8);
     }
     const int nkb = ksteps / 8;
@@ -979,17 +956,6 @@ static __device__ __forceinline__ void pf_body(const Exl3r4dGemm& p, const Plane
 #undef PF_ALOAD
 #undef PF_COMPUTE
 
-  if constexpr (EXL3R4D_PF_ABLATE_EPI) {   // TIMING ONLY: no epilogue; one sum kept so the K loop is not dead code
-    float s_ = 0.f;
-#pragma unroll
-    for (int j = 0; j < NPW; j++)
-#pragma unroll
-      for (int i = 0; i < MT; i++)
-#pragma unroll
-        for (int t = 0; t < 8; t++) s_ += acc[j][i][t];
-    if (s_ == 1.2345e-30f) ((float*)p.y)[lane] = s_;
-    return;
-  }
   // The epilogue, a 16-row block at a time (two barriers each; the LDS holds one block's 8 MATS tiles).
 #pragma unroll
   for (int i = 0; i < MT; i++) {
@@ -1014,11 +980,12 @@ static __device__ __forceinline__ void pf_body(const Exl3r4dGemm& p, const Plane
   if constexpr (EXL3R4D_PF_EPI_DN2 && !YS && MATS == 1) lds_barrier();   // the regions are rewritten next pass
 }
 
-// DOWN, G COLUMN BLOCKS A WORKGROUP (EXL3R4D_PF_DN_G; round 2). down's K is short (16 / 24 k-steps at tp2) and its GEMM
-// is memory-latency bound (ATT runs/att2: load waits 56%): every (entry, cb) workgroup pays its startup chain and its
-// pipeline fill. Here a workgroup takes G consecutive column blocks of one entry and the weight / activation ring runs
-// on across them: the next block's first loads are issued during this block's last steps and stay in flight through
-// its epilogue. Each tile's sum is the shipped one's (one wave, K in order), so the bits are the same.
+// DOWN, G COLUMN BLOCKS A WORKGROUP (EXL3R4D_PF_DN_G, measured slower: +0.3..+4%, kept as an arm). down's K is short
+// (16 / 24 k-steps at tp2) and its GEMM is memory-latency bound (load waits 56% in a thread trace): every (entry, cb)
+// workgroup pays its startup chain and its pipeline fill. Here a workgroup takes G consecutive column blocks of one
+// entry and the weight / activation ring runs on across them: the next block's first loads are issued during this
+// block's last steps and stay in flight through its epilogue. Each tile's sum is the regular one's (one wave, K in
+// order), so the bits are the same.
 #ifndef EXL3R4D_PF_DN_G
 #define EXL3R4D_PF_DN_G 1
 #endif
@@ -1038,7 +1005,7 @@ static __device__ __forceinline__ void pf_body_dg(const Exl3r4dGemm& p, const Pl
 #pragma unroll
   for (int i = 0; i < MT; i++) {
     const int row = r0 + 16 * i + nl;
-    avo[i] = (unsigned)(((size_t)PF_XR_ROW((row < r1 ? row : r1 - 1) - rbase) * p.xr_pitch + 4 * h) * 2);
+    avo[i] = (unsigned)(((size_t)((row < r1 ? row : r1 - 1) - rbase) * p.xr_pitch + 4 * h) * 2);
   }
   const __amdgpu_buffer_rsrc_t ars = __builtin_amdgcn_make_buffer_rsrc((void*)p.xr, (short)0, 0x7fffffff, 0x31004000);
   const P plan(lane);
@@ -1129,7 +1096,7 @@ static __device__ __forceinline__ void pf_dg_dispatch(int mt, const Exl3r4dGemm&
   }
 }
 
-// mt (1..MTX, workgroup-uniform) -> the body compiled for exactly that many blocks (Dylan's moe_dispatch).
+// mt (1..MTX, workgroup-uniform) -> the body compiled for exactly that many blocks.
 template <int BITS, int M, int MTX, int NPW, int MATS, int AM, bool YS = false>
 static __device__ __forceinline__ void pf_dispatch(int mt, const Exl3r4dGemm& p, const Planes& w, int r0, int r1,
                                                    float* lds, int rbase) {
@@ -1144,10 +1111,10 @@ static __device__ __forceinline__ void pf_dispatch(int mt, const Exl3r4dGemm& p,
 }
 
 // One workgroup = (128-column block blockIdx.x, blockIdx.y): the map form (RUN 0) -- map entry blockIdx.y; the run form
-// (RUN 1) -- the blockIdx.y-th live expert (P4's find_run, a scan of expert_offset; the workgroups past the live count
-// zero the rows no run owns, P4's zero_dead_rows), its whole run in passes of 16 MTX rows.
+// (RUN 1) -- the blockIdx.y-th live expert (the decode band's find_run, a scan of expert_offset; the workgroups past
+// the live count zero the rows no run owns, its zero_dead_rows), its whole run in passes of 16 MTX rows.
 // EXL3R4D_PF_WPE (an arm): the GEMM's minimum waves a SIMD (amdgpu_waves_per_eu), i.e. a VGPR cap -- 7: <= 219, 8:
-// <= 192. 0: the compiler's choice (231-238 at MT 4: 6 waves).
+// <= 192. 0: the compiler's choice (231-238 at MT 4: 6 waves); 7 and 8 spill and were measured slower.
 #ifndef EXL3R4D_PF_WPE
 #define EXL3R4D_PF_WPE 0
 #endif
@@ -1169,7 +1136,7 @@ static __device__ __forceinline__ void pf_dispatch(int mt, const Exl3r4dGemm& p,
 #else
 #define PF_WPE_DN_ATTR
 #endif
-// P10-K3 EXL3R4D_PF_WGSTAMP (reading, timing only, never shipped): every GEMM workgroup's timeline in ISSUE order --
+// EXL3R4D_PF_WGSTAMP (reading, timing only, never shipped): every GEMM workgroup's timeline in ISSUE order --
 // a slot taken at entry (atomic counter, all launches of the op in sequence), the realtime counter (100 MHz) at entry
 // and at exit (after a closing barrier), the hardware slot (HW_ID1) and what it did ({chunk, column block, rows, class
 // or 3 = no expert / 2 = past its class's width}) -- read by perfmoe --pfstamps through the two exported functions at
@@ -1207,9 +1174,9 @@ struct PfStamp {   // entry in the constructor, exit (every return path: workgro
 #define PF_STAMP_INFO(c, cb, rows, cls) ((void)0)
 #endif
 
-// XR (lever XR; gate_up's map form): grid row 0 is the copy row. Its gridDim.x workgroups walk chunk c's copy list in
-// order (the host-read groups as the GEMM rows will reach them, after every resident group); each copies its share of
-// the head's codes record (16-byte loads, 8 a thread in flight) into the ring, then fences and adds 1 to the head's
+// XR (the copy ring; gate_up's map form): grid row 0 is the copy row. Its gridDim.x workgroups walk chunk c's copy list
+// in order (the host-read groups as the GEMM rows will reach them, after every resident group); each copies its share
+// of the head's codes record (16-byte loads, 8 a thread in flight) into the ring, then fences and adds 1 to the head's
 // flag. Nothing here waits, so a copy row that started always finishes.
 static __device__ void pf_xr_copy(const Exl3r4dPrefill& a, int lo) {
   const Exl3r4dGemm& p = a.g;
@@ -1272,7 +1239,7 @@ static __device__ __forceinline__ void pf_xr_redirect(const Exl3r4dPrefill& a, i
 }
 
 // YS: down's map form with the streamed y (pf_epi_dn_ys; prefill.c's EXL3R4D_PF_YNT_MB decides a launch's form).
-// XR: gate_up's map form with lever XR's copy row (grid row 0) and redirect (above).
+// XR: gate_up's map form with the copy ring's copy row (grid row 0) and redirect (above).
 template <int BITS, int MTX, int NPW, int MATS, int AM, bool RUN, bool YS = false, bool XR = false>
 __global__ void __launch_bounds__(512) PF_WPE_ATTR PF_WPE_DN_ATTR exl3r4d_pf_gemm_kernel(Exl3r4dPrefill a) {
   EXL3R4D_KARG_PREFETCH();
@@ -1342,13 +1309,14 @@ __global__ void __launch_bounds__(512) PF_WPE_ATTR PF_WPE_DN_ATTR exl3r4d_pf_gem
 }
 
 // ----------------------------------------------------------------------------- PAIR: one decode a tile an expert
-// EXL3R4D_PF_PAIR (round 3; gate_up's map form). The adopted GEMM is issue-bound with the decode ~51% of its cycles
-// (ATT runs/att2), and the map's 64-row entries decode every tile once AN ENTRY: an expert of 65..128 rows decodes it
-// twice. With PAIR the map's entries are up to 128 rows; one of more than MTX blocks goes to this 16-wave workgroup
-// (the shipped kernel skips it): two sets of 8 waves split its blocks (set 0 the first ceil(mt / 2)); wave wl of each
-// set owns the shipped kernel's tile pair (nt0, nt0 + 1) for its own rows. Set s decodes tile nt0 + s only and the two
-// trade the decoded fragment through LDS each k-step (one barrier a step, double-buffered slots). Every output tile is
-// still one wave walking K in order with the same fragments: the same bits.
+// EXL3R4D_PF_PAIR (gate_up's map form; measured slower, kept as an arm). The default GEMM is issue-bound with the
+// decode ~51% of its cycles (thread trace), and the map's 64-row entries decode every tile once AN ENTRY: an expert of
+// 65..128 rows decodes it twice. With PAIR the map's entries are up to 128 rows; one of more than MTX blocks goes to
+// this 16-wave workgroup (the regular kernel skips it): two sets of 8 waves split its blocks (set 0 the first
+// ceil(mt / 2)); wave wl of each set owns the regular kernel's tile pair (nt0, nt0 + 1) for its own rows. Set s
+// decodes tile nt0 + s only and the two trade the decoded fragment through LDS each k-step (one barrier a step,
+// double-buffered slots). Every output tile is still one wave walking K in order with the same fragments: the same
+// bits.
 template <int BITS, int MT, int MTA>
 static __device__ __forceinline__ void pf_pair_body(const Exl3r4dGemm& p, const Planes& w, int r0, int r1, float* lds,
                                                     int rbase, int set) {
@@ -1365,7 +1333,7 @@ static __device__ __forceinline__ void pf_pair_body(const Exl3r4dGemm& p, const 
 #pragma unroll
   for (int i = 0; i < MT; i++) {
     const int row = rs + 16 * i + nl;
-    avo[i] = (unsigned)(((size_t)PF_XR_ROW((row < re ? row : re - 1) - rbase) * p.xr_pitch + 4 * h) * 2);
+    avo[i] = (unsigned)(((size_t)((row < re ? row : re - 1) - rbase) * p.xr_pitch + 4 * h) * 2);
   }
   const __amdgpu_buffer_rsrc_t ars = __builtin_amdgcn_make_buffer_rsrc(
       (void*)((const _Float16*)p.xr + (size_t)mat * w.cols), (short)0, 0x7fffffff, 0x31004000);
@@ -1491,7 +1459,7 @@ exl3r4d_pf_pair_kernel(Exl3r4dPrefill a) {
   if (k >= hi) return;
   const uint4 ent = ((const uint4*)a.map)[1 + k];
   const int r0 = (int)ent.y, r1 = (int)ent.z, mt = (r1 - r0 + 15) / 16;
-  if (ent.x == EXL3R4D_PF_ZERO || mt <= EXL3R4D_PF_MTX) return;   // the shipped kernel's
+  if (ent.x == EXL3R4D_PF_ZERO || mt <= EXL3R4D_PF_MTX) return;   // the regular kernel's
   const Planes w = planes_of(p, (int)ent.x);
   if ((int)blockIdx.x * 128 >= w.rows / 2) {   // the narrower class: zeros past its own width
     zero_rows(p, r0, r1, blockIdx.x);
@@ -1514,12 +1482,13 @@ static const void* pf_pair_fn(int bits) {
 
 // ----------------------------------------------------------------------------- AM 4: gate_up fused, a row rotated once
 //
-// WHY (round 2, notes/p5.md): the map form's gate_up moves ~843 MB at tp2 M=2048 -- 423 MB of weights plus the prep's
-// rotated rows written (210 MB) and read back (210 MB) -- at ~79% of DRAM peak; the prep alone is write-bandwidth bound
-// (341 us, batching its loads changed nothing). The practical-peak target (weights at ~85% of DRAM) needs the rows' round
-// trip gone. Rotating in the column-block GEMM (AM 1 / 3) redoes each row's rotation in every column block (x3 even, x2
-// odd) and lost on VALU. Here ONE workgroup owns a map entry's rows across ALL N of its expert, so each (row, matrix,
-// 128-wide K block) is rotated once, into LDS, and x (10.5 MB, cache-resident) is the only activation stream.
+// WHY (measured slower than the map form, kept as an arm): the map form's gate_up moves ~843 MB at tp2 M=2048 -- 423 MB
+// of weights plus the prep's rotated rows written (210 MB) and read back (210 MB) -- at ~79% of DRAM peak; the prep
+// alone is write-bandwidth bound (341 us, batching its loads changed nothing). Weights at ~85% of DRAM, the practical
+// peak, needs the rows' round trip gone. Rotating in the column-block GEMM (AM 1 / 3) redoes each row's rotation in
+// every column block (x3 even, x2 odd) and lost on VALU. Here ONE workgroup owns a map entry's rows across ALL N of its
+// expert, so each (row, matrix, 128-wide K block) is rotated once, into LDS, and x (10.5 MB, cache-resident) is the
+// only activation stream.
 //
 // Shape: 16 waves; wave w owns matrix w / 8 (gate, up) and that matrix's tile w % 8 of every 128-column block cb
 // (NCB = width / 128 tiles a wave: 3 at tp2's 384, 2 at 256) x MT 16-row blocks -- so for each cb the 16 waves hold
@@ -1530,9 +1499,6 @@ static const void* pf_pair_fn(int bits) {
 // stream one k-step ahead across the passes, in the buffer form, as the map form's.
 #ifndef EXL3R4D_PF_FU_MID
 #define EXL3R4D_PF_FU_MID 1
-#endif
-#ifndef EXL3R4D_PF_FU_ABLATE_BAR   // TIMING ONLY (wrong output): AM 4 without its two barriers a K pass
-#define EXL3R4D_PF_FU_ABLATE_BAR 0
 #endif
 #ifndef EXL3R4D_PF_FU_WS   // AM 4: k-steps of weights in flight a wave (2, 4 or 8)
 #define EXL3R4D_PF_FU_WS 2
@@ -1578,7 +1544,7 @@ static __device__ __forceinline__ void pf_fused_body(const Exl3r4dGemm& p, const
   auto rot_math = [&]() __attribute__((always_inline)) {
 #pragma unroll
     for (int q = 0; q < RPW; q++) {
-      const v2u r_ = EXL3R4D_PF_ABLATE_ROTMATH ? xv[q] ^ sv : rotate128_math(xv[q], sv, XF, lane);   // XF: no branch
+      const v2u r_ = rotate128_math(xv[q], sv, XF, lane);   // XF: no branch
       ro[q] = rlive[q] ? r_ : (v2u)(0u);
     }
   };
@@ -1604,11 +1570,7 @@ static __device__ __forceinline__ void pf_fused_body(const Exl3r4dGemm& p, const
   do {                                                                                               \
     const unsigned so_ = bso + (unsigned)(ks) * kbytes;                                              \
     _Pragma("unroll") for (int j = 0; j < NCB; j++) {                                                \
-      if constexpr (EXL3R4D_PF_ABLATE_WLOAD) {                                                       \
-        _Pragma("unroll") for (int r = 0; r < 2; r++)                                                \
-          _Pragma("unroll") for (int x = 0; x < NW; x++)                                             \
-            W_[j][r][x] = (unsigned)((ks) * 0x9E3779B1u + wvo[r][x] + j + so_);                      \
-      } else if constexpr (BITS == 4) {                                                                     \
+      if constexpr (BITS == 4) {                                                                     \
         const unsigned m_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwm + j * TS, so_, kAux);      \
         const unsigned z_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bw0 + j * TS, so_, kAux);      \
         const unsigned q_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwp + j * TS, so_, kAux);      \
@@ -1652,7 +1614,7 @@ static __device__ __forceinline__ void pf_fused_body(const Exl3r4dGemm& p, const
         const v8h wf = decode_frag<BITS, NW>(wb[kk % WS][j], plan.shift);
 #pragma unroll
         for (int i = 0; i < MT; i++)
-          acc[j][i] = EXL3R4D_PF_ABLATE_MMA ? acc[j][i] + (float)(wf[i & 7] + af[i][0]) : mma(wf, af[i], acc[j][i]);
+          acc[j][i] = mma(wf, af[i], acc[j][i]);
       }
       // A fence a k-step: unfenced, the scheduler hoists all 8 steps' loads of the pass to its top and spills them
       // (1,100 registers at MT 4 / NCB 3).
@@ -1660,25 +1622,14 @@ static __device__ __forceinline__ void pf_fused_body(const Exl3r4dGemm& p, const
     }
     // Unconditional (the last pass rotates its own block again, unread): a branch here splits the pass into a block
     // of loads and decodes and a block of WMMAs, and the decoded fragments of all 8 steps spill.
-    if constexpr (!EXL3R4D_PF_FU_ABLATE_BAR) lds_barrier();   // every wave is done reading block kb
+    lds_barrier();   // every wave is done reading block kb
     if constexpr (!EXL3R4D_PF_FU_MID) rot_math();
     rot_put();       // block kb + 1, its loads issued a pass ago
     xload(kb + 2 < nkb ? kb + 2 : nkb - 1);
-    if constexpr (!EXL3R4D_PF_FU_ABLATE_BAR) lds_barrier();
+    lds_barrier();
   }
 #undef FU_WLOAD
   lds_barrier();   // the epilogue reuses the LDS
-  if constexpr (EXL3R4D_PF_ABLATE_EPI) {   // TIMING ONLY: no epilogue; one sum kept so the K loop is not dead code
-    float s_ = 0.f;
-#pragma unroll
-    for (int j = 0; j < NCB; j++)
-#pragma unroll
-      for (int i = 0; i < MT; i++)
-#pragma unroll
-        for (int t = 0; t < 8; t++) s_ += acc[j][i][t];
-    if (s_ == 1.2345e-30f) ((float*)p.y)[lane] = s_;
-    return;
-  }
 
   // The epilogue, a 16-row block and a column block at a time: the decode band's epilogue_block, 16 waves of one tile.
   // EXL3R4D_PF_SVH_EARLY: every column block's svh loaded once here (one round trip, not one a call).
@@ -1769,13 +1720,14 @@ exl3r4d_pf_fused_kernel(Exl3r4dPrefill a) {
 
 // ----------------------------------------------------------------------------- AM 5: gate_up, column-block groups
 //
-// AM 4's lesson (round 2): one 16-wave workgroup a WGP at 246+ VGPRs leaves its prologue, epilogue and every wait
-// exposed (deletions: skeleton ~0.5 ms + epilogue ~0.22 ms at M=2048). AM 5 keeps the shipped map form's per-wave work
-// (NPW 2 tiles x MT 16-row blocks, 6 waves a SIMD) and merges the expert's column-block workgroups into ONE workgroup
-// of NCB groups of 8 waves (group g = column block g: the shipped (entry, cb) workgroup's waves) that share the entry's
-// rotated rows in LDS -- each (row, matrix, 128-K block) rotated once, no prep, no rows scratch. One launch a class
-// width (NCB = width / 128: 3 and 2 at tp2), each skipping the other class's entries. LDS: the K pass's rows [64][264]
-// f16 (33.8 KB), then each group's epilogue region (16 KB tiles + 4 KB h stage) side by side.
+// WHY (measured slower than the map form, kept as an arm): AM 4's one 16-wave workgroup a WGP at 246+ VGPRs leaves its
+// prologue, epilogue and every wait exposed (deletions: skeleton ~0.5 ms + epilogue ~0.22 ms at M=2048). AM 5 keeps the
+// regular map form's per-wave work (NPW 2 tiles x MT 16-row blocks, 6 waves a SIMD) and merges the expert's
+// column-block workgroups into ONE workgroup of NCB groups of 8 waves (group g = column block g: the regular (entry,
+// cb) workgroup's waves) that share the entry's rotated rows in LDS -- each (row, matrix, 128-K block) rotated once, no
+// prep, no rows scratch. One launch a class width (NCB = width / 128: 3 and 2 at tp2), each skipping the other class's
+// entries. LDS: the K pass's rows [64][264] f16 (33.8 KB), then each group's epilogue region (16 KB tiles + 4 KB h
+// stage) side by side.
 #ifndef EXL3R4D_PF_G_WS   // AM 5: k-steps of weights in flight a wave
 #define EXL3R4D_PF_G_WS 4
 #endif
@@ -1825,7 +1777,7 @@ static __device__ __forceinline__ void pf_grp_body(const Exl3r4dGemm& p, const P
       (void)t;
     }
   };
-  // Unconditional (a branch here splits the pass and spills, AM 4's lesson): the surplus tasks t >= NT write rows
+  // Unconditional (a branch here splits the pass and spills, as in AM 4): the surplus tasks t >= NT write rows
   // 64.. of the pass buffer, inside the launch's LDS (>= 72 rows' worth whatever NCB) and never read.
   static_assert(WV * RPW <= 2 * (16 * EXL3R4D_PF_MTX + 8), "the surplus rows fit the LDS the launch asks for");
   auto rot_put = [&]() __attribute__((always_inline)) {
@@ -1836,7 +1788,7 @@ static __device__ __forceinline__ void pf_grp_body(const Exl3r4dGemm& p, const P
     }
   };
 
-  // The weights: the shipped map form's (matrix mat, tiles nt0, nt0 + 1 of every k-step), buffer form.
+  // The weights: the regular map form's (matrix mat, tiles nt0, nt0 + 1 of every k-step), buffer form.
   const P plan(lane);
   unsigned wvo[2][NW];
 #pragma unroll
@@ -2000,27 +1952,28 @@ static int pf_grp_launch(int bits, const Exl3r4dPrefill* a, void** args, hipStre
 
 // ----------------------------------------------------------------------------- the prep, by map entry
 
-// The prefill form's input rotation: the prep's rows (P4's prep_rotate, the same bits as the decode band's prep
-// kernel) for the rows the map's entries own. Workgroup = (8 work units, entry blockIdx.y); a unit = one (matrix,
-// 128-feature block) task of the entry's rows r0 + rs, r0 + rs + PF_PREP_RS, ..: every task of every row is one
-// wave's work, spread over the device by entry and task. P4's prep kernel takes one workgroup an expert, so a hot
-// expert's hundreds of rows ran on one workgroup: 743.5 us of gate_up tp2 M=2048 in the trace (R2).
-#ifndef EXL3R4D_PF_PREP_RS   // rows a prep wave strides by (its task over rows rs, rs + RS, ..): RS waves share an entry's task
+// The prefill form's input rotation: the prep's rows (prep_rotate, the same bits as the decode band's prep kernel) for
+// the rows the map's entries own. Workgroup = (8 work units, entry blockIdx.y); a unit = one (matrix, 128-feature
+// block) task of the entry's rows r0 + rs, r0 + rs + PF_PREP_RS, ..: every task of every row is one wave's work,
+// spread over the device by entry and task. The decode band's prep kernel takes one workgroup an expert, so at prefill
+// a hot expert's hundreds of rows run on one workgroup: 743.5 us of gate_up tp2 M=2048 in a trace.
+// EXL3R4D_PF_PREP_RS: rows a prep wave strides by (its task over rows rs, rs + RS, ..): RS waves share an entry's task.
+#ifndef EXL3R4D_PF_PREP_RS
 #define EXL3R4D_PF_PREP_RS 4
 #endif
-// ADOPTED round 3 (runs/pfb-C, prs-C; byte-identical on main/tops/run/hrot): batches of 8 rows (their sorted entries in
-// one lane-parallel load) with the lean rotation below -- prep 330 -> 289 us at gate_up tp2 M=2048; gate_up -2.4..-2.6%
-// at 2048, -4.7..-4.8% at 4096, +-0.3% at 512/1024. Refuted beside it: the batch without the lean rotation (prep 330),
-// row stride 1 (322) and 2 (286, = 4): the per-entry setup is not the prep's limit; it is near its own issue bound.
+// Batches of 8 rows (their sorted entries in one lane-parallel load) with the lean rotation below (byte-identical):
+// prep 330 -> 289 us at gate_up tp2 M=2048; gate_up -2.4..-2.6% at 2048, -4.7..-4.8% at 4096, +-0.3% at 512/1024. The
+// batch without the lean rotation leaves the prep at 330 us; row stride 1 (322) and 2 (286, = 4) change little: the
+// per-entry setup is not the prep's limit; it is near its own issue bound.
 #ifndef EXL3R4D_PF_PREP_B   // rows a wave's prep batch (1: one row at a time)
 #define EXL3R4D_PF_PREP_B 8
 #endif
-// EXL3R4D_PF_PREP_FAST (round 3): the prep's rotation as rotate128_math statement for statement (the same rounding
+// EXL3R4D_PF_PREP_FAST: the prep's rotation as rotate128_math statement for statement (the same rounding
 // points: x * suh rounded to f16, the transform in f32, x 1/sqrt(128) to f16) but its lane exchanges as DPP moves with
 // no `old` operand (update_dpp(0, ..) makes the compiler zero a register before every one: ~14 of the rotation's ~84
-// VALU) and x's format a template constant. The prep is bound by its own instructions (runs/xr-C: 338 us at M=2048
-// with its rows cache-resident). Only this file's prep kernel uses it.
-#ifndef EXL3R4D_PF_PREP_FAST   // ADOPTED round 3 (see EXL3R4D_PF_PREP_B)
+// VALU) and x's format a template constant. The prep is bound by its own instructions (338 us at M=2048 with its rows
+// cache-resident). Only this file's prep kernel uses it.
+#ifndef EXL3R4D_PF_PREP_FAST   // on, with EXL3R4D_PF_PREP_B (see there)
 #define EXL3R4D_PF_PREP_FAST 1
 #endif
 template <int CTRL>
@@ -2058,19 +2011,11 @@ static __device__ __forceinline__ v2u pf_rotate128(v2u xr, v2u sr, int lane) {
   }
   constexpr float RS = 0.08838834764831845f;
   union { _Float16 h[4]; v2u u; } o;
-#if EXL3R4D_DIAG_FP8ACT  // rotate128_math's diagnostic, the same quantiser (exl3r4d_common.hip.h)
-#pragma unroll
-  for (int q = 0; q < 4; q++) v[q] *= RS;
-  diag_fp8act(v);
-#pragma unroll
-  for (int q = 0; q < 4; q++) o.h[q] = (_Float16)v[q];
-  return o.u;
-#endif
 #pragma unroll
   for (int q = 0; q < 4; q++) o.h[q] = (_Float16)(v[q] * RS);
   return o.u;
 }
-// EXL3R4D_PF_PREP_FLAT (round 4): the batch with NO branch inside it, so its B rotations are one block the compiler
+// EXL3R4D_PF_PREP_FLAT: the batch with NO branch inside it, so its B rotations are one block the compiler
 // interleaves (each is a 7-stage dependent chain; split by a branch a row they ran one at a time, ~115 instructions and
 // a dozen s_delay_alu a row). A row past the entry is clamped to the entry's last row -- the same inputs, so the same
 // bytes written again; a dropped row selects zeros; x's format a template constant, dispatched once a kernel.
@@ -2108,7 +2053,7 @@ static __device__ __forceinline__ void pf_prep_flat(const Exl3r4dPrefill& a, int
       for (int i = 0; i < B; i++) {
         const v2u r_ = pf_rotate128<XF>(xv[i], sr, lane);
         const v2u o = tk[i] >= 0 ? r_ : (v2u)(0u);
-        st_row<kStXr>(dst + (size_t)PF_XR_ROW(min(rb + RS * i, z - 1) - rbase) * p.xr_pitch, o);
+        st_row<kStXr>(dst + (size_t)(min(rb + RS * i, z - 1) - rbase) * p.xr_pitch, o);
       }
     }
   }
@@ -2138,14 +2083,14 @@ __global__ void __launch_bounds__(256) exl3r4d_pf_prep_kernel(Exl3r4dPrefill a) 
     const int m = t / blocks, blk = t - m * blocks;
     if constexpr (EXL3R4D_PF_PREP_B > 1 || EXL3R4D_PF_PREP_FAST) {
       // PREP_B rows a batch: their sorted entries, then their x loads, then the rotations (prep_rotate's math and
-      // operands, so the same bits) -- the ATT reading: one row at a time a wave waits on every row's loads.
+      // operands, so the same bits) -- in a thread trace, one row at a time a wave waits on every row's loads.
       const v2u sr = *(const v2u*)((m ? w.suh1 : w.suh) + blk * 128 + 4 * lane);
       for (int rb = (int)ent.y + rs; rb < (int)ent.z; rb += EXL3R4D_PF_PREP_RS * EXL3R4D_PF_PREP_B) {
         int tk[EXL3R4D_PF_PREP_B];
         v2u xv[EXL3R4D_PF_PREP_B];
         // The batch's sorted entries in ONE lane-parallel load (lane i: row rb + RS i), then read out per row: one
         // round trip a batch. Loaded row by row they compile to a vector load + s_wait_loadcnt 0 each -- B round
-        // trips in series before the first x load issues (the prep's dominant wait in the ATT trace, runs/att1).
+        // trips in series before the first x load issues (the prep's dominant wait in a thread trace).
         int tkl = -1;
         {
           const int r = rb + EXL3R4D_PF_PREP_RS * lane;
@@ -2169,7 +2114,7 @@ __global__ void __launch_bounds__(256) exl3r4d_pf_prep_kernel(Exl3r4dPrefill a) 
           } else {
             o = tk[i] >= 0 ? rotate128_math(xv[i], sr, p.x_bf16 == 0, lane) : (v2u)(0u);
           }
-          st_row<kStXr>((_Float16*)p.xr + (size_t)PF_XR_ROW(r - rbase) * p.xr_pitch + (size_t)m * w.cols + blk * 128 +
+          st_row<kStXr>((_Float16*)p.xr + (size_t)(r - rbase) * p.xr_pitch + (size_t)m * w.cols + blk * 128 +
                      4 * lane, o);
         }
       }
@@ -2177,7 +2122,7 @@ __global__ void __launch_bounds__(256) exl3r4d_pf_prep_kernel(Exl3r4dPrefill a) 
     }
     for (int r = (int)ent.y + rs; r < (int)ent.z; r += EXL3R4D_PF_PREP_RS) {
       const v2u o = prep_rotate<MATS>(p, w, r, m, blk, lane);
-      *(v2u*)((_Float16*)p.xr + (size_t)PF_XR_ROW(r - rbase) * p.xr_pitch + (size_t)m * w.cols + blk * 128 + 4 * lane) =
+      *(v2u*)((_Float16*)p.xr + (size_t)(r - rbase) * p.xr_pitch + (size_t)m * w.cols + blk * 128 + 4 * lane) =
           o;
     }
   }
@@ -2226,14 +2171,14 @@ __global__ void __launch_bounds__(256) exl3r4d_pf_mapprep_kernel(Exl3r4dPrefill 
     if (t >= MATS * blocks) continue;   // the narrower class's K
     const int m = t / blocks, blk = t - m * blocks;
     const v2u o = prep_rotate<MATS>(p, w, r, m, blk, lane);
-    st_row<kStXr>((_Float16*)p.xr + (size_t)PF_XR_ROW(r) * p.xr_pitch + (size_t)m * w.cols + blk * 128 + 4 * lane, o);
+    st_row<kStXr>((_Float16*)p.xr + (size_t)(r) * p.xr_pitch + (size_t)m * w.cols + blk * 128 + 4 * lane, o);
   }
 }
 
 // ----------------------------------------------------------------------------- host
 
 // The kernels this build serves: the configured MTX and NPW (exl3r4d_prefill.h), both forms; at K = 4 every A arm,
-// at the other K (R23: 2, 3, 5, 6) the shipped one (AM 0) -- the arms are K = 4 readings.
+// at the other K (2, 3, 5, 6) the default one (AM 0) -- the arms are K = 4 readings.
 template <int BITS, int MATS, bool RUN>
 static const void* pf_gemm_fn(int am, bool ys) {
   constexpr int X = EXL3R4D_PF_MTX, N = EXL3R4D_PF_NPW;
@@ -2252,7 +2197,7 @@ static const void* pf_gemm_fn_k(int gate_up, int run, int am, bool ys) {
   return run ? (gate_up ? pf_gemm_fn<BITS, 2, true>(am, ys) : pf_gemm_fn<BITS, 1, true>(am, ys))
              : (gate_up ? pf_gemm_fn<BITS, 2, false>(am, ys) : pf_gemm_fn<BITS, 1, false>(am, ys));
 }
-// XR: gate_up's map form with the copy row, AM 0 (the shipped A form).
+// XR: gate_up's map form with the copy row, AM 0 (the default A form).
 #if EXL3R4D_XR_ON
 static const void* pf_gemm_select_xr(int bits) {
   constexpr int X = EXL3R4D_PF_MTX, N = EXL3R4D_PF_NPW;
@@ -2371,7 +2316,7 @@ extern "C" int exl3r4d_launch_prefill(const Exl3r4dPrefill* a, int gate_up, int 
   }
   if ((!run && prep == 2 && !rot) || prep == 3) {
     // done above (2), or none (3)
-  } else if (!rot && (run || prep == 0)) {   // P4's prep kernel: one workgroup a live expert (find_run)
+  } else if (!rot && (run || prep == 0)) {   // the decode band's prep kernel: one workgroup a live expert (find_run)
     const int rc = exl3r4d_launch_prep(&a->g, gate_up, stream);
     if (rc != RAD_OK) return rc;
   } else if (!rot) {                     // by map entry
@@ -2401,11 +2346,11 @@ extern "C" int exl3r4d_launch_prefill(const Exl3r4dPrefill* a, int gate_up, int 
   return RAD_OK;
 }
 
-// XR's counters as a reading (prefill.c calls exl3r4d_xr_note on every launch with an XR mode): every 256th such launch of a
-// rank prints the rank's pinned slot (its last copy) and copies the rank's device counters into it on the launch's stream
-// (the engine's queue takes the async copy). exl3r4d_xr_rank_init (prefill.c's rad_host_pool_ranges, at start, with the
-// rank's card current) allocates the device counters and the pinned slots. No allocation or synchronisation on the
-// launch path.
+// The copy ring's counters as a reading (prefill.c calls exl3r4d_xr_note on every launch with an XR mode): every 256th
+// such launch of a rank prints the rank's pinned slot (its last copy) and copies the rank's device counters into it on
+// the launch's stream (the engine's queue takes the async copy). exl3r4d_xr_rank_init (prefill.c's
+// rad_host_pool_ranges, at start, with the rank's card current) allocates the device counters and the pinned slots. No
+// allocation or synchronisation on the launch path.
 #if EXL3R4D_XR_ON
 static unsigned long long* g_xr_hslot = nullptr;   // pinned [64 ranks][8]
 static unsigned long long* g_xr_dcnt[64];
@@ -2439,164 +2384,180 @@ extern "C" void exl3r4d_xr_note(int rank, void* stream) {
 }
 #endif
 
-// ============================================================================= lab notes
+// ============================================================================= Measurements behind the defaults
 //
-// READ BEFORE PROPOSING ANYTHING ABOUT THIS KERNEL. Every number: one gfx1201 card of 64 CUs (which one, and its
-// sessions, are in the plan folder's notes/p5.md), radiance-build:1.3.0 (e052a2ab), memory clock 1349 MHz under load,
-// precheck and kernel-log watchdog clean. Harness: tools/perfmoe.cpp --exl3-row exl3r4d_moe_*_pf (P4's: 48 routing
-// draws over 2 real-size pools, 500 ms warm-up, libr4d moe_gemm_w4a8 on the same routing in the same process, ABAB),
-// tp2 = rank 0's parity split (even experts 384 wide, odd 256), 512 experts, top-10, us a dispatch, median of 5.
-// Ledger: AI-Work/radiance-exl3-p5-prefill-20261011 (labbook; raw logs runs/<name>).
+// What every default and every refused alternative of this band rests on. Read it before changing a default or
+// proposing a form already listed here. Conditions: one gfx1201 card of 64 CUs, memory clock 1349 MHz under load,
+// tools/perfmoe.cpp --exl3-row exl3r4d_moe_*_pf (48 routing draws over 2 real-size pools, 500 ms warm-up, libr4d's
+// moe_gemm_w4a8 on the same routing in the same process as the baseline, the two interleaved ABAB), tp2 = rank 0's
+// parity split (even experts 384 wide, odd 256), 512 experts, top-10, us a dispatch, median of 5. Every adopted change
+// was checked byte-identical to the build before it by output hash. The decode band's counterpart is the measurements
+// at the end of exl3r4d.hip.
 //
-// WHERE THE BAND STANDS (runs/perf12, h_rot 1 = interface v3, build 486f9994 = main 70dda1c), exl3r4d / libr4d us:
+// WHERE THE BAND STANDS against libr4d, h_rot 1 (interface v3), exl3r4d / libr4d us:
 //   tp2      M=17         32           64           512          2048          4096
 //   gate_up  197.0/195.6  305.2/304.9  458.8/463.1  811.1/724.9  1640.8/1004.6 2930.8/1736.2
 //   down     103.7/97.0   151.6/145.3  225.5/217.9  399.1/428.5  698.7/750.1   1174.9/1196.5
-//   rocprofv3 (runs/trace3): the GEMMS are at or below libr4d below M ~ 1024 (gate_up M=512 GEMM 672.7 vs 710.9, M=32
-//   287.6 vs 302.1; down M=32 144.4 vs 142.0); what is over is gate_up's PREP: 15 / 110.6 / 329 us at M = 32 / 512 /
-//   2048, i.e. writing the rotated rows (52 / 210 MB) at DRAM speed, plus the GEMM reading them back at M=2048.
-//   The issue floor at M=2048 (minimum WMMA 0.38 ms + decode 0.46 ms at 100% issue) is ~0.84 ms against libr4d's whole
-//   0.95-1.0 ms: the prefill gate_up target needs the rows' round trip gone, not tuning.
+//   Traced, the GEMMs are at or below libr4d's below M ~ 1024 (gate_up M=512 GEMM 672.7 vs 710.9, M=32 287.6 vs
+//   302.1; down M=32 144.4 vs 142.0); what is over is gate_up's PREP: 15 / 110.6 / 329 us at M = 32 / 512 / 2048,
+//   i.e. writing the rotated rows (52 / 210 MB) at DRAM speed, plus the GEMM reading them back at M=2048. The issue
+//   floor at M=2048 (minimum WMMA 0.38 ms + decode 0.46 ms at 100% issue) is ~0.84 ms against libr4d's whole 0.95-1.0
+//   ms: closing the prefill gate_up gap needs the rows' round trip gone, not tuning.
 //
 // THE FORMS (prefill.c chooses, by slots per expert):
-//   run form  gate_up while 2 T <= 3 n_expert: one workgroup a (column block, live expert) via P4's find_run, the whole
-//             run in passes of 16 MTX rows, P4's prep kernel. 2 launches.
+//   run form  gate_up while 2 T <= 3 n_expert: one workgroup a (column block, live expert) via the decode band's
+//             find_run, the whole run in passes of 16 MTX rows, the decode band's prep kernel. 2 launches.
 //   map form  everything else: the map, the prep (gate_up: by map entry; down: map + prep by row in ONE launch), the
 //             GEMM by map entry. 3 / 2 launches.
 //
-// READINGS (each pre-registered; ledger seq in brackets):
-//   R2 trace [rocprofv3, runs/trace1] gate_up tp2 M=2048 as first built: GEMM 1329 us + P4's prep kernel 744 us (one
-//      workgroup an expert: the hottest expert's 443 rows x 40 tasks ran serially) + map 3.4 us; libr4d 938 us.
-//   R1 deletions [12, perf3] gate_up tp2 M=2048: decode -3%, WMMA -7% (of the total); M=512 -11% / -9%.
-//   R3 deletions [27, perf5] weight loads deleted -12% at M=32/512/2048: no single component is the cost.
-//   trace2 [runs/trace2, after V1/prep]: M=32 gate_up GEMM 283 us vs libr4d 301 (prep 22.5 + map 3.0 were the excess);
-//      M=512 GEMM 674.5 vs 709.7 (prep 99.5); M=2048 GEMM 1291 vs 944, prep 314 = writing the rotated rows: the prep
-//      writes T x 2 x 2560 x 2 B (210 MB at M=2048) and the GEMM reads them back -- 420 MB of DRAM beside 432 MB of
-//      weights. THAT ROUND TRIP AND THE GEMM'S ISSUE (~1.0 ms of decode + f16 WMMA by count at M=2048) ARE THE GAP.
+// WHERE THE TIME GOES (gate_up tp2 unless named):
+//   trace, M=2048, the first form: GEMM 1329 us + a prep kernel of one workgroup an expert 744 us (the hottest expert's
+//      443 rows x 40 tasks ran serially; hence the prep by map entry below) + map 3.4 us; libr4d 938 us.
+//   trace with the prep by map entry and buffer loads: M=32 GEMM 283 us vs libr4d 301 (prep 22.5 + map 3.0 were the
+//      excess); M=512 GEMM 674.5 vs 709.7 (prep 99.5); M=2048 GEMM 1291 vs 944, prep 314 = writing the rotated rows:
+//      the prep writes T x 2 x 2560 x 2 B (210 MB at M=2048) and the GEMM reads them back -- 420 MB of DRAM beside 432
+//      MB of weights. THAT ROUND TRIP AND THE GEMM'S ISSUE (~1.0 ms of decode + f16 WMMA by count at M=2048) ARE THE
+//      GAP.
+//   deletions: at M=2048 decode -3%, WMMA -7% (of the total); M=512 -11% / -9%; weight loads -12% at M=32/512/2048. At
+//      h_rot 1: decode deleted -10.6% (M=2048) / -9.8% (4096) / -3.5% (512); WMMA -4.2 / -4.5 / +2.4%; weight loads
+//      -8.8 / -12.0 / -13.3%. No single component is the cost.
+//   rows folded onto a cache-resident region (a deletion build): M=2048 -15%, M=4096 -13%: the rows' round
+//      trip is worth at most that even if free.
+//   A loads deleted (a deletion build): +0.2% at 2048 (-5.3% at 4096): A traffic is NOT the cost; A + W loads
+//      deleted -5.7% / -9.9%.
+//   thread trace at 2048, before the deeper weight prefetch: s_wait_loadcnt 54% of summed cycles, WMMA 7.8%, VALU 15%
+//      -- the waits are for loads issued one k-step earlier. With it (the defaults): the gate_up GEMM is ISSUE
+//      bound (VALU 62% of cycles, the decode ~51%, WMMA 11%, epilogue barriers 11%, load waits 7.5%); down's GEMM is
+//      memory-latency bound (load waits 56%).
+//   f16 WMMA and VALU SERIALIZE on a SIMD at saturation (tests/gpu/prefill/mix.hip: the same waves take 0.94-0.99 of
+//      the sum, split waves half the sum), so the floor is WMMA + decode + rotation VALU, not DRAM.
 //
-// LEVERS AND ARMS:
-//   ADOPTED  map form's prep by map entry (EXL3R4D_PF_PREP digit 1) [22]: gate_up M=2048 -16%, M=4096 -20%.
-//   ADOPTED  one form for the band, P4's decode kernels off (EXL3R4D_PF_XN_* 0) [6, 14]: down M=32 -15%, M=64 -20%.
-//   ADOPTED  P4's V1b buffer loads (EXL3R4D_PF_BUF 1) and V1a hash (shared header) [30]: -2..-9% each, both ops.
-//   ADOPTED  run form for gate_up below the crossover (EXL3R4D_PF_RN_GU 3) [33]: M=17 -3.6%, M=32 -2.1%.
-//   ADOPTED  down: map + prep in one launch (EXL3R4D_PF_PREP digit 2) [38]: -1.3..-1.7% (small, consistent).
-//   REFUTED  Q3 rotate-in-K-loop (AM 1) [4]: gate_up M=2048 +5%, down +21..+38%; in the run form +56..+60% [34]; in
-//            down's map form +25..+64% [39]. As written the rotation sits between two barriers each 128-K block with
-//            its loads exposed. Reopen ONLY with the next block's x staged ahead (16-B loads into registers one pass
-//            early) -- the A round trip above is the remaining prefill gap and this is its only cure.
-//   REFUTED  A staged through LDS once a workgroup (AM 2) [23]: -1..+4%: the four waves' redundant A loads are L2 hits.
-//   REFUTED  MTX 8 NPW 1 [5]: +26% (16-wave workgroups at 217 VGPRs: one a WGP). MTX 8 NPW 2 spills (res.sh 177).
-//   REFUTED  MUL24 hash [13]: -0.1..-2% (superseded by V1a). PF 4: -3%; plain loads: -1.5% [27] (not adopted).
-//   REFUTED  run form for down [33]: +8..+14% (20 column blocks x every live expert scanning expert_offset).
-//   REFUTED  AM 3, the rotation in the K loop pipelined one pass ahead [45-47]: gate_up M=2048 +25%, run form M=32 +81%,
-//            down +49..+62% (P4: the compiler schedules such a loop dependency-bound). Kept as an arm.
-//   READING  rows folded onto a cache-resident region (EXL3R4D_PF_ABLATE_XRCACHE) [52]: gate_up M=2048 -15%, M=4096 -13%:
-//            the round trip is worth at most that even if free.
-//   REFUTED  MTX 6 / MTX 8 + PF 1 [55]: +4.7% at M=512 (6 waves a SIMD, not 7), -3.3% at 4096; MTX 8 PF 1 +11..+35%.
-//   REFUTED  down on P4's decode kernels with h_rot [59]: M=32 +2.6%, M=64 +6.3%.
-//   REFUTED  the map form in expert chunks of 16 / 32 MiB of rows (EXL3R4D_PF_CHUNK_MB) [63]: +4.5..+21%: each chunk's
-//            prep -> GEMM is serialised with a short-grid tail. Reopen only with prep and GEMM in ONE launch (D18).
-//   REFUTED  G 128-column blocks a GEMM workgroup [66]: down run form G 4 +2.0%, G 10 +12.4%; and the loop around the
-//            body costs gate_up's run form +30% even at G 1 (VGPRs 215 -> 241). Reverted.
-//   SETTLED  the rotation in the GEMM is its MATH [69, perf16]: per wave per K pass (64 WMMA) AM 0 960 instructions,
-//            AM 3 3228 (490 s_delay_alu), AM 3 with the math deleted 1030 (18); timed, M=512 810 / 1099 / 878 us, M=2048
-//            1642 / 2037 / 1497. ~137 instructions a 128-wide row block, done again in each of the 3 (2) column-block
-//            workgroups: a schedule fix removes the stalls, not the work. Even FREE it is worth <= 9% at M=2048 and
-//            loses at 512; a ring rotating each row once keeps 1/3 of it (~break-even). Dead for gate_up prefill;
-//            reopen only with a rotation several times cheaper than rotate128_math.
-//   ADOPTED  THE SCRATCH CAP (EXL3R4D_PF_SCRATCH_MB 46) [72, perf18]: above 46 MiB of rows the map form runs in
-//            balanced chunks by row (prep then GEMM a chunk, one rows buffer; the map kernel writes the chunk table).
-//            Declared scratch at the 2048-token band top 200 -> ~46 MiB a card (the baseline's: 47): that VRAM is KV the
-//            cache lends the expert slab. Per op vs uncapped, tp2: M=512 +3.4%, 768 -6.8%, 1024 -4.0%, 2048 +0.2%,
-//            4096 +3.6% (tp1 -0.4..+3.0%); 32 MiB +5.6% at 2048. The first form (chunks of RMAX rows, the last short):
-//            M=512 +6.0%.
-//   R23      the kernels are templated on K (2..6, mul1): Plan<K> / decode_frag<K> are the shared decode's; the A arms
-//            (AM 1..3) are instantiated at K = 4 only. First form (global word loads, the general state hash): K loop
-//            per wave (MT 4, 16 WMMA) K 2 219 instructions, 3 255, 4 240, 6 272, no spills -- but K=3 ran +24..31%
-//            SLOWER than K=4 at M=17..64 on 25% fewer bytes (48% of bandwidth, runs/kperf1 [76]). Now P4's pair: the
-//            buffer form at every K (EXL3R4D_PF_KX_BUF) + the shared header's packed-pair hash (EXL3R4D_KX_PAIR).
-//            Final (runs/kperf4 [83]), tp2 us K=3 vs K=4: gate_up +2.7/+0.5/-1.7/+0.3/+2.3%, down +3.5/+3.9/+2.3/+1.1/
-//            +3.3% at M=17/32/64/512/2048 -- K=3 matches K=4 but is issue-bound (decode 262 vs 240 instructions a step)
-//            on its 25% fewer bytes; K=2 0..-13%, K=5 +18..30%, K=6 +35..45%. gate_up's run form at K = 4 only
-//            (EXL3R4D_PF_RN_GU_KX 0): at K = 3 its MT 1 loop compiles to 256 instructions with 22 s_delay_alu (the
-//            map form's: 236 / 1) and ran +35% [kperf3].
-//   READING  deletions at h_rot 1 [86, del5], gate_up tp2: decode deleted -10.6% (M=2048) / -9.8% (4096) / -3.5% (512);
-//            WMMA deleted -4.2 / -4.5 / +2.4%; weight loads deleted -8.8 / -12.0 / -13.3%. No single term is the cost.
-//            MTX 8 (one decode for a 128-row entry) saves 14% of decodes at 2048 and 31% at 4096: <= -1.5% / -3.0%
-//            before its own LDS and barrier costs -- NOT BUILT.
-//   REFUTED  prep of chunk c + 1 by extra workgroups of chunk c's GEMM launch, two rows buffers in the cap [89, copa1]:
-//            +26% (64 workgroup rows) .. +67% (16) at M=2048, the same at 512..4096. The prep needs ~1/5 of the device
-//            for its time and the latency-bound GEMM leaves no idle slots; dispatched after the GEMM's, the prep
-//            workgroups extend every launch's tail.
-//   PLAYBOOK ROUND 1 (libr4d's prefill structure read: notes/p5.md "Prefill playbook"), gate_up tp2 h_rot 1 M=2048,
-//   every arm through the main group's bounds first (runs/arm-*), timed in runs/occ2 [93, 94]:
-//   REFUTED  more waves a SIMD: EXL3R4D_PF_WPE 7 (216 VGPRs, 14 spills) +0.6%, 8 (192, 96 spills) +5.0%.
-//   REFUTED  A staged once a WG a pass in LDS (AM 2, its rows fixed for the scratch cap -- it read past the buffer and
-//            faulted the card once, 2026-10-12 02:32Z, before the fix) +23.5%.
-//   READING  A loads deleted (EXL3R4D_PF_ABLATE_ALOAD) +0.2% at 2048 (-5.3% at 4096): A traffic is NOT the cost;
-//            A + W loads deleted -5.7% / -9.9%.
-//   STATIC   sched_group_barrier (EXL3R4D_PF_SGB 1 grouped: 239 instructions / 0 s_delay_alu; 2 a tile at a time:
-//            246 / 3) gives nothing over the compiler's 240 / 0 -- not timed.
-//   ROUND 2 (2026-10-12, goal now PRACTICAL PEAK; gate_up tp2 h_rot 1, us at M=512/1024/2048/4096, every arm through
-//   the main group's bounds and byte-identical to base by output hash; runs/perf-r1, r2, r4):
-//   READING  ATT thread trace of this GEMM at 2048 (runs/att1; recipe notes/tooling.md): s_wait_loadcnt 54% of summed
-//            cycles, WMMA 7.8%, VALU 15% -- the waits are for loads issued one k-step earlier.
-//   REFUTED  weights deeper (EXL3R4D_PF_WSTAGES) [99]: 4 steps ahead -1.0/-2.4/-4.0/-9.0% (replicated -4.2% / -9.1%),
-//            down +0.2..+3.2%; 8 steps +13%, both operands 4 deep (PF_STAGES 4) +6%. Predicted -10..-25% at 2048.
-//   REFUTED  the prep's rows batched (EXL3R4D_PF_PREP_B 4 / 8) [100]: prep 341 -> 330 us, op unchanged: the prep writes
-//            210 MB at ~630 GB/s, write-bandwidth bound.
-//   READING  tile shapes (the handoff's queue) vs base 826/1595/3001: MTX 3 825/1614/2937, MTX 2 826/1707/3132, MTX 2
-//            NPW 4 832/1691/3105, MTX 3 NPW 4 831/1604/2869 -- none beats MTX 4 / NPW 2.
-//   REFUTED  AM 4, gate_up fused (each row rotated once, no prep, no rows scratch) [106]: fu0 1103/1344/1879/3085, the
-//            rotation math mid-pass 1123/1363/1899/3113, + weights 4 deep 1045/1288/1817/3006 vs base 826/1055/1599/3005.
-//            Kept (off) for the readings below; see notes/p5.md round 2.
-//   READING  f16 WMMA and VALU SERIALIZE on a SIMD at saturation (tests/gpu/prefill/mix.hip, runs/m1-C: same waves
-//            0.94-0.99 of the sum, split waves half the sum) -> the floor is WMMA + decode + rotation VALU, not DRAM.
-//   READING  AM 4 deletions at 2048 (fa0 1834): no WMMA 1326, no decode 1297, no weight loads 1760, no barriers 1842,
-//            no epilogue 1615, all four K-loop terms 709 -- serial sums; MT-class split (FU_SPLIT) -1%.
-//   SMALL    svh before the K loop (EXL3R4D_PF_SVH_EARLY): gate_up +-0.2%, down -0.4..-1.5%; + down's suh too (local
-//            epilogue pf_epi_gu, EXL3R4D_PF_EPI_PRE, byte-identical to epilogue_block): gate_up -0.3% (w4 + it, 2048).
-//   REFUTED  AM 5 (EXL3R4D_PF_AM_MAP=5: the shipped (entry, cb) workgroups merged into one of NCB groups of 8 waves
-//            sharing each row's rotation in LDS; 213 VGPRs): 1076/1313/1812/2950 vs base 826/1057/1595/2987 (runs/m4-C).
-//            Byte-identical on main/tops/hrot.
-//   ADOPTED  gate_up weights 4 k-steps ahead (EXL3R4D_PF_WSTAGES_GU 4) and down's svh before the K loop
-//            (EXL3R4D_PF_SVH_EARLY_DN 1) -- runs/ad-C: gate_up 826/1053/1592/2978 -> 818/1027/1525/2700, down
-//            388/461/671/1137 -> 385/460/667/1123 at M=512/1024/2048/4096; bit-identical.
-//   READING  ATT (runs/att2): the adopted gate_up GEMM is ISSUE-bound (VALU 62% of cycles, the decode ~51%, WMMA 11%,
-//            epilogue barriers 11%, load waits 7.5%); down's GEMM is memory-latency bound (load waits 56%).
-//   REFUTED  down G column blocks a workgroup with the ring across them (EXL3R4D_PF_DN_G, 204 VGPRs): G2 +0.3..+1.4%,
-//            G4 +2..+3%, G5 +3..+4% vs the adopted build (runs/dg-C).
-//   REFUTED  PAIR (EXL3R4D_PF_PAIR: 128-row entries, entries of > 4 blocks on a 16-wave workgroup of two sets sharing
-//            each tile's decode through LDS, a barrier a k-step) [ledger pair-decode]: 888/1215/1854/3527 vs 818/1032/
-//            1524/2700 (runs/pr-C); capped at 192 VGPRs (PAIR_WPE 8) no better. Byte-identical. Third 16-wave design
-//            synchronised inside the K loop to lose (AM 4, AM 5): decode -> LDS -> barrier -> WMMA serialises a step.
+// ADOPTED (the defaults):
+//   the map form's prep by map entry (EXL3R4D_PF_PREP gate_up digit 1): gate_up M=2048 -16%, M=4096 -20%.
+//   one form for the band, the decode kernels off above M = 16 (EXL3R4D_PF_XN_* 0): down M=32 -15%, M=64 -20%; down on
+//      the decode kernels with h_rot 1 also loses (M=32 +2.6%, M=64 +6.3%).
+//   buffer loads (EXL3R4D_PF_BUF 1) and the shared header's state hash: -2..-9% each, both ops.
+//   the run form for gate_up below the crossover (EXL3R4D_PF_RN_GU 3): M=17 -3.6%, M=32 -2.1%.
+//   down: map + prep in one launch (EXL3R4D_PF_PREP down digit 2): -1.3..-1.7% (small, consistent).
+//   gate_up's weights 4 k-steps ahead (EXL3R4D_PF_WSTAGES_GU 4): -1.0/-2.4/-4.0/-9.0% at M=512/1024/2048/4096,
+//      replicated; down stays at 2 (4: +0.2..+3.2%, 208 VGPRs); 8 steps +13%, both operands 4 deep (PF_STAGES 4) +6%.
+//   down's svh before the K loop (EXL3R4D_PF_SVH_EARLY_DN 1): -0.4..-1.5% at M=512..4096; gate_up +-0.2% (off). With
+//      down's suh too (the local epilogue pf_epi_gu, EXL3R4D_PF_EPI_PRE, byte-identical to epilogue_block): gate_up
+//      -0.3% at 2048. The two adopted together: gate_up 826/1053/1592/2978 -> 818/1027/1525/2700, down
+//      388/461/671/1137 -> 385/460/667/1123 us at M=512/1024/2048/4096.
+//   THE SCRATCH CAP (EXL3R4D_PF_SCRATCH_MB 46): above 46 MiB of rows the map form runs in balanced chunks by row (prep
+//      then GEMM a chunk, one rows buffer; the map kernel writes the chunk table). Declared scratch at the 2048-token
+//      band top falls from 200 to ~46 MiB a card (the baseline's: 47); that VRAM is KV the cache lends the expert slab.
+//      Per op vs uncapped, tp2: M=512 +3.4%, 768 -6.8%, 1024 -4.0%, 2048 +0.2%, 4096 +3.6% (tp1 -0.4..+3.0%); 32 MiB
+//      +5.6% at 2048. Chunks of RMAX rows with a short last one instead of balanced chunks: M=512 +6.0%. With
+//      EXL3R4D_PF_LPT 2: uncapped tp2 +25.5% at 2048, 96 MiB +6.7%, 56 MiB tp1 M=512 +14.5%, 32 / 40 MiB slower: 46
+//      stays (xr must stay in the 64 MB last-level cache).
+//   EXL3R4D_PF_LPT 2 (exl3r4d_prefill.h; pf_order_build), each launch takes whole experts longest first: tp2 -2.0 /
+//      -3.9 / -4.35%, tp1 -1.0 / -0.1 / -1.3% at M = 512 / 1024 / 2048; same bits. LPT 1 (entries longest first, an
+//      expert's remainder split from its tile): tp1 +0.2..+0.4% at M >= 1024. See "gate_up's map form at M >= 512".
+//   the prep in batches of 8 rows with the lean rotation (EXL3R4D_PF_PREP_B 8, EXL3R4D_PF_PREP_FAST 1): prep 330 ->
+//      289 us at M=2048; gate_up -2.4..-2.6% at 2048, -4.7..-4.8% at 4096, +-0.3% at 512/1024.
+//   THE STREAMED y (the YS kernels, pf_epi_dn_ys; prefill.c EXL3R4D_PF_YNT_MB 8): see "what the band leaves in L2".
 //
-// P10-K1 (2026-10-15, radiance 1.6.0; ledger AI-Work/radiance-exl3-k1-pfcache-20261015, notes/p10-k1.md): WHAT THE BAND
-// LEAVES BEHIND. P9-L10 found the op after our _pf ops +3..9 us slower than after libr4d's. Probe = perfmoe --probe-gap -1
-// (one libr4d dispatch of the next layer timed after ours minus after libr4d's), 0000:03:00.0, two rounds.
-//   SETTLED  the cause: our own dirty rows (xr, h, y) stay in L2 past our op because the K loop's weight stream is
-//            NONTEMPORAL (EXL3R4D_PF_NT 1) and does not displace them; libr4d's temporal stream writes its own back while
-//            it runs. EXL3R4D_PF_NT 0 removes the penalty at every cell (runs/probeA-1) -- L10's "NT 0" control had built
-//            the DECODE band's EXL3R4D_NT, not this one -- but costs down +6..+13 us at M = 32: not a lever.
-//   REFUTED  last-use A loads (EXL3R4D_PF_ATH 3, TH_LOAD_LU) of the dead rows: penalty unchanged. WB stores (STH 3):
-//            penalty up (down 8..17 us faster at M = 64, lines kept longer).
-//   REFUTED  NT stores of xr (the decode band's EXL3R4D_STH_XR 1, which writes the run form's xr too): the _pf chain
-//            gate_up -> down + next op nets +2.0 / -2.4 us at tp2 M = 32 / 64 and the decode chain M = 16 +7.5 us (its
-//            GEMM reads xr right after the prep); the map form's own xr (EXL3R4D_PF_STH_XR 1): gate_up +53 / +225 us at
-//            tp2 M = 512 / 2048 (the GEMM must find its rows in cache). NT h (EXL3R4D_PF_STH_H 1): within +-0.5 us of y alone.
-//   ADOPTED  THE STREAMED y (the YS kernels, pf_epi_dn_ys; prefill.c EXL3R4D_PF_YNT_MB 8): y staged in LDS, stored a
-//   (provis.) whole 256-byte row a wave instruction with TH_STORE_NT, when y >= 8 MiB. NT on the shipped epilogue's partial
-//            lines cost down +7..9 us at M = 32; staged, the staging alone is +-0.4 us. Chain + next op, us a layer, tp2 /
-//            tp1: M=256 -6.5 / -14.2, 512 -34.7 / -46.3, 1024 -34.9 / -35.1, 2048 -26.1 / -15.9 (runs/probeD-1); at
-//            M = 32 / 64 / 128 (tp2) -2.3 / +1.2 / +0.4: no gain, so the verify band keeps the shipped kernels. Same bits
-//            (suites byte-identical). Op gate (runs/gate-1): down -2.6 / -1.8 % (tp1) and -2.9 / -1.9 % (tp2) at M = 512
-//            / 2048, +-0.3 % elsewhere. Engine: mini prefill 8K / 24K +0.09 / +0.06 % (under its resolution; predicted
-//            ~0.2 %), TTFT C=8 -1.1 %; tp2 MTP C=8 / 16 unchanged, ident 005dcf9faa178d1e. PROVISIONAL: the second
-//            instrument shows the direction, not a resolved step-time change; revert = EXL3R4D_PF_YNT_MB 0.
-//   NOT BUILT the brief's rotate-on-load (no xr): AM 1 / 3 / 4 / 5 above already measured it, +56..+81 % in the run form.
-//   READING  vs libr4d (base op time): gate_up tp2 0.98 / 0.95 / 1.03 / 1.13 / 1.50 at M = 32 / 64 / 128 / 512 / 2048,
-//            tp1 0.93 / 0.93 / 0.98 / 0.89 / 1.18; down 0.89..0.97 everywhere. The band's remaining gap is gate_up at
-//            M >= 512 (the floor reading above), not the verify band.
+// THE KERNELS ACROSS K (2..6, mul1): Plan<K> / decode_frag<K> are the shared decode's; the A forms AM 1..3 are
+//   instantiated at K = 4 only. With global word loads and the general state hash, the K loop a wave (MT 4, 16 WMMA)
+//   was K 2 219 instructions, 3 255, 4 240, 6 272, no spills -- but K=3 ran +24..31% SLOWER than K=4 at M=17..64 on
+//   25% fewer bytes (48% of bandwidth). Hence the buffer form at every K (EXL3R4D_PF_KX_BUF) + the shared header's
+//   packed-pair hash (EXL3R4D_KX_PAIR). With them, tp2 K=3 vs K=4: gate_up +2.7/+0.5/-1.7/+0.3/+2.3%, down
+//   +3.5/+3.9/+2.3/+1.1/+3.3% at M=17/32/64/512/2048 -- K=3 matches K=4 but is issue-bound (decode 262 vs 240
+//   instructions a step) on its 25% fewer bytes; K=2 0..-13%, K=5 +18..30%, K=6 +35..45%. gate_up's run form at K = 4
+//   only (EXL3R4D_PF_RN_GU_KX 0): at K = 3 its MT 1 loop compiles to 256 instructions with 22 s_delay_alu (the map
+//   form's: 236 / 1) and ran +35%.
+//
+// REFUSED (kept as arms where the code still has them; each with what would reopen it):
+//   rotate in the K loop (AM 1): gate_up M=2048 +5%, down +21..+38%; in the run form +56..+60%; in down's map form
+//      +25..+64%. As written the rotation sits between two barriers each 128-K block with its loads exposed.
+//   AM 3, the rotation in the K loop pipelined one pass ahead: gate_up M=2048 +25%, run form M=32 +81%, down
+//      +49..+62% (the compiler schedules such a loop dependency-bound).
+//   WHY THE ROTATION IN THE GEMM LOSES -- its MATH: per wave per K pass (64 WMMA) AM 0 960 instructions, AM 3 3228 (490
+//      s_delay_alu), AM 3 with the math deleted 1030 (18); timed, M=512 810 / 1099 / 878 us, M=2048 1642 / 2037 /
+//      1497. ~137 instructions a 128-wide row block, done again in each of the 3 (2) column-block workgroups: a
+//      schedule fix removes the stalls, not the work. Even FREE it is worth <= 9% at M=2048 and loses at 512; a ring
+//      rotating each row once keeps 1/3 of it (~break-even). Reopen only with a rotation several times cheaper than
+//      rotate128_math.
+//   AM 4, gate_up fused (each row rotated once, no prep, no rows scratch): 1103/1344/1879/3085 us, the rotation math
+//      mid-pass 1123/1363/1899/3113, + weights 4 deep 1045/1288/1817/3006 vs base 826/1055/1599/3005 at
+//      M=512/1024/2048/4096. Its deletions at 2048 (1834 us): no WMMA 1326, no decode 1297, no weight loads 1760, no
+//      barriers 1842, no epilogue 1615, all four K-loop terms 709 -- serial sums; an MT-class split (FU_SPLIT) -1%.
+//   AM 5 (EXL3R4D_PF_AM_MAP=5: the (entry, cb) workgroups merged into one of NCB groups of 8 waves sharing each row's
+//      rotation in LDS; 213 VGPRs): 1076/1313/1812/2950 vs base 826/1057/1595/2987. Byte-identical.
+//   A staged through LDS once a workgroup (AM 2): -1..+4% (the four waves' redundant A loads are L2 hits); once a
+//      workgroup a pass: +23.5%. Its rows are offset for the scratch cap (without that it reads past the rows buffer
+//      and faults the card).
+//   PAIR (EXL3R4D_PF_PAIR: 128-row entries, entries of > 4 blocks on a 16-wave workgroup of two sets sharing each
+//      tile's decode through LDS, a barrier a k-step): 888/1215/1854/3527 vs 818/1032/1524/2700; capped at 192 VGPRs
+//      (PAIR_WPE 8) no better. Byte-identical. With AM 4 and AM 5 the third 16-wave design that synchronises inside
+//      the K loop to lose: decode -> LDS -> barrier -> WMMA serialises a step.
+//   MTX 8 NPW 1: +26% (16-wave workgroups at 217 VGPRs: one a WGP). MTX 8 NPW 2 spills. MTX 6 / MTX 8 + prefetch 1:
+//      +4.7% at M=512 (6 waves a SIMD, not 7), -3.3% at 4096; MTX 8 prefetch 1 +11..+35%. MTX 8 with one decode for a
+//      128-row entry would save 14% of decodes at 2048 and 31% at 4096: <= -1.5% / -3.0% before its own LDS and
+//      barrier costs, so not built.
+//   tile shapes vs MTX 4 / NPW 2 (826/1595/3001 us at M=512/2048/4096): MTX 3 825/1614/2937, MTX 2 826/1707/3132, MTX
+//      2 NPW 4 832/1691/3105, MTX 3 NPW 4 831/1604/2869 -- none beats MTX 4 / NPW 2.
+//   more waves a SIMD: EXL3R4D_PF_WPE 7 (216 VGPRs, 14 spills) +0.6%, 8 (192, 96 spills) +5.0%.
+//   the MUL24 state hash: -0.1..-2% (superseded by the shared header's hash). Prefetch 4: -3%; plain weight loads
+//      (EXL3R4D_PF_NT 0): -1.5% -- not adopted (see the L2 section below for what NT 0 costs down).
+//   the run form for down (EXL3R4D_PF_RN_DN 0): +8..+14% (20 column blocks x every live expert scanning
+//      expert_offset).
+//   the map form in expert chunks of 16 / 32 MiB of rows (EXL3R4D_PF_CHUNK_MB): +4.5..+21%: each chunk's prep -> GEMM
+//      is serialised with a short-grid tail. Reopen only with prep and GEMM in ONE launch.
+//   G 128-column blocks a GEMM workgroup: down run form G 4 +2.0%, G 10 +12.4%, and the loop around the body costs
+//      gate_up's run form +30% even at G 1 (VGPRs 215 -> 241). Down G column blocks a workgroup with the ring across
+//      them (EXL3R4D_PF_DN_G, 204 VGPRs): G2 +0.3..+1.4%, G4 +2..+3%, G5 +3..+4%.
+//   the prep of chunk c + 1 by extra workgroups of chunk c's GEMM launch, two rows buffers in the cap: +26% (64
+//      workgroup rows) .. +67% (16) at M=2048, the same at 512..4096. The prep needs ~1/5 of the device for its time
+//      and the latency-bound GEMM leaves no idle slots; dispatched after the GEMM's, the prep workgroups extend every
+//      launch's tail.
+//   the prep's rows batched alone (EXL3R4D_PF_PREP_B 4 / 8 without EXL3R4D_PF_PREP_FAST): prep 341 -> 330 us, op
+//      unchanged: the prep writes 210 MB at ~630 GB/s, write-bandwidth bound. With the lean rotation it pays (above).
+//   sched_group_barrier (EXL3R4D_PF_SGB 1 grouped: 239 instructions / 0 s_delay_alu; 2 a tile at a time: 246 / 3):
+//      nothing over the compiler's 240 / 0, so not timed.
+//
+// WHAT THE BAND LEAVES IN L2. The op after this band's _pf ops ran +3..9 us slower than after libr4d's (measured as one
+//   libr4d dispatch of the next layer timed after ours minus after libr4d's: perfmoe --probe-gap -1).
+//   the cause: this band's own dirty rows (xr, h, y) stay in L2 past the op because the K loop's weight stream is
+//      NONTEMPORAL (EXL3R4D_PF_NT 1) and does not displace them; libr4d's temporal stream writes its own back while it
+//      runs. EXL3R4D_PF_NT 0 removes the penalty at every cell but costs down +6..+13 us at M = 32, so NT stays 1.
+//      (The decode band's EXL3R4D_NT is a separate switch and does not affect this band.)
+//   refused: last-use A loads (EXL3R4D_PF_ATH 3, TH_LOAD_LU) of the dead rows: penalty unchanged. WB stores (STH 3):
+//      penalty up (down 8..17 us faster at M = 64, lines kept longer). NT stores of xr in the decode band's unit
+//      (EXL3R4D_STH_XR 1, which writes the run form's xr too): the _pf chain gate_up -> down + next op nets +2.0 / -2.4
+//      us at tp2 M = 32 / 64 and the decode chain M = 16 +7.5 us (its GEMM reads xr right after the prep); the map
+//      form's own xr (EXL3R4D_PF_STH_XR 1): gate_up +53 / +225 us at tp2 M = 512 / 2048 (the GEMM must find its rows in
+//      cache). NT h (EXL3R4D_PF_STH_H 1): within +-0.5 us of y alone.
+//   adopted, THE STREAMED y (the YS kernels, pf_epi_dn_ys; prefill.c EXL3R4D_PF_YNT_MB 8): y staged in LDS, stored a
+//      whole 256-byte row a wave instruction with TH_STORE_NT, when y >= 8 MiB. NT on the regular epilogue's partial
+//      lines cost down +7..9 us at M = 32; staged, the staging alone is +-0.4 us. Chain + next op, us a layer, tp2 /
+//      tp1: M=256 -6.5 / -14.2, 512 -34.7 / -46.3, 1024 -34.9 / -35.1, 2048 -26.1 / -15.9; at M = 32 / 64 / 128 (tp2)
+//      -2.3 / +1.2 / +0.4: no gain, so the verify band keeps the regular kernels. Same bits. Op alone: down -2.6 /
+//      -1.8% (tp1) and -2.9 / -1.9% (tp2) at M = 512 / 2048, +-0.3% elsewhere. In the engine: prefill of 8K / 24K
+//      tokens +0.09 / +0.06% (under the measurement's resolution; ~0.2% expected), TTFT at 8 streams -1.1%, MTP decode
+//      at 8 / 16 streams unchanged, output identical. The engine numbers show the direction, not a resolved step-time
+//      change; EXL3R4D_PF_YNT_MB 0 turns it off.
+//   rotate-on-load (no xr) was not built for this: AM 1 / 3 / 4 / 5 above already measured it, +56..+81% in the run
+//      form.
+//   against libr4d (base op time): gate_up tp2 0.98 / 0.95 / 1.03 / 1.13 / 1.50 at M = 32 / 64 / 128 / 512 / 2048, tp1
+//      0.93 / 0.93 / 0.98 / 0.89 / 1.18; down 0.89..0.97 everywhere. The band's remaining gap is gate_up at M >= 512
+//      (the floor reading above), not the verify band.
+//
+// GATE_UP'S MAP FORM AT M >= 512, where tp2 reads 1.50x libr4d and tp1 1.18x (M = 2048):
+//   not the class mix: ONE class at width 640 / 384 / 256 reads 1.18 / 1.25 / 1.65x libr4d. Time is linear in the
+//      width -- this kernel 3.18 us a column + ~520 us, libr4d 3.55 us a column + ~0 (M = 2048): the width-proportional
+//      GEMM is faster than libr4d's; the tp2 excess is a WIDTH-INDEPENDENT ~520 us (M=512 ~181, 1024 ~312) = the prep
+//      (~287 us: xr is T x 2 x K whatever the width) + ~240 us inside the 5 scratch-cap GEMM launches + gaps.
+//   workgroup stamps (EXL3R4D_PF_WGSTAMP): a launch at tp2 M = 2048 is ~3.8 rounds of 96 resident workgroups; 50-56 us
+//      of each launch's 250-270 is lost to its tail (64-row workgroups ~85 us, the grid in expert order). A
+//      workgroup's time is mostly fixed: ~38 us + ~12 us a 16-row block (its expert tile's stream and decode). Hence
+//      EXL3R4D_PF_LPT 2 above.
+//   deletions at tp2 M = 2048: decode -4.4%, WMMA -1.9%, weight loads -9.6%, A loads -2.0%, epilogue -3.2%: nothing
+//      dominates. The f16 WMMA floor (22-26% of 199 TF/s reached) is a floor (no precision change).
+//   what remains: the prep (~19% of the tp2 op, ~71% of its issue bound) and the fixed per-workgroup tile cost of
+//      remainder entries (MTX 8 / PAIR, refused above on registers).
 
 #if EXL3R4D_PF_WGS_ON
 extern "C" __attribute__((visibility("default"))) int exl3r4d_pfstamp_clear(void* stream) {
@@ -2625,32 +2586,13 @@ extern "C" __attribute__((visibility("default"))) int exl3r4d_pfstamp_read(unsig
   return (int)(cnt < (unsigned)n ? cnt : (unsigned)n);
 }
 #endif
-//
-// P10-K3 (2026-10-15, radiance 1.6.0; ledger AI-Work/radiance-exl3-k3-gateup-20261015, notes/p10-k3.md): gate_up's map
-// form at M >= 512, tp2 1.50x libr4d where tp1 is 1.18x (M = 2048).
-//   READING  not the class mix: ONE class at width 640 / 384 / 256 reads 1.18 / 1.25 / 1.65x libr4d. Time is linear in the
-//            width -- ours 3.18 us a column + ~520 us, libr4d 3.55 us a column + ~0 (M = 2048): the width-proportional
-//            GEMM is faster than libr4d's; the tp2 excess is a WIDTH-INDEPENDENT ~520 us (M=512 ~181, 1024 ~312) = the
-//            prep (~287 us: xr is T x 2 x K whatever the width) + ~240 us inside the 5 scratch-cap GEMM launches + gaps.
-//   READING  stamps (EXL3R4D_PF_WGSTAMP): a launch at tp2 M = 2048 is ~3.8 rounds of 96 resident workgroups; 50-56 us of
-//            each launch's 250-270 is lost to its tail (64-row workgroups ~85 us, the grid in expert order). A
-//            workgroup's time is mostly fixed: ~38 us + ~12 us a 16-row block (its expert tile's stream and decode).
-//   READING  deletions at tp2 M = 2048: decode -4.4 %, WMMA -1.9 %, weight loads -9.6 %, A loads -2.0 %, epilogue -3.2 %:
-//            nothing dominates. The f16 WMMA floor (22-26 % of 199 TF/s reached) is a floor (no precision change).
-//   ADOPTED  EXL3R4D_PF_LPT 2 (exl3r4d_prefill.h; pf_order_build): each launch takes whole experts longest first:
-//   (provis.) tp2 -2.0 / -3.9 / -4.35 %, tp1 -1.0 / -0.1 / -1.3 % at M = 512 / 1024 / 2048 (runs/c-1, d-1); same bits
-//            (suites main / tp / mod4 / quick / tops byte-identical). REFUTED LPT 1 (entries longest first, an expert's
-//            remainder split from its tile): tp1 +0.2..+0.4 % at M >= 1024. The scratch cap with LPT 2: uncapped tp2
-//            +25.5 % at 2048, 96 MiB +6.7 %, 56 MiB tp1 M=512 +14.5 %, 32 / 40 MiB slower: 46 stays (xr must stay in the
-//            64 MB last-level cache). LEFT: the prep (~19 % of the tp2 op, ~71 % of its issue bound) and the fixed
-//            per-workgroup tile cost of remainder entries (MTX 8 / PAIR, refuted above on registers).
 
-// EXL3R4D_OPSTAMP (P10-K5 TTFT ledger, READING ONLY, never shipped): each prefill-band op (prefill.c's exl3r4d_pf_launch)
-// is bracketed on its stream by a one-wave kernel that takes the next slot of a device counter and writes {site, rows,
-// device clock (s_memrealtime, 100 MHz)} into a pinned host ring: an UNSYNCHRONISED timeline of our ops and of the
-// stretches of other ops between them, in execution order (rocprofv3 cannot trace this engine: libr4d's init fails under
-// its queue interception). Every argument is constant per call site, so a recorded pass replays the stamps too (a
-// replay calls no host code). Written to $EXL3R4D_OPSTAMP_OUT at exit.
+// EXL3R4D_OPSTAMP (READING ONLY, never shipped; for attributing time-to-first-token): each prefill-band op (prefill.c's
+// exl3r4d_pf_launch) is bracketed on its stream by a one-wave kernel that takes the next slot of a device counter and
+// writes {site, rows, device clock (s_memrealtime, 100 MHz)} into a pinned host ring: an UNSYNCHRONISED timeline of
+// this band's ops and of the stretches of other ops between them, in execution order (rocprofv3 cannot trace this
+// engine: libr4d's init fails under its queue interception). Every argument is constant per call site, so a recorded
+// pass replays the stamps too (a replay calls no host code). Written to $EXL3R4D_OPSTAMP_OUT at exit.
 #if EXL3R4D_OPSTAMP && EXL3R4D_NCLS == 2
 #include <stdio.h>
 #include <stdlib.h>

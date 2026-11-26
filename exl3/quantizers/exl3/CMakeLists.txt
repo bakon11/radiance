@@ -1,7 +1,6 @@
-# quantizers/exl3 -- the `exl3` quantiser plugin (owner Q). Host code only; builds the same with or without HIP.
+# quantizers/exl3 -- the `exl3` quantiser plugin. Host code only; builds the same with or without HIP.
 #
-# Configures and builds ALONE against an installed radiance (REQUIREMENTS R9), as every radiance plugin
-# directory does (docs/PLUGIN.md §13):
+# Configures and builds alone against an installed radiance, as every radiance plugin directory does:
 #
 #   cmake -S quantizers/exl3 -B build-q -DCMAKE_PREFIX_PATH=<radiance install prefix>
 #   cmake --build build-q && ctest --test-dir build-q -L host
@@ -16,19 +15,15 @@ if(NOT COMMAND rad_add_plugin)
   set(RAD_PLUGIN_INSTALL_HOME "${CMAKE_BINARY_DIR}/home" CACHE PATH "the \$RADIANCE_HOME this plugin installs under")
   find_package(radiance REQUIRED)
   rad_plugin_defaults()
+  # Refuse at configure time what the loader would refuse at dlopen. Inside the tree the plugin
+  # compiles against the tree's own abi/ headers and so always matches.
+  if(NOT RADIANCE_ABI_VERSION EQUAL 44)
+    message(FATAL_ERROR "the exl3 quantiser is written against radiance plugin ABI 44; the radiance found has "
+                        "ABI ${RADIANCE_ABI_VERSION}. Point CMAKE_PREFIX_PATH at a matching install.")
+  endif()
   enable_testing()
 endif()
 enable_language(C)
-if(NOT RADIANCE_ABI_VERSION EQUAL 40)
-  # ABI 41 and later keep the engine build moving: this quantiser was written for 40 and is not
-  # part of the DeepSeek serve. A release older than 40 is the wrong install.
-  if(RADIANCE_ABI_VERSION LESS 40)
-    message(FATAL_ERROR "the exl3 quantiser is written against radiance ABI 40; the radiance found has ABI "
-                        "${RADIANCE_ABI_VERSION}. Point CMAKE_PREFIX_PATH at the release RADIANCE_VERSION pins.")
-  endif()
-  message(STATUS "exl3 quantiser: ABI ${RADIANCE_ABI_VERSION} is past the 40 it was written for; not built")
-  return()
-endif()
 
 get_filename_component(EXL3_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 set(EXL3_COMMON_C ${EXL3_ROOT}/common/exl3_decode.c ${EXL3_ROOT}/common/exl3_layout.c)

@@ -398,6 +398,10 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
         o["step_ns_decode"]  = m.step_ns_decode;
         o["step_ns_decode_best"] = m.step_ns_decode_best;
         o["step_ns_decode_recent"] = m.step_ns_decode_recent;
+        /* The step running now, which a long prefill chunk keeps open for seconds while every
+         * counter above stays where the last step left it. */
+        o["step_open_phase"] = m.step_open_phase;
+        o["step_open_s"]     = (double)m.step_open_ns / 1e9;
         o["rows_unspec"]     = m.decode_rows_unspeculated;
         /* The encoder's time and work, which the step figures above do not show: it runs between
          * steps. Emitted on every model, zero on one without an encoder. */
@@ -480,6 +484,13 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
             e["bytes"]      = s.experts.total_bytes;
             e["movable"]    = s.experts.movable;
             e["heat"]       = s.experts.heat_enabled;
+            /* True when any unit lives below the VRAM tier: only then are there hits to rate or
+             * moves to count. */
+            {
+                int64_t below = 0;
+                for (int t = 1; t < kTierCount; ++t) below += s.experts.units[t];
+                e["tiered"] = below > 0;
+            }
             /* One named row per tier, so the page holds no copy of the enum's order. */
             json tiers = json::array();
             for (int t = 0; t < kTierCount; ++t) {

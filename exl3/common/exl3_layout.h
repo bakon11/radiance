@@ -1,10 +1,10 @@
 /* exl3_layout.h -- canonical codes plane <-> tile-stream record, both directions. Pure C99.
  *
- * The CANONICAL form is what a .rad holds (exl3_decode.h, PLAN.md D4): a uK plane over radiance's
+ * The CANONICAL form is what a .rad holds (exl3_decode.h, include/exl3_encoding.h): a uK plane over radiance's
  * [rows = n, cols = k] view whose element (i, j) is the K-bit symbol of the trellis position that
  * decodes W_hat[k = j][n = i]. The TILE-STREAM RECORD is exllamav3's own trellis tensor for the same
  * rectangle: int16 [cols/16][rows/16][16*K], tile (tk, tn) at (tk*(rows/16) + tn)*16*K, each tile
- * the MSB-first bit stream of its 256 symbols. It is what turboderp's checkpoint ships (the
+ * the MSB-first bit stream of its 256 symbols. It is what an exllamav3 checkpoint ships (the
  * quantiser reads it) and what a trellis-in-register kernel streams (its relayout writes it).
  *
  * The two are a permutation of the same bits. Both directions work on any rectangle whose corner and

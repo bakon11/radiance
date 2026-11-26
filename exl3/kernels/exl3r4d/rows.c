@@ -1,19 +1,20 @@
 /* rows.c -- exl3r4d, the gfx1201 EXL3 kernel library: its identity, its rows, the shape hook.
  *
- * DECODE BAND ONLY (M <= 16 tokens). The prefill band (M > 16) is P5's and reads the SAME stored codes record
- * (R4: one stored form for every band). Until it exists a geometry above 16 falls to the next library in the
- * hierarchy, which for these ops is the reference (and serving on a reference is refused by name).
+ * TWO BANDS: the decode band (M <= 16 tokens, the _m16 rows) and the M > 16 band (the _pf rows: prefill.c,
+ * exl3r4d_prefill.hip), which reads the SAME stored codes record (one stored form for every band); the decode kernels
+ * also serve 17 .. 48 tokens under op names of their own (the _dk rows). A geometry no row here takes falls to the next
+ * library in the hierarchy, which for these ops is the reference (and serving on a reference is refused by name).
  *
- * WHAT IS REFUSED, AND WHERE (R12, nothing unimplemented returns success):
+ * WHAT IS REFUSED, AND WHERE (nothing unimplemented returns success):
  *   at selection, by constraint (--debug-selection names it): dtype other than exl3k2 .. exl3k6, codebook other than
  *     mul1, M > 16 (decode rows) or <= 16 (the M > 16 rows), K or N not a multiple of 128, n_expert > 4096;
- *   at declare, by the layout hook: an encoding that is not exl3 at K=4 mul1 (RAD_E_DTYPE), a selection or extent
- *     that is not the class's plane (RAD_E_SHAPE);
+ *   at declare, by the layout hook: an encoding that is not exl3 at a built K, mul1 (RAD_E_DTYPE), a selection or
+ *     extent that is not the class's plane (RAD_E_SHAPE);
  *   at launch, by the adapter (launch.c): the same again plus every operand fact a constraint cannot express.
  * Half-integer K = 2.5 is exl3k2h (exl3_encoding.h; K = 1.5 and 3.5 have strings but no rows here, so they never reach
  * this library); bias has no plane, likewise. */
 #include "exl3r4d.h"
-#include "exl3r4d_prefill.h"   /* P5: the M > 16 rows' hooks */
+#include "exl3r4d_prefill.h"   /* the M > 16 rows' hooks */
 
 /* ------------------------------------------------------------------ the shape hook
  *
@@ -21,10 +22,10 @@
  * (kernels/exl3ref/rows.c), because a weight is drawn ONCE as its canonical planes and each library lays it out
  * through its own hooks (tools/rad_kbench.cpp:842-877): each plane table is its plane's own dtype and extents,
  * stacked [entries, rows, cols]; the codes are any symbols; the routing operands are valid (flat indices below
- * M * top_k, expert_offset a cumulative run table). A geometry these rows do not decode (K != 4, not mul1) is not
- * described (RAD_E_UNSUPPORTED: a tool skips and counts it). NOTE (P2 finding 1, notes/p2.md): rad-kbench at
- * 1.3.0 zero-fills every table operand (tools/kfixture.cpp:312), so kbench checks nothing of these rows; tests/gpu
- * is the device-vs-reference check. */
+ * M * top_k, expert_offset a cumulative run table). A geometry these rows do not decode (a K outside the built set,
+ * not mul1) is not described (RAD_E_UNSUPPORTED: a tool skips and counts it). NOTE: rad-kbench at 1.3.0 zero-fills
+ * every table operand (tools/kfixture.cpp), so kbench checks nothing of these rows; tests/gpu is the
+ * device-vs-reference check. */
 static void desc(RadOpdDesc* d, uint32_t dt, uint32_t rank, const int64_t* shape, uint32_t fill) {
     memset(d, 0, sizeof *d);
     d->dtype = dt;
@@ -135,7 +136,8 @@ static int gd4_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
 /* ------------------------------------------------------------------ hooks, one pair a row */
 
 static int gu_launch(const RadArgs* a, RadStream s) { return exl3r4d_launch(a, s, 1); }
-/* D18: the gate_up decode row's counter pool (launch.c), at instance init / fini -- never the launch path. */
+/* The gate_up decode row's counter pool (launch.c: the single-launch and WGQ forms), at instance init / fini --
+ * never the launch path. */
 int  exl3r4d_ctr_init(const RadParam* p, int n_p, void** out);
 void exl3r4d_ctr_fini(void* inst);
 static int gu_init(const RadParam* p, int n_p, int rank, int world_size, void** out) {
@@ -145,7 +147,7 @@ static int gu_init(const RadParam* p, int n_p, int rank, int world_size, void** 
 static int dn_launch(const RadArgs* a, RadStream s) { return exl3r4d_launch(a, s, 0); }
 /* PDN: the down decode row's ticket pool (launch.c), at instance init / fini -- never the launch path. */
 int  exl3r4d_ctr_init_dn(const RadParam* p, int n_p, void** out);
-/* P10-TP4S L1: the four-class decode gate_up's counter pool (its K slices), at instance init -- never the launch path. */
+/* The four-class decode gate_up's counter pool (its K slices), at instance init -- never the launch path. */
 int  exl3r4d_ctr_init_gu4(const RadParam* p, int n_p, void** out);
 static int gu4_init(const RadParam* p, int n_p, int rank, int world_size, void** out) {
     (void)rank; (void)world_size;
@@ -155,14 +157,10 @@ static int dn_init(const RadParam* p, int n_p, int rank, int world_size, void** 
     (void)rank; (void)world_size;
     return exl3r4d_ctr_init_dn(p, n_p, out);
 }
-static int gd_launch(const RadArgs* a, RadStream s) { return exl3r4d_launch_gd(a, s); }
 static int gd_init(const RadParam* p, int n_p, int rank, int world_size, void** out) {
     (void)rank; (void)world_size;
-    return exl3r4d_ctr_init_gd(p, n_p, out);   /* the fused launch's counter pool, at instance init (R6) */
+    return exl3r4d_ctr_init_gd(p, n_p, out);   /* the fused launch's counter pool, at instance init */
 }
-static int64_t gd_scratch(const RadArgs* a) { return exl3r4d_scratch_gd(a); }
-static int gd4_launch(const RadArgs* a, RadStream s) { return exl3r4d_launch_gd4(a, s); }
-static int64_t gd4_scratch(const RadArgs* a) { return exl3r4d_scratch_gd4(a); }
 static int64_t gu_scratch(const RadArgs* a) { return exl3r4d_scratch(a, 1); }
 static int64_t dn_scratch(const RadArgs* a) { return exl3r4d_scratch(a, 0); }
 
@@ -247,7 +245,7 @@ EXL3R4D_HOOKS4(dn4, EXL3_DOWN4)
 #ifndef EXL3R4D_M_MAX
 #define EXL3R4D_M_MAX 16
 #endif
-/* R23: both bands and prep_gu at every K the device code is built for, codebook mul1 (the M > 16 rows' kernels are
+/* Both bands and prep_gu at every K the device code is built for, codebook mul1 (the M > 16 rows' kernels are
  * templated on K: exl3r4d_prefill.hip). EXL3R4D_PREFILL_DTYPES "exl3k4" with launch.c's EXL3R4D_PF_ANY_K 0 puts the
  * M > 16 band back to K = 4 alone -- one switch each, so neither band is selected for a K its kernels refuse. */
 #define EXL3R4D_DECODE_DTYPES "exl3k2 exl3k3 exl3k4 exl3k5 exl3k6 exl3k2h"   /* exl3k2h: K = 2.5 (exllamav3 1.6) */
@@ -289,7 +287,7 @@ static const RadConstraint c_decode_gd[] = {
 };
 #define N_DECODE_GD (int)(sizeof c_decode_gd / sizeof c_decode_gd[0])
 
-/* The M > 16 band (P5). Starts where the decode band ends, so a test build that raises EXL3R4D_M_MAX moves both. */
+/* The M > 16 band. Starts where the decode band ends, so a test build that raises EXL3R4D_M_MAX moves both. */
 static const RadConstraint c_prefill[] = {
     RAD_CGE("M", EXL3R4D_M_MAX + 1),
     RAD_CIN("h_rot", "0 1"),   /* v3: both forms (EPI 1), as the decode rows */
@@ -313,14 +311,14 @@ static const RadConstraint c_prefill_gu[] = {
     RAD_CLE("n_expert", 4096),
 };
 #define N_PREFILL_GU (int)(sizeof c_prefill_gu / sizeof c_prefill_gu[0])
-/* Lever P (ds41-p1pass): moe_exl3_gate_up_dk / moe_exl3_down_dk (include/exl3_abi.h) -- the DECODE kernels (launch.c
+/* The _dk rows: moe_exl3_gate_up_dk / moe_exl3_down_dk (include/exl3_abi.h) -- the DECODE kernels (launch.c
  * exl3r4d_launch, the _m16 rows' hooks) over 17 .. EXL3R4D_DK_MAX tokens as one launch. Their bytes per (token, slot)
  * are the _m16 rows' in passes of <= 16 tokens: a workgroup owns one expert's run and takes it 16 rows a pass (chunk 16),
  * each row its own WMMA row, and nothing a launch decides from its height changes a row above 2 tokens (split-K at few
- * tokens is the only height-keyed form). MEASURED on gfx1201 (tools/dkcheck.cpp, 13.11.2026): M 17 .. 48, K = 2 and
- * 2.5, fn4 exl3_x3d 0 and 2, ranks 0 and 1, drawn / grouped / one-run-of-M routings -- 608 cases, 0 rows differ; the
- * same check against the _pf rows (the MTX form) differs in 23 % of down's rows, which is why these are rows of their
- * own op names and not the _pf rows' XN arm. h_rot 1 and a_rot 0 only (what the in-tree block issues). */
+ * tokens is the only height-keyed form). Checked on gfx1201 over M 17 .. 48, K = 2 and 2.5, fn4 exl3_x3d 0 and 2,
+ * ranks 0 and 1, drawn / grouped / one-run-of-M routings (608 cases): no row differs from the _m16 rows'; the _pf rows
+ * (the MTX form) differ in 23 % of down's rows, which is why these are rows of their own op names and not the _pf
+ * rows' XN arm. h_rot 1 and a_rot 0 only (what the in-tree block issues). */
 #ifndef EXL3R4D_DK_MAX
 #define EXL3R4D_DK_MAX 48
 #endif
@@ -372,7 +370,7 @@ static int pg_layout(const RadParam* p, int n_p, int o, const RadEncoding* e, co
                      const RadTensor* pl, int n, RadLayout* out) {
     return exl3r4d_layout(EXL3_PREP_GU, p, n_p, o, e, sel, pl, n, out);
 }
-/* ...and since the hook claims a stored form ("exl3r4d.f16.vec", L-ALIGN), the row must produce it and give it back:
+/* ...and since the hook claims a stored form ("exl3r4d.f16.vec", layout.c), the row must produce it and give it back:
  * a copy each way, the same hooks gate_up's row registers. */
 static int pg_relayout(const RadParam* p, int n_p, int o, const RadEncoding* e, const int* sel,
                        const RadTensor* pl, int n, void* dst, int64_t b) {
@@ -453,11 +451,11 @@ static const RadKernelInfo k_rows[] = {
         .domain = RAD_DOMAIN_DEVICE, .priority = 10,
         .constraints = c_decode_gd, .n_constraints = N_DECODE_GD,
         .init = gd_init, .fini = exl3r4d_ctr_fini,
-        .launch = gd_launch, .scratch = gd_scratch,
+        .launch = exl3r4d_launch_gd, .scratch = exl3r4d_scratch_gd,
         .layout = gd_layout, .relayout = gd_relayout, .opd_shape = gd_shape, .unrelayout = gd_unrelayout,
     },
-    /* ---------------------------------------------------- the M > 16 band (P5: prefill.c, exl3r4d_prefill.hip)
-     * The same layout and shape hooks as the decode rows -- one stored form for every band (R4) -- and the band's
+    /* ---------------------------------------------------- the M > 16 band (prefill.c, exl3r4d_prefill.hip)
+     * The same layout and shape hooks as the decode rows -- one stored form for every band -- and the band's
      * own launch and scratch hooks, which choose the form by slots per expert (prefill.c). */
     {
         .name = "exl3r4d_moe_gate_up_pf", .op = EXL3_OP_GATE_UP, .family = "moe",
@@ -483,8 +481,9 @@ static const RadKernelInfo k_rows[] = {
         .launch = dn_pf_launch, .scratch = dn_pf_scratch,
         .layout = dn_layout, .relayout = dn_relayout, .opd_shape = dn_shape, .unrelayout = dn_unrelayout,
     },
-    /* ---------------------------------------------------- lever P: the decode kernels above the decode band, as ops
-     * of their own names (include/exl3_abi.h EXL3_OP_GATE_UP_DK / EXL3_OP_DOWN_DK). The _m16 rows' hooks throughout. */
+    /* ---------------------------------------------------- the _dk rows: the decode kernels above the decode band
+     * as ops of their own names (include/exl3_abi.h EXL3_OP_GATE_UP_DK / EXL3_OP_DOWN_DK). The _m16 rows' hooks
+     * throughout. */
     {
         .name = "exl3r4d_moe_gate_up_dk", .op = EXL3_OP_GATE_UP_DK, .family = "moe",
         .computes = "EXL3 routed experts, gate and up, f16 h, 17 .. 48 tokens with the decode band's bytes: the _m16 "
@@ -513,7 +512,8 @@ static const RadKernelInfo k_rows[] = {
     /* ---------------------------------------------------- v6: the four-class forms (tp4's rotation by number mod 4)
      * The rows above over four class tables a plane: the same kernels compiled with four class records in the
      * argument block (exl3r4d_mod4.hip, exl3r4d_prefill_mod4.hip), the same constraints, stored forms and bands. No
-     * counter pools: the shipped configuration's decode kernels take none (FUSE1, WGQ, PDN off). */
+     * counter pools but the four-class gate_up's (its K slices): the shipped configuration's other decode kernels take
+     * none (FUSE1, WGQ, PDN off). */
     {
         .name = "exl3r4d_moe_gate_up_mod4_m16", .op = EXL3_OP_GATE_UP4, .family = "moe",
         .computes = "EXL3 routed experts, gate and up, f16 h, four classes by number mod 4: the decode band's "
@@ -559,7 +559,7 @@ static const RadKernelInfo k_rows[] = {
         .domain = RAD_DOMAIN_DEVICE, .priority = 10,
         .constraints = c_decode_gd, .n_constraints = N_DECODE_GD,
         .init = gd_init, .fini = exl3r4d_ctr_fini,
-        .launch = gd4_launch, .scratch = gd4_scratch,
+        .launch = exl3r4d_launch_gd4, .scratch = exl3r4d_scratch_gd4,
         .layout = gd4_layout, .relayout = gd4_relayout, .opd_shape = gd4_shape, .unrelayout = gd4_unrelayout,
     },
     {
@@ -600,10 +600,10 @@ static const RadPluginInfo k_info = {
 
 uint32_t             rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
 #include "rad_abi_layout.h"
-RAD_PLUGIN_ABI_LAYOUT_EXPORT   /* ABI 32+: the layout fingerprint the loader checks */
+RAD_PLUGIN_ABI_LAYOUT_EXPORT   /* the layout fingerprint the loader checks */
 const RadPluginInfo* rad_plugin_info(void) { return &k_info; }
 
-/* the eight shared schemas, then lever P's two (exl3r4d alone exports them: include/exl3_abi.h) */
+/* the eight shared schemas, then the two _dk schemas (exl3r4d alone exports them: include/exl3_abi.h) */
 int                rad_kernel_schema_count(void) { return exl3_schema_count() + exl3_dk_schema_count(); }
 const RadOpSchema* rad_kernel_schema_at(int i) {
     return i < exl3_schema_count() ? exl3_schema_at(i) : exl3_dk_schema_at(i - exl3_schema_count());
@@ -615,5 +615,5 @@ const RadKernelInfo* rad_kernel_at(int i) {
 
 /* Both rows read and write their operands and the scratch slice they are handed and nothing else: no counter, no
  * global, nothing kept between launches; the prep kernel's rows live in the launch's own slice and its GEMM is the
- * same op's second dispatch, which the engine always orders (core/runtime/ctx.cpp:1100-1110). STEP0 S0.9. */
+ * same op's second dispatch, which the engine always orders (core/runtime/ctx.cpp:1100-1110). */
 int rad_kernel_concurrent(int i) { return i >= 0 && i < rad_kernel_count(); }

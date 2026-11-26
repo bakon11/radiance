@@ -34,7 +34,6 @@ int Ctx::init(const CtxDesc& d) {
     arch_step_ = d.arch_step;
     arch_pass_key_ = d.arch_pass_key;
     profiling_ = d.profile_ops;
-    tape_dump_ = d.tape_dump;
     /* A host gather's rows on the mapped tier are read ahead unless --row-prefetch off
      * (runtime/rowprefetch.h). The scratch is sized once, off the step path. */
     row_prefetch_on_ = d.row_prefetch;
@@ -64,7 +63,15 @@ int Ctx::init(const CtxDesc& d) {
     return RAD_OK;
 }
 
+int Ctx::quiesce() {
+    if (stream_) RAD_TRY(rad_stream_sync(stream_));
+    if (lane1_) RAD_TRY(rad_stream_sync(lane1_));
+    return RAD_OK;
+}
+
 void Ctx::shutdown() {
+    if (quiesce() < 0)
+        fatal("refusing to free a runtime context whose compute streams did not drain");
     oracle_close();
     xp_close();
     row_prefetch_done();
@@ -1185,17 +1192,7 @@ int Ctx::record_pass(const RadBatch* b, uint64_t key, PassTape* out) {
     out->touch_pending[1] = host_touch_pending_[1];
     out->scratch_open[0] = scratch_open_[0];
     out->scratch_open[1] = scratch_open_[1];
-    {
-        /* --debug-tape-dump: the first recording of each draft pass kind lists its dispatches
-         * (TAPEDUMP lines on stderr, every rank): a diagnostic for issue-order work. */
-        const int db = b->draft_pass + 8;
-        haz_dump_ = tape_dump_ && db >= 0 && db < 64 && !(tape_told_ & (1ull << db));
-        if (haz_dump_)
-            fprintf(stderr, "TAPEDUMP r%d begin draft %d tok %lld\n", rank_, b->draft_pass,
-                    (long long)b->n_tok);
-    }
     const int hm = haz_mark(*out);
-    haz_dump_ = false;
     if (hm < 0) {
         tape_destroy(t);
         out->dev = nullptr;
@@ -1264,7 +1261,6 @@ int Ctx::haz_mark(PassTape& t) {
         /* An event packet: the next dispatch is ordered, since nothing after a wait may start
          * before its event completes. */
         if (kind != 0) {
-            if (haz_dump_) fprintf(stderr, "TAPEDUMP r%d %d q%u event\n", rank_, i, qid);
             q->infl.clear(); q->opaque = true; q->run = 0; continue;
         }
         ++t.dispatches;

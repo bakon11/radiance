@@ -129,14 +129,15 @@ __device__ __forceinline__ float ds_clamp(float v, float lo, float hi) {
 __device__ __forceinline__ float ds_exp_ref(float x) { return (float)exp((double)x); }
 __device__ __forceinline__ float ds_log1p_ref(float x) { return (float)log1p((double)x); }
 
-/* The same two values without FP64 on the common path (gfx1201 runs a wave's double exp + log1p
- * in ~4 us: the router's sqrt(softplus) over 12 experts a lane was 48 us of FP64). Each is formed
+/* The same two values without FP64 on the common path (gfx1201's FP64 rate makes a wave's double
+ * exp + log1p cost microseconds, so the router's sqrt(softplus) over 12 experts a lane spent most of
+ * its time in FP64). Each is formed
  * in float-float (|error| ~2^-46 for exp, ~2^-40 for log1p, relative), and kept only when every
  * real within a bound of that (2^-43, 2^-38: the double routine's own error is far below) rounds
  * to the same float; otherwise (about one input in 2^17 / 2^13, and outside the reduced ranges)
  * the lane runs the double routine itself. So the float returned is the double routine's, bit for
  * bit, for every input: checked exhaustively on gfx1201 over all 2^32 floats against
- * ds_exp_ref / ds_log1p_ref (r4d-port/bench/decsmall). Tables: 2^(j/64) as hi + lo;
+ * ds_exp_ref / ds_log1p_ref. Tables: 2^(j/64) as hi + lo;
  * R_j = RN(1/(1 + j/256)) and -log(R_j) as hi + lo. */
 __device__ __constant__ uint32_t kDsExpHi[64] = {
     0x3f800000u, 0x3f8164d2u, 0x3f82cd87u, 0x3f843a29u, 0x3f85aac3u, 0x3f871f62u, 0x3f88980fu, 0x3f8a14d5u,
@@ -887,8 +888,9 @@ __device__ __forceinline__ void mix_finish(const float (&d)[(HC * (HC + 2) + 32)
 // hc*(hc+2) % WV also the sum of squares), each walked as mix_chunk walks it (lane L the columns
 // L, L+32, .. in order, each product added unfused), so a partial is the same sum in the same
 // order whichever wave forms it, for any R, WV and row count. A wave's loads for TS column steps
-// go out before their adds (one wave of a row's 24 loads a step, as a chunk a workgroup with the
-// rows over its waves had it at decode heights, was ~1 us a step: 34 us of a 36 us call).
+// go out before their adds: with a chunk a workgroup and the rows over its waves, one wave issues a
+// row's 24 loads a step and waits on them, and at decode heights those load-bound steps were nearly
+// the whole call.
 constexpr int kMixSteps = 8;
 
 template <int HC, int R, int WV, int TS>
@@ -1054,8 +1056,8 @@ int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const Mi
     const unsigned fin = (unsigned)((rows + 3) / 4);
     if (scratch && scratch_bytes >= need) {
         float* part = (float*)scratch;
-        // Rows a wave keeps (its sums' registers), and the fastest split measured per height on
-        // gfx1201 (n 5120, hc 4): one row up to 8, four rows 4 steps up to 24, then eight.
+        // Rows a wave keeps (its sums' registers), and the fastest split per height on gfx1201
+        // (n 5120, hc 4): one row up to 8, four rows 4 steps up to 24, then eight.
         constexpr int RB = HC <= 4 ? 8 : HC <= 6 ? 4 : 2, RM = RB < 4 ? RB : 4;
 #define MIX_SPLIT(RS, TS)                                                                          \
     R4D_EMIT(stream, (mix_split_kernel<HC, RS, 8, TS>),                                            \
@@ -2420,8 +2422,8 @@ int pack3x3_body(const RadArgs* a, RadStream stream) {
     if (y.stride[1] != 1 || x.stride[1] != 1) return R4D_NO(RAD_E_SHAPE);
     /* The output row count is the issue's own view row count: the engine computes `rows` from the
      * segment grids (the same h and w values the coordinates carry) and passes it as y.shape[0].
-     * Do NOT walk crd here. In this build the host wrapper runs while the asynchronous coordinate
-     * upload is still in flight, so reading a raw device pointer returns the previous pass's
+     * Do NOT walk crd here. The host wrapper runs while the asynchronous coordinate upload may
+     * still be in flight, so reading a raw device pointer returns the previous pass's
      * bytes (or zeros), and a computed `rows` of 0 aborts a valid step and stops the engine.
      * The device kernel walks crd at execution time, after the copy lands. */
     const long rows = (long)y.shape[0];

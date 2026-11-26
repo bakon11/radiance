@@ -1,5 +1,5 @@
-/* tests/r4d_emu: lever W1 (RADIANCE_DS41_DSPARK_WALK), DeepSeek-V4.1's DSpark Markov walk over the whole
- * vocabulary, on the host SIMT emulator.
+/* tests/r4d_emu: DeepSeek-V4.1's DSpark Markov walk over the whole vocabulary (the `dspark-walk` setting), on the
+ * host SIMT emulator.
  *
  * dspark_walk_step (libr4d/r4d_ds41_walk.hip) runs one walk step on one rank's vocabulary shard; deepseek41
  * issues it `steps` + 1 times with an all_gather of the per-rank keys between steps. This test runs that
@@ -20,21 +20,17 @@
  * at the real vocabulary over four ranks, random seeds, plus a forced cross-shard tie on them, and the test
  * prints where in the head's own order each walked token sat (how often the walk leaves the head's top 32).
  *
- * Every case runs both forms of the kernel -- form 0 (a thread reads its own succ row) and form 1 (lever W1b: the block's
- * rows staged through LDS in 64-element chunks as whole lines) -- and requires every rank's key of every step (the
+ * Every case runs both forms of the kernel -- form 0 (a thread reads its own succ row) and form 1 (the block's rows
+ * staged through LDS in 64-element chunks as whole lines) -- and requires every rank's key of every step (the
  * score's bits) to be the same in both, besides the tokens matching the plain walk.
  *
- * THE GATHER (10.11.2026: the first full-vocabulary query pass on the cards died in ar_gather_4rank, "refused op
- * 'all_gather' ... numel=16 dtype=f32 row=2" -- an 8-byte key a row, where libr4d's all-gather moves whole 16-byte
- * words a row): the keys now travel in 16-byte slots, and every case above runs the planes at deepseek41's geometry
- * (ds41_walk_geom.h). The last section builds, from that same header, the all_gather operands deepseek41 issues
- * between steps -- every world 2 / 3 / 4 / 8, sequences a pass 1 .. 16, every sequence count S and step, at a
- * 256-byte-aligned plane as the arena places it -- and holds each to libr4d's own launch-time admission of the
- * gather rows (r4d_ar_gather_admit.h, which ar_gather_wide_setup calls); the 8-byte geometry that failed on the
- * cards must be refused there.
- *
- * Ported from mikoskinen/r9700-exact-serving (Apache-2.0), deepseek/current f28b8139 / 0281f7cc / eecd93af
- * (tests/r4d_emu/test_ds41walk.cpp). */
+ * THE GATHER: libr4d's all-gather moves whole 16-byte words a row, so an 8-byte key a row is refused at launch
+ * (ar_gather_4rank: "refused op 'all_gather' ... numel=16 dtype=f32 row=2"). The keys travel in 16-byte slots, and
+ * every case above runs the planes at deepseek41's geometry (ds41_walk_geom.h). The last section builds, from that
+ * same header, the all_gather operands deepseek41 issues between steps -- every world 2 / 3 / 4 / 8, sequences a
+ * pass 1 .. 16, every sequence count S and step, at a 256-byte-aligned plane as the arena places it -- and holds
+ * each to libr4d's own launch-time admission of the gather rows (r4d_ar_gather_admit.h, which ar_gather_wide_setup
+ * calls); the 8-byte geometry must be refused there. */
 #include "rad_abi.h"
 #include "rad_plugin.h"
 #include "r4d_plugin.h"
@@ -198,7 +194,7 @@ void check(const char* what, const Walk& w, std::initializer_list<int> worlds, c
         std::vector<uint64_t> k0, k1;
         std::string why, why1;
         int bad = 0, pad = 0, first = -1;
-        /* form 0 (a thread reads its row) and form 1 (lever W1b: rows staged through LDS) -- the same keys, bit for bit */
+        /* form 0 (a thread reads its row) and form 1 (rows staged through LDS) -- the same keys, bit for bit */
         const bool ran0 = sharded_walk(w, W, tok, &why, 0, &k0);
         const bool ran1 = sharded_walk(w, W, tok1, &why1, 1, &k1);
         const bool ran = ran0 && ran1;
@@ -435,7 +431,7 @@ int main(int argc, char** argv) {
                     "the walk's all_gather vs libr4d's gather admission", calls, refused ? "REFUSED " : "all admitted",
                     refused ? first.c_str() : "");
         if (refused) ++g_fails;
-        /* the geometry that failed on the cards: an 8-byte key a row */
+        /* the geometry the gather refuses: an 8-byte key a row */
         float* kp = (float*)std::aligned_alloc(256, 4096);
         float* gp = (float*)std::aligned_alloc(256, 4096);
         RadTensor x = mat(kp, RAD_F32, 1, 2, 2), y = mat(gp, RAD_F32, 1, 8, 8);
@@ -443,7 +439,7 @@ int main(int argc, char** argv) {
         std::free(kp);
         std::free(gp);
         ++g_cases;
-        std::printf("%-58s refused: %s (rc %d)\n", "the old 8-byte key row (row 2 f32), as on the cards", old != RAD_OK ? "yes" : "NO", old);
+        std::printf("%-58s refused: %s (rc %d)\n", "an 8-byte key row (row 2 f32)", old != RAD_OK ? "yes" : "NO", old);
         if (old == RAD_OK) ++g_fails;
     }
     std::printf("ds41 walk: %d case(s), %d failure(s)\n", g_cases, g_fails);

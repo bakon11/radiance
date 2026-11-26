@@ -1,8 +1,8 @@
 /* exl3_layout_test.c -- canonical plane <-> tile-stream record, property-tested with random symbols at
  * K = 1..8 on the real expert shapes (gate_up [1280, 2560] stacked, down [2560, 640]) and on the
- * 384/256 parity slices tensor parallelism cuts them into (PLAN.md D7): rows of each gate_up half,
- * columns of down. A slice must give back exactly the whole weight's tiles, and decode to exactly the
- * whole weight's rows / columns. */
+ * 384/256 parity slices tensor parallelism cuts them into (whole 128-blocks per rank, so each rank's
+ * rotation blocks stay its own): rows of each gate_up half, columns of down. A slice must give back
+ * exactly the whole weight's tiles, and decode to exactly the whole weight's rows / columns. */
 #include "../exl3_decode.h"
 #include "../exl3_layout.h"
 #include "exl3_check.h"

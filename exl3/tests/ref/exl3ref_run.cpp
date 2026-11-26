@@ -7,7 +7,7 @@
 // _mod4 forms of the first three): the
 // host reference (exl3ref, --domain host, the default) or the device library (exl3r4d, --domain device, which needs
 // this binary built with HIP: EXL3_RUN_HIP). The same case run through both and compared is the
-// device check of PLAN.md D15/Q-R2 -- rad-kbench cannot check a weight-table op at radiance 1.3.0.
+// device check of the EXL3 ops, weight tables built through the row's layout hooks as below.
 //
 // The case file (written by test_exl3ref.py; paths relative to it):
 //   op <name>
@@ -147,9 +147,9 @@ int schemas(void* h) {
     return bad ? 1 : 0;
 }
 
-// Does the row's constraint hold for these parameters? What selection asks (core/util/rad_util.cpp:248-272): a key the
-// geometry lacks does not hold; IN matches a string, or an integer's decimal form. A machine fact ("device.") has
-// nothing measured here and is taken to hold -- this harness runs one rank on one card.
+// Does the row's constraint hold for these parameters? What selection asks (core/util/rad_util.cpp
+// constraint_holds): a key the geometry lacks does not hold; IN matches a string, or an integer's decimal form. A
+// machine fact ("device.") has nothing measured here and is taken to hold -- this harness runs one rank on one card.
 bool holds(const RadConstraint& c, const RadParam* P, int nP) {
     if (!c.key) return false;
     if (!std::strncmp(c.key, RAD_DEVICE_FACT_PREFIX, std::strlen(RAD_DEVICE_FACT_PREFIX))) return true;

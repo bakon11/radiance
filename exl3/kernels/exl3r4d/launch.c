@@ -1,11 +1,11 @@
 /* launch.c -- the launch adapters of both rows: RadArgs -> the device argument block (exl3r4d_dev.h), and the
  * scratch hook. Plain C against the ABI; everything is read off the operands and the resolved parameters, nothing
- * is allocated, nothing synchronises, no environment is read (REQUIREMENTS R6; its grep over this directory is empty).
+ * is allocated, nothing synchronises, no environment is read.
  *
  * WHAT A LAUNCH REFUSES, before anything is written, each by name (rad_types.h codes):
  *   RAD_E_INVAL    a required operand absent, or the odd class partly absent
  *   RAD_E_SCHEMA   a required parameter absent (exl3_geom_parse)
- *   RAD_E_DTYPE    K != 4, a codebook other than mul1, an operand of the wrong dtype
+ *   RAD_E_DTYPE    a K outside the built set, a codebook other than mul1, an operand of the wrong dtype
  *   RAD_E_SHAPE    a geometry the format or these kernels cannot hold; tables shorter
  *                  than the class; an output narrower or wider than the wider class
  *   RAD_E_STRIDE   a non-unit inner stride; routing operands not contiguous
@@ -20,94 +20,92 @@
 #include "exl3r4d_dev.h"
 #include "exl3r4d_prefill.h"
 
-/* Decode defaults, from Dylan's measured choice (exl3-moe hip.py:594-601 and FACTS-exl3 §2.4): two column tiles
- * a wave, LDS split-K 2 ("measured best at M 1..5, 384 and 256 wide"). Re-taken on this card (runs/shape2, prep
- * path): within 4% of the best of NPW {2,4} x SK {1,2,4,8} at M=1 for both ops; NPW 4 / SK 1 is 5.7% faster at
- * gate_up M=16 and NPW 2 / SK 1 5.2% at down M=16 -- tunables for rad-tune (PLAN P7), not a hand-picked change. */
+/* Decode defaults: two column tiles a wave. On gfx1201 (prep path) NPW 2 is within 4% of the best of NPW {2,4} x
+ * SK {1,2,4,8} at M=1 for both ops; NPW 4 / SK 1 is 5.7% faster at gate_up M=16 and NPW 2 / SK 1 5.2% at down
+ * M=16 -- tunables for rad-tune, not a hand-picked change. */
 #ifndef EXL3R4D_PF_ANY_K
-#define EXL3R4D_PF_ANY_K 1   /* R23: the M > 16 band's kernels read every K the decode band does (P5) */
+#define EXL3R4D_PF_ANY_K 1   /* the M > 16 band's kernels read every K the decode band does */
 #endif
 #ifndef EXL3R4D_NPW
 #define EXL3R4D_NPW 2
 #endif
 #ifndef EXL3R4D_SK
-#define EXL3R4D_SK 1  /* adopted (round 2, OCC-gu): gate_up split-K 1 -- tp2 M=4 -6.8%, M=1 +3.9% */
+#define EXL3R4D_SK 1  /* gate_up split-K 1 against 2: tp2 M=4 -6.8%, M=1 +3.9% (few tokens: EXL3R4D_SK_SMALL_M) */
 #endif
-/* Per op (round 2, D.8 retune): down's own column tiles a wave and split-K; default the shared ones. */
-#ifndef EXL3R4D_BENCH_LIVE /* BENCH builds (SPB pre-check): fill() honours a `live_max` parameter (never shipped) */
+#ifndef EXL3R4D_BENCH_LIVE /* BENCH builds: fill() honours a `live_max` parameter (never shipped) */
 #define EXL3R4D_BENCH_LIVE 0
 #endif
 #ifndef EXL3R4D_CTR_LAZY   /* TEST builds: a lazily allocated counter pool for tools that skip init (never shipped) */
 #define EXL3R4D_CTR_LAZY 0
 #endif
+/* Per op: down's own column tiles a wave and split-K; default the shared ones. */
 #ifndef EXL3R4D_NPW_DN
 #define EXL3R4D_NPW_DN EXL3R4D_NPW
 #endif
-/* gate_up's LDS split-K at FEW tokens (D16, deterministic: the two halves combined in a fixed order through LDS;
- * approved 2026-10-12): a launch of at most EXL3R4D_SK_SMALL_M tokens takes split-K 2 (round 2's OCC-gu: split-K 1 is
- * +3.9% at tp2 M=1). Tokens = sorted rows / top_k, so the engine's band-top M parameter does not matter. 0: off; 2
- * by default (engine v14). The
- * bits of those launches move (within the tolerance suites); the fused gate_up_down launch is split-K 1 only. */
+/* gate_up's LDS split-K at FEW tokens (deterministic: the two halves combined in a fixed order through LDS): a launch
+ * of at most EXL3R4D_SK_SMALL_M tokens takes split-K 2 (split-K 1 is +3.9% at tp2 M=1). Tokens = sorted rows / top_k,
+ * so the engine's band-top M parameter does not matter. 0: off; 2 by default. The bits of those launches move (within
+ * the tolerance suites); the fused gate_up_down launch is split-K 1 only. */
 #ifndef EXL3R4D_SK_SMALL_M
 #define EXL3R4D_SK_SMALL_M 2
 #endif
 #ifndef EXL3R4D_SK_SMALL_V   /* the split-K those launches take */
 #define EXL3R4D_SK_SMALL_V 2
 #endif
-/* L7 (EXL3R4D_SK_FIT): ...but only when every unit the grid can hold -- its column blocks times min(T, n_expert) live
+/* EXL3R4D_SK_FIT: ...but only when every unit the grid can hold -- its column blocks times min(T, n_expert) live
  * experts -- is resident at once at split-K 2 (exl3r4d_gu_resident: the device's WGPs times the workgroups a WGP holds).
  * Split-K 2 doubles a workgroup's waves, so a WGP holds half as many (174 VGPRs: 2 sixteen-wave workgroups a WGP, 64
- * on a 32-WGP card), and a grid past that runs a second round of latency-bound workgroups. Reading (P9-L7 sB-1,
- * 0000:03:00.0, gate_up GEMM alone): tp1 M=2 = 5 blocks x 20 rows -> 100 > 64 -> split-K 2 66.3 us, split-K 1 59.8
- * (libr4d 62.6); tp2 M=2 (3 x 20 = 60) and M=1 at tp1 / tp2 (50 / 30) fit and keep split-K 2 (tp2 M=1 is +7 % at
- * split-K 1). Deterministic in the device, the geometry and the token count, never the routing. Measured (sD-1, ABAB
- * x3): chain tp1 M=2 104.8 -> 98.6 us (libr4d 103.2), MTP-like 2-token runs 93.0 -> 86.5 (libr4d 90.9); every other
- * shape within 0.07 us and its y byte-identical (tp1 M=1/3/4, tp2 M=1..4). NUMERICS (accepted by the orchestrator,
- * 2026-10-14, as a change of summation order only): a launch that leaves split-K 2 -- tp1 M=2 here -- sums each output
- * over all of K in one chain (split-K 1's fp32 order, the M >= 3 form) instead of two halves combined through LDS; the
- * quantised weights, the activation format and the rotation are untouched; the suites pass at their tolerances
- * (sG-1: device 946/0, real 32/0, tp 360/0, P2 cases 457/0, band tops 80/0). tp2 bits never move. 0: the token rule. */
+ * on a 32-WGP card), and a grid past that runs a second round of latency-bound workgroups. The gate_up GEMM alone:
+ * tp1 M=2 = 5 blocks x 20 rows -> 100 > 64 -> split-K 2 66.3 us, split-K 1 59.8; tp2 M=2 (3 x 20 = 60) and M=1 at
+ * tp1 / tp2 (50 / 30) fit and keep split-K 2 (tp2 M=1 is +7 % at split-K 1). Deterministic in the device, the
+ * geometry and the token count, never the routing. In the chain the rule takes tp1 M=2 104.8 -> 98.6 us and
+ * MTP-like 2-token runs 93.0 -> 86.5; every other shape stays within 0.07 us with its y byte-identical (tp1 M=1/3/4,
+ * tp2 M=1..4). NUMERICS (a change of summation order only): a launch that leaves split-K 2 -- tp1 M=2 here -- sums
+ * each output over all of K in one chain (split-K 1's fp32 order, the M >= 3 form) instead of two halves combined
+ * through LDS; the quantised weights, the activation format and the rotation are untouched, and the device, real,
+ * tp, case and band-top suites pass at their tolerances. tp2 bits never move. 0: the token rule. */
 #ifndef EXL3R4D_SK_FIT
 #define EXL3R4D_SK_FIT 1
 #endif
-/* P10 L4 (EXL3R4D_SK4_M, reading; the four-class launches only, so tp4 alone): gate_up launches of at most this many
- * tokens take split-K 4 -- 32 waves a workgroup, one workgroup a WGP -- when every unit is resident at once. At tp4's
- * widths (128 / 256 a class) M=1 is 11-22 units on 32 WGPs, each a latency-bound 16-wave stream. 0: off.
- * REFUTED (P10 R8, 0000:13:00.0, ABAB x3, tp4 rank 0 split chain): M=1 36.00 -> 36.64 us (gate_up traced 18.20 ->
- * 18.68 at 1024 threads); the rule kept every other shape at its split-K. Twice the waves do not shorten a unit. */
+/* EXL3R4D_SK4_M (a measurement arm; the four-class launches only, so tp4 alone): gate_up launches of at most this
+ * many tokens take split-K 4 -- 32 waves a workgroup, one workgroup a WGP -- when every unit is resident at once. At
+ * tp4's widths (128 / 256 a class) M=1 is 11-22 units on 32 WGPs, each a latency-bound 16-wave stream. 0: off, since
+ * it loses: a tp4 rank's split chain at M=1 goes 36.00 -> 36.64 us (gate_up 18.20 -> 18.68 at 1024 threads), and the
+ * rule keeps every other shape at its split-K. Twice the waves do not shorten a unit. */
 #ifndef EXL3R4D_SK4_M
 #define EXL3R4D_SK4_M 0
 #endif
-#ifndef EXL3R4D_SK_ONE_V     /* reading arm: another split-K for 1-token launches only (0: as above) */
+#ifndef EXL3R4D_SK_ONE_V     /* measurement arm: another split-K for 1-token launches only (0: as above) */
 #define EXL3R4D_SK_ONE_V 0
 #endif
-/* ...and down's, likewise (D16; round 2's D.8 chose down split-K 1 from M = 1 / 4 / 16 -- M = 2 never measured).
- * P9-L7 sM-1 (split-K 2 at every decode M; tp2's 24-k-step units are latency chains, two rounds): SLOWER everywhere --
- * down tp2 M=1..6 +1.2/+3.6/+3.9/+3.5/+3.4/+3.9 us, MTP-verify M=4 +2.4, tp1 M=1..4 +1.2..+3.9; chain tp2 M=1/2/3
- * +1.3/+4.0/+4.9. Halving each wave's chain does not pay for half the resident units. Off. */
+/* ...and down's, likewise. Off: down at split-K 2 (tp2's 24-k-step units are latency chains, and split-K 2 runs them
+ * in two rounds) is SLOWER at every decode M -- down tp2 M=1..6 +1.2/+3.6/+3.9/+3.5/+3.4/+3.9 us, MTP verify M=4 +2.4,
+ * tp1 M=1..4 +1.2..+3.9; chain tp2 M=1/2/3 +1.3/+4.0/+4.9. Halving each wave's chain does not pay for half the
+ * resident units. */
 #ifndef EXL3R4D_SK_DN_SMALL_M
 #define EXL3R4D_SK_DN_SMALL_M 0
 #endif
-#ifndef EXL3R4D_SK_DN   /* adopted (round 2, D.8): down at split-K 1 -- tp2 M=1 -4.9%, M=4 -8.6%, M=16 -11.2% */
+#ifndef EXL3R4D_SK_DN   /* down at split-K 1 against 2: tp2 M=1 -4.9%, M=4 -8.6%, M=16 -11.2% */
 #define EXL3R4D_SK_DN 1
 #endif
-/* The most rows a fused-prep pass may take (<= 16 and what LDS holds); above it the prep kernel runs. 0: the prep
- * kernel at every M -- MEASURED FASTER at decode on gfx1201 (lever L3, lab notes in exl3r4d.hip: gate_up M=1 -15%,
- * M=4 -26%; down M=1 -21%, M=16 -29%), so the fused prep is the switched-off arm. Reopen it if a change makes the
- * in-loop A fragments as cheap from LDS as from L2 (then the fused prep saves the prep dispatch at M <= 6). */
-/* Lever L8 (the split epilogue): 1 = GEMM workgroups of EXL3R4D_TPW 16-column tiles of one matrix write raw f32
- * sums to scratch and a finisher kernel does the rotation, scales and SiLU / bf16 (lab notes in exl3r4d.hip). */
+/* The split epilogue: 1 = GEMM workgroups of EXL3R4D_TPW 16-column tiles of one matrix write raw f32 sums to
+ * scratch and a finisher kernel does the rotation, scales and SiLU / bf16 (the measurements at the end of
+ * exl3r4d.hip). */
 #ifndef EXL3R4D_SPLIT
 #define EXL3R4D_SPLIT 0
 #endif
 #ifndef EXL3R4D_TPW
 #define EXL3R4D_TPW 4
 #endif
+/* The most rows a fused-prep pass may take (<= 16 and what LDS holds); above it the prep kernel runs. 0: the prep
+ * kernel at every M -- MEASURED FASTER at decode on gfx1201 (gate_up M=1 -15%, M=4 -26%; down M=1 -21%, M=16 -29%;
+ * the measurements at the end of exl3r4d.hip), so the fused prep is the switched-off arm. Reopen it if a change makes
+ * the in-loop A fragments as cheap from LDS as from L2 (then the fused prep saves the prep dispatch at M <= 6). */
 #ifndef EXL3R4D_FUSED_MAX
 #define EXL3R4D_FUSED_MAX 0
 #endif
 
-/* X3D-F: x3d is appended after raw_pitch (the last field with EXL3R4D_SUHC / EXL3R4D_WGQ off); every earlier field keeps
+/* x3d is appended after raw_pitch (the last field with EXL3R4D_SUHC / EXL3R4D_WGQ off); every earlier field keeps
  * its offset. exl3r4d.hip asserts the same offsets on the device compile. */
 #if !EXL3R4D_SUHC && !EXL3R4D_WGQ
 _Static_assert(offsetof(Exl3r4dGemm, x3d) == offsetof(Exl3r4dGemm, raw_pitch) + sizeof(int64_t), "x3d right after raw_pitch");
@@ -135,10 +133,10 @@ static int table(const RadTensor* t, int plane, int64_t entries, int64_t rows, i
          * record bytes]). Canonical codes (uK) are not read here: they go through the layout hook first. */
         const int64_t bytes = rows * cols * exl3_k2(bits) / 16;   /* 16 K uint16 a tile (K = 2.5: 40) */
         if (t->dtype == EXL3R4D_DT_TRELLIS) {   /* the engine's pointer table, or records back to back */
-            /* ds41-exl3 fix: the engine describes a re-laid weight with the STORED dtype and the DECLARED shape
+            /* The engine describes a re-laid weight with the STORED dtype and the DECLARED shape
              * (core/runtime/ctx.cpp bind_weights), and a half-integer K's codes view is declared at its pair plane's
-             * extents [rows, cols / 2] (exl3_codes_plane_cols; deepseek41's x3_cpe) -- so a K = 2.5 table arrives as
-             * [rows, cols / 2] and was refused here (RAD_E_SHAPE) at every launch. Either extent names the same record
+             * extents [rows, cols / 2] (exl3_codes_plane_cols) -- so a K = 2.5 table arrives as [rows, cols / 2], and
+             * a check on [rows, cols] alone would refuse it at every launch. Either extent names the same record
              * (record_bytes from the geometry's rows and cols); at integer K the two are one. */
             const int64_t pc = rows * exl3_codes_plane_cols(cols, bits);
             if ((per != rows * cols && per != pc) || (t->stride[0] != 0 && t->stride[0] != per)) return RAD_E_SHAPE;
@@ -243,17 +241,18 @@ static int fill(const RadArgs* a, int op, Exl3Geom* g, Exl3r4dGemm* d, Exl3r4dCl
     d->h_rot = g->h_rot;
     d->a_rot = g->a_rot;
     d->limit = (float)g->limit;
-    {   /* X3D-F: K = 2 at fn4 exl3_x3d >= 1; K25U: K = 2.5 at 2 / 3 / 4 (the gate_up arm; exl3r4d_launch_gemm) */
+    {   /* the one-word-pair K = 2 decode at fn4 exl3_x3d >= 1; the unpacked K = 2.5 decode at 2 / 3 / 4 (the gate_up
+         * arm; exl3r4d_launch_gemm) */
         const int sw = exl3r4d_fn4_x3d();
         d->x3d = g->bits == 2 ? (sw >= 1 ? 1 : 0) : (g->bits == EXL3R4D_BITS_H25 && sw >= 2 && sw <= 4) ? sw : 0;
     }
-    /* SPB-G (fn4 exl3_dng, prefill.c): the x3d / k25 down's column blocks a workgroup; exl3r4d_launch_gemm takes 2 / 4 / 8
+    /* the multi-block down (fn4 exl3_dng, prefill.c): the x3d / k25 down's column blocks a workgroup; exl3r4d_launch_gemm takes 2 / 4 / 8
      * there and ignores it everywhere else. Every output byte is the one-block grid's (exl3r4d.hip, spb_cb). */
     d->dng = gate_up ? 1 : exl3r4d_fn4_dng();
     d->y_cols = (int32_t)g->y_cols;
     d->x_bf16 = x->dtype == RAD_BF16;
     d->sk = gate_up ? EXL3R4D_SK : EXL3R4D_SK_DN;
-    /* v9 `bi` (gate_up; DeepSeek's lever 1U-ETP): no token-count rule below -- every launch of the geometry takes the
+    /* v9 `bi` (gate_up, batch invariance): no token-count rule below -- every launch of the geometry takes the
      * split-K above, so a row's bytes do not depend on how many tokens the launch carries. Without it the few-token
      * rules stand (at DeepSeek's whole-expert width they never fire: 18 column blocks x 6 rows > the 64 units that fit,
      * so that line is batch-invariant by the fit rule; a 640-wide expert slice is 5 x 6 / 5 x 12 units at 1 / 2 tokens
@@ -287,18 +286,18 @@ static int fill(const RadArgs* a, int op, Exl3Geom* g, Exl3r4dGemm* d, Exl3r4dCl
     return RAD_OK;
 }
 
-/* P5: the prefill band's adapter (prefill.c, rows.c's M > 16 section) checks its operands and fills the same argument
+/* The prefill band's adapter (prefill.c, rows.c's M > 16 section) checks its operands and fills the same argument
  * block through this same function, so the two bands cannot accept different operands. */
 int exl3r4d_fill(const RadArgs* a, int op, Exl3Geom* g, Exl3r4dGemm* d, Exl3r4dCls hi[2]) {
     const int rc = fill(a, op, g, d, hi);
-    /* R23: both bands read K 2..6 (EXL3R4D_PF_ANY_K 0 with rows.c's EXL3R4D_PREFILL_DTYPES "exl3k4": the M > 16 band
+    /* both bands read K 2..6 (EXL3R4D_PF_ANY_K 0 with rows.c's EXL3R4D_PREFILL_DTYPES "exl3k4": the M > 16 band
      * back at K = 4 alone) */
     return rc == RAD_OK && g->bits != 4 && !EXL3R4D_PF_ANY_K ? RAD_E_DTYPE : rc;
 }
 
 /* Prep-path scratch: the rotated rows, f16 [T][mats * x_cols]. */
-/* P1c: one copy of the rotated rows per 128-column block of the output, each written and read by its own GEMM
- * workgroups only (exl3r4d_dev.h). */
+/* With the in-GEMM rotation (EXL3R4D_GSCR_*): one copy of the rotated rows per 128-column block of the output, each
+ * written and read by its own GEMM workgroups only (exl3r4d_dev.h). */
 static int64_t prep_bytes(const Exl3Geom* g, int64_t T) {
     const int gscr = g->gate_up ? EXL3R4D_GSCR_GU : EXL3R4D_GSCR_DN;
     const int64_t ncb = (g->y_cols + 127) / 128, grp = g->gate_up ? 1 : EXL3R4D_DNG;
@@ -348,15 +347,15 @@ static int64_t raw_bytes(const Exl3Geom* g, int64_t T) {
     return EXL3R4D_SPLIT ? (T * raw_pitch(g) * 4 + 255) / 256 * 256 : 0;
 }
 
-/* ------------------------------------------------------------------ D18: the counter blocks
+/* ------------------------------------------------------------------ the counter blocks
  *
  * gate_up's single launch (prep + GEMM, EXL3R4D_FUSE1) orders its workgroups through a counter block that is zero at
  * the launch's entry and that its last workgroup zeroes again. The blocks come from a pool the ROW INSTANCE's init
  * allocates and zeroes (RadKernelInfo::init: once per resolved instance, after selection, before load -- never the
- * launch path, R6), EXL3R4D_CTR_BLOCKS of them, one taken a (stream, output) pair on first use: two launches that
+ * launch path), EXL3R4D_CTR_BLOCKS of them, one taken a (stream, output) pair on first use: two launches that
  * may overlap -- on two streams, or on one stream when the engine starts a launch before independent ones finish
  * (rad_kernel_concurrent) -- write disjoint outputs or run on distinct streams, so they never share a block, and
- * two that share one are ordered (libr4d's split_ctr, r4d_gemm_fp8a8.hip:1026-1048). A launch past the pool, or
+ * two that share one are ordered (as libr4d's split_ctr, libr4d/r4d_gemm_i8a8.hip). A launch past the pool, or
  * with no instance (a tool that calls launch cold), takes the two-dispatch path: the same bytes. */
 typedef struct Exl3r4dCtrPool {
     unsigned*       base;
@@ -380,7 +379,7 @@ typedef struct Exl3r4dCtrPool {
  * The bytes are the planes' own, so the output is the same bits. A SLOT is one layer's copy, keyed by the layer's
  * suh / suh.1 tables (one table per declared op and operand, fixed for the life of the instance); the engine resolves
  * an instance per declared op, so one slot is enough there. A launch past the slots reads the planes as before. */
-#ifndef EXL3R4D_SUHC_SLOTS   /* tools that run many layers through one instance (perfmoe) build with more */
+#ifndef EXL3R4D_SUHC_SLOTS   /* tools that run many layers through one instance build with more */
 #define EXL3R4D_SUHC_SLOTS 1
 #endif
 typedef struct Exl3r4dSuhc {
@@ -508,7 +507,7 @@ int exl3r4d_launch_fused4(const Exl3r4dGemm4* gu, const Exl3r4dGemm4* dn, unsign
 
 /* This launch's block (host bookkeeping only), or null: the two-dispatch path. */
 #if EXL3R4D_CTR_LAZY
-/* TEST BUILDS ONLY (never shipped): a tool that calls launch without init (P2's harness) gets one lazily allocated
+/* TEST BUILDS ONLY (never shipped): a tool that calls launch without init (a test harness) gets one lazily allocated
  * pool, so the counter-block kernels are what it checks. */
 static Exl3r4dCtrPool* ctr_lazy_pool(void) {
     static Exl3r4dCtrPool* lazy = NULL;
@@ -537,21 +536,15 @@ static unsigned* ctr_block(void* inst, RadStream s, const void* out, int64_t nsl
     return b;
 }
 
-/* P10-TP4S L1 (EXL3R4D_GXS): the four-class decode gate_up (a_rot 1, K = 4) at ONE token splits each unit's K over two
+/* EXL3R4D_GXS, the K slices: the four-class decode gate_up (a_rot 1, K = 4) at ONE token splits each unit's K over two
  * workgroups when twice its live units fit the card's WGPs (the kernel decides: exl3r4d.hip, exl3r4d_gemm_xs_kernel).
- * Not from 2 tokens: there the slices rarely fit and the kernel costs +0.6 us over the dense one (P10-TP4S S5c; S14:
- * letting two tokens in, the slices never engaged and verify routing paid +0.6..+2.9 us -- REFUTED). Its slices
- * meet through scratch (half the WGPs' units x 2 slices x a workgroup's accumulators: 1024 threads x NPW x 8 floats)
- * and a counter block of the row's pool (zero, and zeroed again by the last slice); without a pool (a tool that skips
- * init) the dense grid. ADOPTED: tp4 rank 0..3 split chain M=1 36.2 -> 31.4-31.8 us (P10-TP4S S5c; libr4d 27.7-28.4). */
+ * Not from 2 tokens: there the slices rarely fit and the kernel costs +0.6 us over the dense one (with two tokens
+ * let in, the slices never engaged and verify routing paid +0.6..+2.9 us). Its slices meet through scratch (half the
+ * WGPs' units x 2 slices x a workgroup's accumulators: 1024 threads x NPW x 8 floats) and a counter block of the
+ * row's pool (zero, and zeroed again by the last slice); without a pool (a tool that skips init) the dense grid. On
+ * by default: the tp4 split chain at M=1 goes 36.2 -> 31.4-31.8 us on every rank. */
 #ifndef EXL3R4D_GXS
 #define EXL3R4D_GXS 1
-#endif
-#ifndef EXL3R4D_ROUTEDUMP   /* P10-K5 / P10-TP4S reading only: every gate_up launch dumps its routing (exl3r4d.hip) */
-#define EXL3R4D_ROUTEDUMP 0
-#endif
-#if EXL3R4D_ROUTEDUMP
-int exl3r4d_routedump(const void* off, int n, long long rows, void* stream);
 #endif
 static int64_t xs_bytes(void) { return (int64_t)exl3r4d_wgps() * 1024 * EXL3R4D_NPW * 8 * 4; }
 int exl3r4d_ctr_init_gu4(const RadParam* p, int n_p, void** out) {
@@ -569,9 +562,6 @@ int exl3r4d_launch(const RadArgs* a, RadStream s, int op) {
     int rc = fill(a, op, &g, &d, hi);
     if (rc != RAD_OK) return rc;
     if (d.T == 0) return RAD_OK;   /* no rows: nothing to write */
-#if EXL3R4D_ROUTEDUMP   /* reading only: this gate_up launch's run offsets (exl3r4d.hip) */
-    if (gate_up) (void)exl3r4d_routedump(d.off, (int)g.n_expert, d.T, s);
-#endif
     if (gate_up && EXL3R4D_FUSE1) d.ctr = ctr_block(a->instance, s, d.y, d.nslot);
     if (!gate_up && EXL3R4D_PDN) d.ctr = ctr_block(a->instance, s, d.y, 0);   /* PDN's ticket block, or the grid */
 #if EXL3R4D_WGQ
@@ -594,7 +584,7 @@ int exl3r4d_launch(const RadArgs* a, RadStream s, int op) {
         if (EXL3R4D_GXS && op == EXL3_GATE_UP4 && g.bits == 4 && d.T <= d.top_k && a->scratch &&
             a->scratch_bytes >= xs_bytes() && exl3r4d_wgps() <= 256) {
             unsigned* b = ctr_block(a->instance, s, d.y, 0);
-            if (b) {   /* L1: the slices' form (exl3r4d.hip reads raw_pitch -1 as its mark) */
+            if (b) {   /* the K slices' form (exl3r4d.hip reads raw_pitch -1 as its mark) */
                 d.ctr = b;
                 d.raw = (float*)a->scratch;
                 d.raw_pitch = -1;
@@ -622,54 +612,30 @@ int exl3r4d_launch(const RadArgs* a, RadStream s, int op) {
     return launch_gemm(&d, hi, gate_up, g.bits, gate_up ? EXL3R4D_NPW : EXL3R4D_NPW_DN, s);
 }
 
-#if EXL3R4D_FUSED_PROTO
-/* PROTOTYPE (reading builds; perfmoe --fused): gate_up (a_rot 1, h_rot 1) and down (h_rot 1) as ONE launch
- * (exl3r4d.hip, exl3r4d_fused_kernel). `ctr`: a zeroed block of 2 + 256 + 2 + 256 + 256 u32 the caller owns, zero again after
- * except the last word, the kernel's give-up flag (a down unit that waited ~1 s for its gate_up units). */
-int exl3r4d_fused_proto(const RadArgs* gu, const RadArgs* dn, unsigned* ctr, int workgroups, RadStream s) {
-    Exl3Geom gg, gd;
-    Exl3r4dGemm a, b;
-    int rc = fill(gu, EXL3_GATE_UP, &gg, &a, NULL);
-    if (rc == RAD_OK) rc = fill(dn, EXL3_DOWN, &gd, &b, NULL);
-    if (rc != RAD_OK) return rc;
-    if (!gg.h_rot || !gd.h_rot || gg.bits != 4 || gd.bits != 4) return RAD_E_UNSUPPORTED;
-    if (a.T == 0) return RAD_OK;
-    const int prep = !gg.a_rot;   /* a_rot 0: the launch rotates the token rows itself, into gate_up's scratch */
-    if (prep) {
-        if (!gu->scratch || gu->scratch_bytes < prep_bytes(&gg, a.T)) return RAD_E_SCRATCH;
-        a.xr = gu->scratch; a.xr_pitch = 2 * gg.x_cols; a.chunk = 16;
-    } else {
-        a.xr = (void*)a.x; a.xr_pitch = a.x_pitch; a.chunk = 16;   /* prep_gu's xr, read as the prep kernel's rows */
-    }
-    b.xr = (void*)b.x; b.xr_pitch = b.x_pitch; b.chunk = 16;   /* gate_up's h', read so (h_rot) */
-    return exl3r4d_launch_fused(&a, &b, ctr, workgroups, prep, s);
-}
-#endif
-
 /* ------------------------------------------------------------------ v5: moe_exl3_gate_up_down
  *
  * The decode chain as one op (include/exl3_abi.h): read as its two halves (exl3_gd_params / exl3_gd_operands), each
  * filled by the same fill() as the separate ops, so it refuses exactly what they refuse. With a counter block from
  * the row's pool it is ONE launch (exl3r4d.hip, exl3r4d_fused_kernel: prep in the prologue, gate_up's and down's
- * units by D18 tickets); without one (a tool that skips init) or past the fused kernel's live-expert list it is the
+ * units by counter tickets); without one (a tool that skips init) or past the fused kernel's live-expert list it is the
  * separate ops' kernels in a row. Both are the separate ops' bits. Scratch: xr [T][2 K] then h [T][max(N) / 2]. */
 enum { EXL3R4D_GD_MAX_LIVE = 256, EXL3R4D_GD_WORDS = 2 + 256 + 2 + 256 + 2 + 256 };
-/* The fewest tokens the fused launch takes: below, the separate kernels are faster (runs/p4b-s23, chain tp2: M=1
- * 40.7 fused vs 39.7, M=2 63.4 vs 60.3; M=4 93.3 vs 101.5). TEST builds set 1 so the suites check the fused launch at
+/* The fewest tokens the fused launch takes: below, the separate kernels are faster (chain tp2: M=1 40.7 us fused vs
+ * 39.7, M=2 63.4 vs 60.3; M=4 93.3 vs 101.5). TEST builds set 1 so the suites check the fused launch at
  * every M. */
 #ifndef EXL3R4D_GD_MIN_TOK
 #define EXL3R4D_GD_MIN_TOK EXL3_GD_MIN_ROWS   /* include/exl3_abi.h: the arch's issue band starts there too */
 #endif
 /* AP: where a run's rows fit a gate_up workgroup's LDS and are at most EXL3R4D_GD_AP, the fused launch's gate_up units
  * rotate them there themselves (exl3r4d_fused_kernel<true>) instead of the prologue's prep and its wait -- the grid's
- * fused prep, which loses to the prep kernel there (EXL3R4D_FUSED_MAX 0, lever L3) but here saves the prologue's prep
+ * fused prep, which loses to the prep kernel there (EXL3R4D_FUSED_MAX 0) but here would save the prologue's prep
  * and wait. 0: the prologue at every M. */
-#ifndef EXL3R4D_GD_AP   /* REFUTED (P10-K5 s3, 13:00.0, GD-CHECK 0 bytes): tp2 us M3 74.5 -> 88.5, M4G4 68.0 -> 80.0, M4 89.4 ->
-                          * 106.3, tp1 M4G4 118.7 -> 135.3 (each gate_up unit rotates its run's rows before its first
-                          * weight, 2-3 units an expert); at 8 / 16 not taken (M8 / M16 equal to base) */
+#ifndef EXL3R4D_GD_AP   /* OFF: slower, same bytes -- tp2 M=3 74.5 -> 88.5 us, M=4 grouped (G4) 68.0 -> 80.0, M=4 89.4 ->
+                          * 106.3, tp1 M=4 G4 118.7 -> 135.3 (each gate_up unit rotates its run's rows before its first
+                          * weight, 2-3 units an expert); at 8 / 16 tokens not taken (equal to the prologue form) */
 #define EXL3R4D_GD_AP 0
 #endif
-/* GD_SK2 (P10-K2 reading arm; exl3r4d.hip's GSK): the fused launch also takes gate_up blocks at split-K 2 (<= 2 tokens),
+/* GD_SK2 (a measurement arm; exl3r4d.hip's GSK): the fused launch also takes gate_up blocks at split-K 2 (<= 2 tokens),
  * with the grid kernel's bits. 0: those launches take the separate kernels, as before. */
 #ifndef EXL3R4D_GD_SK2
 #define EXL3R4D_GD_SK2 0
@@ -775,9 +741,6 @@ static int launch_gd(const RadArgs* a, RadStream s, int op) {
     Exl3r4dCls ha[2], hb[2];   /* the _mod4 form's classes 2 and 3 */
     if ((rc = fill(&ag, gop, &gg, &A, mod4 ? ha : NULL)) != RAD_OK || (rc = fill(&ad, dop, &gdd, &B, mod4 ? hb : NULL)) != RAD_OK)
         return rc;
-#if EXL3R4D_ROUTEDUMP   /* reading only (exl3r4d.hip) */
-    (void)exl3r4d_routedump(A.off, (int)gg.n_expert, A.T, s);
-#endif
     A.xr = a->scratch; A.xr_pitch = 2 * gg.x_cols; A.chunk = 16;   /* the rotated rows */
 #if EXL3R4D_SUHC
     suhc_bind(a->instance ? ((Exl3r4dCtrPool*)a->instance)->suhc : NULL, &A);
@@ -830,33 +793,30 @@ int exl3r4d_launch_gd4(const RadArgs* a, RadStream s) { return launch_gd(a, s, E
 /* v4: moe_exl3_prep_gu -- gate_up's input rotation as an op: the prep kernel, writing the op's own xr operand
  * (rows of the experts' runs; a dropped slot inside a run zero; nothing else written). */
 /* The prep_gu op's form of the prep kernel (decode band only): 1 = the 2-D grid, every (row, matrix, block) task in
- * one round (lever L9; runs/p4b-s48: order-1 chain tp2 M=1 -0.5 us, M=2 -1.2..-1.8; engine h15, 3 passes: C=4 -0.10
- * ms a step, C=1/2/8 within noise); the same bits. 0 = the build's form, as gate_up's own prep and the M > 16 band
- * keep -- THE DEFAULT (P5b adoption ed530a6: the locked-screen build that met every decode target ran without it, and
- * it costs C=1 ~0.13 ms; from 3 tokens EXL3R4D_PREP_ROW takes the prep_gu op anyway, exl3r4d.hip). P10-K5 (13:00.0,
- * radiance 1.6.0, three perfmoe sessions, chain y byte-identical): tp2 M1 -0.56 / -0.58 / -0.65, M2 -0.90 / -1.23, M2 at
- * draft-like routing (G2) -2.96 / -2.90 / -2.34, tp1 M1 -0.40..-0.51, M2 -0.50 us a layer; the prep's own work is
- * 4.2-6.4 us of that chain (EXL3R4D_PREP_ABL 1). Engine (tp2 production, distinct prompts): notes/p10-k5.md. */
+ * one round; the same bits. It shortens the chain alone (y byte-identical: tp2 M=1 -0.56..-0.65 us a layer, M=2
+ * -0.90..-1.23, M=2 at draft-like routing (G2) -2.3..-3.0, tp1 M=1 -0.40..-0.51, M=2 -0.50; the prep's own work is
+ * 4.2-6.4 us of that chain, EXL3R4D_PREP_ABL 1), but in the engine one stream's step does not gain (within noise to
+ * ~0.13 ms slower; four streams -0.10 ms), and from 3 tokens EXL3R4D_PREP_ROW takes the prep_gu op anyway
+ * (exl3r4d.hip). 0 = the build's form, as gate_up's own prep and the M > 16 band keep -- THE DEFAULT. */
 #ifndef EXL3R4D_PREPOP_GRID
 #define EXL3R4D_PREPOP_GRID 0
 #endif
-/* ...and the four-class prep_gu op's own (P10-TP4S; tp4's prep is a few experts' rows of 40 tasks each, ~5 serial
- * rounds in the live-slot form): 1 the 2-D form -- ADOPTED (L2, 0000:13:00.0, perfmoe, three sessions, every rank,
- * chain y byte-identical): split chain M=1 -0.3..-0.8 us, M=2 -1.5..-2.0, M=2 verify routing -2.3..-3.0; prep traced
- * 5.4-6.9 -> 3.9-4.2. Its row form (L6: a (task group, sorted row) grid, prep_row's offset count; notes/p10-tp4s.md)
- * was REFUTED and removed: prep 4.6 us, chain +0.3..+0.8 / -0.7..-1.3 / -1.7..-2.3. PREP_ROW_MIN 1 (L3) loses to L2
- * everywhere (prep_row 5.2 us); the fold into gate_up (GSCR_GU, L4) +9..+23 us. Tp1-3 (two classes) keep
- * EXL3R4D_PREPOP_GRID. */
+/* ...and the four-class prep_gu op's own (tp4's prep is a few experts' rows of 40 tasks each, ~5 serial rounds in the
+ * live-slot form): 1 = the 2-D form, THE DEFAULT -- on every rank, chain y byte-identical: split chain M=1 -0.3..-0.8
+ * us, M=2 -1.5..-2.0, M=2 verify routing -2.3..-3.0; the prep 5.4-6.9 -> 3.9-4.2 us. The alternatives lose to it: a
+ * row form (a (task group, sorted row) grid, prep_row's offset count; removed) runs the prep in 4.6 us and the chain
+ * +0.3..+0.8 / -0.7..-1.3 / -1.7..-2.3 us; PREP_ROW_MIN 1 loses everywhere (prep_row 5.2 us); the fold into gate_up
+ * (GSCR_GU) costs +9..+23 us. Tp1-3 (two classes) keep EXL3R4D_PREPOP_GRID. */
 #ifndef EXL3R4D_PREPOP_GRID4
 #define EXL3R4D_PREPOP_GRID4 1
 #endif
-/* P10-TP4S (a', EXL3R4D_PREP_IDS): the four-class prep_gu's optional topk_ids -- the router's [M, top_k] expert of each
+/* EXL3R4D_PREP_IDS: the four-class prep_gu's optional topk_ids -- the router's [M, top_k] expert of each
  * (token, slot), the sort's own input -- handed to the 2-D prep, which reads row r's expert as ids[sorted[r]] instead
  * of searching the offsets (exl3r4d.hip, exl3r4d_prep_id_kernel; a hint it checks against the offsets, so the bits do
- * not depend on it). ADOPTED: 0000:13:00.0, perfmoe, every tp4 rank, ABAB x2, chain y byte-identical: prep traced
- * 3.84-4.52 -> 2.48-2.60 us; split chain vs the 2-D form M=1 -1.0..-1.1, M=2 -1.1..-1.9, M=2 verify routing
- * -1.5..-1.6, the mini's real routing M=1 -1.05..-1.17, M=2 -1.49..-1.63 (S16). Without the operand (or a tensor of
- * another form) the 2-D form, as before. 0: never. */
+ * not depend on it). On by default -- on every tp4 rank, chain y byte-identical: the prep 3.84-4.52 -> 2.48-2.60 us;
+ * the split chain against the 2-D form M=1 -1.0..-1.1, M=2 -1.1..-1.9, M=2 verify routing -1.5..-1.6, a real model's
+ * routing M=1 -1.05..-1.17, M=2 -1.49..-1.63. Without the operand (or a tensor of another form) the 2-D form.
+ * 0: never. */
 #ifndef EXL3R4D_PREP_IDS
 #define EXL3R4D_PREP_IDS 1
 #endif
@@ -891,7 +851,7 @@ int exl3r4d_launch_prep_op(const RadArgs* a, RadStream s, int op) {
     return exl3r4d_launch_prep_form(&d, 1, s, EXL3R4D_PREPOP_GRID);
 }
 
-/* Sized at declare for the band top, from the parameters alone (STEP0 S0.9): zero when the band's largest
+/* Sized at declare for the band top, from the parameters alone: zero when the band's largest
  * run fits the fused prep, else the prep's rows for T = M * top_k. `op` as exl3r4d_launch's. */
 int64_t exl3r4d_scratch(const RadArgs* a, int op) {
     Exl3Geom g;
@@ -899,10 +859,10 @@ int64_t exl3r4d_scratch(const RadArgs* a, int op) {
     if (exl3_geom_parse(a->p, a->n_p, op, exl3_geom_two_classes(a->p, a->n_p), &g) != RAD_OK) return 0;
     const int64_t T = g.M * g.top_k;
     const int64_t need = run_rows_max(&g, g.M, T);
-    if (EXL3R4D_GXS && op == EXL3_GATE_UP4 && g.a_rot) return xs_bytes();   /* L1: the K slices' dumps */
+    if (EXL3R4D_GXS && op == EXL3_GATE_UP4 && g.a_rot) return xs_bytes();   /* the K slices' partial sums */
     if ((!gate_up && g.h_rot) || (gate_up && g.a_rot)) return 0;   /* the input arrives rotated: nothing to stage */
     if (need <= exl3r4d_fused_rows(gate_up, g.x_cols) && need <= EXL3R4D_FUSED_MAX) return 0;
-    /* P1c copies the rows once a column block up to EXL3R4D_GSCR_MAXT rows, so a smaller step than the band top
+    /* The in-GEMM rotation copies the rows once a column block up to EXL3R4D_GSCR_MAXT rows, so a smaller step than the band top
      * can need more: the larger of the two regimes. */
     const int64_t tg = T < EXL3R4D_GSCR_MAXT ? T : EXL3R4D_GSCR_MAXT;
     const int64_t pb = prep_bytes(&g, T) > prep_bytes(&g, tg) ? prep_bytes(&g, T) : prep_bytes(&g, tg);

@@ -47,7 +47,7 @@
 #include "r4d_gemm_args.h"
 #include "r4d_common.h"
 #include "r4d_fp8_wmma.h"
-#include "r4d_fp8_lm.h"
+#include "r4d_lm_row.h"
 #include "r4d_chain.h"
 #include "r4d_iqr.h"
 #include <hip/hip_bf16.h>
@@ -431,7 +431,7 @@ __device__ __forceinline__ void r4d_logit_rerank_body(R4D_LOGIT_RERANK_PARAMS) {
         acc = r4d_wave_sum(acc);
       }
     } else if (own) {
-      /* The stored row, as logits_gemm_fp8 reads it (r4d_fp8_lm.h): K E4M3 codes then K/128 bf16
+      /* The stored row, as logits_gemm_fp8 reads it (r4d_lm_row.h): K E4M3 codes then K/128 bf16
        * block scales in the row's tail. A lane owns a strided subset of columns and applies each
        * column's block scale locally, so the fold is a plain sum whose order depends only on the
        * lane count. */
@@ -564,7 +564,7 @@ static int logit_rerank_emit(long x, long idx_in, long head, long outi, long out
                              bool i8, uint32_t tb = 0, bool chain = false, bool bf = false) {
   r4d_iqr::Form tf;
   tf.bits = tb;
-  const long w_ld = bf ? 2 * K : tb ? (long)r4d_iqr::lm_row(tf, K) : r4d_fp8::lm_row_bytes(K);
+  const long w_ld = bf ? 2 * K : tb ? (long)r4d_iqr::lm_row(tf, K) : r4d_lm::lm_row_bytes(K);
   // R <= PT2 makes the re-sort exact for any scores (one lane holds the whole answer), so it is
   // checked, not clamped.
   if (M < 1 || R < 1 || K < 1 || nv < 1 || R > R4D_TOPK_PT2) return R4D_NO(RAD_E_SHAPE);

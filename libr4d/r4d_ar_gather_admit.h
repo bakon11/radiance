@@ -1,15 +1,13 @@
 /* r4d_ar_gather_admit.h -- the all-gather rows' operand admission (ar_gather_2rank / _3rank / _4rank / _8rank:
  * ar_gather_wide_setup in r4d_ar_entry.hip), host-callable, so a test can hold an architecture's issued gather to
- * the rule the card applies at launch without a card (tests/r4d_emu/test_ds41walk.cpp: lever W1's key gather).
+ * the rule the card applies at launch without a card (tests/r4d_emu/test_ds41walk.cpp: the DSpark walk's key gather).
  *
  * x is a rank's contribution (numel n, at most the instance's declared bound), y the [world * n] result. A
  * row-interleaved gather (`row` > 0) moves whole rows of `row` elements, which must divide n and fill whole 16-byte
  * words; y may sit in the leading columns of a wider [rows][world * row] buffer and x be read at a wider pitch, each
  * pitch in whole 16-byte words. The message itself must be whole 16-byte words and both ends 16-byte aligned.
  * Returns RAD_OK with the output / input pitches (0 for tight), else the status the launch returns.
- *
- * Ported from mikoskinen/r9700-exact-serving (Apache-2.0), deepseek/current 0281f7cc (lever W1): the rules moved verbatim out of
- * ar_gather_wide_setup, which calls this. */
+ * ar_gather_wide_setup calls this, so the launch and a host-side test apply the same rules. */
 #ifndef R4D_AR_GATHER_ADMIT_H
 #define R4D_AR_GATHER_ADMIT_H
 

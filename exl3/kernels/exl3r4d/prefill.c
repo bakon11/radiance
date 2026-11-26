@@ -1,14 +1,14 @@
 #include <string.h>
-/* prefill.c -- the launch and scratch hooks of exl3r4d's M > 16 rows (rows.c, the prefill section). Owner: P5.
- * Plain C against the ABI: nothing allocated, nothing synchronised, no environment read (R6).
+/* prefill.c -- the launch and scratch hooks of exl3r4d's M > 16 rows (rows.c, the prefill section).
+ * Plain C against the ABI: nothing allocated, nothing synchronised, no environment read.
  *
  * THE FORM IS CHOSEN BY SLOTS PER EXPERT, NOT BY M. A band of M > 16 tokens holds two different workloads: a decode
  * step at C >= 5 with MTP depth 3 (M = 20..64; on the real model T = 200..640 rows over 512 experts, runs of a row
  * or two) and a prefill chunk (runs of tens of rows). The first is the decode band's problem and takes its kernels
- * (P4's exl3r4d_launch: one workgroup an expert's run, MTX 1); the second takes the run-aligned MTX GEMM
+ * (exl3r4d_launch: one workgroup an expert's run, MTX 1); the second takes the run-aligned MTX GEMM
  * (exl3r4d_prefill.hip). The crossover is libr4d's, a run length: decode-like while 2 T <= 3 n_expert -- an average
- * of 1.5 routed rows an expert (r4d_moe.hip r4d_moe_decode_band at 1.3.0). Re-measured for these kernels: lab notes in
- * exl3r4d_prefill.hip.
+ * of 1.5 routed rows an expert (r4d_moe.hip r4d_moe_decode_band). Re-measured for these kernels: the measurements at
+ * the end of exl3r4d_prefill.hip.
  *
  * WHAT A LAUNCH REFUSES is the decode adapter's list (launch.c, via exl3r4d_fill), plus RAD_E_SCRATCH when the
  * prefill form was not given the scratch its map and rows need, and RAD_E_SHAPE when the prep's rows would not be
@@ -17,32 +17,33 @@
 
 #include "exl3r4d_prefill.h"
 
-/* X3D-F (ds41-x3d, 12.11.2026): fn4 switch "exl3_x3d" 0 / 1 -- K = 2's decode reads a lane's eight states from one word
- * pair (exl3r4d_common.hip.h decode_frag_x3d; the same f16 weights by construction). 0 at start = today's kernels. The
- * engine reaches it through these hooks (core/runtime/fn4_switch.cpp: every loaded object exporting rad_fn4_switch);
- * every other name answers 0 (not mine).
- * K25U (ds41-k25u, 13.11.2026): 2 / 3 / 4 = X3D-F (K = 2, as 1) + K = 2.5's decode with unpacked states (exl3r4d.hip
- * k25_windows / decode_frags_k25; the same f16 weights): gate_up G3 (2), G2D (3) or UB96 (4), down U4 at all three.
- * 0 / 1 are what they were (no K = 2.5 launch changes). */
+/* X3D-F: fn4 switch "exl3_x3d" 0 / 1 -- 1: K = 2's decode reads a lane's eight states from one word pair
+ * (exl3r4d_common.hip.h decode_frag_x3d; the same f16 weights by construction). 0, the start value, keeps the regular
+ * kernels. The engine reaches it through these hooks (core/runtime/fn4_switch.cpp: every loaded object exporting
+ * rad_fn4_switch); every other name answers 0 (not mine).
+ * K25U: 2 / 3 / 4 = X3D-F (K = 2, as 1) + K = 2.5's decode with unpacked states (exl3r4d.hip k25_windows /
+ * decode_frags_k25; the same f16 weights): gate_up G3 (2), G2D (3) or UB96 (4), down U4 at all three. 0 and 1 change
+ * no K = 2.5 launch. */
 static volatile int g_fn4_x3d = 0;
 int exl3r4d_fn4_x3d(void) { return g_fn4_x3d; }
-/* SPB-G (ds41-etp-spb-plug, 14.11.2026): fn4 switch "exl3_dng" 0 / 2 / 4 / 8 -- the K = 2 (X3D-F) and K = 2.5 (K25U) down
- * kernels take that many 128-column blocks a workgroup (exl3r4d.hip spb_cb; launch.c fill() -> Exl3r4dGemm::dng). Every
- * output byte is the one-block grid's: the same code on the same data a block. 0 at start = today's grid.
+/* SPB-G: fn4 switch "exl3_dng" 0 / 2 / 4 / 8 -- the K = 2 (X3D-F) and K = 2.5 (K25U) down kernels take that many
+ * 128-column blocks a workgroup (exl3r4d.hip spb_cb; launch.c fill() -> Exl3r4dGemm::dng). Every output byte is the
+ * one-block grid's: the same code on the same data a block. 0, the start value, keeps the one-block grid.
  * SPB-P: 101 / 102 / 104 / 108 = the same kernels as a persistent grid over the launch's live units only, G = value - 100
  * column blocks a unit (exl3r4d.hip exl3r4d_gemm_pdx_kernel); the same bytes. */
 static volatile int g_fn4_dng = 0;
 int exl3r4d_fn4_dng(void) { return g_fn4_dng; }
-/* LEVER XR (ds41-etp-xr-plug, 14.11.2026): fn4 switch "exl3_xr" 0 .. 7 -- gate_up's map form (exl3r4d_prefill.hip, lever XR):
- * bits 0-1 the order of a chunk's groups (0 longest first as before, 1 VRAM-read first, 2 host-read first), bit 2 the
- * ring copy (with order 1; only where the op was declared with `xring` MiB of ring). 0 at start = today's launches.
- * SPEED-C (ds41-etp-spc-plug, 15.11.2026): values 0 .. 31. Order 3 (bits 0-1 = 3, bit 2 clear; XR read 3 as 0) = INTERLEAVE:
- * each set longest first, the host-read entries spread evenly over the first (4 - s) / 4 of the chunk's positions, s =
- * bits 3-4 (3 = even over the whole chunk, 11 = the first 3/4, 19 = the first half, 27 = the first quarter). The same
- * entries in another order: the same bytes. Values with bits 3-4 and another order act as their bits 0-2. */
+/* fn4 switch "exl3_xr" 0 .. 31 -- gate_up's map form with host-read codes (exl3r4d_prefill.hip, "host-read codes:
+ * order and copy ring"): bits 0-1 the order of a chunk's groups (0 longest first, 1 VRAM-read first, 2 host-read
+ * first), bit 2 the ring copy (with order 1; only where the op was declared with `xring` MiB of ring). 0, the start
+ * value, keeps the regular launches.
+ * Order 3 (bits 0-1 = 3, bit 2 clear) = INTERLEAVE: each set longest first, the host-read entries spread evenly over
+ * the first (4 - s) / 4 of the chunk's positions, s = bits 3-4 (3 = even over the whole chunk, 11 = the first 3/4, 19 =
+ * the first half, 27 = the first quarter). The same entries in another order: the same bytes. Values with bits 3-4
+ * and another order act as their bits 0-2. */
 static volatile int g_fn4_xr = 0;
 unsigned long long* exl3r4d_xr_rank_init(int rank);   /* exl3r4d_prefill.hip: the rank's device counters */
-void exl3r4d_xr_note(int rank, void* stream);        /* exl3r4d_prefill.hip: the counters' print, now and then */
+void exl3r4d_xr_note(int rank, void* stream);        /* exl3r4d_prefill.hip: the counters' periodic print */
 /* The engine's host pools, per rank (radiance core: Mover::pool_ranges, called once a rank at start with the rank's card
  * current): [lo, hi) as the cards address them, kept here and copied into every two-class prefill launch of that rank
  * (Exl3r4dPrefill.xr_lo / xr_hi). Returns the ranges kept (at most EXL3R4D_XR_ARGPOOLS), or a negative RAD_E_*. */
@@ -60,15 +61,15 @@ __attribute__((visibility("default"))) int rad_host_pool_ranges(int rank, int n,
     g_xr_pn[rank] = m;
     return m;
 }
-/* The fn4 hooks in exl3-main37's form (0 = not mine, -1 = refused value, 1 = taken; rad_fn4_value reports it), so a merge
- * with that prefill.c is a union of the name lists in one set of the three functions. */
+/* The fn4 hooks (0 = not mine, -1 = refused value, 1 = taken; rad_fn4_value reports it): each switch name is one test
+ * in each of the three functions. */
 __attribute__((visibility("default"))) int rad_fn4_accepts(const char* name, int value) {
     if (!name) return 0;
     if (!strcmp(name, "exl3_x3d")) return value >= 0 && value <= 4 ? 1 : -1;   /* K25U: 2 .. 4 */
     if (!strcmp(name, "exl3_dng"))   /* SPB-G 2 / 4 / 8; SPB-P 101 / 102 / 104 / 108 (the persistent live-units form) */
         return value == 0 || value == 2 || value == 4 || value == 8 || value == 101 || value == 102 || value == 104 ||
                value == 108 ? 1 : -1;
-    if (!strcmp(name, "exl3_xr")) return value >= 0 && value <= 31 ? 1 : -1;   /* lever XR; SPEED-C 8 .. 31 */
+    if (!strcmp(name, "exl3_xr")) return value >= 0 && value <= 31 ? 1 : -1;   /* order / ring; 8 .. 31: interleave */
     return 0;
 }
 __attribute__((visibility("default"))) int rad_fn4_switch(const char* name, int value) {
@@ -86,28 +87,9 @@ __attribute__((visibility("default"))) int rad_fn4_value(const char* name, int* 
     if (!strcmp(name, "exl3_xr")) { *applied = g_fn4_xr; return 1; }
     return 0;
 }
-/* Radiance 2.0 has no /admin/fn4: the switches are read once from the environment when the plugin loads.
- * RADIANCE_EXL3_X3D (exl3_x3d), RADIANCE_EXL3_DNG (exl3_dng), RADIANCE_EXL3_XR (exl3_xr); a refused value is ignored
- * with a note on stderr, an unset one keeps 0 (today's kernels). */
-#include <stdio.h>
-#include <stdlib.h>
-__attribute__((constructor)) static void exl3r4d_fn4_from_env(void) {
-    static const char* const map[][2] = {{"RADIANCE_EXL3_X3D", "exl3_x3d"}, {"RADIANCE_EXL3_DNG", "exl3_dng"},
-                                         {"RADIANCE_EXL3_XR", "exl3_xr"}};
-    for (size_t i = 0; i < sizeof map / sizeof map[0]; ++i) {
-        const char* e = getenv(map[i][0]);
-        if (!e || !*e) continue;
-        const int v = atoi(e);
-        if (rad_fn4_switch(map[i][1], v) == 1) fprintf(stderr, "exl3r4d: %s %d (%s)\n", map[i][1], v, map[i][0]);
-        else fprintf(stderr, "exl3r4d: %s=%s refused, %s stays 0\n", map[i][0], e, map[i][1]);
-    }
-}
-#if EXL3R4D_ROUTEDUMP
-int exl3r4d_routedump(const void* off, int n, long long rows, void* stream);
-#endif
 
-/* The configuration (exl3r4d_prefill.h) as this file uses it. Compile-time, not tunables, until rad-tune can see a
- * WTAB op (P7). */
+/* The configuration (exl3r4d_prefill.h) as this file uses it. Compile-time, not tunables: rad-tune cannot see a WTAB
+ * op. */
 /* AM 1 and 3 rotate in the GEMM: no prep, no rows in scratch. */
 static int rot_am(int am) { return am == 1 || am == 3 || am == 4 || am == 5; }
 /* AM 4 / 5 (gate_up's map form, fused: a workgroup an entry across every column) are taken only where they hold:
@@ -126,14 +108,14 @@ static int am_of(const Exl3Geom* g, int run) {
 #define EXL3R4D_PF_RN_GU 3
 #endif
 #ifndef EXL3R4D_PF_RN_DN
-#define EXL3R4D_PF_RN_DN 0   /* down: the map form at every T -- the run form was measured +8..+14% (lab notes) */
+#define EXL3R4D_PF_RN_DN 0   /* down: the map form at every T -- the run form was measured +8..+14% */
 #endif
 #ifndef EXL3R4D_PF_RD
 #define EXL3R4D_PF_RD 2
 #endif
-/* R23: gate_up's run form at K = 4 only. At K = 3 its MT 1 K loop compiles dependency-bound (256 instructions, 22
- * s_delay_alu, against the map form's 236 / 1) and runs +33..+37% at M = 17..64, where the map form is at K = 4's time
- * (runs/kperf3); K 2, 5, 6 take the map form likewise (RN_GU_KX). */
+/* gate_up's run form at K = 4 only. At K = 3 its MT 1 K loop compiles dependency-bound (256 instructions, 22
+ * s_delay_alu, against the map form's 236 / 1) and runs +33..+37% at M = 17..64, where the map form is at K = 4's time;
+ * K 2, 5, 6 take the map form likewise (RN_GU_KX). */
 #ifndef EXL3R4D_PF_RN_GU_KX
 #define EXL3R4D_PF_RN_GU_KX 0
 #endif
@@ -144,8 +126,8 @@ static int run_form(const Exl3Geom* g, int64_t T) {
     return EXL3R4D_PF_RD * T <= run_rn(g->gate_up, g->bits) * g->n_expert;
 }
 
-/* P4'S DECODE KERNELS AT M > 16 (exl3r4d_launch), an arm: while XD * T <= XN * n_expert. MEASURED SLOWER than the MTX
- * GEMM at every M > 16 (down M=32 -15%, M=64 -20% on the MTX form; gate_up 0..-2%), so XN is 0. */
+/* THE DECODE BAND'S KERNELS AT M > 16 (exl3r4d_launch), an arm: while XD * T <= XN * n_expert. MEASURED SLOWER than
+ * the MTX GEMM at every M > 16 (down M=32 -15%, M=64 -20% on the MTX form; gate_up 0..-2%), so XN is 0. */
 #ifndef EXL3R4D_PF_XN_GU
 #define EXL3R4D_PF_XN_GU 0
 #endif
@@ -159,11 +141,11 @@ static int decode_like(int gate_up, int64_t T, int64_t n_expert) {
     return EXL3R4D_PF_XD * T <= (gate_up ? EXL3R4D_PF_XN_GU : EXL3R4D_PF_XN_DN) * n_expert;
 }
 
-/* P10-K1, THE STREAMED y: down's map form writes y with whole-row nontemporal stores (exl3r4d_prefill.hip, the YS
- * kernels) when y (T rows x y_cols bf16) is at least YNT_MB MiB; 0: never. Measured, tp2 / tp1, us a layer, the _pf
- * chain gate_up -> down plus the next op (P10-K1 runs/probeC-1, probeD-1): M=256 -6.5 / -14.2, 512 -34.7 / -46.3,
- * 1024 -34.9 / -35.1, 2048 -26.1 / -15.9; below that it does not pay (M=32 / 64 / 128 at tp2: -2.3 / +1.2 / +0.4,
- * single op down M=32 +4.9) and y would leave the L2 its reader (the gather) finds it in. 8: gfx1201's L2 is 8 MiB -- a
+/* THE STREAMED y: down's map form writes y with whole-row nontemporal stores (exl3r4d_prefill.hip, the YS kernels)
+ * when y (T rows x y_cols bf16) is at least YNT_MB MiB; 0: never. Measured, tp2 / tp1, us a layer, the _pf chain
+ * gate_up -> down plus the next op: M=256 -6.5 / -14.2, 512 -34.7 / -46.3, 1024 -34.9 / -35.1, 2048 -26.1 / -15.9;
+ * below that it does not pay (M=32 / 64 / 128 at tp2: -2.3 / +1.2 / +0.4, single op down M=32 +4.9) and y would leave
+ * the L2 its reader (the gather) finds it in. 8: gfx1201's L2 is 8 MiB -- a
  * y larger than that cannot stay there for its reader anyway (M=128: 6.6 MB, M=256: 13 MB at 2560 columns). */
 #ifndef EXL3R4D_PF_YNT_MB
 #define EXL3R4D_PF_YNT_MB 8
@@ -221,14 +203,14 @@ static int64_t map_bytes(const Exl3Geom* g, int64_t T, int run) {
     if (run) return 0;
     return map_only_bytes(g, T) + ctab_bytes(g, T, run) + (lpt(g, run) ? round256(4 * map_entries(g, T)) : 0);
 }
-/* LEVER XR: the op's `xring` MiB (v10), gate_up of two classes only; 0 = none. */
+/* The copy ring: the op's `xring` MiB (v10), gate_up of two classes only; 0 = none. */
 static int64_t xring_mb(const RadArgs* a, const Exl3Geom* g) {
     if (!g->gate_up || g->n_class != 2) return 0;
     const int64_t v = rad_param_geti(a->p, a->n_p, "xring", 0);
     return v > 0 && v <= 1024 ? v : 0;
 }
-/* XR's tables (xoff, xhead, xflag, xlist: an entry each; xcnt: 64 chunks) then the ring, after the order array -- the
- * layout exl3r4d_prefill.hip's xr_tab / xr_ring read. Only where the map form keeps an order array. */
+/* The copy ring's tables (xoff, xhead, xflag, xlist: an entry each; xcnt: 64 chunks) then the ring, after the order
+ * array -- the layout exl3r4d_prefill.hip's xr_tab / xr_ring read. Only where the map form keeps an order array. */
 static int64_t xr_bytes(const Exl3Geom* g, int64_t T, int run, int64_t mb) {
     if (run || !lpt(g, run) || mb <= 0) return 0;
     return round256(4 * (4 * map_entries(g, T) + 64)) + (mb << 20);
@@ -248,10 +230,7 @@ int exl3r4d_pf_launch(const RadArgs* a, RadStream s, int op) {
     int rc = exl3r4d_fill(a, op, &g, &d.g, hi);
     if (rc != RAD_OK) return rc;
     if (d.g.T == 0) return RAD_OK;   /* no rows: nothing to write */
-#if EXL3R4D_ROUTEDUMP   /* reading only: the gate_up op's run offsets (exl3r4d.hip) */
-    if (gate_up) (void)exl3r4d_routedump(d.g.off, (int)g.n_expert, d.g.T, s);
-#endif
-#if EXL3R4D_OPSTAMP   /* P10-K5 reading only: the op bracketed by device-clock stamps (exl3r4d_prefill.hip) */
+#if EXL3R4D_OPSTAMP   /* reading only: the op bracketed by device-clock stamps (exl3r4d_prefill.hip) */
     if (decode_like(gate_up, d.g.T, g.n_expert)) {
         (void)exl3r4d_opstamp((gate_up ? 2 : 3) * 2, d.g.T, s);
         const int lr = exl3r4d_launch(a, s, op);
@@ -284,8 +263,8 @@ int exl3r4d_pf_launch(const RadArgs* a, RadStream s, int op) {
     d.ystream = ystream(&g, T, d.g.y_cols, run, am);
     d.order = lpt(&g, run) && !rot_am(am) && am == 0
                   ? (uint32_t*)((char*)d.map + map_only_bytes(&g, T) + ctab_bytes(&g, T, run)) : 0;
-    /* LEVER XR (fn4 exl3_xr): the order (bits 0-1) wherever the order array is; the ring (bit 2, order 1) where the op
-     * carries one. 0: the launch as before. */
+    /* fn4 exl3_xr: the order (bits 0-1) wherever the order array is; the ring (bit 2, order 1) where the op carries
+     * one. 0: the regular launch. */
     {
         const int v = g_fn4_xr;
         int mode = 0;
@@ -337,12 +316,13 @@ _Static_assert(offsetof(Exl3r4dPrefill, xr_lo) - offsetof(Exl3r4dPrefill, map) =
 
 /* Sized at declare for the band's top (M = its upper bound, T = M * top_k), from the parameters alone: the larger of
  * the two forms' needs, because a launch anywhere in the band may take either -- the decode form below the
- * crossover (P4's hook answers for it), the prefill form above it. Both grow with T, so the top bounds the band. */
+ * crossover (the decode band's hook answers for it), the prefill form above it. Both grow with T, so the top bounds
+ * the band. */
 int64_t exl3r4d_pf_scratch(const RadArgs* a, int op) {
     Exl3Geom g;
     const int gate_up = exl3_op_base(op) != EXL3_DOWN;
     if (exl3_geom_parse(a->p, a->n_p, op, exl3_geom_two_classes(a->p, a->n_p), &g) != RAD_OK) return 0;
-    /* P4's decode kernels only where the XN arm can send a launch to them (XN 0: never). */
+    /* The decode band's kernels only where the XN arm can send a launch to them (XN 0: never). */
     const int64_t T = g.M * g.top_k;
     const int64_t dec = (gate_up ? EXL3R4D_PF_XN_GU : EXL3R4D_PF_XN_DN) ? exl3r4d_scratch(a, op) : 0;
     if (decode_like(gate_up, T, g.n_expert)) return dec;

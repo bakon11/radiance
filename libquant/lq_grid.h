@@ -134,8 +134,8 @@ struct Grid {
      * so a conversion can divide large weights between the host pool and --gpus. */
     bool     gpu = true;
 
-    /* The planes of the encoding, by index; -1 when the grid has none. */
-    int plane_zero() const { return asym ? 2 : -1; }
+    /* The planes of the encoding after codes (0) and scale (1), by index, in the order
+     * grid_encoding adds them; -1 when the grid has none. */
     int plane_grid() const {
         return vq.empty() && !tcq_L ? -1 : 2 + (asym ? 1 : 0) + (lv2 ? 1 : 0);
     }

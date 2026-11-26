@@ -222,7 +222,15 @@ TEST(rad_yarn_is_the_same_function_in_c_and_cpp) {
  * built against these headers reads it from. */
 TEST(the_span_pass_field_is_appended_past_the_build_contexts_end) {
     CHECK_EQ(offsetof(RadBuildCtx, span_pass_step), (size_t)200);
-    CHECK_EQ(sizeof(RadBuildCtx), (size_t)208);
+}
+
+/* ABI 44: the prompt-lookup head-off flag takes span_pass_step's tail padding; the expert split
+ * and the DSpark walk sit past the old 208-byte end. */
+TEST(the_draft_head_and_expert_split_fields_are_appended_past_the_old_end) {
+    CHECK_EQ(offsetof(RadBuildCtx, draft_head_off), (size_t)204);
+    CHECK_EQ(offsetof(RadBuildCtx, expert_split), (size_t)208);
+    CHECK_EQ(offsetof(RadBuildCtx, dspark_walk), (size_t)216);
+    CHECK_EQ(sizeof(RadBuildCtx), (size_t)224);
 }
 
 /* ABI 43: a checkpoint inside the step. The probe's flag takes the tail padding behind gen_shape
@@ -234,6 +242,15 @@ TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadBatch, ckpt_cu), (size_t)488);
     CHECK_EQ(offsetof(RadBatch, vl_mask), (size_t)496);
     CHECK_EQ(sizeof(RadBatch), (size_t)504);
+}
+
+/* Krea 2 reference attention: the generator batch's bias and per-span timestep pointers sit past
+ * its old 408-byte end, in that order, at the offsets a plugin built against these headers reads
+ * them from. */
+TEST(the_reference_fields_are_appended_past_the_generator_batchs_end) {
+    CHECK_EQ(offsetof(RadGenBatch, ref_log_bias), (size_t)408);
+    CHECK_EQ(offsetof(RadGenBatch, mode_sigma), (size_t)416);
+    CHECK_EQ(sizeof(RadGenBatch), (size_t)424);
 }
 
 RAD_TEST_MAIN()

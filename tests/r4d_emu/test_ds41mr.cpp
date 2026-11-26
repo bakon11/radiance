@@ -1,4 +1,4 @@
-/* tests/r4d_emu: lever D2's multi-row decode-band form (r4d_ds41_ggml_mr.hip) against the stock decode kernel
+/* tests/r4d_emu: the multi-row decode-band form of gg_gemm (r4d_ds41_ggml_mr.hip) against the stock decode kernel
  * (gg_gemv_kernel, the same unit's copy of r4d_ds41_ggml.hip's source) on the host SIMT emulator, byte for byte.
  *
  * Every (H, R) pair the form has, at its largest MT cap and at small caps (so M splits over grid.y), at one, two

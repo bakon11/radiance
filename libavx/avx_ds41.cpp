@@ -91,7 +91,8 @@ AVX_KERNEL(ds41_span_rows) {
     if (n <= 0 || rad_tensor_numel(s) < n || rad_tensor_numel(nl) < n || rad_tensor_numel(e) < n ||
         y->rank != 2 || y->shape[0] != 4 || y->shape[1] != n)
         return RAD_E_SHAPE;
-    if (y->dtype != RAD_BF16 || s->dtype != y->dtype || nl->dtype != y->dtype || e->dtype != y->dtype)
+    if (y->dtype != RAD_BF16 || s->dtype != y->dtype || nl->dtype != y->dtype ||
+        e->dtype != y->dtype)
         return RAD_E_DTYPE;
     const RadTensor* src[3] = { s, nl, e };
     const int64_t row[3] = { 0, 2, 3 };

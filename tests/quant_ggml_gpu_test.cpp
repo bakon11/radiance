@@ -96,9 +96,6 @@ TEST(the_card_writes_the_host_bytes) {
     if (st == RAD_E_UNSUPPORTED) SKIP("this libquant has no device path");
     if (st != RAD_OK) SKIP("no card visible");
     REQUIRE_EQ(fn(nullptr, 0), (int)RAD_OK);
-    /* The card path is gated on whole-weight f32 bytes; these synthetic weights are tiny, so
-     * lower the gate for the test. rad-convert's production gate stays 32 MiB. */
-    setenv("RAD_GGML_GPU_MIN_F32_BYTES", "1", 1);
 
     for (const Case& c : kCases) {
         std::vector<float> w = draw(c.rows * c.cols, 700 + (uint64_t)c.rows * 31 + c.cols);
@@ -113,7 +110,9 @@ TEST(the_card_writes_the_host_bytes) {
 
         REQUIRE_EQ(fn(zero, 1), (int)RAD_OK);
         Opts g;
-        g.s("type", c.type).i("gpu", 1);
+        /* The card path is gated on whole-weight f32 bytes (gpu_min_bytes, 32 MiB by default); these
+         * synthetic weights are tiny, so every card rule here lowers the gate. */
+        g.s("type", c.type).i("gpu", 1).i("gpu_min_bytes", 1);
         const Quantised card = quantise(q, g, name.c_str(), c.rows, c.cols, w, ip);
         REQUIRE_EQ(card.status, RAD_OK);
         std::string where;
@@ -142,7 +141,6 @@ TEST(four_concurrent_weights_use_four_cards) {
         n = 4;
     }
     REQUIRE_EQ(fn(nullptr, 0), (int)RAD_OK);
-    setenv("RAD_GGML_GPU_MIN_F32_BYTES", "1", 1);
 
     const int64_t rows = 4, cols = 2304;
     std::vector<std::vector<float>> w((size_t)n);
@@ -162,7 +160,7 @@ TEST(four_concurrent_weights_use_four_cards) {
     for (int i = 0; i < n; ++i)
         th.emplace_back([&, i] {
             Opts o;
-            o.s("type", "iq2_xxs").i("gpu", 1);
+            o.s("type", "iq2_xxs").i("gpu", 1).i("gpu_min_bytes", 1);
             card[(size_t)i] = quantise(q, o, "blk.0.expert.weight", rows, cols, w[(size_t)i],
                                        imatrix(cols, 1100 + (uint64_t)i).data());
         });
@@ -187,7 +185,6 @@ TEST(real_iq2_blocks_match_host) {
     const int zero[] = { 0 };
     if (fn(zero, 1) != RAD_OK) SKIP("no card visible");
     REQUIRE_EQ(fn(nullptr, 0), (int)RAD_OK);
-    setenv("RAD_GGML_GPU_MIN_F32_BYTES", "1", 1);
 
     std::ifstream f(RAD_TEST_DATA_DIR "/real_iq2_cases.bin", std::ios::binary);
     REQUIRE(f.good());
@@ -205,7 +202,7 @@ TEST(real_iq2_blocks_match_host) {
         REQUIRE_EQ(host.status, RAD_OK);
         REQUIRE_EQ(fn(zero, 1), (int)RAD_OK);
         Opts g;
-        g.s("type", "iq2_xxs").i("gpu", 1);
+        g.s("type", "iq2_xxs").i("gpu", 1).i("gpu_min_bytes", 1);
         const Quantised card = quantise(q, g, "blk.0.expert.weight", 1, 256, w, imp.data());
         REQUIRE_EQ(card.status, RAD_OK);
         std::string where;
@@ -226,7 +223,6 @@ TEST(real_iq3_blocks_match_host) {
     const int zero[] = { 0 };
     if (fn(zero, 1) != RAD_OK) SKIP("no card visible");
     REQUIRE_EQ(fn(nullptr, 0), (int)RAD_OK);
-    setenv("RAD_GGML_GPU_MIN_F32_BYTES", "1", 1);
     std::ifstream f(RAD_TEST_DATA_DIR "/real_iq3_cases.bin", std::ios::binary);
     REQUIRE(f.good());
     std::vector<float> all((1 * (256 + 256)));
@@ -237,7 +233,7 @@ TEST(real_iq3_blocks_match_host) {
     const Quantised host = quantise(q, h, "blk.6.expert.weight", 1, 256, w, imp.data());
     REQUIRE_EQ(host.status, RAD_OK);
     REQUIRE_EQ(fn(zero, 1), (int)RAD_OK);
-    Opts g; g.s("type", "iq3_xxs").i("gpu", 1);
+    Opts g; g.s("type", "iq3_xxs").i("gpu", 1).i("gpu_min_bytes", 1);
     const Quantised card = quantise(q, g, "blk.6.expert.weight", 1, 256, w, imp.data());
     REQUIRE_EQ(card.status, RAD_OK);
     std::string where;
@@ -257,7 +253,6 @@ TEST(bench_card_vs_host) {
     if (fn(zero, 1) == RAD_E_UNSUPPORTED) SKIP("this libquant has no device path");
     if (fn(zero, 1) != RAD_OK) SKIP("no card visible");
     REQUIRE_EQ(fn(nullptr, 0), (int)RAD_OK);
-    setenv("RAD_GGML_GPU_MIN_F32_BYTES", "1", 1);
 
     const Case cases[] = {
         { "iq2_xxs", 128, 2304, true },
@@ -269,7 +264,7 @@ TEST(bench_card_vs_host) {
         Opts h;
         h.s("type", c.type).i("gpu", 0);
         Opts g;
-        g.s("type", c.type).i("gpu", 1);
+        g.s("type", c.type).i("gpu", 1).i("gpu_min_bytes", 1);
         REQUIRE_EQ(fn(nullptr, 0), (int)RAD_OK);
         const auto t0 = std::chrono::steady_clock::now();
         const Quantised host = quantise(q, h, "blk.0.expert.weight", c.rows, c.cols, w, imp.data());

@@ -1,13 +1,11 @@
-/* r4d_ds41_walk.inc -- lever W1's op, dspark_walk_step, in r4d_rows.cpp, included three times: R4D_DS41_SPECS
+/* r4d_ds41_walk.inc -- the DSpark walk's op, dspark_walk_step, in r4d_rows.cpp, included three times: R4D_DS41_SPECS
  * (parameter/operand specs and constraints, file scope), R4D_DS41_SCHEMAS (its kSchemas entry) and R4D_DS41_ROWS
  * (its kKernels entry). No include guard, on purpose.
  *
  * One step of DeepSeek-V4.1's DSpark Markov walk over the whole vocabulary on one rank's vocabulary shard
- * (r4d_ds41_walk.hip says the arithmetic and the key). Declared by deepseek41 only under
- * RADIANCE_DS41_DSPARK_WALK; libr4d is its only implementation (no libref oracle: tests/r4d_emu/test_ds41walk
- * holds the kernel to a host reference walk bit for bit).
- *
- * Ported from mikoskinen/r9700-exact-serving (Apache-2.0), deepseek/current f28b8139 / 0281f7cc / eecd93af (lever W1). */
+ * (r4d_ds41_walk.hip says the arithmetic and the key). Declared by deepseek41 only with the `dspark-walk`
+ * setting on; libr4d is its only implementation (no libref oracle: tests/r4d_emu/test_ds41walk holds the
+ * kernel to a host reference walk bit for bit). */
 #if defined(R4D_DS41_SPECS)
 
 static const RadParamSpec pDs41Walk[] = {

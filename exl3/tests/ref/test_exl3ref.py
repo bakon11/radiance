@@ -123,7 +123,7 @@ class Case:
             hit = rng.random(ids.shape) < drop
             ids[hit] = np.where(rng.random(hit.sum()) < 0.5, -1, n_total + 3)
         self.ids = ids
-        # prep_gu_mod4's optional topk_ids (P10-TP4S): "real" the router's own (above), "absent", or "garbage" (a hint
+        # prep_gu_mod4's optional topk_ids: "real" the router's own (above), "absent", or "garbage" (a hint
         # the plugin must not trust: the output may not move)
         self.ids_form = "real"
         self.sorted, off_full, _ = X.moe_scatter(ids, n_total, protect=tuple(range(n_expert, n_total)))
@@ -219,7 +219,7 @@ class Case:
                 else:
                     if p == 4 and any(e.dn_suh is None for e in ex):
                         # No down experts paired with these: dn_suh from a private generator, so no shared
-                        # random stream moves (version 2's seeded cases draw exactly what they drew).
+                        # random stream moves (the seeded cases without h_rot draw exactly what they drew before).
                         own = np.random.default_rng(0xD5)
                         for e in ex:
                             if e.dn_suh is None:
@@ -360,7 +360,7 @@ def check_case(args, case, d, label=None):
     rc, y, rep = run(args, case, d)
     if rep["refused"]:
         # The engine would not select this row for this geometry (its constraints, or its layout hook answering that
-        # it does not read the encoding, rad_builder.cpp:536-563). A device library serving a subset is a skip, by
+        # it does not read the encoding; core/build/rad_builder.cpp). A device library serving a subset is a skip, by
         # name; the reference serves every valid case, so there it is a failure.
         why = "; ".join(rep["refused"])
         if args.domain == "device":
@@ -613,7 +613,7 @@ def chain_prep(args, gu, d, label):
     ok &= okp
     if xr is None:
         return ok        # skipped by name (a device library without the row), or failed above
-    if pg.n_class == 4:   # topk_ids (P10-TP4S): a hint, the output may not depend on it
+    if pg.n_class == 4:   # topk_ids: a hint, the output may not depend on it
         for form in ("absent", "garbage"):
             q = copy.copy(pg)
             q.ids_form = form
@@ -965,7 +965,7 @@ def refusals(args, rng, work):
     return ok
 
 
-# ----------------------------------------------------------------------------------------------- P1's fixture
+# ----------------------------------------------------------------------------------------------- the fixture
 def read_safetensors(path):
     raw = Path(path).read_bytes()
     n = struct.unpack("<Q", raw[:8])[0]
@@ -1137,7 +1137,7 @@ def suite_cases(args, work):
     more.append(Case("gate_up K=2.5 whole experts limit 0.05", "moe_exl3_gate_up", rng, M=4, top_k=6, n_expert=8,
                      rows=512, cols=256, two=False, bits=2.5, a_dtype="bf16", limit=0.05))
     # The real model's per-rank geometry (Qwen3.8-Flash-Next: hidden 2560, expert 640, top-10): tp1 and the
-    # 384/256 parity split of tp2 (PLAN.md D7).
+    # 384/256 parity split of tp2 (whole 128-blocks per rank).
     more += [
         Case("gate_up real tp1", "moe_exl3_gate_up", rng, M=2, top_k=10, n_expert=16, rows=1280, cols=2560),
         Case("gate_up real tp2 384/256", "moe_exl3_gate_up", rng, M=2, top_k=10, n_expert=16, rows=768,
@@ -1192,7 +1192,7 @@ def suite_cases(args, work):
     ok &= chain(args, gu, dn, work / "chain_real_tp2", "real tp2 384/256")
     ok &= chain_prep(args, gu, work / "prep_real_tp2", "real tp2 384/256")
     ok &= chain_gd(args, gu, dn, work / "gd_real_tp2", "real tp2 384/256")
-    # (its own generator: the cases after it draw what they drew before v5)
+    # (its own generator: the cases after it draw what they would draw without it)
     gu, dn = chain_case(np.random.default_rng(5), "real tp1", M=4, top_k=10, n_expert=16, hidden=2560, width=640,
                         two=False)
     ok &= chain_gd(args, gu, dn, work / "gd_real_tp1", "real tp1")
@@ -1204,7 +1204,7 @@ def suite_cases(args, work):
     return ok
 
 
-# The tp4 rotation's per-rank widths (qwen4exp_exl3.cpp): rank r takes two of an expert's five 128-column blocks in
+# The tp4 rotation's per-rank widths (four classes): rank r takes two of an expert's five 128-column blocks in
 # class r and one in each other class.
 TP4_WIDTHS = {r: [256 if q == r else 128 for q in range(4)] for r in range(4)}
 

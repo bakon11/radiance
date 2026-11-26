@@ -1,7 +1,7 @@
 # exl3ref -- the host reference for the EXL3 routed-expert ops (moe_exl3_gate_up, moe_exl3_down).
 #
-# Builds on its own against an installed radiance (REQUIREMENTS R9), the same rad_add_plugin either
-# way, as radiance's own libraries and RidgeFill's kernels/ do:
+# Builds inside radiance's tree or on its own against an installed radiance, the same rad_add_plugin
+# either way:
 #
 #   cmake -S kernels/exl3ref -B build-exl3ref -DCMAKE_PREFIX_PATH=<radiance install prefix>
 #   cmake --build build-exl3ref && ctest --test-dir build-exl3ref -L host
@@ -15,19 +15,15 @@ if(NOT COMMAND rad_add_plugin)
   project(exl3ref LANGUAGES C CXX)
   find_package(radiance REQUIRED)
   rad_plugin_defaults()
+  # Refuse at configure time what the loader would refuse at dlopen. Inside the tree the plugin
+  # compiles against the tree's own abi/ headers and so always matches.
+  if(NOT RADIANCE_ABI_VERSION EQUAL 44)
+    message(FATAL_ERROR "exl3ref is written against radiance plugin ABI 44; the radiance found has ABI "
+                        "${RADIANCE_ABI_VERSION}")
+  endif()
   enable_testing()
 endif()
 enable_language(C)
-
-# R1: refuse at configure time what the loader would refuse at dlopen.
-if(NOT RADIANCE_ABI_VERSION EQUAL 40 AND NOT RADIANCE_ABI_VERSION EQUAL 41)
-  if(RADIANCE_ABI_VERSION GREATER 41)
-    message(STATUS "exl3ref: ABI ${RADIANCE_ABI_VERSION} is past the 41 it was written for; not built")
-    return()
-  endif()
-  message(FATAL_ERROR "exl3ref is written against radiance ABI 40; the radiance found is ABI "
-                      "${RADIANCE_ABI_VERSION}")
-endif()
 
 get_filename_component(EXL3_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 foreach(_f include/exl3_abi.h include/exl3_encoding.h common/exl3_decode.c)

@@ -142,7 +142,8 @@ int ref_router_sigmoid_group_topk(const RadArgs* a, RadStream) {
         for (int64_t j = 0; j < kg; ++j) {
             int best = -1;
             for (int64_t gi = 0; gi < ng; ++gi)
-                if (gscore[gi] > -INFINITY && (best < 0 || gscore[gi] > gscore[best])) best = (int)gi;
+                if (gscore[gi] > -INFINITY && (best < 0 || gscore[gi] > gscore[best]))
+                    best = (int)gi;
             if (best < 0) return RAD_E_SHAPE;
             for (int64_t e = best * gsz; e < (best + 1) * gsz; ++e) keep[e] = true;
             gscore[best] = -INFINITY;
@@ -237,7 +238,8 @@ int ref_router_scored_topk_vl(const RadArgs* a, RadStream) {
         !mask.data || !ids.data || !weights.data)
         return RAD_E_SHAPE;
     for (int64_t r = 0; r < lg.shape[0]; ++r) {
-        const RadTensor* bsel = ld_int(mask.dtype, mask.data, r * laststride(&mask)) != 0 ? &vl : &bias;
+        const RadTensor* bsel = ld_int(mask.dtype, mask.data, r * laststride(&mask)) != 0 ? &vl
+            : &bias;
         float scores[512], select[512], chosen[512];
         int index[512];
         float mx = -INFINITY, den = 0;

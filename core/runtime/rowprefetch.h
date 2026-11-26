@@ -13,7 +13,7 @@
  * cache with madvise(MADV_WILLNEED): that starts the reads and returns, and the faults the gather
  * then takes wait on reads already in flight, all at once. It is a hint and nothing more: the
  * kernel reads the same bytes in the same order, so its output cannot change, and a page the
- * kernel declines to read ahead is read by the fault as before.
+ * kernel declines to read ahead is read by the fault, as it is without the hint.
  *
  * Which ops: the row gathers of docs/OPS.md, whose operand 0 holds row ids and whose tables are
  * indexed by id - vocab_offset over n_vocab rows (embed_lookup, embed_lookup_q, embed_lookup_ggml,
@@ -28,14 +28,13 @@
  * every rank asking at once: the ranks share one mapping, and the asking does not scale across
  * threads). That is nothing beside a decode step's ~50 pages, but a prefill chunk's gather names
  * hundreds of thousands (8192 tokens x 24 rows x 2 planes = 393k pages, ~240 ms of hints a rank),
- * and asked in front of the kernel it held up the card at the first Engram layer for all of it,
- * though a repeated prompt's pages were all resident and the kernel itself took ~60 ms. A
- * read-ahead longer than kRowAheadInline pages therefore first samples whether its rows are
- * resident (mincore on kRowAheadSample rows spread over the ids, ~0.1 ms):
- * - any sampled page out: in front of the kernel, as before. Run beside a kernel whose threads
- *   fault on the pages the hints have not reached yet, the same cold gather took 830 ms a call
- *   instead of 370 (TP4 DeepSeek-V4.1, 16k prompt, caches dropped): the faults queue behind the
- *   hints instead of waiting on reads already in flight.
+ * and asked in front of the kernel they hold up the card at the first Engram layer for all of it,
+ * even when a repeated prompt's pages are all resident and the kernel itself takes about a quarter
+ * of that. A read-ahead longer than kRowAheadInline pages therefore first samples whether its rows
+ * are resident (mincore on kRowAheadSample rows spread over the ids, ~0.1 ms):
+ * - any sampled page out: in front of the kernel. Run beside a kernel whose threads fault on the
+ *   pages the hints have not reached yet, a cold gather takes over twice as long: the faults queue
+ *   behind the hints instead of waiting on reads already in flight.
  * - every sampled page in: BESIDE the kernel (RowPrefetchWorker, one helper thread a rank), which
  *   walks the ids from the first while the kernel gathers and stops when it returns, so the few
  *   pages the sample missed are still asked for without the kernel waiting on the asking.
@@ -105,7 +104,7 @@ int64_t row_prefetch_page();
 
 /* A read-ahead whose upper bound (ids x tables) is above this samples residency first and runs
  * beside its kernel when the sample is all in (RowPrefetchWorker); at or below it, always in front
- * of the kernel as before. 1024 hints are ~0.5 ms: every decode and verify gather stays in front
+ * of the kernel. 1024 hints are ~0.5 ms: every decode and verify gather stays in front
  * (DeepSeek-V4.1: 24 rows x 2 planes a token). */
 static const int64_t kRowAheadInline = 1024;
 static const int     kRowAheadSample = 64;

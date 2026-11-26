@@ -5,7 +5,7 @@
 #   cmake -S common -B build-common && cmake --build build-common && ctest --test-dir build-common -L host
 #
 # or from the repository's top level. Plugins that use it compile its two .c files into themselves
-# (each plugin directory builds alone, REQUIREMENTS R9), so the library here is for tests and tools.
+# (each plugin directory builds alone), so the library here is for tests and tools.
 # Every test is labelled `host`; a test whose tool is missing exits 77 and ctest reports it SKIPPED.
 if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   cmake_minimum_required(VERSION 3.21)
@@ -53,8 +53,6 @@ endif()
 add_test(NAME exl3_c_vs_ref COMMAND ${_py} ${_tests}/test_c_vs_ref.py $<TARGET_FILE:exl3_common_shared>)
 add_test(NAME exl3_golden_header
          COMMAND ${_py} ${_tests}/gen_golden_h.py ${_tests}/data/exl3_golden.npz ${_tests}/exl3_golden.h --check)
-# Upstream's exl3_ref_vs_trellis_py (needs torch and exl3-moe's trellis.py) and exl3_real_extract (needs real
-# turboderp tensors) are not part of radiance's tree.
 set_tests_properties(exl3_decode_test exl3_layout_test exl3_link_test exl3_c_vs_ref exl3_golden_header
                      PROPERTIES LABELS host SKIP_RETURN_CODE 77)
 # no __pycache__ written into the source tree by a test run

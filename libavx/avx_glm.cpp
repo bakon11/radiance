@@ -541,7 +541,8 @@ AVX_KERNEL(mhc_collapse) {
         float* xv = hv + width;
         const float* hr = in_row(&h, rowoff(&h, r, width), width, hv);
         float g[8];
-        for (int64_t j = 0; j < hc; ++j) g[j] = ldt(&pre, rowoff(&pre, r, hc) + j * laststride(&pre));
+        for (int64_t j = 0; j < hc; ++j)
+            g[j] = ldt(&pre, rowoff(&pre, r, hc) + j * laststride(&pre));
         int64_t i = 0;
         for (; i + VF_N <= n; i += VF_N) {
             vf v = vf_zero();

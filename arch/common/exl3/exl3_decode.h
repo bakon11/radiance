@@ -2,9 +2,9 @@
  *
  * Everything another library checks itself against goes through here: the host reference kernels
  * (kernels/exl3ref), the quantiser's decode hook (quantizers/exl3) and the property tests. It is a
- * transcription of exllamav3's host-side decode as Dylan's exl3-moe recorded it (kernels/trellis.py,
- * from exllamav3 @ 12414d0) and is checked bit for bit against the golden decode vllm-exl3's host
- * code made (common/tests/data/exl3_golden.npz). Slow and readable on purpose.
+ * transcription of exllamav3's host-side decode and is checked bit for bit against a golden decode
+ * made by an independent host implementation (common/tests/data/exl3_golden.npz). Slow and readable
+ * on purpose.
  *
  * ============================================================ THE FORMAT (one linear, y = x @ W)
  *
@@ -24,7 +24,7 @@
  *
  * radiance stores a weight as [rows, cols] = [n, k]: row i is OUTPUT feature n = i, column j is
  * INPUT feature k = j (the transpose of exllamav3's [k, n]). The canonical EXL3 encoding
- * (include/exl3_encoding.h, PLAN.md D4) holds, at codes-plane element (i, j), the K-bit SYMBOL of
+ * (include/exl3_encoding.h) holds, at codes-plane element (i, j), the K-bit SYMBOL of
  * the trellis position that decodes weight element W_hat[k = j][n = i]: tile (tk = j/16, tn = i/16),
  * position exl3_tile_to_pos(j % 16, i % 16). The plane is uK, row-major, each row a bit stream
  * lowest bits first and starting on a byte (rad_encoding.h), so element (i, j) is bits
@@ -176,7 +176,7 @@ int exl3_had128(float* v, int64_t n);
 
 /* ------------------------------------------------------------------ one weight from its planes */
 /* One weight -- a projection, or a TP slice of one -- in radiance's [rows = n, cols = k] view, as
- * the canonical planes hold it. A STACKED gate_up (gate rows then up rows, PLAN.md D4) has the up
+ * the canonical planes hold it. A STACKED gate_up (gate rows then up rows) has the up
  * half's input scales in `suh1`: rows [0, rows/2) are read with `suh`, rows [rows/2, rows) with
  * `suh1`. A TP slice of a stacked weight takes the same span of each half, so the rule holds for
  * the slice. */

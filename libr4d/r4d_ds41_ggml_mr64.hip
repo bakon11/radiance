@@ -1,4 +1,4 @@
-/* r4d_ds41_ggml_mr64.hip -- lever D2's multi-row decode-band kernels (r4d_ds41_ggml_mr.hip) compiled wave64
+/* r4d_ds41_ggml_mr64.hip -- the multi-row decode-band kernels (r4d_ds41_ggml_mr.hip) compiled wave64
  * (CMakeLists: -mwavefrontsize64). A 64-lane wave runs two of the source's 32-lane waves: lane = threadIdx & 31,
  * wave = threadIdx >> 5 as written, and every cross-lane step stays inside a half (DPP row_xmask inside a row of
  * 16, v_permlanex16 between the two rows of a half), so each output's operations are the wave32 kernel's. The

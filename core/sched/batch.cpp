@@ -40,7 +40,7 @@ static const int64_t k_range_max = 16384;
  *
  * Floor of 1024 tokens: every crossing re-records each pass kind twice (recording plus audit), a
  * few hundred microseconds of rank thread each, which a 256 floor makes frequent at short context.
- * Not higher, because a block may pick its path by this bound: rad_block_attn_gated_fp8.h keeps
+ * Not higher, because a block may pick its path by this bound: rad_block_attn_gated_q.h keeps
  * dense attention while every sequence is inside the indexer's budget; with a 2048 floor, a
  * verify step's attention at eight sequences costs 48 us a layer instead of 15. */
 static const int64_t k_bound_tokens = 1024;
@@ -1014,7 +1014,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
             return nullptr;
         }
         /* Token shift (StepPlan::tok_shift): the MTP head pairs hidden state i with the token
-         * at i + 1 and predicts i + 2 (rad_block_mtp_fp8.h). Applied only here, so no kernel or
+         * at i + 1 and predicts i + 2 (rad_block_mtp_q.h). Applied only here, so no kernel or
          * plugin carries it; token_at() reaches earlier draft rounds through `draft`. DFlash2
          * passes use 0. */
         const int64_t shift = plan.tok_shift;

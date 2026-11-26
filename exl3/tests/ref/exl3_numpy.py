@@ -304,7 +304,7 @@ def random_expert(rng, rows, cols, bits, codebook, stacked):
     svh = (sign(rows) * scale(rows)).astype(np.float16)
     suh1 = (sign(cols) * scale(cols) * 0.01).astype(np.float16) if stacked else None
     # No dn_suh drawn here: it is DOWN's suh of the same expert, set by whoever pairs the two (and drawing it
-    # here would move every seeded stream that callers of version 2 rely on).
+    # here would move every seeded stream the existing callers' cases are drawn from).
     return Expert(sym, suh, svh, suh1, bits, codebook)
 
 

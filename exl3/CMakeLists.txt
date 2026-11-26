@@ -1,6 +1,4 @@
-# radiance-exl3 in the tree: EXL3 trellis experts (exllamav3's format) for radiance.
-#
-# Imported from mikoskinen/r9700-exact-serving's exl3/current branch (radiance-exl3, Apache-2.0;
+# radiance-exl3 in the tree: EXL3 trellis experts (exllamav3's format) for radiance (Apache-2.0;
 # LICENSE and NOTICE here). Built with the tree's own rad_add_plugin, like libr4d and libquant:
 #   kernels/exl3r4d     the gfx1201 kernel library (moe_exl3_gate_up / moe_exl3_down and friends)
 #   kernels/exl3ref     the host reference library for the same ops (declares itself a reference)
@@ -11,15 +9,11 @@
 # the architecture plugins (arch/common is installed on its own); exl3_vendor_check holds the copies
 # to these.
 #
-# Each subdirectory still builds on its own against an installed radiance
+# Each subdirectory also builds on its own against an installed radiance
 # (`cmake -S exl3/kernels/exl3r4d -B build -DCMAKE_PREFIX_PATH=<radiance prefix>`).
 set(EXL3_ROOT ${CMAKE_CURRENT_SOURCE_DIR})
 set(EXL3_IN_TREE ON)
 enable_language(C)
-# The subdirectories refuse an ABI they were not written against; the tree's number is the one in
-# abi/rad_abi.h (the package config states the same later, for installed builds).
-file(STRINGS "${PROJECT_SOURCE_DIR}/abi/rad_abi.h" _exl3_abi_line REGEX "^#define[ \t]+RAD_ABI_VERSION[ \t]")
-string(REGEX MATCH "[0-9]+" RADIANCE_ABI_VERSION "${_exl3_abi_line}")
 if(RAD_BUILD_TESTS)
   enable_testing()
 endif()
@@ -39,4 +33,18 @@ if(RAD_BUILD_TESTS)
            COMMAND sh -c "cmp \"$0/include/exl3_abi.h\" \"$1/exl3_abi.h\" && cmp \"$0/common/exl3_decode.h\" \"$1/exl3_decode.h\" && sed 's|\"../common/exl3_decode.h\"|\"exl3_decode.h\"|' \"$0/include/exl3_encoding.h\" | cmp - \"$1/exl3_encoding.h\""
                    ${EXL3_ROOT} ${_v})
   set_tests_properties(exl3_vendor_check PROPERTIES LABELS "host;unit")
+
+  # The loader refuses a whole kernel library over one op whose schema disagrees with a library
+  # loaded before it, or over another ABI version or layout fingerprint. rad-schemas applies the
+  # same checks to the exl3 libraries beside the tree's own, in hierarchy order, and exits nonzero
+  # on any of them. No card is needed: it only reads the static schema tables. Libraries defined
+  # later in the configure (plugin/exl3i) are taken by TARGET_EXISTS, which is evaluated once every
+  # directory has been read.
+  set(_exl3_libs)
+  foreach(_lib libr4d exl3r4d exl3i libavx libref exl3ref)
+    list(APPEND _exl3_libs "$<$<TARGET_EXISTS:${_lib}>:${RAD_PLUGIN_OUT}/kernels/${_lib}.so>")
+  endforeach()
+  add_test(NAME exl3_schemas_agree COMMAND rad-schemas ${_exl3_libs} COMMAND_EXPAND_LISTS)
+  set_tests_properties(exl3_schemas_agree PROPERTIES LABELS "host;unit"
+                       ENVIRONMENT "ROCR_VISIBLE_DEVICES=99")
 endif()

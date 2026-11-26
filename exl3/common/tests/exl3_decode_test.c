@@ -44,7 +44,7 @@ TEST(the_golden_comparison_can_fail) {
     free(t);
 }
 
-/* Values computed by hand from the formulas (exact rational arithmetic, notes/p1.md), not by either
+/* Values computed by hand from the formulas (exact rational arithmetic), not by either
  * implementation: 3inst h = x*89226354 + 64248484, mcg h = x*0xCBAC1FED, both (h & 0x8FFF8FFF) ^
  * 0x3B603B60 then fp16(lo) + fp16(hi); mul1 fp16(1024 + bytesum(x*0x83DCD12D)) * K_INV + K_BIAS. */
 TEST(codebooks_give_the_hand_computed_values) {
@@ -86,7 +86,8 @@ TEST(a_hand_built_3inst_tile_decodes_by_the_formula) {
     }
 }
 
-/* trellis.py: p = 8L + j at row 2(L%4) + (0,1,8,9)[j%4], col L/4 + 8(j/4) -- spot values and a bijection. */
+/* The format's tile map (exl3_decode.h): p = 8L + j at row 2(L%4) + (0,1,8,9)[j%4], col L/4 + 8(j/4) --
+ * spot values and a bijection. */
 TEST(the_tile_map_is_the_stated_one_and_a_bijection) {
     int seen[256] = { 0 }, p, r, c, ok = 1;
     exl3_pos_to_tile(0, &r, &c);  CHECK(r == 0 && c == 0);

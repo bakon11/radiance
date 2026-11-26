@@ -69,8 +69,8 @@ if(OpenMP_CXX_FOUND)
 else()
   message(STATUS "rad-convert: no OpenMP -- conversion will run single-threaded")
 endif()
-# rad-sidecar (lever DLW, port of mikoskinen df860485): a container's plain weights quantised into a small sidecar
-# container that the engine serves in their place (RADIANCE_WEIGHT_SIDECAR); the quantisers rad-convert runs.
+# rad-sidecar: a container's plain weights quantised into a small sidecar container that the engine serves in
+# their place (the `weight-sidecar` setting); the quantisers rad-convert runs.
 rad_add_tool(rad-sidecar  rad_sidecar.cpp)
 rad_add_tool(rad-kbench    rad_kbench.cpp)
 # The timing pass (--bench): the only part of rad-kbench that needs the device layer's internals.

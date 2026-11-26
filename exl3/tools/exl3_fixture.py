@@ -90,7 +90,7 @@ def text_config(a, vocab):
 
 def config(a, vocab, quantization_config):
     # No vision_config: radiance declares a vision tower whenever vision_config.depth > 0, and the skeleton
-    # writes none (the EXL3 work never touches it).
+    # writes none (no EXL3 path reads it).
     return {"architectures": ["Qwen4ExpForConditionalGeneration"], "image_token_id": 248056,
             "language_model_only": False, "model_type": "qwen4_exp", "text_config": text_config(a, vocab),
             "tie_word_embeddings": False, "transformers_version": "5.8.0.dev0", "video_token_id": 248057,
@@ -168,7 +168,7 @@ class Experts:
         gu = np.stack([np.concatenate([self.dense[(prefix, e, "gate_proj")], self.dense[(prefix, e, "up_proj")]])
                        for e in range(self.a.experts)])
         dn = np.stack([self.dense[(prefix, e, "down_proj")] for e in range(self.a.experts)])
-        if self.a.hole_experts:   # what a sparse-hole skeleton (PLAN.md P6) reads as
+        if self.a.hole_experts:   # what a sparse-hole skeleton reads as: zeros where the routed experts are
             return np.zeros(gu.shape, np.uint16), np.zeros(dn.shape, np.uint16)
         return ref.to_bf16_bits(gu), ref.to_bf16_bits(dn)
 

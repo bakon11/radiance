@@ -194,7 +194,7 @@ bool ar8_own_link(R4DArLink* l) {
     return r4d_ar_link_bottleneck("", bdf, l);
 }
 
-/* Card-to-card traffic of the collectives (local, 2026-11-11). Ctx::ar_bytes is each rank's own
+/* Card-to-card traffic of the collectives. Ctx::ar_bytes is each rank's own
  * payload; what a card receives depends on the route libr4d picks for the message, which only this
  * file knows. Each entry below adds, for its rank, the bytes it sends to every other rank, so
  * g_ar_sent[r][p] is what went from card r to card p and a column's sum is what arrived at a card.
@@ -323,63 +323,51 @@ int ar8_settle(ArInst* in, int rank, int world) {
     return RAD_OK;
 }
 
-/* The four-rank exact two-shot's shard weights (local, 2026-11-11): R4D_AR4_SHARD_WEIGHTS, four weights
- * in rank order ("1,0,1,0"), for a machine whose cards are not on equal links. Unset, the shards are
- * even, as before. A rank weighted 0 owns no shard: each message reaches it once instead of 1.5 times,
- * and the weighted ranks take what it gives up (1 + 2 * share of the message each). With two cards at
- * x8 and two at x4, 1,0,1,0 makes every link's time the same (2 messages at twice the rate, 1 at the
- * rate) where the even split waits on the x4 pair. R4D_AR4_SHARD_WEIGHTS_MIN (elements, default 0)
- * keeps smaller messages even. The table changes which link a word crosses, never its fold, so the
- * result has the same bits (r4d_ar_shards.h). Only the plain exact two-shot takes it; the tiered-int8
- * wire has its own (R4D_AR4_TI8_WEIGHTS), the coded lane form and the one-shot their own layouts. A list that is not four weights
- * stops the build by name. */
-int ar4_settle(ArInst* in) {
-    static std::once_flag said, said_ti8;
-    /* R4D_AR4_TI8_WEIGHTS: the tiered-int8 two-shot's split, four weights as below; unset or equal,
-     * even. Measured 2026-11-13 (Flash-Next W5NL64, M2B at Gen4): 1,0,1,0 cut the riser cards'
-     * bytes to 0.61x a message but ran 6% slower than even (the x8 cards then do all the codec work),
-     * so even is the default and this is for trying splits in between. Shares weights_min. */
-    if (const char* t = std::getenv("R4D_AR4_TI8_WEIGHTS"); t && *t) {
-        int tw[R4D_MAX_RANKS] = { 0 };
-        if (!r4d_ar_shard_weights_parse(t, 4, tw)) {
-            std::fprintf(stderr, "[r4d] R4D_AR4_TI8_WEIGHTS=%s is not four weights of 0 to %d separated by "
-                         "commas with a sum above zero\n", t, (int)R4D_AR_SHARD_WEIGHT_MAX);
-            return RAD_E_INVAL;
-        }
-        if (!(tw[0] == tw[1] && tw[1] == tw[2] && tw[2] == tw[3])) {
-            std::call_once(said_ti8, [&tw] {
-                std::fprintf(stderr, "[r4d] four-rank tiered-int8 two-shot shards weighted %d,%d,%d,%d "
-                             "(R4D_AR4_TI8_WEIGHTS)\n", tw[0], tw[1], tw[2], tw[3]);
-            });
-            in->ti8_weighted = 1;
-            std::memcpy(in->ti8_w, tw, sizeof(in->ti8_w));
-        }
+/* The four-rank exact two-shot's shard weights, fixed before anything is sized: each rank publishes its
+ * own card's slowest PCIe hop, and after one barrier every rank derives the same weights from the same
+ * four entries by the duplex model (r4d_ar_weights_duplex, r4d_ar_links.h). On equal links that is the
+ * even split. With two cards at half the others' rate (x8 and x4 slots, x8, x4, x8, x4) it
+ * gives the slow pair no shard, 1,0,1,0 in effect: each message then reaches them once instead of 1.5
+ * times, the fast pair takes what they give up (1 + 2 * share of the message each), and every link's
+ * time is the same where the even split waits on the slow pair; on such a board that table is faster than
+ * the even split. A link sysfs does not describe leaves the shards even. Weights apply from the first
+ * element: the one-shot below `ts_min` carries the small messages, so only two-shot messages see them.
+ * The table changes which link a word crosses, never its fold, so the result has the same bits
+ * (r4d_ar_shards.h). Only the plain exact two-shot takes it: the coded lane form, the tiered-int8 wire
+ * and the one-shot keep their own layouts. */
+int ar4_settle(ArInst* in, int rank, int world) {
+    Rendezvous& rv = rv_for(in->group);
+    static std::once_flag said;
+    R4DArLink own;
+    if (!ar8_own_link(&own)) own = R4DArLink();
+    {
+        std::lock_guard<std::mutex> lk(rv.m);
+        rv.ar8_link[rank] = own;
     }
-    const char* e = std::getenv("R4D_AR4_SHARD_WEIGHTS");
-    if (!e || !*e) return RAD_OK;
+    const int rc = rv_barrier(rv, world);
+    if (rc != RAD_OK) return rc;
+    double gbs[R4D_MAX_RANKS] = { 0 };
+    for (int r = 0; r < world; ++r) gbs[r] = r4d_ar_link_gbs(rv.ar8_link[r]);
     int w[R4D_MAX_RANKS] = { 0 };
-    if (!r4d_ar_shard_weights_parse(e, 4, w)) {
-        std::fprintf(stderr, "[r4d] R4D_AR4_SHARD_WEIGHTS=%s is not four weights of 0 to %d separated by "
-                     "commas with a sum above zero\n", e, (int)R4D_AR_SHARD_WEIGHT_MAX);
-        return RAD_E_INVAL;
-    }
-    long long min_elems = 0;
-    if (const char* m = std::getenv("R4D_AR4_SHARD_WEIGHTS_MIN")) {
-        char* end = nullptr;
-        min_elems = std::strtoll(m, &end, 10);
-        if (end == m || *end || min_elems < 0) {
-            std::fprintf(stderr, "[r4d] R4D_AR4_SHARD_WEIGHTS_MIN=%s is not a count of elements\n", m);
-            return RAD_E_INVAL;
+    if (!r4d_ar_weights_duplex(gbs, world, w)) return RAD_OK;   /* a rate unknown: even */
+    bool same = true;
+    for (int r = 1; r < world; ++r) same = same && w[r] == w[0];
+    if (same) return RAD_OK;                                        /* equal links: even */
+    const R4DArLink* all = rv.ar8_link;
+    std::call_once(said, [all, world, &w] {
+        std::string l;
+        for (int r = 0; r < world; ++r) {
+            char one[96];
+            std::snprintf(one, sizeof one, "%s r%d %.1f GT/s x%d %.1f GB/s w%d", r ? "," : "", r,
+                          all[r].gts, all[r].width, r4d_ar_link_gbs(all[r]), w[r]);
+            l += one;
         }
-    }
-    if (w[0] == w[1] && w[1] == w[2] && w[2] == w[3]) return RAD_OK;   /* the even split */
-    std::call_once(said, [&w, min_elems] {
-        std::fprintf(stderr, "[r4d] four-rank exact two-shot shards weighted %d,%d,%d,%d from %lld "
-                     "elements up (R4D_AR4_SHARD_WEIGHTS)\n", w[0], w[1], w[2], w[3], min_elems);
+        std::fprintf(stderr, "[r4d] four-rank exact two-shot shard weights from the slowest PCIe hop of "
+                     "each card:%s\n", l.c_str());
     });
     in->shard_weighted = 1;
     std::memcpy(in->shard_w, w, sizeof(in->shard_w));
-    in->weights_min = min_elems;
+    in->weights_min = 0;
     return RAD_OK;
 }
 
@@ -428,7 +416,7 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
         const int rc8 = ar8_settle(in, rank, world);
         if (rc8 != RAD_OK) return rc8;
     } else if (world == 4) {
-        const int rc4 = ar4_settle(in);
+        const int rc4 = ar4_settle(in, rank, world);
         if (rc4 != RAD_OK) return rc4;
     }
     if (in->shard_weighted) {
@@ -963,7 +951,7 @@ static int ar_gather_wide_setup(const RadArgs* a, int ws, const ArInst** out_in,
     const RadTensor* x = r4d_opt(a, AR_X);
     const RadTensor* y = r4d_opt(a, AR_Y);
     /* The operand rules (r4d_ar_gather_admit.h: host-callable, so a test holds an architecture's issued
-     * gather to them without a card; lever W1's key gather, tests/r4d_emu/test_ds41walk.cpp). */
+     * gather to them without a card; the DSpark walk's key gather, tests/r4d_emu/test_ds41walk.cpp). */
     const long long row = r4d_pgeti_or(a->p, a->n_p, "row", 0);
     long long dpitch = 0, spitch = 0;
     const int adm = r4d_ar_gather_admit(x, y, in->world, in->max_numel, in->esize, row, &dpitch, &spitch);
@@ -1336,7 +1324,7 @@ extern "C" int r4d_rad_ar_twoshot_4rank_exact(const RadArgs* a, RadStream s) {
     if (c.in->world != 4) return RAD_E_SHAPE;
     if (c.numel > R4D_AR_TWOSHOT_WIDE_MAX_ELEMS) return RAD_E_SHAPE;
     /* The message must shard evenly in whole 16-byte words and 2*shard must fit the slot. Weighted
-     * shards (R4D_AR4_SHARD_WEIGHTS, ar4_settle) are uneven anyway, and the slot was sized for the
+     * shards (ar4_settle) are uneven anyway, and the slot was sized for the
      * longest. */
     const ArInst* in = c.in;
     const int* weights = ar8_weights_for(in, c.numel);
@@ -1502,7 +1490,7 @@ extern "C" int r4d_rad_ar_twoshot_4rank_ti8(const RadArgs* a, RadStream s) {
     const ArInst* in = c.in;
     /* Released after the second handshake, as in the exact two-shot. */
     const long gate = link_gate(a), early = in->host ? 0L : gate;
-    traffic_twoshot(c.in, c.numel, weights, kTrLossy, 38, 32 * c.in->esize);
+    traffic_twoshot(c.in, c.numel, nullptr, kTrLossy, 38, 32 * c.in->esize);
     R4D_TRY("ar_twoshot_4rank_ti8",
         r4d_ar_twoshot_4rank_ti8(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                                  in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
@@ -2298,7 +2286,7 @@ extern "C" int r4d_rad_ar_gather_hc_write(const RadArgs* a, RadStream s) {
 
 /* Four ranks, exact wire only: r4d_rad_ar_hc_write_4rank with the gather in front, on an instance
  * from r4d_rad_ar_hc_wide_init. Issued only on steps whose write takes the exact fused form
- * (ar_exact_write_takes, arch/common/rad_fp8.h) and whose gather is a single pass. The block count
+ * (the architecture's ar_exact_write_takes) and whose gather is a single pass. The block count
  * is the write's rule, widened by the launcher until a block's slot table fits in LDS, or, when
  * that needs more blocks and scratch is present, kept and served from the inverse table. */
 extern "C" int r4d_rad_ar_gather_hc_write_4rank(const RadArgs* a, RadStream s) {
@@ -2432,7 +2420,7 @@ extern "C" int r4d_rad_ar_hc_write(const RadArgs* a, RadStream s) {
 /* Four ranks, exact wire only: the wide one-shot with the write as its epilogue. The four-rank
  * lossy wire (the ti8 two-shot) has no fused form, so `wire` 6 is refused. Any message up to the
  * instance's bound is correct here as a one-shot; the architecture issues it on decode and verify
- * steps (ar_wide_write_exact, arch/common/rad_fp8.h), since a message the standalone bands would
+ * steps (the architecture's ar_wide_write_exact), since a message the standalone bands would
  * send as a two-shot costs more traffic here.
  *
  * Block count follows the plain one-shot's rule (nb_for over the whole message under nb_cap);

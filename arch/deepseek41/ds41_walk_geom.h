@@ -1,16 +1,14 @@
-/* ds41_walk_geom.h -- lever W1's planes and gather in deepseek41 (dsp_declare / dsp_query), one definition the
- * plugin and its test share (tests/r4d_emu/test_ds41walk.cpp holds the issued gather to libr4d's all-gather
- * admission, r4d_ar_gather_admit.h, at every sequence count and step).
+/* ds41_walk_geom.h -- the planes and gather of deepseek41's full-vocabulary DSpark walk (dspark-walk;
+ * dsp_declare / dsp_query), one definition the plugin and its test share (tests/r4d_emu/test_ds41walk.cpp
+ * holds the issued gather to libr4d's all-gather admission, r4d_ar_gather_admit.h, at every sequence count
+ * and step).
  *
  * A step's key is a u64 in a 16-byte slot (kSlot f32: the key, then 8 bytes nobody reads), because libr4d's
- * all-gather moves whole 16-byte words a row: with an 8-byte row (the key alone) ar_gather_4rank refused the first
- * full-vocabulary query pass on the cards (10.11.2026, step 4251: "refused op 'all_gather' ... numel=16 dtype=f32
- * row=2"). The planes, `wseqs` sequences a step, `block` steps:
+ * all-gather moves whole 16-byte words a row: ar_gather_4rank refuses an 8-byte row (the key alone, f32 row 2) at
+ * the first full-vocabulary query pass. The planes, `wseqs` sequences a step, `block` steps:
  *   keys  [block * wseqs, kSlot]           f32, zeroed once a pass; step l's rows [l * wseqs, l * wseqs + S)
  *   gath  [block * wseqs, world * kSlot]   f32, all_gather(keys rows of step l, row kSlot) -> the same rows
- * The gather is declared with numel wseqs * kSlot (its bound) and issued over S rows.
- *
- * Ported from mikoskinen/r9700-exact-serving (Apache-2.0), deepseek/current 0281f7cc (lever W1). */
+ * The gather is declared with numel wseqs * kSlot (its bound) and issued over S rows. */
 #ifndef DS41_WALK_GEOM_H
 #define DS41_WALK_GEOM_H
 

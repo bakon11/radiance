@@ -3,17 +3,17 @@
  * THE CODES PLANE is stored as exllamav3's tile-stream record (common/exl3_layout.h): the form the trellis decode
  * streams, tile (tk, tn) of 16 x 16 weights as 8*K little-endian u32 words, tiles k-major. A stacked gate_up is
  * gate's record then up's ([2][K/16][W/16][8*K] u32), which is how the kernel indexes matrix `mat`. Lossless and
- * derived from nothing but the bits (rad_abi.h: a relayout moves bits). ONE stored form for every band (R4): the
- * prefill band reads the same record (P5).
+ * derived from nothing but the bits (rad_abi.h: a relayout moves bits). ONE stored form for every band: the
+ * prefill band reads the same record.
  *
  * suh, suh.1 and svh (and gate_up's view of down's suh, dn_suh) are claimed as an IDENTITY form, "exl3r4d.f16.vec":
  * the same f16 bytes, relayout a copy, but at 256-B alignment (RAD_ALIGN_SUB, the .rad sub-plane alignment) instead
  * of the 4 KiB (RAD_ALIGN_UNIT) every weight the kernel reads "as it is" is given. The engine packs an expert's
  * weights into one movement unit, each at its own alignment (core/place/planner.cpp, unit bytes; rad_builder.cpp:
  * w.align = RAD_ALIGN_UNIT unless the hook returns L.align), so five small vectors at 4 KiB cost ~12 KiB a slot:
- * ~1% of an expert at tp2, which was the whole of EXL3's size advantage over the baseline in slab slots (lever
- * L-ALIGN, notes/p4.md). Every row that reads these weights -- gate_up and down in both bands, prep_gu -- goes
- * through these hooks, so they all ask the same stored form (a weight is stored once).
+ * ~1% of an expert at tp2, which is the whole of EXL3's size advantage over the baseline in slab slots. Every row
+ * that reads these weights -- gate_up and down in both bands, prep_gu -- goes through these hooks, so they all ask
+ * the same stored form (a weight is stored once).
  *
  * WHY A FAST PATH. The loader runs relayout behind the disk read and it has to keep pace (rad_abi.h:197-199).
  * common/exl3_layout.c walks bits one at a time -- the oracle, written to be read -- and at K = 4 a whole tile is
@@ -68,7 +68,7 @@ void exl3r4d_k4_from_record(const uint32_t* record, int64_t rows, int64_t cols, 
         }
 }
 
-/* ------------------------------------------------------------------ any K (R23), fast enough for the loader
+/* ------------------------------------------------------------------ any K, fast enough for the loader
  *
  * The same permutation for every K: tile (tk, tn) holds 256 symbols in trellis-position order, position p at
  * (k = 16 tk + r, n = 16 tn + c) with (r, c) = exl3_pos_to_tile(p), each symbol K bits MSB-first in a stream of
@@ -223,7 +223,7 @@ static int check(int gate_up, const RadParam* p, int n_p, int operand, const Rad
                           : planes[0].shape[0] * planes[0].shape[1] != er * ec)
         return RAD_E_SHAPE;
     if (q != EXL3_P_CODES && planes[0].dtype != RAD_F16) return RAD_E_DTYPE;
-    /* the codes plane handed is the encoding's K (R23: a uK plane of another K than the encoding names is refused,
+    /* the codes plane handed is the encoding's K (a uK plane of another K than the encoding names is refused,
      * not read as the encoding's K); a half-integer K's plane is cols / 2 pair symbols a row */
     if (q == EXL3_P_CODES && planes[0].dtype != exl3_codes_dtype(bits)) return RAD_E_DTYPE;
     /* the op's dtype names the same K as the weight's encoding (a K-bit op handed another K's weight) */
@@ -290,7 +290,7 @@ int exl3r4d_layout(int gate_up, const RadParam* p, int n_p, int operand, const R
     if (rc != RAD_OK) return rc;
     if (!out) return RAD_E_INVAL;
     memset(out, 0, sizeof *out);
-    if (q != EXL3_P_CODES) {   /* suh, suh.1, svh, dn_suh: the same bytes, 256-B aligned (L-ALIGN, above) */
+    if (q != EXL3_P_CODES) {   /* suh, suh.1, svh, dn_suh: the same bytes, 256-B aligned (the file comment says why) */
         out->tag = "exl3r4d.f16.vec";
         out->dtype = RAD_F16;
         out->rank = 2;

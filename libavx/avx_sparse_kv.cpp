@@ -186,7 +186,8 @@ AVX_KERNEL(softmax_pool) {
                 sp = std::exp(sp - mx);
                 d += sp;
             }
-            for (int64_t i = 0; i < ratio; ++i) s += buf[i * 2 * n + n + c] / d * buf[i * 2 * n + c];
+            for (int64_t i = 0; i < ratio; ++i)
+                s += buf[i * 2 * n + n + c] / d * buf[i * 2 * n + c];
             acc[c] = s;
         }
         out_row(&out, rowoff(&out, w, n), n, acc);
@@ -218,7 +219,8 @@ void widen_flat(const RadTensor& t, int64_t off, int64_t n, float* dst) {
 AVX_KERNEL(attn_sparse_sink) {
     if (!a || a->n_t < 11 || !a->t) return RAD_E_INVAL;
     const RadTensor &q = a->t[0], &wc = a->t[1], &wbt = a->t[2], &wused = a->t[3];
-    const RadTensor *cc = a->t[4].data ? &a->t[4] : nullptr, *cbt = a->t[5].data ? &a->t[5] : nullptr;
+    const RadTensor *cc = a->t[4].data ? &a->t[4] : nullptr, *cbt = a->t[5].data ? &a->t[5]
+        : nullptr;
     const RadTensor* sel = a->t[6].data ? &a->t[6] : nullptr;
     const RadTensor &pos = a->t[7], &cu = a->t[8], &sink = a->t[9], &out = a->t[10];
     const int64_t H = p_int(a, "heads", 0), D = p_int(a, "dim", 0), win = p_int(a, "window", 0);
@@ -244,7 +246,8 @@ AVX_KERNEL(attn_sparse_sink) {
                  cbt->rank != 2 || sel->rank != 2 || sel->shape[0] != q.shape[0] ||
                  sel->shape[1] != topk || cbt->shape[0] != wbt.shape[0]))
         return RAD_E_SHAPE;
-    if (comp && lf && (cc->dtype != RAD_F8E4M3 || !rad_tensor_is_contiguous(cc))) return RAD_E_SHAPE;
+    if (comp && lf && (cc->dtype != RAD_F8E4M3 || !rad_tensor_is_contiguous(cc)))
+        return RAD_E_SHAPE;
     const int64_t M = q.shape[0], S = numel(&cu) - 1, bs = wc.shape[2];
     const int64_t nkeys = win + (comp ? topk : 0);
     const int64_t qs = laststride(&q), os = laststride(&out);
@@ -447,7 +450,8 @@ AVX_KERNEL(index_candidates) {
         /* std::max(running, v): a NaN score never wins a block, as in libref. */
         for (int64_t b = 0; b < nb; ++b) {
             float mx = -INFINITY;
-            for (int64_t j = b * block, e = std::min(C, j + block); j < e; ++j) mx = std::max(mx, r[j]);
+            for (int64_t j = b * block, e = std::min(C, j + block); j < e; ++j)
+                mx = std::max(mx, r[j]);
             bsc[b] = mx;
         }
         const int64_t reach = (ldi(&pos, offlin(&pos, m)) + 1) / ratio;

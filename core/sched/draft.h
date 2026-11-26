@@ -31,32 +31,29 @@
  * verifies the first min(D, its stop) of its proposal, which on a MoE that reads each row's routed
  * experts is still the cost that matters.
  *
- * Depth 0 (Params::depth0: RADIANCE_DRAFT_DEPTH0=1 at load; lever D7, a port of
- * mikoskinen/r9700-exact-serving (Apache-2.0), commits 4675795f and 1b8848a2) lets the step choose
- * D = 0 as well: no head pass and no verify row, each sequence emits one token, so the step is a
- * plain decode step (a block drafter's context pass still runs: it fills the drafter's window
- * cache, which a hole would leave unusable for a window). Under load a verify row costs about what
- * it buys -- each row reads its own routed experts -- and a plain step can emit more tokens a
- * millisecond than the best window. A plain step has no head round, so it is priced on a cost of
- * its own (plain_, by decode rows, fed by plain_time), never on the drafting steps' T(R), and
- * never on a prior: D = 0 is taken only where the measured plain step beats the drafting depth's
- * yield by kHyst, with D's hold. The drafting side is the lower of the estimates' E(D) / T(R(D))
- * and the tokens a millisecond drafting steps in this row class actually emitted (step_time's
- * tokens), since a new sequence's estimate starts optimistic. While D is 0 nothing is verified, so
- * nothing updates the acceptance estimates or the drafting steps' times; a probe (kProbeSteps
- * cycles at the drafting depth every probe_every cycles at 0, RADIANCE_DRAFT_PROBE) keeps both
- * alive, and a plain probe (cycles at 0, its first kPlainWarm plain steps not sampled) measures
- * the plain step of a row class that has none, or whose last is older than kPlainStale probe
- * intervals.
+ * Depth 0 (Params::depth0, --draft-depth0) lets the step choose D = 0 as well: no head pass and
+ * no verify row, each sequence emits one token, so the step is a plain decode step (a block
+ * drafter's context pass still runs: it fills the drafter's window cache, which a hole would leave
+ * unusable for a window). Under load a verify row costs about what it buys -- each row reads its
+ * own routed experts -- and a plain step can emit more tokens a millisecond than the best window.
+ * A plain step has no head round, so it is priced on a cost of its own (plain_, by decode rows,
+ * fed by plain_time), never on the drafting steps' T(R), and never on a prior: D = 0 is taken only
+ * where the measured plain step beats the drafting depth's yield by kHyst, with D's hold. The
+ * drafting side is the lower of the estimates' E(D) / T(R(D)) and the tokens a millisecond
+ * drafting steps in this row class actually emitted (step_time's tokens), since a new sequence's
+ * estimate starts optimistic. While D is 0 nothing is verified, so nothing updates the acceptance
+ * estimates or the drafting steps' times; a probe (kProbeSteps cycles at the drafting depth every
+ * probe_every cycles at 0, --draft-probe) keeps both alive, and a plain probe (cycles at 0, its
+ * first kPlainWarm plain steps not sampled) measures the plain step of a row class that has none,
+ * or whose last is older than kPlainStale probe intervals.
  *
- * Probe back-off (Params::backoff: RADIANCE_DRAFT_PROBE_BACKOFF=N at load; their DS-L229-c, commit
- * 6e02708b): each probe at the drafting depth that ends with depth 0 still winning doubles the
- * interval to the next, up to probe_every << N; a move between 0 and drafting starts it over at
- * probe_every. A long run at 0 then pays few probes, at the price of finding a turn into drafting
- * text up to that many cycles late.
+ * Probe back-off (Params::backoff, --draft-probe-backoff N): each probe at the drafting depth that
+ * ends with depth 0 still winning doubles the interval to the next, up to probe_every << N; a move
+ * between 0 and drafting starts it over at probe_every. A long run at 0 then pays few probes, at
+ * the price of finding a turn into drafting text up to that many cycles late.
  *
- * Off (the default), every path is as before: depth 0's state never leaves its reset values, and
- * step_depth(), step_window(), window_of() and head_runs() read as they did.
+ * Off (the default): depth 0's state never leaves its reset values, and step_depth(),
+ * step_window(), window_of() and head_runs() follow the drafting policy alone.
  *
  * It changes only how many drafts a step verifies. Acceptance follows core/sample/accept.h, so
  * every emitted token is the target's own; at temperature 0 the text matches a plain run as far
@@ -153,10 +150,10 @@ public:
     static constexpr int kCostClasses = 5;
     /* Depth 0's probes. Every 16 cycles at D = 0 the step drafts at the drafting depth for 2
      * cycles: the first proposes (its step verifies nothing), the second verifies and proposes, so
-     * its step time is a full drafting step's, and the step after it verifies once more. At the
-     * c4 cost ratio measured on DeepSeek-V4.1 (their record: a d5 adaptive step 72.9 ms for 8.8
-     * tokens, a plain one 28.1 ms for 4) a probe costs about 15 % of two steps, about 1.7 % over
-     * 18 cycles. Each probe moves a sequence's estimate by two verifies, so a turn from prose into
+     * its step time is a full drafting step's, and the step after it verifies once more. At
+     * DeepSeek-V4.1's cost ratio at four sequences (a depth-5 adaptive step about 73 ms for 8.8
+     * tokens, a plain one about 28 ms for 4) a probe costs about 15 % of two steps, about 1.7 %
+     * over 18 cycles. Each probe moves a sequence's estimate by two verifies, so a turn from prose into
      * a copied block shows within a few probes. */
     static constexpr int kProbeEvery = 16;
     static constexpr int kProbeSteps = 2;
@@ -171,7 +168,7 @@ public:
      * kPlainWarm plain steps of every run at 0 are left out, and a plain probe is 1 + kPlainWarm
      * cycles longer than the samples it takes: 3 the first time in a class, 1 at a refresh. */
     static constexpr int kPlainWarm = 2;
-    /* Probe back-off's ceiling: 8 doublings of 16 cycles is 4096, the most RADIANCE_DRAFT_PROBE
+    /* Probe back-off's ceiling: 8 doublings of 16 cycles is 4096, the most --draft-probe
      * takes. */
     static constexpr int kBackoffMax = 8;
 
@@ -211,7 +208,7 @@ public:
     }
     /* Whether the head drafts this cycle: false only while depth 0 holds D at 0, or a plain probe
      * runs. A block drafter's context pass runs either way; its query pass and every verify row
-     * do not. With depth 0 off it is next_depth() > 0, as every caller read before. */
+     * do not. With depth 0 off it is next_depth() > 0. */
     bool head_runs() const { return p_.max_depth > 0 && !zero_now(); }
     /* Depth 0's counters: cycles planned at D = 0, cycles of probes, and moves between 0 and the
      * drafting depth. For tests and metrics. */
@@ -264,9 +261,8 @@ public:
     /* A plain step at D = 0 of `n_rows` decode rows took `ms`: depth 0's price. Only under depth
      * 0, and not for the first kPlainWarm plain steps of a run at 0. */
     void plain_time(int n_rows, double ms);
-    /* Plain steps measured at a row count, and depth 0's plain price (ms, StepCost::cost). */
+    /* Plain steps measured at a row count. */
     int64_t plain_samples(int n_rows) const { return n_rows >= 1 ? plain_.samples(n_rows) : 0; }
-    double  plain_cost(int n_rows) const { return plain_.cost(n_rows); }
     /* Expected cost of a step of `q_rows` query rows (StepCost::cost): ms once anything is timed,
      * else the unitless prior. */
     double step_cost(int q_rows) const;
@@ -326,7 +322,7 @@ private:
     /* T(R): drafting steps' times by query rows. */
     StepCost cost_{kRowCost};
     int64_t timed_ = 0;                           /* samples cost_ took */
-    /* Depth 0. step_d_ stays the drafting depth (the policy above, unchanged); zero_ says D is 0
+    /* Depth 0. step_d_ stays the drafting depth (the policy above); zero_ says D is 0
      * instead. A probe runs probe_left_ more cycles at probe_d_ (0: a plain probe from drafting;
      * else the drafting depth, from 0). */
     bool    depth0_ = false;

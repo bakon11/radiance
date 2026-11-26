@@ -60,7 +60,6 @@ const Kind kKinds[] = {
     { "iq3_s",   GGML_TYPE_IQ3_S,   QK_K,   quantize_iq3_s },
     { "iq1_s",   GGML_TYPE_IQ1_S,   QK_K,   quantize_iq1_s },
     { "iq1_m",   GGML_TYPE_IQ1_M,   QK_K,   quantize_iq1_m },
-    { "mxfp4",   GGML_TYPE_MXFP4,   QK_MXFP4, quantize_mxfp4 },
 };
 
 /* ================================================================== the quantiser */
@@ -102,19 +101,6 @@ int ggml_encoding(const RadParam* o, int n_o, const RadQuantWeight* w, RadEncodi
 
 /* Rows are independent in every type: a block never spans rows, and the imatrix is per column. */
 int64_t ggml_row_block(const RadParam*, int, const RadQuantWeight*) { return 1; }
-
-/* The f32 size a GGML card rule must reach; tests and benchmarks lower it explicitly. */
-static int64_t gpu_min_f32_bytes() {
-    static const int64_t v = []() {
-        int64_t n = (int64_t)32 << 20;
-        if (const char* e = std::getenv("RAD_GGML_GPU_MIN_F32_BYTES")) {
-            const long long x = std::strtoll(e, nullptr, 10);
-            if (x >= 0) n = (int64_t)x;
-        }
-        return n;
-    }();
-    return v;
-}
 
 /* Unpack a band of GGUF blocks the card wrote into the planes the host loop writes. */
 static void unpack_gpu_blocks(const Kind* k, const RadEncoding& e, const int64_t* row_bytes,
@@ -169,7 +155,8 @@ int ggml_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* sr
      * cards. A card failure other than an unsupported shape is loud, so a broken kernel cannot
      * silently become a different conversion. */
     const bool gpu_rule = rad_param_geti(o, n_o, "gpu", 1) != 0;
-    const bool gpu_big = w->rows * C * 4 >= gpu_min_f32_bytes();
+    const int64_t gpu_min = rad_param_geti(o, n_o, "gpu_min_bytes", (int64_t)32 << 20);
+    const bool gpu_big = w->rows * C * 4 >= gpu_min;
     if (gpu_rule && gpu_big && (k->type == GGML_TYPE_IQ2_XXS || k->type == GGML_TYPE_IQ3_XXS) &&
         ggml::gpu_available()) {
         std::vector<uint8_t> gblocks((size_t)rows * rsz);
@@ -207,11 +194,14 @@ int ggml_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* sr
 const RadQuantOption kOptions[] = {
     { "type", RAD_P_STR, nullptr,
       "the llama.cpp type, any case: q4_0 q4_1 q5_0 q5_1 q8_0 q2_K q3_K q4_K q5_K q6_K iq4_nl "
-      "iq4_xs iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq1_s iq1_m mxfp4. iq2_xxs, iq2_xs and iq1_s need an "
-      "imatrix; mxfp4 (one round-to-nearest path, as upstream) ignores one" },
+      "iq4_xs iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq1_s iq1_m. iq2_xxs, iq2_xs and iq1_s need an "
+      "imatrix" },
     { "gpu", RAD_P_INT, "1",
       "0: keep this rule on the host even when --gpus names cards; 1: let large IQ2_XXS/IQ3_XXS "
       "weights use one card. The host path remains the fallback for small or unsupported weights" },
+    { "gpu_min_bytes", RAD_P_INT, "33554432",
+      "with gpu 1, the whole weight's f32 bytes from which it uses a card: the many small weights "
+      "stay on the host threads, the cards take the large ones. The same bytes either way" },
 };
 
 }  /* namespace */
