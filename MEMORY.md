@@ -12,6 +12,7 @@ Sections: **Decisions** (chosen, with the reason), **Dead ends** (tried, failed,
 
 ## Decisions
 - 2026-12-13 · harbor-agent · 10-rebase-29 · gate 2047f04452671d3b · passed
+- 2026-12-13 · harbor-agent · 13-heat-29 · gate f8c245c18a18de18 · passed
 
 ## Dead ends
 
