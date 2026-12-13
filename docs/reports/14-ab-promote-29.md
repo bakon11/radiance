@@ -191,7 +191,7 @@ slice 12's. No difference is being called a bug.
 ## Verdict
 
 ```
-$ cat …/ds41-daily/CURRENT
+$ readlink …/ds41-daily/CURRENT
 ds41-kvrep270-20261213
 ```
 
@@ -224,7 +224,7 @@ work on the decode path, measured the same way — prose ≥ 51.3 tok/s at 100k 
 
 ## Scope and limits
 
-Only this report is changed in the branch; arm A ran the freeze's binary and home, arm B this
+Only this report and `MEMORY.md` are changed in the branch; arm A ran the freeze's binary and home, arm B this
 worktree's build, and no engine, script or config was edited. The scratch window
 (`~/.hermes/cache/scratch/s14`) holds the prompts, per-rep JSON, arm logs and YAMLs.
 
