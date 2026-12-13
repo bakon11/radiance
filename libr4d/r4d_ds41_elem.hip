@@ -1753,6 +1753,8 @@ int embed_planes_body(const RadArgs* a, RadStream stream) {
  * its values as its own row does and rounds where that row stores. The norm is rmsnorm_bf16's
  * (r4d_model_bf16.hip rmsnorm_body): r4d_act_threads(M, n) threads a row, column i on thread
  * i % width, the same block_sum, rsqrtf, product order and f32_to_bf16 (no NaN quieting there);
+ * the sum of squares folds in kR4dSumLanes' 256-lane partition at every width (r4d_lanes_sumsq),
+ * as rmsnorm_bf16 does, so a row's norm bits do not depend on how many rows its launch carries;
  * rope_rows' pair expressions and quant_roundtrip's lane-group amax are the rows above. */
 
 constexpr uint32_t kFzWave = 32;
@@ -1840,9 +1842,14 @@ __device__ __forceinline__ void norm_rope_rt_run(DS_NORM_ROPE_RT_PARAMS) {
 #pragma unroll
         for (int c = 0; c < kFzCols; ++c) {
             xv[c] = bf16_to_f32(xb[c]);
-            if (i0 + (uint32_t)c * THR < n) ss += xv[c] * xv[c];
+            if constexpr (THR == kR4dSumLanes)
+                if (i0 + (uint32_t)c * THR < n) ss += xv[c] * xv[c];
         }
     }
+    // A wider block folds the row in kR4dSumLanes' partition instead of its own lanes
+    // (r4d_common.h): the same token's norm bits must not depend on the launch's M.
+    if constexpr (THR != kR4dSumLanes)
+        ss = r4d_lanes_sumsq(xr, n, [](uint16_t h) { return bf16_to_f32(h); });
     ss = fz_block_sum<THR / kFzWave>(ss, lds);
     const float s = rsqrtf(ss / (float)n + eps);
     if (one) {
@@ -1971,9 +1978,14 @@ __device__ __forceinline__ void collapse_norm_run(DS_COLLAPSE_NORM_PARAMS) {
             xv[c] = bf16_to_f32(b);
             if (i < n) {
                 xr[i] = b;
-                ss += xv[c] * xv[c];
+                if constexpr (THR == kR4dSumLanes) ss += xv[c] * xv[c];
             }
         }
+    }
+    // A wider block re-reads the row it stored in kR4dSumLanes' partition (r4d_common.h).
+    if constexpr (THR != kR4dSumLanes) {
+        __syncthreads();
+        ss = r4d_lanes_sumsq(xr, n, [](uint16_t h) { return bf16_to_f32(h); });
     }
     ss = fz_block_sum<THR / kFzWave>(ss, lds);
     const float s = rsqrtf(ss / (float)n + eps);
@@ -2074,9 +2086,14 @@ __device__ __forceinline__ void post_collapse_norm_run(DS_POST_COLLAPSE_NORM_PAR
             xv[c] = bf16_to_f32(b);
             if (i < n) {
                 xr[i] = b;
-                ss += xv[c] * xv[c];
+                if constexpr (THR == kR4dSumLanes) ss += xv[c] * xv[c];
             }
         }
+    }
+    // A wider block re-reads the row it stored in kR4dSumLanes' partition (r4d_common.h).
+    if constexpr (THR != kR4dSumLanes) {
+        __syncthreads();
+        ss = r4d_lanes_sumsq(xr, n, [](uint16_t h) { return bf16_to_f32(h); });
     }
     ss = fz_block_sum<THR / kFzWave>(ss, lds);
     const float s = rsqrtf(ss / (float)n + eps);

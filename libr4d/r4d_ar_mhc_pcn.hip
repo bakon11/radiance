@@ -16,7 +16,8 @@
 //     `r4d_ar_link_landed`, folds each row into `x` AND an LDS row buffer (avoiding any VRAM
 //     re-read of `x` and needing only `lds_barrier()`), then runs the exact `post_collapse_norm`
 //     arithmetic (`f32_to_bf16` for `out` and `y`, NaN-quieted RNE `pcn_bf16` for `xc`, and
-//     `pcn_block_sum` wave-by-wave reduction).
+//     `pcn_block_sum` wave-by-wave reduction, the sum of squares in kR4dSumLanes' 256-lane
+//     partition at every width as rmsnorm_bf16 folds it).
 //   * Two-shot tail (`ar_mhc_pcn_tail_kernel`, nbt transport blocks + M epilogue blocks of 1024
 //     threads for M in [5, 32]): blocks `[0, nbt)` run the exact two-shot over `x`, release the
 //     link gate, write all shards to `x`, and release `tail[0]`; blocks `[nbt, nbt + M)` wait for
@@ -128,9 +129,15 @@ __device__ __forceinline__ void ar_mhc_pcn_row(
             xv[c] = bf16_to_f32(b);
             if (i < n) {
                 xr[i] = b;
-                ss += xv[c] * xv[c];
+                if constexpr (THR == kR4dSumLanes) ss += xv[c] * xv[c];
             }
         }
+    }
+    // A wider block re-reads the xc row it just stored in kR4dSumLanes' partition
+    // (r4d_common.h): the same token's norm bits must not depend on the launch's M.
+    if constexpr (THR != kR4dSumLanes) {
+        __syncthreads();
+        ss = r4d_lanes_sumsq(xr, n, [](uint16_t h) { return bf16_to_f32(h); });
     }
     ss = pcn_block_sum<THR / kPcnWave>(ss, lds_sum);
     const float s = rsqrtf(ss / (float)n + eps);
