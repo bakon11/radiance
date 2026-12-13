@@ -1151,14 +1151,21 @@ static int kv_fmt(int kvf, int64_t n, int64_t r) {
 static const char* kv_fmt_name(int kvf) {
     return kvf == RAD_KVF_E4M3_E4M3_16 ? "e4m3_e4m3_16" : (kvf == RAD_KVF_E4M3_UE8M0_32 ? "e4m3_ue8m0_32" : nullptr);
 }
-/* A compressed or index group: bf16 rows of n values, or (kvf) E4M3 rows of the entry's bytes. */
+/* A compressed or index group: bf16 rows of n values, or (kvf) E4M3 rows of the entry's bytes.
+ * Every rank computes the whole compressed/index latent, so these bytes are alike on every rank
+ * and the host tier keeps each group once a slot (rad_kv_group_replicated). Not when an
+ * attention-zero rank exists: that rank zeroes the group (rad_kv_group_zero) and a group
+ * replicated on one rank but zero on another is refused at bringup. */
 static rad_kvgroup full_group(RadBuilder* b, Model& m, const char* fmt, int64_t n, int64_t r, int kvf) {
     RadKVGroupDecl d{};
     d.kind = RAD_KV_FULL;
     d.dtype = kvf ? RAD_F8E4M3 : RAD_BF16;
     d.n_head_kv = 1;
     d.head_dim = (kvf ? rad_kvf_bytes(kvf, n) : n) / r / 2;
-    return rad_decl_kv_group(b, m.nm.f(fmt, (long long)r), &d);
+    const rad_kvgroup g = rad_decl_kv_group(b, m.nm.f(fmt, (long long)r), &d);
+    if (!g) return 0;
+    if (m.aw == m.g.world && rad_kv_group_replicated(b, g) < 0) return 0;
+    return g;
 }
 
 /* The routed FFN's checkpoint tensors at (absolute) layer `l`: a GGUF's stacks (ffn_gate_exps,
