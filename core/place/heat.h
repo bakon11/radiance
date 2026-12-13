@@ -51,13 +51,13 @@ struct HeatParams {
 
     /* The additive half of the guard, in activations. It stops a swap against a zero-heat victim,
      * where any ratio passes; right after warmup that is most of the resident set. */
-    float min_gain = 2.5f;
+    float min_gain = 1.50f;
 
     /* Per-layer minimum residency floor as a fraction of the class's mean resident units per
      * active layer (`layer_floor_frac < 1.0`). Prevents skewed layers from stripping flatter
      * layers down to stager-overflow levels while still leaving room to bias VRAM toward hot
      * layers. */
-    float layer_floor_frac = 0.50f;
+    float layer_floor_frac = 0.80f;
 
     /* Swaps step() may propose per slab class each step, after every layer is credited. The value
      * and its reason are at RAD_PLACE_MOVES_PER_STEP, which also sizes the free slots a swap lands
