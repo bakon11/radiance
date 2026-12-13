@@ -16,6 +16,8 @@ Sections: **Decisions** (chosen, with the reason), **Dead ends** (tried, failed,
 
 - 2026-12-13 · 14-ab-promote-29 · the 2.7 heat policy is not the lever for 2.9's warm 100k-prose gap: 50.52 vs the 2.7 daily's 51.29 tok/s (2.9 pre-heat 50.66/50.20, slice 12). 2.9 stays unpromoted; the next lever is the per-decode-step tiering, not the placement policy.
 
+- 2026-12-13 · harbor-agent · 14-ab-promote-29 · gate a3776ac66987c1d1 · passed
+
 ## Dead ends
 
 
