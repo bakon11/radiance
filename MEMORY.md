@@ -14,10 +14,13 @@ Sections: **Decisions** (chosen, with the reason), **Dead ends** (tried, failed,
 - 2026-12-13 · harbor-agent · 10-rebase-29 · gate 2047f04452671d3b · passed
 - 2026-12-13 · harbor-agent · 13-heat-29 · gate f8c245c18a18de18 · passed
 
+- 2026-12-13 · 14-ab-promote-29 · the 2.7 heat policy is not the lever for 2.9's warm 100k-prose gap: 50.52 vs the 2.7 daily's 51.29 tok/s (2.9 pre-heat 50.66/50.20, slice 12). 2.9 stays unpromoted; the next lever is the per-decode-step tiering, not the placement policy.
+
 ## Dead ends
 
 
 ## Gotchas
 
+- 2026-12-13 · slice-14 window · the 2.7 freeze takes ~270 s to drain on SIGTERM and needs the down.sh SIGKILL fallback; the 2.9 build drains at once. The 2.9 spare YAML must drop `prefill-staging` (not a 2.9 key); everything else is the daily's `daily-host.yaml` with `port: 8011`.
 
 ## Open questions
