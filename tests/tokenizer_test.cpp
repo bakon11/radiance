@@ -2324,4 +2324,27 @@ TEST(chat_1214_renders_response_format_on_system_message) {
     CHECK(p.prompt.find("## Response Format:") != std::string::npos);
 }
 
+/* An added token with an empty spelling must not make the control scan spin on
+ * prompt.find("", p + 0). */
+TEST(chat_1214_skips_an_empty_control_token_spelling) {
+    VocabBuild vb;
+    vb.kind = RAD_TOK_BPE;
+    for (int c = 0; c < 256; ++c) {
+        vb.tokens.emplace_back(1, (char)c);
+        vb.types.push_back((uint8_t)RAD_TT_NORMAL);
+    }
+    vb.tokens.push_back("");
+    vb.types.push_back((uint8_t)RAD_TT_CONTROL);
+    vb.chat_template = kV41Template;
+    auto v = load(std::move(vb));
+    REQUIRE(v != nullptr);
+    ChatTemplate t;
+    REQUIRE_OK(t.load_from_vocab(*v));
+    const Json messages = Json::parse(R"J([{"role":"user","content":"hi"}])J");
+    ChatOptions opt;
+    ChatPrompt p;
+    REQUIRE_OK(t.apply(messages, Json(), opt, &p));
+    CHECK(p.prompt.find("hi") != std::string::npos);
+}
+
 RAD_TEST_MAIN()
