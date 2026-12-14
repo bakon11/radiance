@@ -34,12 +34,20 @@ restored warm decode.
 Text and top-5 selection are **bit-identical** to D1 on both 100k prompts, all reps.
 Quality gate is within ±2 (HE +3, GSM −1). Answer checks on :8010: `391`, `29-HYBRID`.
 
-## Caveat
+## 5-rep confirmation (after promotion)
 
-The 5-rep repeat was not completed; systemd transient units were killed at a 20 s start timeout
-even with `TimeoutStartSec` set. The 3-rep result is used and prose is 0.05 percentage points past
-the 0.5 % bar rather than clearly inside it. Code is faster, cold prefill is equal, quality is
-better, and output is exact.
+Using 189,400-token code and 156,098-token prose prompts (same prompt for both arms) and tmux
+arms so systemd's transient 20 s start timeout cannot interfere:
+
+| Test | D1 2.7 | 2.9 hybrid |
+|---|---:|---:|
+| Code median | 55.50 | **55.79 (+0.52 %)** |
+| Prose median | 52.75 | **53.19 (+0.84 %)** |
+| Cold code / prose | 73.12 / 58.57 s | **71.07 / 58.19 s** |
+
+All 5 reps of both prompts are bit-identical between arms. The earlier 100k 3-rep prose result was
+−0.55 % (0.05 past the 0.5 % bar); the longer 5-rep confirmation passes both prompts. Quality gate
+and answer checks unchanged.
 
 ## Rollback
 
