@@ -748,8 +748,10 @@ extern "C" int r4d_ggml_wmma_moe(const void* W, const void* const* Wtab, long lo
     /* iq2w_moe_sa_kernel, the same bytes, where a block takes one expert slot (gy == L, the default
      * grid; under RADIANCE_R4D_MOE_LIVE a block walks several experts and its first thread's list
      * costs more than it saves), its rows hold at least 4 blocks (3 measured slower) and its passes
-     * fit the list (a pass's first row takes 10 bits); the walking kernel otherwise. */
-    if (nb >= 4 && gy == (unsigned)L && T <= 1023 && L + (T + 15) / 16 + 1 <= kGwListMax) {
+     * fit the list (a pass's first row takes 10 bits); the walking kernel otherwise. The SA form
+     * measured slower at DeepSeek's 52-row decode, so it is held off until that is understood. */
+    constexpr bool kGwSa = false;
+    if (kGwSa && nb >= 4 && gy == (unsigned)L && T <= 1023 && L + (T + 15) / 16 + 1 <= kGwListMax) {
 #define GW_MOE_SA(CH) R4D_EMIT(s, iq2w_moe_sa_kernel<CH>, g, b, 0, (const uint8_t*)W, (const uint8_t* const*)Wtab, w_es, \
                               (const __hip_bfloat16*)x, (long)x_ld, sorted, off, T, ne, top_k, a_sorted, AR,      \
                               (__hip_bfloat16*)y, (long)y_ld, N, K)
