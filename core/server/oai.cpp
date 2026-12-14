@@ -1861,10 +1861,24 @@ static std::vector<std::pair<size_t, size_t>> slice_spans(
     return out;
 }
 
-int tokenize_with_media(const std::string& rendered, const OaiDeps& d,
-                        std::vector<std::pair<MediaKind, std::vector<uint8_t>>>& media,
-                        const MediaOpts& opts, PromptInput* out, ApiError* err,
-                        const std::vector<std::pair<size_t, size_t>>* input_spans) {
+/* A rendered prompt's token run: a 1214 render carries control spans and is read literally
+ * elsewhere; the old path keeps control tokens outside caller input and blocks them inside it. */
+static std::vector<int32_t> encode_rendered(
+    const ITokenizer& tok, const std::string& text, bool add_special,
+    const std::vector<std::pair<size_t, size_t>>* input_spans,
+    const std::vector<std::pair<size_t, size_t>>* special_spans) {
+    if (special_spans && !special_spans->empty())
+        return tok.encode_prompt(text, *special_spans);
+    if (input_spans && !input_spans->empty())
+        return tok.encode_no_special_spans(text, add_special, *input_spans);
+    return tok.encode(text, add_special, /*parse_special=*/true);
+}
+
+static int tokenize_with_media_spans(const std::string& rendered, const OaiDeps& d,
+                                     std::vector<std::pair<MediaKind, std::vector<uint8_t>>>& media,
+                                     const MediaOpts& opts, PromptInput* out, ApiError* err,
+                                     const std::vector<std::pair<size_t, size_t>>* input_spans,
+                                     const std::vector<std::pair<size_t, size_t>>* special_spans) {
     out->text = rendered;
     auto pm = std::make_shared<mm::PromptMedia>();
     const std::string marker = RAD_MEDIA_MARKER;
@@ -1884,10 +1898,14 @@ int tokenize_with_media(const std::string& rendered, const OaiDeps& d,
         if (!seg.empty()) {
             /* add_special is false for every segment: the template already renders the special
              * tokens, and an extra BOS would shift every position after it. */
-            auto ids = input_spans && !input_spans->empty()
-                ? d.tok->encode_no_special_spans(seg, false,
-                                                 slice_spans(*input_spans, pos, pos + seg.size()))
-                : d.tok->encode(seg, false, /*parse_special=*/true);
+            std::vector<int32_t> ids;
+            if (special_spans && !special_spans->empty())
+                ids = d.tok->encode_prompt(seg, slice_spans(*special_spans, pos, pos + seg.size()));
+            else
+                ids = input_spans && !input_spans->empty()
+                          ? d.tok->encode_no_special_spans(
+                                seg, false, slice_spans(*input_spans, pos, pos + seg.size()))
+                          : d.tok->encode(seg, false, /*parse_special=*/true);
             out->tokens.insert(out->tokens.end(), ids.begin(), ids.end());
         }
         if (at == std::string::npos) break;
@@ -1926,6 +1944,13 @@ int tokenize_with_media(const std::string& rendered, const OaiDeps& d,
     pm->layout();
     out->media = std::move(pm);
     return RAD_OK;
+}
+
+int tokenize_with_media(const std::string& rendered, const OaiDeps& d,
+                        std::vector<std::pair<MediaKind, std::vector<uint8_t>>>& media,
+                        const MediaOpts& opts, PromptInput* out, ApiError* err,
+                        const std::vector<std::pair<size_t, size_t>>* input_spans) {
+    return tokenize_with_media_spans(rendered, d, media, opts, out, err, input_spans, nullptr);
 }
 
 /* ================================================================== the context bound
@@ -2190,23 +2215,35 @@ static int parse_logprobs(const json& b, const OaiLimits& lim, Endpoint ep, OaiR
  * that the history's own tokens are the prompt's first ones, which a match at the end does not
  * show where a merge reaches across the boundary. The tokenizer's segment cache has just seen the
  * same text, so the second pass costs little. */
-int64_t chat_history_end(const ITokenizer& tok, const std::string& rendered,
-                         const std::string& generation_prompt, const std::vector<int32_t>& tokens,
-                         int64_t lead,
-                         const std::vector<std::pair<size_t, size_t>>* input_spans) {
+static int64_t chat_history_end_spans(const ITokenizer& tok, const std::string& rendered,
+                                      const std::string& generation_prompt,
+                                      const std::vector<int32_t>& tokens, int64_t lead,
+                                      const std::vector<std::pair<size_t, size_t>>* input_spans,
+                                      const std::vector<std::pair<size_t, size_t>>* special_spans) {
     if (generation_prompt.empty() || generation_prompt.size() >= rendered.size() ||
         !rendered.ends_with(generation_prompt) || lead < 0 || lead > (int64_t)tokens.size())
         return 0;
     const size_t n = rendered.size() - generation_prompt.size();
     const std::string prefix = rendered.substr(0, n);
-    const std::vector<int32_t> h = input_spans && !input_spans->empty()
-        ? tok.encode_no_special_spans(prefix, false, slice_spans(*input_spans, 0, n))
-        : tok.encode(prefix, false, /*parse_special=*/true);
+    const std::vector<int32_t> h =
+        special_spans && !special_spans->empty()
+            ? tok.encode_prompt(prefix, slice_spans(*special_spans, 0, n))
+            : input_spans && !input_spans->empty()
+                  ? tok.encode_no_special_spans(prefix, false, slice_spans(*input_spans, 0, n))
+                  : tok.encode(prefix, false, /*parse_special=*/true);
     const int64_t end = lead + (int64_t)h.size();
     if (h.empty() || end >= (int64_t)tokens.size() ||
         !std::equal(h.begin(), h.end(), tokens.begin() + lead))
         return 0;
     return end;
+}
+
+int64_t chat_history_end(const ITokenizer& tok, const std::string& rendered,
+                         const std::string& generation_prompt, const std::vector<int32_t>& tokens,
+                         int64_t lead,
+                         const std::vector<std::pair<size_t, size_t>>* input_spans) {
+    return chat_history_end_spans(tok, rendered, generation_prompt, tokens, lead, input_spans,
+                                  nullptr);
 }
 
 int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
@@ -2595,16 +2632,17 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     PromptInput p;
     if (media.empty()) {
         /* add_special is false: the template renders the model's special tokens; BOS is placed
-         * below. Control tokens inside caller-supplied message/tool spans are tokenised as
-         * ordinary text so user content cannot inject control tokens. */
-        p.tokens = d.tok->encode_no_special_spans(rendered, false, render.input_spans);
+         * below. A 1214 render's control spans keep user-typed spellings literal. */
+        p.tokens = encode_rendered(*d.tok, rendered, false, &render.input_spans,
+                                   &render.special_spans);
         p.text = rendered;
     } else {
         MediaOpts mo;
         mo.image_mode = out->image_mode;
         mo.image_base_size = out->image_base_size;
         mo.image_size = out->image_size;
-        RAD_TRY(tokenize_with_media(rendered, d, media, mo, &p, err, &render.input_spans));
+        RAD_TRY(tokenize_with_media_spans(rendered, d, media, mo, &p, err, &render.input_spans,
+                                          &render.special_spans));
     }
     /* A tokenizer that states add_bos gets exactly one BOS in front. The render drops a BOS the
      * template writes when add_bos is set (ChatTemplate, as llama.cpp's chat does, which leaves it
@@ -2632,8 +2670,8 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
      * that point further from the prompt's end. The scheduler snapshots the linear state there
      * (Request::history_end). A media prompt's tokens are not its text's, so it is left out. */
     if (media.empty() && opt.add_generation_prompt) {
-        p.history_end = chat_history_end(*d.tok, rendered, render.generation_prompt, p.tokens, lead,
-                                         &render.input_spans);
+        p.history_end = chat_history_end_spans(*d.tok, rendered, render.generation_prompt, p.tokens,
+                                               lead, &render.input_spans, &render.special_spans);
         RAD_DEBUG("chat: generation prompt of %zu bytes; the history ends at token %lld of %zu",
                   render.generation_prompt.size(), (long long)p.history_end, p.tokens.size());
     }

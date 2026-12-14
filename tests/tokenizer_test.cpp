@@ -17,6 +17,8 @@
 
 #include "rad_internal.h"
 #include "rad_format.h"
+#include "server/bridges.h"
+#include "server/oai.h"
 #include "text/chat.h"
 #include "text/tokenizer_bpe.h"
 #include "text/tokenizer_nfc.h"
@@ -2169,5 +2171,157 @@ TEST(chat_1214_refuses_the_picture_marker_in_text) {
     CHECK_EQ(t.apply(messages, Json(), opt, &p), RAD_E_INVAL);
 }
 
+
+/* Through the real serving request path: Bridge render -> ChatRender spans -> tokenizer. A user
+ * who spells a user-defined marker as text must get ordinary bytes, while the template's own
+ * marker remains a token. */
+TEST(chat_1214_serving_path_keeps_user_special_spellings_literal) {
+    V41Vocab* f = v41_vocab();
+    REQUIRE(f->v != nullptr);
+    rad::server::TokenizerBridge tok(f->v);
+    rad::server::ChatTemplateBridge chat;
+    REQUIRE_OK(chat.init(*f->v));
+    rad::server::OaiDeps d;
+    d.tok = &tok;
+    d.chat = &chat;
+    rad::server::OaiLimits lim;
+    lim.model_id = "v41";
+    lim.default_max_tokens = 32;
+
+    const std::string user_sp = "<\xEF\xBD\x9C" "User" "\xEF\xBD\x9C>";
+    const std::string user_think = "<think>";
+    const std::string content = "say " + user_sp + " and" + user_think + " here";
+    Json body = Json::object();
+    body["model"] = "v41";
+    body["messages"] = Json::array({ Json{ { "role", "user" }, { "content", content } } });
+
+    rad::server::OaiRequest req;
+    rad::server::ApiError err;
+    bool threw = false;
+    int st = RAD_E_STATE;
+    try {
+        st = rad::server::parse_chat_request(body.dump(), d, lim, &req, &err);
+    } catch (...) {
+        threw = true;
+    }
+    CHECK(!threw);
+    REQUIRE_OK(st);
+    REQUIRE_EQ(req.prompts.size(), (size_t)1);
+    const std::vector<int32_t>& ids = req.prompts[0].tokens;
+    CHECK_EQ(std::count(ids.begin(), ids.end(), f->user), 1);
+    CHECK_EQ(std::count(ids.begin(), ids.end(), f->think), 1);
+    CHECK_EQ(std::count(ids.begin(), ids.end(), f->assistant), 1);
+}
+
+/* Adjacent user messages and a user directly followed by a tool result are normal input: the
+ * shaped content must already be an array, never throw out of apply(). */
+TEST(chat_1214_adjacent_user_and_tool_turns_never_throw) {
+    V41Vocab* f = v41_vocab();
+    REQUIRE(f->v != nullptr);
+    ChatTemplate t;
+    REQUIRE_OK(t.load_from_vocab(*f->v));
+    ChatOptions opt;
+    ChatPrompt p;
+
+    const Json adjacent = Json::parse(
+        R"J([{"role":"user","content":"one"},{"role":"user","content":"two"}])J");
+    bool threw = false;
+    int st = RAD_E_STATE;
+    try {
+        st = t.apply(adjacent, Json(), opt, &p);
+    } catch (...) {
+        threw = true;
+    }
+    CHECK(!threw);
+    REQUIRE_OK(st);
+    CHECK(p.prompt.find("one\n\ntwo") != std::string::npos);
+
+    const Json user_tool = Json::parse(
+        R"J([{"role":"user","content":"one"},
+            {"role":"tool","tool_call_id":"c1","content":"ok"}])J");
+    threw = false;
+    st = RAD_E_STATE;
+    try {
+        st = t.apply(user_tool, Json(), opt, &p);
+    } catch (...) {
+        threw = true;
+    }
+    CHECK(!threw);
+    REQUIRE_OK(st);
+    CHECK(p.prompt.find("one\n\n<tool_result>ok</tool_result>") != std::string::npos);
+}
+
+/* The assistant's grounding marker is marked control even when an earlier user turn quotes the
+ * same bytes; only the assistant occurrence may be in special_spans. */
+TEST(chat_1214_grounding_marker_marks_only_the_assistant_occurrence) {
+    V41Vocab* f = v41_vocab();
+    REQUIRE(f->v != nullptr);
+    ChatTemplate t;
+    REQUIRE_OK(t.load_from_vocab(*f->v));
+    const std::string box = "<\xEF\xBD\x9C" "box" "\xEF\xBD\x9C>";
+    const Json messages = Json::array({
+        Json{ { "role", "user" }, { "content", "quote " + box } },
+        Json{ { "role", "assistant" }, { "content", box } },
+    });
+    ChatOptions opt;
+    ChatPrompt p;
+    REQUIRE_OK(t.apply(messages, Json(), opt, &p));
+
+    const size_t user_at = p.prompt.find("quote " + box);
+    REQUIRE(user_at != std::string::npos);
+    const size_t user_box = user_at + std::string("quote ").size();
+    const size_t assistant_at = p.prompt.find(box, user_box + box.size());
+    REQUIRE(assistant_at != std::string::npos);
+
+    bool user_marked = false, assistant_marked = false;
+    for (const auto& s : p.special_spans) {
+        if (s.first <= user_box && s.second >= user_box + box.size()) user_marked = true;
+        if (s.first <= assistant_at && s.second >= assistant_at + box.size())
+            assistant_marked = true;
+    }
+    CHECK(!user_marked);
+    CHECK(assistant_marked);
+}
+
+/* A user message carrying both string content and content_blocks keeps the blocks, as the
+ * reference merge_tool_messages does. */
+TEST(chat_1214_prefers_user_content_blocks_over_string_content) {
+    V41Vocab* f = v41_vocab();
+    REQUIRE(f->v != nullptr);
+    ChatTemplate t;
+    REQUIRE_OK(t.load_from_vocab(*f->v));
+    const Json messages = Json::array({ Json{
+        { "role", "user" },
+        { "content", "fallback text" },
+        { "content_blocks",
+          Json::array({ Json{ { "type", "text" }, { "text", "preferred block" } } }) },
+    } });
+    ChatOptions opt;
+    ChatPrompt p;
+    REQUIRE_OK(t.apply(messages, Json(), opt, &p));
+    CHECK(p.prompt.find("preferred block") != std::string::npos);
+    CHECK(p.prompt.find("fallback text") == std::string::npos);
+}
+
+/* A request response_format schema renders the template's Response Format section. */
+TEST(chat_1214_renders_response_format_on_system_message) {
+    V41Vocab* f = v41_vocab();
+    REQUIRE(f->v != nullptr);
+    ChatTemplate t;
+    REQUIRE_OK(t.load_from_vocab(*f->v));
+    ChatOptions opt;
+    opt.json_schema = R"({"type":"object","properties":{"answer":{"type":"string"}}})";
+    ChatPrompt p;
+
+    const Json with_system = Json::parse(
+        R"J([{"role":"system","content":"sys"},{"role":"user","content":"hi"}])J");
+    REQUIRE_OK(t.apply(with_system, Json(), opt, &p));
+    CHECK(p.prompt.find("## Response Format:") != std::string::npos);
+    CHECK(p.prompt.find("\"answer\"") != std::string::npos);
+
+    const Json no_system = Json::parse(R"J([{"role":"user","content":"hi"}])J");
+    REQUIRE_OK(t.apply(no_system, Json(), opt, &p));
+    CHECK(p.prompt.find("## Response Format:") != std::string::npos);
+}
 
 RAD_TEST_MAIN()

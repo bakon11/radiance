@@ -278,6 +278,13 @@ public:
         (void)no_special_spans;
         return encode(text, add_special, /*parse_special=*/true);
     }
+    /* A 1214 render: each sorted, disjoint span spells an added control token; every byte between
+     * spans is literal, so a special spelling a user typed is ordinary text. Default is the old
+     * path, for fakes and non-1214 tokenizers. */
+    virtual std::vector<int32_t> encode_prompt(
+        const std::string& text, const std::vector<std::pair<size_t, size_t>>& special_spans) const {
+        return encode_no_special_spans(text, /*add_special=*/false, special_spans);
+    }
     virtual std::string          decode(const std::vector<int32_t>& toks) const = 0;
     virtual int32_t              eos() const = 0;
     virtual int32_t              bos() const = 0;
@@ -352,6 +359,10 @@ struct ChatRender {
     /* Sorted, disjoint [begin, end) byte ranges in `prompt` from caller-supplied message/tool
      * content; control tokens overlapping these ranges are tokenised as ordinary text. */
     std::vector<std::pair<size_t, size_t>> input_spans;
+    /* A 1214-contract render: sorted, disjoint ranges that must be tokenised as the control tokens
+     * they spell. Non-empty only for the new contract; the serving path then uses
+     * ITokenizer::encode_prompt, and every byte outside these spans is literal. */
+    std::vector<std::pair<size_t, size_t>> special_spans;
 
     std::string grammar;                     /* the template's, merged with the caller's */
     bool        grammar_lazy = false;

@@ -209,9 +209,21 @@ HttpResponse Server::handle_tokenize(const HttpRequest& req) {
         std::string why;
         if (const int rs = deps_.chat->apply(*msgs, tools, opt, &render, &why); rs < 0)
             return error_response(template_refusal(opt, lim_, rs, why), req.peer);
-        toks = deps_.tok->encode_no_special_spans(render.prompt,
-                                                  get_bool_or(b, "add_special_tokens", false),
-                                                  render.input_spans);
+        if (!render.special_spans.empty()) {
+            /* A 1214 render: its control spans are tokens, every other byte is literal. */
+            toks = deps_.tok->encode_prompt(render.prompt, render.special_spans);
+            if (get_bool_or(b, "add_special_tokens", false)) {
+                const ITokenizer::VocabInfo vi = deps_.tok->vocab_info();
+                if (vi.add_bos && vi.bos >= 0 && (toks.empty() || toks.front() != vi.bos))
+                    toks.insert(toks.begin(), vi.bos);
+                if (vi.add_eos && vi.eos >= 0 && (toks.empty() || toks.back() != vi.eos))
+                    toks.push_back(vi.eos);
+            }
+        } else {
+            toks = deps_.tok->encode_no_special_spans(render.prompt,
+                                                      get_bool_or(b, "add_special_tokens", false),
+                                                      render.input_spans);
+        }
     } else {
         if (prom == b.end() || !prom->is_string())
             return error_response(err_bad("prompt", "must be a string, or send `messages`"),

@@ -374,6 +374,18 @@ public:
         return out;
     }
 
+    std::vector<int32_t> encode_prompt(
+        const std::string& text,
+        const std::vector<std::pair<size_t, size_t>>& special_spans) const override {
+        std::vector<int32_t> out;
+        int st = tok_.encode_prompt(text, out, special_spans);
+        if (st < 0) {
+            RAD_WARN("server: prompt tokenise failed: %s", rad_strerror(st));
+            out.clear();
+        }
+        return out;
+    }
+
     std::string decode(const std::vector<int32_t>& ids) const override {
         /* Sanitised like Detokenizer::push: byte-fallback ids need not decode to valid UTF-8,
          * and one malformed byte in a JSON string breaks the whole response. */
@@ -662,6 +674,7 @@ public:
 
         out->prompt            = std::move(p.prompt);
         out->input_spans       = std::move(p.input_spans);
+        out->special_spans     = std::move(p.special_spans);
         out->additional_stops  = std::move(p.additional_stops);
         out->generation_prompt = p.generation_prompt;
         out->preserved_tokens  = declared_ ? chat_format_markers(f) : p.preserved_tokens;
