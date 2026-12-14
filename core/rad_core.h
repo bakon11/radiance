@@ -995,6 +995,11 @@ struct Config {
      * collectives (RadBuildCtx::weight_prefetch_off), for an engine that shares its cards with
      * another server, where the second lane's read costs a queue switch every decode step. */
     bool  weight_prefetch = true;
+    /* off: a prefill step reads its pooled experts in place over the link instead of copying
+     * them into the arena's ring first. Faster when the link is otherwise idle (2026-12-09, 4xR9700:
+     * 12k prefill 2690 tok/s on, 2984-3007 off in two harness runs; mean 1.5k-47k 2700 on, 2871 off);
+     * the copy path overlaps better when the link is busy. */
+    bool  prefill_staging = true;
     /* --row-prefetch: read a host gather's table rows on the mapped tier ahead of or beside its
      * kernel (runtime/rowprefetch.h); CtxDesc::row_prefetch. */
     bool  row_prefetch = true;
