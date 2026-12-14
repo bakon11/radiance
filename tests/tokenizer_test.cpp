@@ -17,6 +17,7 @@
 
 #include "rad_internal.h"
 #include "rad_format.h"
+#include "text/chat.h"
 #include "text/tokenizer_bpe.h"
 #include "text/tokenizer_nfc.h"
 #include "text/token_view.h"
@@ -1643,5 +1644,530 @@ TEST(unigram_and_wordpiece_do_not_emit_control_or_byte_tokens_when_parse_special
         CHECK(ids == (std::vector<int32_t>{ 1, 2 }));
     }
 }
+
+/* ============================================================ the 1214 prompt contract
+
+ * Two halves, as the reference splits them: the render (chat.cpp gives the template the message
+ * JSON itself, so content blocks, tasks and wo_eos survive) and the token boundary (control
+ * spans become tokens, everything else is literal, so a special spelling a user typed stays
+ * text). The template below is the model's own, with its picture marker in the sanitized
+ * spelling; ChatTemplate::load puts the real bytes back.
+ */
+
+/* The picture marker, byte-escaped: it is the one spelling that must not appear literally. */
+static const std::string kImg = "<\xEF\xBD\x9C" "deepseek_image" "\xEF\xBD\x9C>";
+/* The server's picture marker, which chat.cpp leaves in the prompt for the media path. */
+static const std::string kMedia = "<__media__>";
+
+/* The template sanitized for the model API, verbatim. */
+static const char* kV41Template = R"T41(
+{#- DeepSeek-V4.1 chat template, ported from encoding/encoding.py in the model repo.
+    Extra kwargs: thinking_mode ("thinking" | "chat", default "thinking"; thinking=true/false and enable_thinking=true/false
+    are accepted as aliases), drop_thinking (default true), reasoning_effort (int in [1, 100] or "low"/"high"/"max",
+    default "high"; the OpenAI values "none"/"minimal"/"medium"/"xhigh" map like DeepSeek's Chat Completions adapter, and
+    "none" turns thinking off unless it is set explicitly). Assistant reasoning is read from reasoning_content, or from
+    thinking as an alias. Tool call arguments must be dicts. -#}
+{%- set IMG = "«IMG»" -%}
+{%- set DSML = "｜DSML｜" -%}
+
+{%- if thinking_mode is not defined -%}
+    {%- if thinking is defined and thinking is not none -%}
+        {%- set thinking_mode = "thinking" if thinking else "chat" -%}
+    {%- elif enable_thinking is defined and enable_thinking is not none -%}
+        {%- set thinking_mode = "thinking" if enable_thinking else "chat" -%}
+    {%- else -%}
+        {%- set thinking_mode = "chat" if (reasoning_effort is defined and reasoning_effort == "none") else "thinking" -%}
+    {%- endif -%}
+{%- endif -%}
+{%- if thinking_mode not in ["chat", "thinking"] -%}
+    {{- raise_exception("Invalid thinking_mode `" ~ thinking_mode ~ "`, should be \"chat\" or \"thinking\"") -}}
+{%- endif -%}
+{%- if drop_thinking is not defined -%}{%- set drop_thinking = true -%}{%- endif -%}
+{%- if add_generation_prompt is not defined -%}{%- set add_generation_prompt = false -%}{%- endif -%}
+{%- if tools is not defined -%}{%- set tools = none -%}{%- endif -%}
+
+{%- if reasoning_effort is not defined or reasoning_effort is none -%}{%- set reasoning_effort = "high" -%}{%- endif -%}
+{%- set effort_map = {"none": 75, "minimal": 50, "low": 50, "medium": 75, "high": 75, "xhigh": 75, "max": 100} -%}
+{%- if reasoning_effort is string and reasoning_effort in effort_map -%}
+    {%- set budget = effort_map[reasoning_effort] -%}
+{%- elif reasoning_effort is integer and 1 <= reasoning_effort <= 100 -%}
+    {%- set budget = reasoning_effort -%}
+{%- else -%}
+    {{- raise_exception("Invalid reasoning effort: " ~ reasoning_effort ~ ", should be int within [1,100] or one of \"low\", \"high\", \"max\"") -}}
+{%- endif -%}
+
+{#- Text of text/image blocks joined by blank lines; other block types are dropped. -#}
+{%- macro joined_text(blocks) -%}
+    {%- set jt = namespace(parts=[]) -%}
+    {%- for b in blocks -%}
+        {%- if b.type == "text" -%}
+            {%- if IMG in (b.text or "") -%}{{- raise_exception("Text block contains image placeholder " ~ IMG ~ ". Images should be separate content blocks.") -}}{%- endif -%}
+            {%- set jt.parts = jt.parts + [b.text or ""] -%}
+        {%- elif b.type in ["image", "image_url"] -%}
+            {%- set jt.parts = jt.parts + [IMG] -%}
+        {%- endif -%}
+    {%- endfor -%}
+    {{- jt.parts | join("\n\n") -}}
+{%- endmacro -%}
+
+{#- Splits/validates "ns::name" against an explicit namespace and returns the qualified name. -#}
+{%- macro qualified_name(name, ns) -%}
+    {%- if ns is mapping -%}{%- set ns = ns.name -%}{%- endif -%}
+    {%- set parts = name.split("::", 1) -%}
+    {%- if parts | length == 2 -%}
+        {%- if ns is not none and ns != parts[0] -%}{{- raise_exception("Conflicting tool namespaces: " ~ ns ~ " != " ~ parts[0]) -}}{%- endif -%}
+        {%- set ns = parts[0] -%}
+        {%- set name = parts[1] -%}
+    {%- endif -%}
+    {%- if "::" in name -%}{{- raise_exception("Tool name must not contain '::': " ~ name) -}}{%- endif -%}
+    {%- if ns is not none and "::" in ns -%}{{- raise_exception("Tool namespace must not contain '::': " ~ ns) -}}{%- endif -%}
+    {{- name if ns is none else ns ~ "::" ~ name -}}
+{%- endmacro -%}
+
+{%- macro render_tools(tool_list) -%}
+    {%- set ts = namespace(schemas=[]) -%}
+    {%- for tool in tool_list -%}
+        {%- set fn = tool.function if tool.function is defined else tool -%}
+        {%- set ns = tool.namespace if tool.namespace is defined and tool.namespace is not none else fn.get("namespace") -%}
+        {%- set schema = namespace(d={}) -%}
+        {%- for k, v in fn.items() if k != "namespace" -%}{%- set schema.d = dict(schema.d, **{k: v}) -%}{%- endfor -%}
+        {%- set schema.d = dict(schema.d, name=qualified_name(fn.name, ns)) -%}
+        {%- if ns is mapping and ns.description -%}
+            {%- set schema.d = dict(schema.d, description=ns.description ~ "\n" ~ (fn.description or "")) -%}
+        {%- endif -%}
+        {%- set ts.schemas = ts.schemas + [schema.d | tojson] -%}
+    {%- endfor -%}
+    {{- "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n" -}}
+    {{- ts.schemas | join("\n") -}}
+    {{- "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n" -}}
+{%- endmacro -%}
+
+{#- 1. Merge tool results (and consecutive user turns) into user messages made of content blocks. -#}
+{%- set mns = namespace(list=[]) -%}
+{%- for msg in messages -%}
+    {%- set content = msg.get("content") -%}
+    {%- if msg.role == "user" and msg.get("content_blocks") is not none -%}
+        {%- set content = msg.content_blocks -%}
+    {%- elif msg.role == "tool" and msg.get("content_blocks") and content is not string -%}
+        {%- set content = msg.content_blocks -%}
+    {%- endif -%}
+    {%- set is_blocks = content is iterable and content is not string and content is not mapping -%}
+    {%- if content is string and IMG in content -%}
+        {{- raise_exception("Message content contains image special token " ~ IMG ~ ". Images should be provided as image content blocks.") -}}
+    {%- endif -%}
+    {%- set rc = msg.reasoning_content if msg.get("reasoning_content") is not none else msg.get("thinking") -%}
+    {%- if rc is string and IMG in rc -%}
+        {{- raise_exception("reasoning_content contains image special token " ~ IMG) -}}
+    {%- endif -%}
+    {%- set prev = mns.list[-1] if mns.list else none -%}
+    {%- if msg.role == "tool" -%}
+        {%- set tblock = {"type": "tool_result", "tool_use_id": msg.get("tool_call_id", ""), "content": content if is_blocks else (content or "")} -%}
+        {%- if prev is not none and prev.role == "user" -%}
+            {%- set mns.list = mns.list[:-1] + [dict(prev, content_blocks=prev.content_blocks + [tblock])] -%}
+        {%- else -%}
+            {%- set mns.list = mns.list + [{"role": "user", "content_blocks": [tblock]}] -%}
+        {%- endif -%}
+    {%- elif msg.role == "user" -%}
+        {%- set blocks = content if is_blocks else [{"type": "text", "text": content or ""}] -%}
+        {%- if prev is not none and prev.role == "user" and prev.get("task") is none -%}
+            {%- set mns.list = mns.list[:-1] + [dict(prev, content_blocks=prev.content_blocks + blocks)] -%}
+        {%- else -%}
+            {%- set mns.list = mns.list + [dict(msg, content_blocks=blocks)] -%}
+        {%- endif -%}
+    {%- else -%}
+        {%- set mns.list = mns.list + [msg] -%}
+    {%- endif -%}
+{%- endfor -%}
+
+{#- Top-level tools attach to a leading system message, or to a new empty one. -#}
+{%- if tools -%}
+    {%- if mns.list and mns.list[0].role == "system" -%}
+        {%- if not mns.list[0].get("tools") -%}{%- set mns.list = [dict(mns.list[0], tools=tools)] + mns.list[1:] -%}{%- endif -%}
+    {%- else -%}
+        {%- set mns.list = [{"role": "system", "content": "", "tools": tools}] + mns.list -%}
+    {%- endif -%}
+{%- endif -%}
+
+{#- 2. Reorder tool results to match the tool_calls order of the preceding assistant message. -#}
+{%- set sns = namespace(list=[], ids=[]) -%}
+{%- for m in mns.list -%}
+    {%- if m.role == "assistant" and m.get("tool_calls") -%}
+        {%- set sns.ids = [] -%}
+        {%- for tc in m.tool_calls -%}
+            {%- set sns.ids = sns.ids + [tc.get("id") or tc.get("function", {}).get("id", "")] -%}
+        {%- endfor -%}
+        {%- set sns.list = sns.list + [m] -%}
+    {%- elif m.role == "user" and m.content_blocks -%}
+        {%- set tb = namespace(blocks=[]) -%}
+        {%- for b in m.content_blocks if b.type == "tool_result" -%}
+            {%- set order = namespace(idx=0) -%}
+            {%- for tc_id in sns.ids -%}
+                {%- if tc_id and tc_id == b.get("tool_use_id", "") -%}{%- set order.idx = loop.index0 -%}{%- endif -%}
+            {%- endfor -%}
+            {%- set tb.blocks = tb.blocks + [dict(b, _order=order.idx)] -%}
+        {%- endfor -%}
+        {%- if tb.blocks | length > 1 -%}
+            {%- set sorted_blocks = tb.blocks | sort(attribute="_order") -%}
+            {%- set rb = namespace(blocks=[], i=0) -%}
+            {%- for b in m.content_blocks -%}
+                {%- if b.type == "tool_result" -%}
+                    {%- set rb.blocks = rb.blocks + [sorted_blocks[rb.i]] -%}
+                    {%- set rb.i = rb.i + 1 -%}
+                {%- else -%}
+                    {%- set rb.blocks = rb.blocks + [b] -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- set sns.list = sns.list + [dict(m, content_blocks=rb.blocks)] -%}
+        {%- else -%}
+            {%- set sns.list = sns.list + [m] -%}
+        {%- endif -%}
+    {%- else -%}
+        {%- set sns.list = sns.list + [m] -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- set msgs = sns.list -%}
+
+{#- Mid-conversation system messages count as user turns; user messages holding only tool results do not.
+    Tools anywhere disable drop_thinking. -#}
+{%- set state = namespace(last_user=-1, has_tools=false) -%}
+{%- for m in msgs -%}
+    {%- set starts_turn = (m.role == "system" and loop.index0 > 0) -%}
+    {%- if m.role == "user" -%}
+        {%- set turn = namespace(found=not m.content_blocks) -%}
+        {%- for b in m.content_blocks or [] -%}
+            {%- if b.type in ["text", "image", "image_url"] -%}{%- set turn.found = true -%}{%- endif -%}
+        {%- endfor -%}
+        {%- set starts_turn = turn.found -%}
+    {%- endif -%}
+    {%- if starts_turn -%}{%- set state.last_user = loop.index0 -%}{%- endif -%}
+    {%- if m.get("tools") -%}{%- set state.has_tools = true -%}{%- endif -%}
+{%- endfor -%}
+{%- set effective_drop = drop_thinking and not state.has_tools -%}
+{%- set thinking = thinking_mode == "thinking" -%}
+
+{{- "<｜begin▁of▁sentence｜>" -}}
+{#- 3. Render each message. -#}
+{%- for m in msgs -%}
+    {%- set idx = loop.index0 -%}
+    {%- set content = m.get("content") -%}
+    {%- if m.role != "user" and content is not string and m.get("content_blocks") -%}{%- set content = m.content_blocks -%}{%- endif -%}
+    {%- if content is iterable and content is not string and content is not mapping -%}{%- set content = joined_text(content) -%}{%- endif -%}
+
+    {%- if idx == 0 -%}
+        {%- if thinking or m.role == "system" -%}{{- "<｜System｜>" -}}{%- endif -%}
+        {%- if thinking -%}{{- "Reasoning Effort: " ~ budget ~ " (range 1-100, the higher the value, the more thorough the reasoning)\n\n" -}}{%- endif -%}
+    {%- endif -%}
+
+    {%- if m.role == "system" -%}
+        {%- if idx > 0 -%}{{- "<｜System｜>" -}}{%- endif -%}
+        {{- content or "" -}}
+        {%- if m.get("tools") -%}{{- "\n\n" ~ render_tools(m.tools) -}}{%- endif -%}
+        {%- if m.get("response_format") -%}
+            {{- "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n" ~ (m.response_format | tojson) -}}
+        {%- endif -%}
+
+    {%- elif m.role == "user" -%}
+        {{- "<｜User｜>" -}}
+        {%- set up = namespace(parts=[]) -%}
+        {%- for b in m.content_blocks -%}
+            {%- if b.type == "text" -%}
+                {%- if IMG in (b.text or "") -%}{{- raise_exception("Text block contains image placeholder " ~ IMG ~ ". Images should be separate content blocks.") -}}{%- endif -%}
+                {%- set up.parts = up.parts + [b.text or ""] -%}
+            {%- elif b.type in ["image", "image_url"] -%}
+                {%- set up.parts = up.parts + [IMG] -%}
+            {%- elif b.type == "tool_result" -%}
+                {%- set tc = b.get("content", "") -%}
+                {%- if tc is iterable and tc is not string and tc is not mapping -%}
+                    {%- set sub = namespace(parts=[]) -%}
+                    {%- for s in tc -%}
+                        {%- if s.type == "text" -%}
+                            {%- if IMG in (s.get("text") or "") -%}{{- raise_exception("Text block contains image placeholder " ~ IMG ~ ". Images should be separate content blocks.") -}}{%- endif -%}
+                            {%- set sub.parts = sub.parts + [s.get("text") or ""] -%}
+                        {%- elif s.type in ["image", "image_url"] -%}{%- set sub.parts = sub.parts + [IMG] -%}
+                        {%- else -%}{%- set sub.parts = sub.parts + ["[Unsupported " ~ s.type ~ "]"] -%}
+                        {%- endif -%}
+                    {%- endfor -%}
+                    {%- set tc = sub.parts | join("\n\n") -%}
+                {%- endif -%}
+                {%- set up.parts = up.parts + ["<tool_result>" ~ tc ~ "</tool_result>"] -%}
+            {%- else -%}
+                {%- set up.parts = up.parts + ["[Unsupported " ~ b.type ~ "]"] -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {{- up.parts | join("\n\n") -}}
+
+    {%- elif m.role == "latest_reminder" -%}
+        {{- "<｜latest_reminder｜>" ~ content -}}
+
+    {%- elif m.role == "assistant" -%}
+        {%- set prev_has_task = idx > 0 and msgs[idx - 1].get("task") is not none -%}
+        {%- if thinking and not prev_has_task and (not effective_drop or idx > state.last_user) -%}
+            {{- ((m.reasoning_content if m.get("reasoning_content") is not none else m.get("thinking")) or "") ~ "</think>" -}}
+        {%- endif -%}
+        {{- content or "" -}}
+        {%- if m.get("tool_calls") -%}
+            {%- set tcs = namespace(lines=[]) -%}
+            {%- for tc in m.tool_calls -%}
+                {%- set fn = tc.function -%}
+                {%- set params = namespace(lines=[]) -%}
+                {%- if fn.arguments is string -%}{{- raise_exception("Tool call arguments must be a dict, not a JSON string") -}}{%- endif -%}
+                {%- set args = fn.arguments if fn.arguments is mapping else {"arguments": fn.arguments} -%}
+                {%- for k, v in args.items() -%}
+                    {%- set params.lines = params.lines + ["<" ~ DSML ~ " parameter name=\"" ~ k ~ "\" string=\"" ~ ("true" if v is string else "false") ~ "\">" ~ (v if v is string else v | tojson) ~ "</" ~ DSML ~ " parameter>"] -%}
+                {%- endfor -%}
+                {%- set name = qualified_name(fn.name, tc.get("namespace") or fn.get("namespace")) -%}
+                {%- set tcs.lines = tcs.lines + ["<" ~ DSML ~ " invoke name=\"" ~ name ~ "\">\n" ~ params.lines | join("\n") ~ "\n</" ~ DSML ~ " invoke>"] -%}
+            {%- endfor -%}
+            {{- "\n\n<" ~ DSML ~ " calls>\n" ~ tcs.lines | join("\n") ~ "\n</" ~ DSML ~ " calls>" -}}
+        {%- endif -%}
+        {%- if not m.get("wo_eos", false) -%}{{- "<｜end▁of▁sentence｜>" -}}{%- endif -%}
+
+    {%- else -%}
+        {{- raise_exception("Unknown role: " ~ m.role) -}}
+    {%- endif -%}
+
+    {#- Transition tokens, only when the next message is an assistant/latest_reminder turn or this is the last one. -#}
+    {%- if loop.last or msgs[idx + 1].role in ["assistant", "latest_reminder"] -%}
+        {%- set task = m.get("task") -%}
+        {%- if task is not none -%}
+            {%- set task_tokens = {"action": "<｜action｜>", "query": "<｜query｜>", "authority": "<｜authority｜>", "domain": "<｜domain｜>", "title": "<｜title｜>", "read_url": "<｜read_url｜>"} -%}
+            {%- if task not in task_tokens -%}{{- raise_exception("Invalid task: '" ~ task ~ "'") -}}{%- endif -%}
+            {%- if task == "action" -%}{{- "<｜Assistant｜>" ~ ("<think>" if thinking else "</think>") -}}{%- endif -%}
+            {{- task_tokens[task] -}}
+        {%- elif (m.role == "user" or (m.role == "system" and idx > 0)) and (add_generation_prompt or not loop.last) -%}
+            {{- "<｜Assistant｜>" ~ ("<think>" if thinking and (not effective_drop or idx >= state.last_user) else "</think>") -}}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+)T41";
+
+/* A byte vocabulary with the contract's added tokens: the turn markers are user-defined (as in
+ * the live tokenizer), BOS/EOS control. */
+struct V41Vocab {
+    std::shared_ptr<const Vocab> v;
+    int32_t bos = -1, eos = -1, system = -1, user = -1, assistant = -1, think = -1, end_think = -1,
+            dsml = -1, box = -1, box_end = -1, image = -1, query = -1;
+};
+
+static V41Vocab* v41_vocab() {
+    static V41Vocab built = [] {
+        V41Vocab out;
+        VocabBuild vb;
+        vb.kind = RAD_TOK_BPE;
+        for (int c = 0; c < 256; ++c) {
+            vb.tokens.emplace_back(1, (char)c);
+            vb.types.push_back((uint8_t)RAD_TT_NORMAL);
+        }
+        auto add = [&](const std::string& text, uint8_t type) {
+            const int32_t id = (int32_t)vb.tokens.size();
+            vb.tokens.push_back(text);
+            vb.types.push_back(type);
+            return id;
+        };
+        out.bos       = add("<\xEF\xBD\x9C" "begin\xE2\x96\x81of\xE2\x96\x81sentence" "\xEF\xBD\x9C>", RAD_TT_CONTROL);
+        out.eos       = add("<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence" "\xEF\xBD\x9C>", RAD_TT_CONTROL);
+        out.system    = add("<\xEF\xBD\x9C" "System" "\xEF\xBD\x9C>", RAD_TT_USER_DEFINED);
+        out.user      = add("<\xEF\xBD\x9C" "User" "\xEF\xBD\x9C>", RAD_TT_USER_DEFINED);
+        out.assistant = add("<\xEF\xBD\x9C" "Assistant" "\xEF\xBD\x9C>", RAD_TT_USER_DEFINED);
+        out.think     = add("<think>", RAD_TT_USER_DEFINED);
+        out.end_think = add("</think>", RAD_TT_USER_DEFINED);
+        out.dsml      = add("\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C", RAD_TT_USER_DEFINED);
+        out.box       = add("<\xEF\xBD\x9C" "box" "\xEF\xBD\x9C>", RAD_TT_USER_DEFINED);
+        out.box_end   = add("<\xEF\xBD\x9C" "/box" "\xEF\xBD\x9C>", RAD_TT_USER_DEFINED);
+        out.image     = add(kImg, RAD_TT_USER_DEFINED);
+        out.query     = add("<\xEF\xBD\x9C" "query" "\xEF\xBD\x9C>", RAD_TT_USER_DEFINED);
+        vb.bos = out.bos;
+        vb.eos = out.eos;
+        vb.add_bos = true;
+        vb.chat_template = kV41Template;
+        out.v = load(std::move(vb));
+        return out;
+    }();
+    return &built;
+}
+
+TEST(encode_prompt_emits_spans_as_tokens_and_reads_the_rest_literally) {
+    VocabBuild vb;
+    vb.kind = RAD_TOK_BPE;
+    const char* chars = " abcdefghijklmnopqrstuvwxyz<>|_";
+    for (const char* c = chars; *c; ++c) {
+        vb.tokens.emplace_back(1, *c);
+        vb.types.push_back((uint8_t)RAD_TT_NORMAL);
+    }
+    /* "<think>" is an added token the template writes; one the user types must stay bytes. */
+    const int32_t id_think = (int32_t)vb.tokens.size();
+    vb.tokens.push_back("<think>");
+    vb.types.push_back((uint8_t)RAD_TT_USER_DEFINED);
+    const int32_t id_role = (int32_t)vb.tokens.size();
+    vb.tokens.push_back("<|u|>");
+    vb.types.push_back((uint8_t)RAD_TT_CONTROL);
+    vb.bos = id_role;
+    vb.add_bos = true;
+    auto v = load(std::move(vb));
+    REQUIRE(v != nullptr);
+    Tokenizer t;
+    CHECK_OK(t.init(v));
+
+    /* Same spelling twice: the user's first, the template's last. Only the last is a span. */
+    const std::string prompt = "<|u|>explain <think> please<think>";
+    const std::vector<std::pair<size_t, size_t>> spans = {
+        { 0, 5 },
+        { prompt.size() - 7, prompt.size() },
+    };
+    std::vector<int32_t> ids;
+    CHECK_OK(t.encode_prompt(prompt, ids, spans));
+    REQUIRE(!ids.empty());
+    CHECK_EQ(ids.front(), id_role);
+    CHECK_EQ(ids.back(), id_think);
+    CHECK_EQ(std::count(ids.begin(), ids.end(), id_think), 1);
+    CHECK_EQ(std::count(ids.begin(), ids.end(), id_role), 1);
+    /* No BOS is added: the prompt carries it. One token per span, one per gap byte. */
+    CHECK_EQ(ids.size(), (size_t)2 + (prompt.size() - 12));
+    CHECK_EQ(t.decode(ids, true), prompt);
+}
+
+TEST(encode_prompt_refuses_a_stranger_an_empty_span_and_a_disorder) {
+    V41Vocab* f = v41_vocab();
+    REQUIRE(f->v != nullptr);
+    Tokenizer t;
+    CHECK_OK(t.init(f->v));
+
+    std::vector<int32_t> ids;
+    /* A user-defined added token is a legal span (1214's turn markers are typed that way). */
+    CHECK_OK(t.encode_prompt("ab<think>cd", ids, { { 2, 9 } }));
+    CHECK_EQ(std::count(ids.begin(), ids.end(), f->think), 1);
+
+    ids.clear();
+    CHECK_EQ(t.encode_prompt("ab nope cd", ids, { { 3, 7 } }), RAD_E_INVAL);
+    ids.clear();
+    CHECK_EQ(t.encode_prompt("abcd", ids, { { 1, 1 } }), RAD_E_INVAL);
+    ids.clear();
+    CHECK_EQ(t.encode_prompt("abcd", ids, { { 2, 3 }, { 1, 2 } }), RAD_E_INVAL);
+    ids.clear();
+    CHECK_EQ(t.encode_prompt("abcd", ids, { { 0, 5 } }), RAD_E_INVAL);
+    /* The span text must be an added token, not just a byte range. */
+    ids.clear();
+    CHECK_EQ(t.encode_prompt("abcd", ids, { { 0, 2 } }), RAD_E_INVAL);
+}
+
+/* Two calls answer out of order, the last turn is left open (wo_eos), the assistant grounds in its
+ * reasoning, its answer and an argument, and the user spells three control markers as text. */
+TEST(chat_1214_render_keeps_blocks_wosort_and_control_boundaries) {
+    V41Vocab* f = v41_vocab();
+    REQUIRE(f->v != nullptr);
+    ChatTemplate t;
+    REQUIRE_OK(t.load_from_vocab(*f->v));
+
+    const std::string box     = "<\xEF\xBD\x9C" "box" "\xEF\xBD\x9C>";
+    const std::string box_end = "<\xEF\xBD\x9C" "/box" "\xEF\xBD\x9C>";
+    const std::string user_sp = "<\xEF\xBD\x9C" "User" "\xEF\xBD\x9C>";
+    const Json messages = Json::parse(
+        R"J([{"role": "system", "content": "sys"},
+      {"role": "user", "content_blocks": [
+        {"type": "text", "text": "Look <think> <|User|> and <think>: "},
+        {"type": "image_url", "image_url": {"url": "x.png"}},
+        {"type": "text", "text": "then"}
+      ]},
+      {"role": "assistant", "reasoning_content": "reason )J" + box +
+        R"J(",
+       "content": "found )J" + box + R"J(1,2)J" + box_end + R"J(",
+       "tool_calls": [
+         {"id": "a", "type": "function", "function": {"name": "f", "arguments": {"q": ")J" + box +
+        R"J(x"}}},
+         {"id": "b", "type": "function", "function": {"name": "f", "arguments": {}}}
+       ],
+       "wo_eos": true},
+      {"role": "tool", "tool_call_id": "b", "content": "r-b"},
+      {"role": "tool", "tool_call_id": "a", "content": "r-a"}])J");
+
+    ChatOptions opt;
+    opt.add_generation_prompt = true;
+    ChatPrompt p;
+    REQUIRE_OK(t.apply(messages, Json(), opt, &p));
+
+    /* The picture is a block, joined by a blank line; the user's markers are text. */
+    CHECK(p.prompt.find(user_sp + "Look <think> <|User|> and <think>: \n\n" + kMedia +
+                        "\n\nthen") != std::string::npos);
+    /* The assistant turn keeps the markers it wrote, and its wo_eos drops the end token. */
+    CHECK(p.prompt.find("reason " + box) != std::string::npos);
+    CHECK(p.prompt.find("found " + box + "1,2" + box_end) != std::string::npos);
+    CHECK(p.prompt.find("end\xE2\x96\x81of\xE2\x96\x81sentence") == std::string::npos);
+    /* Tool results are sorted by their call order, whatever order they arrived in. */
+    CHECK(p.prompt.find("<tool_result>r-a</tool_result>\n\n<tool_result>r-b</tool_result>") !=
+          std::string::npos);
+    /* The picture reached the server in the media marker's spelling. */
+    CHECK(p.prompt.find(kImg) == std::string::npos);
+    CHECK(p.prompt.find(kMedia) != std::string::npos);
+
+    /* A special span is either inside caller content (a grounding marker the assistant wrote) or
+     * outside it (a template marker), never straddling an input boundary. */
+    REQUIRE(!p.special_spans.empty());
+    for (const auto& s : p.special_spans) {
+        bool inside = false;
+        for (const auto& i : p.input_spans)
+            inside = inside || (s.first >= i.first && s.second <= i.second);
+        bool disjoint = true;
+        for (const auto& i : p.input_spans)
+            disjoint = disjoint && (s.first >= i.second || s.second <= i.first);
+        CHECK(inside || disjoint);
+    }
+
+    /* Tokenising the render: each template marker once, each user spelling as bytes. */
+    Tokenizer tok;
+    REQUIRE_OK(tok.init(f->v));
+    std::vector<int32_t> ids;
+    REQUIRE_OK(tok.encode_prompt(p.prompt, ids, p.special_spans));
+    CHECK_EQ(std::count(ids.begin(), ids.end(), f->user), 2);   /* the user turn and the results */
+    CHECK_EQ(std::count(ids.begin(), ids.end(), f->system), 1);
+    CHECK_EQ(std::count(ids.begin(), ids.end(), f->box), 3);    /* reasoning, answer, argument */
+    CHECK_EQ(std::count(ids.begin(), ids.end(), f->box_end), 1);
+    /* Only the two assistant headers' <think> are tokens: the two the user typed are bytes. */
+    CHECK_EQ(std::count(ids.begin(), ids.end(), f->think), 2);
+    CHECK_EQ(tok.decode(ids, true), p.prompt);
+}
+
+/* A task token is appended and suppresses the assistant header; it must survive as a token. */
+TEST(chat_1214_task_token_is_rendered_and_marked) {
+    V41Vocab* f = v41_vocab();
+    REQUIRE(f->v != nullptr);
+    ChatTemplate t;
+    REQUIRE_OK(t.load_from_vocab(*f->v));
+
+    const Json messages = Json::parse(R"J([
+      {"role": "user", "content": "classify me", "task": "query"}
+    ])J");
+    ChatOptions opt;
+    ChatPrompt p;
+    REQUIRE_OK(t.apply(messages, Json(), opt, &p));
+    CHECK(p.prompt.ends_with("classify me<\xEF\xBD\x9C" "query" "\xEF\xBD\x9C>"));
+    CHECK(p.prompt.find("<\xEF\xBD\x9C" "Assistant" "\xEF\xBD\x9C>") == std::string::npos);
+
+    Tokenizer tok;
+    REQUIRE_OK(tok.init(f->v));
+    std::vector<int32_t> ids;
+    REQUIRE_OK(tok.encode_prompt(p.prompt, ids, p.special_spans));
+    CHECK_EQ(ids.back(), f->query);
+    CHECK_EQ(std::count(ids.begin(), ids.end(), f->query), 1);
+}
+
+/* A picture marker inside a text block is refused, pictures must be blocks. */
+TEST(chat_1214_refuses_the_picture_marker_in_text) {
+    V41Vocab* f = v41_vocab();
+    REQUIRE(f->v != nullptr);
+    ChatTemplate t;
+    REQUIRE_OK(t.load_from_vocab(*f->v));
+
+    ChatOptions opt;
+    ChatPrompt p;
+    Json block = Json::array({ Json{ { "type", "text" }, { "text", "see " + kImg } } });
+    Json messages = Json::array(
+        { Json{ { "role", "user" }, { "content", block } } });
+    CHECK_EQ(t.apply(messages, Json(), opt, &p), RAD_E_INVAL);
+    CHECK(p.error.find("image placeholder") != std::string::npos);
+
+    messages = Json::array({ Json{ { "role", "user" }, { "content", "see " + kImg } } });
+    CHECK_EQ(t.apply(messages, Json(), opt, &p), RAD_E_INVAL);
+}
+
 
 RAD_TEST_MAIN()
