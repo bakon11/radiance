@@ -4,7 +4,11 @@
 
 Radiance's chat path now recognises the 1214 chat template and renders it from the raw message JSON, preserving the 1214 contract instead of going through the common chat-message round-trip. The tokenizer gains a literal prompt-encoding mode with explicit control-token spans so a template's own markers are control tokens while the same spelling typed by a user remains ordinary text.
 
-All work is on `night/31-1214-encoding`, branch tip after the slice commits: `1465ca44` (`31: tests for the literal encoder and the 1214 render contract`).
+All slice-31 work is on `night/31-1214-encoding`; the merge-review fixes are on
+`night/31b-1214-encoding-fixes` (HEAD of that branch; code/test tip `2f49266f`), recorded in
+`docs/reports/31b-1214-encoding-fixes.md`. The serving path now consumes `special_spans` and calls
+`Tokenizer::encode_prompt` whenever they are non-empty (oai.cpp, admin.cpp), so the literal encoder
+is no longer unused by the server.
 
 ## Changes
 
@@ -43,18 +47,41 @@ $ ctest --test-dir build -R 'tokenizer|chatparse' --output-on-failure
 100% tests passed, 0 tests failed out of 9
 ```
 
-Diff against the base `night/29-ced`:
+Diff against `night/31-1214-encoding` for the 31b fixes (including both reports):
 
 ```text
- core/text/chat.cpp       | 561 +++++++++++++++++++++++++++++++++++++++++++++--
- core/text/chat.h         |   6 +
- core/text/tokenizer.cpp  |  68 +++++-
- core/text/tokenizer.h    |  11 +
- tests/tokenizer_test.cpp | 526 ++++++++++++++++++++++++++++++++++++++++++++
- 5 files changed, 1148 insertions(+), 24 deletions(-)
+ core/server/admin.cpp                   |  18 ++-
+ core/server/bridges.h                   |  13 ++
+ core/server/iface.h                     |  11 ++
+ core/server/oai.cpp                     |  80 +++++++++---
+ core/text/chat.cpp                      | 222 +++++++++++++++++++++++++++-----
+ docs/reports/31-1214-encoding.md        |  43 +++++--
+ docs/reports/31b-1214-encoding-fixes.md | 204 +++++++++++++++++++++++++++++
+ tests/tokenizer_test.cpp                | 177 +++++++++++++++++++++++++
+ 8 files changed, 707 insertions(+), 61 deletions(-)
 ```
 
+The slice-31 diff against `night/29-ced` was 6 files / 1213 insertions including the original
+report; the current 31b branch stat above is the authoritative one.
+
 Daily remained up and healthy on `:8010` during the work and at close (`{"status":"ok","models":{"DeepSeek-V4.1-Flash":"resident"}}`).
+
+## 31b review fixes and new probes (2026-12-14)
+
+- Serving now threads `special_spans` through `ChatRender` -> `ChatTemplateBridge` ->
+  `TokenizerBridge`; `oai.cpp` (chat, media, history-end) and `admin.cpp` (`/tokenize` messages)
+  call `encode_prompt` when non-empty and keep `encode_no_special_spans` otherwise. Probe:
+  `parse_chat_request` with user `say ｜User｜ and  thinking here` yields one template `｜User｜` and
+  one ` thinking` token (was two each before the fix; see `docs/reports/31b-1214-encoding-fixes.md`).
+- `shape_v41` always builds a user `content_blocks` array and prefers caller `content_blocks` over
+  string `content`; adjacent user/user and user/tool turns never throw.
+- Grounding markers are searched after preceding message text and only inside caller input, so a
+  user quoting `｜box｜` does not steal the assistant occurrence.
+- `response_format` is placed on the leading system message so the template writes
+  `## Response Format:` when a request schema is present.
+- Empty control-token spellings are skipped in `v41_special_spans`.
+- All prior 1214 rules remain: user text is literal, template markers are control, picture markers
+  inside text are refused, and the sanitized references are the only template source in the tree.
 
 ## Notes / limits
 
