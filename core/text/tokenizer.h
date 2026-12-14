@@ -194,6 +194,17 @@ public:
                                 bool add_special,
                                 const std::vector<std::pair<size_t, size_t>>& no_special_spans) const;
 
+    /* A rendered 1214 prompt, by its control-token boundaries (DeepSeek encoding.tokenize_prompt):
+     * each sorted, disjoint [begin, end) span in `special_spans` spells an added token meant as a
+     * control token -- control or user-defined (1214's turn markers are typed user-defined; only
+     * the span makes them control) -- and is emitted as that token's id. Every byte between spans
+     * is encoded strictly literally, i.e. with the whole added-token table removed, so a special
+     * spelling a user typed stays ordinary text. Padding/truncation never apply, and no BOS/EOS
+     * is added: the prompt carries them. Returns RAD_E_INVAL for a span that is empty, unsorted,
+     * or not an added token's text. */
+    int encode_prompt(std::string_view text, std::vector<int32_t>& out,
+                      const std::vector<std::pair<size_t, size_t>>& special_spans) const;
+
     /* Non-streaming detokenise, for tests, logging and the /v1/completions echo path. The server
      * streams through Detokenizer. */
     std::string decode(const std::vector<int32_t>& ids, bool render_special = false) const;

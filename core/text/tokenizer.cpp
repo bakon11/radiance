@@ -174,7 +174,8 @@ public:
     }
 
     void split(std::string_view text, bool parse_special, std::vector<SpecialFrag>& out,
-               const std::vector<std::pair<size_t, size_t>>* no_special = nullptr) const {
+               const std::vector<std::pair<size_t, size_t>>* no_special = nullptr,
+               bool literal = false) const {
         out.clear();
         const uint8_t* s = (const uint8_t*)text.data();
         const size_t n = text.size();
@@ -188,6 +189,9 @@ public:
                 if (next == UINT32_MAX) return;
                 node = next;
                 for (uint32_t prio : nodes_[node].ends) {
+                    /* Literal: the text is read as if the vocabulary had no added tokens at all
+                     * (1214 tokenize_prompt), so no occurrence is cut, control or user-defined. */
+                    if (literal) continue;
                     if (!parse_special && toks_[prio].control) continue;
                     if (no_special && toks_[prio].control &&
                         overlaps_any(i, i + toks_[prio].len, *no_special)) continue;
@@ -1592,14 +1596,15 @@ int encode_normalized(const Vocab& v, const TokEncoder& e, std::vector<int32_t>&
 /* One segment -- the text between two special tokens -- through the whole chain. `at_start`:
  * the segment begins the text (see apply_metaspace). The added tokens matched in the normalised
  * text are cut out of it after the normalisers, under the same `parse_special` rule as the raw
- * ones, and each piece between them goes through the rest of the chain on its own. */
+ * ones, and each piece between them goes through the rest of the chain on its own. With
+ * `literal`, no added token is cut at all (see encode_prompt). */
 int encode_segment(const Vocab& v, const TokEncoder& e, std::string_view seg,
                    std::vector<int32_t>& out, EncodeScratch& sc, WordCache& words, bool at_start,
-                   bool parse_special) {
+                   bool parse_special, bool literal) {
     Pieces& p = sc.p;
     p.buf.assign(seg.data(), seg.size());
     for (const TokEncoder::Step& st : e.norm) apply_norm(p.buf, st);
-    if (!e.has_nspecials) return encode_normalized(v, e, out, sc, words, at_start);
+    if (literal || !e.has_nspecials) return encode_normalized(v, e, out, sc, words, at_start);
 
     const std::string norm = p.buf;
     std::vector<SpecialFrag> frags;
@@ -1648,12 +1653,14 @@ int Tokenizer::init(std::shared_ptr<const Vocab> v) {
 
 static int encode_impl(const Vocab& v, const TokEncoder& e, bool use_cache, std::string_view text,
                        std::vector<int32_t>& out, bool add_special, bool parse_special,
-                       const std::vector<std::pair<size_t, size_t>>* no_special) {
+                       const std::vector<std::pair<size_t, size_t>>* no_special,
+                       bool literal = false) {
     /* Cut the text into (raw, token, raw, ...) around special tokens before any other step, so
      * the pre-tokeniser never splits one. With parse_special off, or inside a no_special span,
-     * control tokens are ordinary text (see encode() in tokenizer.h). */
+     * control tokens are ordinary text (see encode() in tokenizer.h); with `literal`, every
+     * added token is (see encode_prompt). */
     std::vector<SpecialFrag> frags;
-    e.specials.split(text, parse_special, frags, no_special);
+    e.specials.split(text, parse_special, frags, no_special, literal);
 
     /* No second BOS when the text already opens with one (a client-rendered chat template); a
      * doubled BOS is a sequence the model never saw in training. */
@@ -1680,15 +1687,15 @@ static int encode_impl(const Vocab& v, const TokEncoder& e, bool use_cache, std:
                             !(no_special && overlaps_any(f.off, (size_t)f.off + f.len, *no_special));
         /* A segment's ids also depend on parse_special when added tokens are matched in its
          * normalised text; the cache holds only the parse_special form. */
-        if (!use_cache || seg.size() < Tokenizer::kSegmentCacheMin || (at_start && e.prepend_first) ||
-            (e.has_nspecials && !seg_ps)) {
-            RAD_TRY(encode_segment(v, e, seg, out, sc, words, at_start, seg_ps));
+        if (!use_cache || literal || seg.size() < Tokenizer::kSegmentCacheMin ||
+            (at_start && e.prepend_first) || (e.has_nspecials && !seg_ps)) {
+            RAD_TRY(encode_segment(v, e, seg, out, sc, words, at_start, seg_ps, literal));
             continue;
         }
         const uint64_t h = tok_hash(seg);
         if (e.cache.lookup(seg, h, out)) continue;
         const size_t start = out.size();
-        RAD_TRY(encode_segment(v, e, seg, out, sc, words, at_start, seg_ps));
+        RAD_TRY(encode_segment(v, e, seg, out, sc, words, at_start, seg_ps, literal));
         e.cache.insert(seg, h, out.data() + start, out.size() - start);
     }
 
@@ -1708,6 +1715,45 @@ int Tokenizer::encode_no_special_spans(
     if (!v_ || !v_->ready()) return RAD_E_STATE;
     return encode_impl(*v_, *v_->enc_, use_cache_, text, out, add_special, /*parse_special=*/true,
                        no_special_spans.empty() ? nullptr : &no_special_spans);
+}
+
+/* `special_spans` are the template's control-token boundaries; everything between them is read
+ * literally, as if the added-token table did not exist. */
+int Tokenizer::encode_prompt(std::string_view text, std::vector<int32_t>& out,
+                             const std::vector<std::pair<size_t, size_t>>& special_spans) const {
+    if (!v_ || !v_->ready()) return RAD_E_STATE;
+    size_t cursor = 0;
+    auto literal_gap = [&](size_t begin, size_t end) -> int {
+        if (begin >= end) return RAD_OK;
+        return encode_impl(*v_, *v_->enc_, use_cache_, text.substr(begin, end - begin), out,
+                           /*add_special=*/false, /*parse_special=*/false, nullptr,
+                           /*literal=*/true);
+    };
+    for (const auto& span : special_spans) {
+        if (span.second <= span.first || span.second > text.size() || span.first < cursor) {
+            RAD_ERR("tokenizer: prompt span [%zu, %zu) is empty, overlaps the previous one or runs "
+                    "past the text (%zu bytes)", span.first, span.second, text.size());
+            return RAD_E_INVAL;
+        }
+        RAD_TRY(literal_gap(cursor, span.first));
+        const std::string_view token = text.substr(span.first, span.second - span.first);
+        const int32_t id = v_->find(token);
+        if (id < 0) {
+            RAD_ERR("tokenizer: the prompt marks %.*s at %zu as a control token but the "
+                    "vocabulary has no such token", (int)token.size(), token.data(), span.first);
+            return RAD_E_INVAL;
+        }
+        if (v_->type(id) != RAD_TT_CONTROL && v_->type(id) != RAD_TT_USER_DEFINED &&
+            v_->type(id) != RAD_TT_UNKNOWN) {
+            RAD_ERR("tokenizer: the prompt marks %.*s at %zu as a control token but the "
+                    "vocabulary types %d differently", (int)token.size(), token.data(), span.first,
+                    (int)v_->type(id));
+            return RAD_E_INVAL;
+        }
+        out.push_back(id);
+        cursor = span.second;
+    }
+    return literal_gap(cursor, text.size());
 }
 
 Tokenizer::CacheStats Tokenizer::cache_stats() const {
