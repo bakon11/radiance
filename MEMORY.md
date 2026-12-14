@@ -18,6 +18,7 @@ Sections: **Decisions** (chosen, with the reason), **Dead ends** (tried, failed,
 
 - 2026-12-13 · harbor-agent · 14-ab-promote-29 · gate a3776ac66987c1d1 · passed
 - 2026-12-13 · harbor-agent · 14-ab-promote-29 · gate e0593c7afbfbf77b · passed
+- 2026-12-14 · harbor-abl · 31b-1214-encoding-fixes · gate 38908b84952b3e40 · passed
 
 ## Dead ends
 
