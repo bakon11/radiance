@@ -39,6 +39,7 @@ Sections: **Decisions** (chosen, with the reason), **Dead ends** (tried, failed,
 - 2026-12-15 · harbor-abl · 41-1214-dspark-hybrid · gate a3fca428e273afb8 · passed
 - 2026-12-15 · harbor-abl · 42-1214-ngram-verify · verdict on frozen toolfix 417de3ea / uncensored 1214: ngram-12 seq4 diverges from spec-off at char 0 on all 3 code prompts because of an **engine bug** in the TP4 MoE all-reduce handoff, not the 48-row kernel band: `ar_wide_write_rows = max_seqs*(1+n_spec)` lets `MoeQ::issues_ar` skip its own `op_ar` for `T <= 52` (or 48), while the fused consumer `ar_pcn_a` is issued only for `T <= kArPcnMaxRows=32`, so prefill prompts with `32 < T <= bound` miss every layer's TP all-reduce. ngram-11 seq4 (48 rows) fails identically to ngram-12 seq4 (52 rows); max-num-seqs 3 (39 rows, < prompt T=40/47) matches spec-off byte-for-byte; hybrid (`4*(1+5)=24`) matches spec-off on all 3 code prompts and the verbatim repeat (hybrid_lookup=24/head=0). Daily `ds41-1214-uncensored-dspark-20261215` is safe (bound 24 < 32); no engine change in slice 42.
 - 2026-12-15 · harbor-abl · 42-1214-ngram-verify · gate pending
+- 2026-12-15 · harbor-abl · 42-1214-ngram-verify · gate cc8d849e24469967 · passed
 
 ## Dead ends
 
