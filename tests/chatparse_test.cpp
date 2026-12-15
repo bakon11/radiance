@@ -31,6 +31,7 @@
 #include "server/oai.h"
 #include "text/chatfmt.h"
 #include "text/chatparse.h"
+#include "text/tokenizer.h"
 
 #include "../arch/museglimmer/rad_museglimmer_chat.h"
 #include "../arch/deepseek41/rad_deepseek41_chat.h"
@@ -4039,6 +4040,149 @@ TEST(leading_newline_json_values_stream_byte_by_byte) {
             }
         }
     }
+}
+
+
+/* ============================================================ DeepSeek-V4.1-Flash-1214 parity
+ *
+ * The model's own encoder (encoding/encoding.py in the checkpoint) and tokenizer are the oracle.
+ * parity_cases.json holds the prompts and token ids produced by that encoder; the fixture template
+ * is the release template byte for byte and the sanitized tokenizer is its vocabulary. Each case is
+ * rendered through ChatTemplate::apply and tokenised through Tokenizer::encode_prompt, then compared
+ * with the oracle. The media marker is the server's <__media__> after the 1214 render, so the
+ * oracle's «IMG» spelling is translated before the prompt comparison. */
+
+static std::string ds41_fixture_text(const std::string& rel) {
+    std::ifstream f(std::string(RAD_CHAT_FIXTURES) + "/" + rel, std::ios::binary);
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+static std::shared_ptr<const Vocab> ds41_official_vocab() {
+    static std::shared_ptr<const Vocab> built = [] {
+        VocabBuild vb;
+        const std::string path =
+            std::string(RAD_CHAT_FIXTURES) + "/deepseek41-1214/tokenizer.json";
+        if (parse_tokenizer_json(path.c_str(), vb) < 0) return std::shared_ptr<const Vocab>();
+        /* tokenizer.json does not name BOS/EOS or carry the template; the sibling config does. */
+        vb.bos = 0;
+        vb.eos = 1;
+        vb.chat_template = fixture("deepseek41-1214");
+        auto v = std::make_shared<Vocab>();
+        if (v->load(std::move(vb)) < 0) return std::shared_ptr<const Vocab>();
+        return std::shared_ptr<const Vocab>(v);
+    }();
+    return built;
+}
+
+static std::string ds41_expected_prompt(std::string expected) {
+    const std::string alias = "\xC2\xAB" "IMG" "\xC2\xBB";
+    for (size_t at; (at = expected.find(alias)) != std::string::npos;)
+        expected.replace(at, alias.size(), "<__media__>");
+    return expected;
+}
+
+static std::string ds41_ids(const std::vector<int32_t>& ids) {
+    std::string out = "[";
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (i) out += ", ";
+        out += std::to_string(ids[i]);
+    }
+    return out + "]";
+}
+
+static std::string ds41_first_difference(const std::string& want, const std::string& got) {
+    size_t i = 0;
+    while (i < want.size() && i < got.size() && want[i] == got[i]) ++i;
+    return "at byte " + std::to_string(i) + "\n      oracle: " +
+           json(want.substr(i > 40 ? i - 40 : 0, 120)).dump(-1, ' ', false,
+                                                              json::error_handler_t::replace) +
+           "\n      engine: " +
+           json(got.substr(i > 40 ? i - 40 : 0, 120)).dump(-1, ' ', false,
+                                                             json::error_handler_t::replace);
+}
+
+TEST(deepseek41_1214_matches_the_official_encoder_and_tokenizer) {
+    auto v = ds41_official_vocab();
+    REQUIRE(v != nullptr);
+    ChatTemplate tmpl;
+    CHECK_OK(tmpl.load_from_vocab(*v));
+    Tokenizer tok;
+    CHECK_OK(tok.init(v));
+
+    const json cases = json::parse(ds41_fixture_text("deepseek41-1214/parity_cases.json"));
+    REQUIRE(cases.is_array());
+    /* The five shipped official inputs must parse and agree with their checked-in golden outputs. */
+    for (int i = 1; i <= 5; ++i) {
+        const std::string in = ds41_fixture_text("deepseek41-1214/official/test_input_" +
+                                                 std::to_string(i) + ".json");
+        const std::string out = ds41_fixture_text("deepseek41-1214/official/test_output_" +
+                                                  std::to_string(i) + ".txt");
+        REQUIRE(!in.empty());
+        REQUIRE(!out.empty());
+        CHECK(!json::parse(in, nullptr, false).is_discarded());
+        bool matched = false;
+        for (const json& c : cases)
+            if (c.at("name").get<std::string>() == "official_" + std::to_string(i) &&
+                ds41_expected_prompt(c.at("expected_prompt").get<std::string>()) ==
+                    ds41_expected_prompt(out))
+                matched = true;
+        CHECK(matched);
+    }
+    size_t checked = 0;
+    for (const json& c : cases) {
+        const std::string name = c.at("name").get<std::string>();
+        ChatOptions opt;
+        opt.enable_thinking = c.value("thinking_mode", "chat") != "chat";
+        opt.quiet = true;
+        if (c.contains("reasoning_effort"))
+            opt.template_kwargs["reasoning_effort"] = c.at("reasoning_effort").dump();
+        ChatPrompt p;
+        const int st = tmpl.apply(c.at("messages"), json(), opt, &p);
+        if (c.contains("refusal")) {
+            if (st >= 0) {
+                ::radtest::fail(__FILE__, __LINE__,
+                                name + ": oracle refused (" + c.at("refusal").get<std::string>() +
+                                    "), engine returned " + std::to_string(st));
+            } else if (p.error.find("image placeholder") == std::string::npos) {
+                ::radtest::fail(__FILE__, __LINE__,
+                                name + ": refusal does not name the image placeholder: " + p.error);
+            }
+            ++checked;
+            continue;
+        }
+        if (st < 0) {
+            ::radtest::fail(__FILE__, __LINE__, name + ": engine refused: " + p.error);
+            continue;
+        }
+        const std::string want = ds41_expected_prompt(c.at("expected_prompt").get<std::string>());
+        if (p.prompt != want) {
+            ::radtest::fail(__FILE__, __LINE__, name + " differs from the oracle render " +
+                                                       ds41_first_difference(want, p.prompt));
+            continue;
+        }
+        if (!c.at("expected_token_ids").is_null()) {
+            std::vector<int32_t> want_ids;
+            for (const json& id : c.at("expected_token_ids"))
+                want_ids.push_back(id.get<int32_t>());
+            std::vector<int32_t> ids;
+            const int trc = tok.encode_prompt(p.prompt, ids, p.special_spans);
+            if (trc < 0) {
+                ::radtest::fail(__FILE__, __LINE__,
+                                name + ": encode_prompt failed: " + std::to_string(trc));
+                continue;
+            }
+            if (ids != want_ids) {
+                ::radtest::fail(__FILE__, __LINE__,
+                                name + " token ids differ:\n      oracle: " + ds41_ids(want_ids) +
+                                    "\n      engine: " + ds41_ids(ids));
+                continue;
+            }
+        }
+        ++checked;
+    }
+    CHECK_EQ(checked, cases.size());
 }
 
 RAD_TEST_MAIN()
