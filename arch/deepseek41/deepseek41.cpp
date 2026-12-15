@@ -2931,7 +2931,7 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
                             return;
                         }
                         tpitch = tb->state_index_pitch > 0 ? tb->state_index_pitch : 1;
-                        rows = m.work;
+                        rows = std::min<int64_t>(m.work, (T + r - 1) / r + S);   /* the most work items */
                         page = brows(m.page, rows);
                         bpos = brows(m.bpos, rows);
                     }
@@ -2996,7 +2996,10 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
                     if (srcw) RAD_ISSUE_N(x, L.c_tab, rows, bpos, brows(m.cs_b, g.max_ctx));
                 };
                 const auto k_gemm = [&] {
-                    if (srcw) lin_issue(x, m, L.k_gemm, rows, brows(m.lat, rows), L.ik_w, brows(m.ik, rows));
+                    /* At m.work: the GEMM's split rule follows its rows. Rows past the work-item bound hold no
+                     * work item, and nothing bounded reads their keys. */
+                    const int64_t kr = ctail ? m.work : rows;
+                    if (srcw) lin_issue(x, m, L.k_gemm, kr, brows(m.lat, kr), L.ik_w, brows(m.ik, kr));
                 };
                 /* The index key's norm, rope and round trip (k_f where declared); the latent's rope and
                  * round trip (l_f where declared); the index query's (i_f where declared). Each part
