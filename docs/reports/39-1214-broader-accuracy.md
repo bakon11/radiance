@@ -79,9 +79,9 @@ $ env -u PYTHONPATH ~/llms/research/llm_benchmarks/.venv/bin/python \
 ```
 
 (The first stock attempt used the Hermes python, whose `run_tests` failed with
-`No module named pytest` and scored 0/10 after 12 turns each; that harness-failure
-run is kept as `agentic-stock-a-nopytest.json` and is not a model result. All
-reported runs use `~/llms/research/llm_benchmarks/.venv/bin/python`.)
+`No module named pytest` and scored 0/6 on the six-task chunk (12 turns each);
+that harness-failure run is kept as `agentic-stock-a-nopytest.json` and is not a
+model result. All reported runs use `~/llms/research/llm_benchmarks/.venv/bin/python`.)
 
 | arm | agentic solved | turns | wall (s) | prompt tokens | gen tokens |
 |---|---:|---:|---:|---:|---:|
@@ -140,10 +140,10 @@ Failure detail:
 - Suite size is 7 quality / 4 coding / 3 tools cases, so one test is 14 / 25 / 33
   percentage points — these suites cannot rank quants at 98–99% resolution either.
 - Speed is not directly comparable to the device-resident daily: at these identical
-  flags UD had `weights-from-disk: 5.74 GiB a rank` (it is 290.8 GiB vs 284.95 GiB
-  and booted in 51.7 s vs 17.4–19.8 s), which explains its lower tok/s and longer
-  agentic wall time (228.3 s vs 140.5 s). Accuracy numbers are unaffected; the
-  speed figures are reported for this serve configuration only.
+  flags UD had `weights-from-disk: 5.74 GiB a rank` (it is 290.78 GiB vs 265.38 GiB
+  / 312.2 GB vs 285.0 GB and booted in 51.7 s vs 17.4–19.8 s), which explains its
+  lower tok/s and longer agentic wall time (228.3 s vs 140.5 s). Accuracy numbers
+  are unaffected; the speed figures are reported for this serve configuration only.
 
 HE/GSM from slices 34/36/37 (stock 155/164 & 196/200, uncensored 156/164 &
 196/200, UD 161/164 & 194/200) are recorded here only as context; they saturate at
@@ -165,8 +165,9 @@ weeks before the 1214 source arrived (safetensors at
 1214 `.rad` containers were built (2026-12-14/15). No `ref-ds-1214*` or other
 same-model higher-precision 1214 reference dir exists in `results/kld/` (or
 elsewhere under `~/llms`; the 1214 safetensors source is not a recorded Radiance
-ref dir). The first recorded model path no longer exists as a container on disk;
-the second is the 1017-era `.rad`.
+ref dir). Neither recorded model path currently exists on disk (the 1017-era
+vision container that does exist is
+`.../iq2/ds41-iq2xxs-iq3xxs36-39-abl075-vision.rad`, mtime 2026-11-21).
 
 Therefore **no 1214 was scored against these refs** — comparing 1214 weights against
 a 1017 anchor measures model-refresh drift, not quant error. A 1214 KLD number
