@@ -4304,6 +4304,78 @@ TEST(a_deepseek_v4_release_is_imported_as_fp8_blocks_and_mxfp4_experts) {
     CHECK(w.trivial && rad_enc_is(&w.enc, "plain"));
 }
 
+/* A PEFT adapter merges into a DeepSeek-V4 release-form checkpoint too: the delta lands on the
+ * decoded f32 value after the e8m0 scale plane, both for block-FP8 linears and packed FP4
+ * experts (whose stored width is half the logical K). */
+TEST(add_lora_merges_into_imported_fp8_and_mxfp4_targets_after_their_scales) {
+    const int64_t N = 64, K = 96;
+    const T wq = e4m3_codes("l.wq.weight", { N, K }, 3), wqs = e8m0("l.wq.scale", { 2, 3 }, 1);
+    const T w1 = i8_nibbles("l.w1.weight", N, K, 7), w1s = e8m0("l.w1.scale", { N, K / 32 }, 2);
+    const std::string dir = write_checkpoint({ wq, wqs, w1, w1s }, kDsConfig);
+    auto f32_mat = [](const std::string& name, std::vector<int64_t> shape, float v) {
+        T t{ name, "F32", std::move(shape), {} };
+        int64_t n = 1;
+        for (int64_t s : t.shape) n *= s;
+        t.bytes.resize((size_t)n * 4);
+        for (int64_t i = 0; i < n; ++i) rad_store_f32(t.bytes.data(), RAD_F32, i, v);
+        return t;
+    };
+    const std::string lora_path = fresh_dir() + "/adapter.safetensors";
+    write_shard(lora_path, {
+        f32_mat("l.wq.lora_A.weight", { 1, K }, 0.25f),
+        f32_mat("l.wq.lora_B.weight", { N, 1 }, 0.5f),
+        f32_mat("l.w1.lora_A.weight", { 1, K }, 0.25f),
+        f32_mat("l.w1.lora_B.weight", { N, 1 }, 0.5f),
+    });
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    REQUIRE_EQ(ck.imports(), Checkpoint::Import::Fp8Mx);
+    std::vector<std::string> merged;
+    REQUIRE_EQ(ck.add_lora(lora_path, 1.0, &merged), RAD_OK);
+    CHECK_EQ(merged.size(), (size_t)2);
+    Program prog;
+    prog.name_map.push_back(map("wq", RAD_MAP_COPY, { "l.wq.weight" }));
+    prog.name_map.push_back(map("w1", RAD_MAP_COPY, { "l.w1.weight" }));
+    CkptWeight w;
+    std::string why;
+
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "wq", false, &w, &why), RAD_OK);
+    std::vector<float> f((size_t)(N * K));
+    REQUIRE_EQ(ckpt_rows_f32(w, 0, N, f.data(), &why), RAD_OK);
+    int64_t bad = 0;
+    for (int64_t r = 0; r < N; ++r)
+        for (int64_t c = 0; c < K; ++c) {
+            const float want = e4m3_at(wq, r * K + c) * e8m0_at(wqs, (r / 32) * 3 + c / 32) +
+                               0.25f * 0.5f;
+            if (std::fabs(f[(size_t)(r * K + c)] - want) > 1e-6f) ++bad;
+        }
+    CHECK_EQ(bad, (int64_t)0);
+    /* A row band takes only the rows it covers. */
+    std::vector<float> band((size_t)(5 * K));
+    REQUIRE_EQ(ckpt_rows_f32(w, 17, 5, band.data(), &why), RAD_OK);
+    for (int64_t r = 0; r < 5; ++r)
+        for (int64_t c = 0; c < K; ++c) {
+            const int64_t rr = 17 + r;
+            const float want = e4m3_at(wq, rr * K + c) * e8m0_at(wqs, (rr / 32) * 3 + c / 32) +
+                               0.25f * 0.5f;
+            if (std::fabs(band[(size_t)(r * K + c)] - want) > 1e-6f) ++bad;
+        }
+    CHECK_EQ(bad, (int64_t)0);
+
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "w1", false, &w, &why), RAD_OK);
+    REQUIRE_EQ(w.cols, K);
+    REQUIRE_EQ(ckpt_rows_f32(w, 0, N, f.data(), &why), RAD_OK);
+    bad = 0;
+    for (int64_t r = 0; r < N; ++r)
+        for (int64_t c = 0; c < K; ++c) {
+            const uint8_t b = w1.bytes[(size_t)(r * K / 2 + c / 2)];
+            const float base = rad_fp4e2m1_to_f32((uint8_t)(c % 2 ? b >> 4 : b & 15)) *
+                               e8m0_at(w1s, r * (K / 32) + c / 32);
+            if (std::fabs(f[(size_t)(r * K + c)] - (base + 0.25f * 0.5f)) > 1e-6f) ++bad;
+        }
+    CHECK_EQ(bad, (int64_t)0);
+}
+
 /* ---------------------------------------------------------------- KRAFTON Raon-1's release form
  *
  * quant_method mxfp8 with weight_block_size [1,32]: the routed experts `X.weight` F8_E4M3 beside

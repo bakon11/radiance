@@ -3593,11 +3593,6 @@ int Checkpoint::add_lora(const std::string& path, double strength,
         RAD_ERR("lora: an adapter merges into a safetensors source; %s is not one", path_.c_str());
         return RAD_E_UNSUPPORTED;
     }
-    if (import_ != Import::None) {
-        RAD_ERR("lora: this checkpoint ships its weights packed by a quantiser; an adapter merges "
-                "into the plain tensors its training saw, not into the codes");
-        return RAD_E_UNSUPPORTED;
-    }
     std::vector<std::string> files;
     std::error_code ec;
     if (std::filesystem::is_directory(path, ec)) {
@@ -3621,9 +3616,11 @@ int Checkpoint::add_lora(const std::string& path, double strength,
      * strips it. */
     struct Pair { std::string module; const StTensor *a = nullptr, *b = nullptr, *al = nullptr; };
     struct StagedPatch { size_t tensor_idx; LoraPatch patch; };
+    struct StagedImported { std::string tensor; LoraPatch patch; };
 
     std::vector<std::unique_ptr<SafeTensorsFile>> opened;
     std::vector<StagedPatch> staged;
+    std::vector<StagedImported> staged_imported;
     std::vector<std::string> staged_merged;
 
     bool kohya_built = false;
@@ -3809,24 +3806,55 @@ int Checkpoint::add_lora(const std::string& path, double strength,
                 return RAD_E_UNSUPPORTED;
             }
             const int64_t K = A.shape[1], r = A.shape[0];
+            /* An imported checkpoint's `X.weight` is codes beside a scale plane (or packed codes),
+             * so the target's logical [rows, cols] comes from import_piece; a plain tensor beside
+             * imported ones keeps its own shape. */
+            struct Target { const SrcTensor* w; int64_t rows, cols; bool imported; };
+            std::vector<Target> targets;
             int64_t rows = 0;
             for (const SrcTensor* W : tg) {
-                if (W->gptq_bits || W->ct_group || W->rad_dtype == RAD_DT_INVALID ||
-                    !plain(W->rad_dtype)) {
-                    RAD_ERR("lora: '%s' is not a plain bf16/f16/f32 matrix, so an adapter cannot "
-                            "merge into it", W->name.c_str());
-                    return RAD_E_UNSUPPORTED;
+                int64_t n = 0, k = 0;
+                bool is_imported = false;
+                if (import_ != Import::None) {
+                    const SrcTensor *ic = nullptr, *is = nullptr;
+                    std::string iw;
+                    const int ir = import_piece(W->name, &ic, &is, &iw);
+                    if (ir == RAD_OK && ic && ic->shape.size() == 2) {
+                        n = ic->shape[0];
+                        k = ic->shape[1];
+                        is_imported = true;
+                    } else if (ir != RAD_E_NOTFOUND) {
+                        RAD_ERR("lora: '%s' cannot be read for a merge: %s", W->name.c_str(),
+                                iw.c_str());
+                        return ir;
+                    }
                 }
-                if (W->shape.size() != 2 || W->shape[1] != K) {
+                if (!is_imported) {
+                    if (W->gptq_bits || W->ct_group || W->rad_dtype == RAD_DT_INVALID ||
+                        !plain(W->rad_dtype)) {
+                        RAD_ERR("lora: '%s' is not a plain bf16/f16/f32 matrix, so an adapter "
+                                "cannot merge into it", W->name.c_str());
+                        return RAD_E_UNSUPPORTED;
+                    }
+                    if (W->shape.size() != 2) {
+                        RAD_ERR("lora: '%s' [a %lld x %lld, b %lld x %lld] does not fit '%s'",
+                                p.module.c_str(), (long long)A.shape[0], (long long)A.shape[1],
+                                (long long)B.shape[0], (long long)B.shape[1], W->name.c_str());
+                        return RAD_E_FORMAT;
+                    }
+                    n = W->shape[0];
+                    k = W->shape[1];
+                }
+                if (k != K) {
                     RAD_ERR("lora: '%s' [a %lld x %lld, b %lld x %lld] does not fit '%s' "
                             "[%lld x %lld]",
                             p.module.c_str(), (long long)A.shape[0], (long long)A.shape[1],
                             (long long)B.shape[0], (long long)B.shape[1], W->name.c_str(),
-                            W->shape.empty() ? 0LL : (long long)W->shape[0],
-                            W->shape.size() > 1 ? (long long)W->shape[1] : 0LL);
+                            (long long)n, (long long)k);
                     return RAD_E_FORMAT;
                 }
-                rows += W->shape[0];
+                targets.push_back({ W, n, k, is_imported });
+                rows += n;
             }
             if (rows != B.shape[0]) {
                 RAD_ERR("lora: '%s' merges into %zu target(s) whose rows sum to %lld, but its B "
@@ -3845,20 +3873,27 @@ int Checkpoint::add_lora(const std::string& path, double strength,
                 scale *= rad_load_f32(p.al->data, p.al->dtype, 0) / (float)r;
             }
             /* Record lazy LoraPatch descriptors instead of materializing W + scale * B @ A into
-             * `owned_`. `piece_f32` / `ckpt_plane_rows` evaluate them on the fly in row bands. */
+             * `owned_`. `piece_f32` / `ckpt_rows_f32` / `ckpt_plane_rows` evaluate them on the fly
+             * in row bands; an imported target is evaluated after its scale plane in ckpt_rows_f32. */
             int64_t off = 0;
-            for (const SrcTensor* W : tg) {
-                const int64_t N = W->shape[0];
-                staged.push_back({ index_[W->name], LoraPatch{ &A, &B, off, K, scale } });
-                staged_merged.push_back(W->name);
+            for (const Target& T : targets) {
+                const LoraPatch patch{ &A, &B, off, K, scale };
+                if (T.imported) {
+                    staged_imported.push_back({ T.w->name, patch });
+                } else {
+                    staged.push_back({ index_[T.w->name], patch });
+                }
+                staged_merged.push_back(T.w->name);
                 ++n_merged;
-                off += N;
+                off += T.rows;
             }
         }
         opened.push_back(std::move(st));
     }
     for (auto& st : opened) lora_files_.push_back(std::move(st));
     for (const StagedPatch& sp : staged) tensors_[sp.tensor_idx].loras.push_back(sp.patch);
+    for (const StagedImported& si : staged_imported)
+        lora_patches_[si.tensor].push_back(si.patch);
     if (merged)
         merged->insert(merged->end(), staged_merged.begin(), staged_merged.end());
     RAD_INFO("lora     %s: %d tensor(s) merged at strength %g", path.c_str(), n_merged, strength);
@@ -4912,6 +4947,27 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
         if (out->trivial) out->enc = rad_enc_plain(dt);
         else out->why = std::string("it is ") + rad_dtype_name(dt);
     }
+    /* Adapter patches whose target is an imported (scaled) tensor: copy the tensor-keyed patches
+     * onto the resolved weight with their row placement; ckpt_rows_f32 adds them after the scale
+     * plane so the delta is on the decoded value, not the codes. */
+    {
+        const bool row_join = d == 0 && out->pieces.size() > 1;
+        int64_t base = 0;
+        for (const SrcTensor* pk : out->pieces) {
+            int64_t pr = 0, pc = 0;
+            rad_enc_view((uint32_t)pk->shape.size(), pk->shape.data(), &pr, &pc);
+            if (const std::vector<LoraPatch>* ps = ck.loras_of(pk->name)) {
+                for (const LoraPatch& lp : *ps) {
+                    WeightLora wl;
+                    wl.patch = lp;
+                    wl.row_off = row_join ? base : 0;
+                    wl.row_count = row_join ? pr : out->rows;
+                    out->loras.push_back(wl);
+                }
+            }
+            base += pr;
+        }
+    }
     return RAD_OK;
 }
 
@@ -5110,6 +5166,38 @@ int walk_padded(const CkptWeight& w, int64_t pos, int64_t end, OnValid&& on_vali
     return RAD_OK;
 }
 
+/* W += scale * B @ A on the decoded f32 rows of a resolved weight whose patches were staged for
+ * imported (scaled) targets. `row_off`/`row_count` place each target tensor's rows in the logical
+ * weight; the patch's own `b_row_off` is its offset into B. */
+void apply_weight_loras(const CkptWeight& w, int64_t r0, int64_t nr, float* out) {
+    if (w.loras.empty() || w.cols <= 0) return;
+    for (const WeightLora& wl : w.loras) {
+        const LoraPatch& lp = wl.patch;
+        if (!lp.a || !lp.b || lp.a->shape.size() != 2 || lp.b->shape.size() != 2) continue;
+        const int64_t K = lp.K;
+        if (K != w.cols) continue;
+        const int64_t rank = lp.a->shape[0];
+        const int64_t nrows = wl.row_count > 0 ? wl.row_count : w.rows - wl.row_off;
+        const int64_t lo = std::max(r0, wl.row_off);
+        const int64_t hi = std::min(r0 + nr, wl.row_off + nrows);
+        if (lo >= hi) continue;
+        std::vector<float> af((size_t)(rank * K));
+        for (int64_t j = 0; j < rank; ++j)
+            for (int64_t c = 0; c < K; ++c)
+                af[(size_t)(j * K + c)] = rad_load_f32(lp.a->data, lp.a->dtype, j * K + c);
+        for (int64_t row = lo; row < hi; ++row) {
+            float* o = out + (row - r0) * w.cols;
+            const int64_t brow = lp.b_row_off + (row - wl.row_off);
+            for (int64_t j = 0; j < rank; ++j) {
+                const float b = lp.scale * rad_load_f32(lp.b->data, lp.b->dtype, brow * rank + j);
+                if (b == 0.f) continue;
+                const float* ar = af.data() + (size_t)(j * K);
+                for (int64_t c = 0; c < K; ++c) o[c] += b * ar[c];
+            }
+        }
+    }
+}
+
 }  /* namespace */
 
 int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::string* why) {
@@ -5125,11 +5213,12 @@ int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::
                                          "it is kept as it is and has no f32 view here");
     if (!w.derived.empty()) {
         std::memcpy(out, w.derived.data() + r0 * w.cols, (size_t)(nr * w.cols) * sizeof(float));
+        apply_weight_loras(w, r0, nr, out);
         return RAD_OK;
     }
     if (w.padded) {
         int64_t at = 0;
-        return walk_padded(
+        const int rc = walk_padded(
             w, r0 * w.cols, (r0 + nr) * w.cols,
             [&](const SrcTensor& a, int64_t e, int64_t run) {
                 if (piece_f32(a, e, run, out + at) < 0)
@@ -5141,6 +5230,8 @@ int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::
                 std::fill_n(out + at, (size_t)run, 0.0f);
                 at += run;
             });
+        if (rc == RAD_OK) apply_weight_loras(w, r0, nr, out);
+        return rc;
     }
     if (w.wnorm) {
         const SrcTensor& v = *w.pieces[0];
@@ -5156,6 +5247,7 @@ int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::
             const float f = w.wnorm_scale[(size_t)((r0 + r) / rps)];
             for (int64_t c = 0; c < w.cols; ++c) out[r * w.cols + c] *= f;
         }
+        apply_weight_loras(w, r0, nr, out);
         return RAD_OK;
     }
     Joined j;
@@ -5197,6 +5289,7 @@ int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::
                 }
             base += pr;
         }
+        apply_weight_loras(w, r0, nr, out);
         return RAD_OK;
     }
     /* A code times its scale-plane element (FP8's block or row scale, MXFP4's exponent, NVFP4's
@@ -5236,6 +5329,7 @@ int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::
             base += pr;
         }
     }
+    apply_weight_loras(w, r0, nr, out);
     return RAD_OK;
 }
 

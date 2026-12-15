@@ -52,6 +52,16 @@ struct LoraPatch {
     float           scale = 1.0f;    /* strength * (alpha / r, or 1 without alpha) */
 };
 
+/* A patch staged on a resolved weight that reads an imported (scaled) checkpoint form: the delta
+ * belongs on the decoded f32 value after its scale plane, so ckpt_rows_f32 applies it there.
+ * `row_off`/`row_count` place the target tensor's rows inside the logical weight when its pieces
+ * join along rows; a single-piece weight has row_off 0 and row_count its rows. */
+struct WeightLora {
+    LoraPatch patch;
+    int64_t   row_off = 0;
+    int64_t   row_count = 0;
+};
+
 struct SrcTensor {
     std::string          name;
     uint32_t             ggml = 0;
@@ -189,6 +199,12 @@ public:
      * rule's target the checkpoint lacks is refused. */
     int add_lora(const std::string& path, double strength, std::vector<std::string>* merged,
                  const std::string* map_json = nullptr);
+    /* An imported (scaled) target's patches, keyed by the checkpoint tensor name they merge into.
+     * ckpt_resolve copies them onto the CkptWeight so ckpt_rows_f32 adds them after the scale. */
+    const std::vector<LoraPatch>* loras_of(const std::string& tensor) const {
+        auto it = lora_patches_.find(tensor);
+        return it == lora_patches_.end() ? nullptr : &it->second;
+    }
 
     const SrcTensor* find(const std::string& n) const;
     const std::vector<SrcTensor>& tensors() const { return tensors_; }
@@ -330,6 +346,7 @@ private:
     MetaOwn     meta_;
     std::vector<std::unique_ptr<SafeTensorsFile>> shards_;
     std::vector<std::unique_ptr<SafeTensorsFile>> lora_files_;
+    std::unordered_map<std::string, std::vector<LoraPatch>> lora_patches_;
     std::vector<std::unique_ptr<TorchZipFile>>    torch_;
     std::vector<std::unique_ptr<OnnxFile>>        onnx_;
     std::vector<SrcTensor> tensors_;
@@ -433,6 +450,7 @@ struct CkptWeight {
     double      max_rel = 0;
     RadEncoding enc{};
     std::string why;
+    std::vector<WeightLora> loras;   /* imported targets' patches, applied after the scale plane */
 };
 
 /* Resolve `name` through `prog`'s name map. RAD_OK; RAD_E_NOTFOUND when the name map has no entry
