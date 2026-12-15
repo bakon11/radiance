@@ -489,11 +489,11 @@ TEST(ds41_chat_format_matches_the_1214_encoder_spellings) {
 TEST(ds41_chat_format_does_not_declare_the_unspaced_v4_dsml_tags) {
     const RadChatFormat* c = rad::arch::deepseek41_chat_format();
     REQUIRE(c != nullptr);
-    const std::string spaced = std::string(c->section_open);
-    const std::string v4_block = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C" "calls>";
-    const std::string v4_invoke = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C" "invoke name=\"";
-    const std::string v4_param = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C" "parameter name=\"";
-    CHECK(spaced != v4_block);
+    const std::string DSML = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C";
+    const std::string v4_block = "<" + DSML + "calls>";
+    const std::string v4_invoke = "<" + DSML + "invoke name=\"";
+    const std::string v4_param = "<" + DSML + "parameter name=\"";
+    CHECK(std::string(c->section_open) != v4_block);
     CHECK(std::string(c->name_prefix) != v4_invoke);
     CHECK(std::string(c->arg_prefix) != v4_param);
     CHECK(std::string(c->call_end).find(" invoke>") != std::string::npos);

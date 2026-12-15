@@ -4101,6 +4101,26 @@ static void ds41_expand_alias(Json& j) {
     }
 }
 
+/* The fixture's official inputs are OpenAI-shaped: tool call arguments are JSON strings, while the
+ * 1214 template's direct path expects argument objects. Parse the strings in place. */
+static void ds41_openai_args_to_objects(Json& messages) {
+    if (!messages.is_array()) return;
+    for (Json& m : messages) {
+        if (!m.is_object()) continue;
+        auto calls = m.find("tool_calls");
+        if (calls == m.end() || !calls->is_array()) continue;
+        for (Json& tc : *calls) {
+            if (!tc.is_object()) continue;
+            auto fn = tc.find("function");
+            if (fn == tc.end() || !fn->is_object()) continue;
+            auto args = fn->find("arguments");
+            if (args == fn->end() || !args->is_string()) continue;
+            Json parsed = Json::parse(args->get_ref<const std::string&>(), nullptr, false);
+            if (!parsed.is_discarded()) *args = std::move(parsed);
+        }
+    }
+}
+
 static std::string ds41_ids(const std::vector<int32_t>& ids) {
     std::string out = "[";
     for (size_t i = 0; i < ids.size(); ++i) {
@@ -4131,7 +4151,8 @@ TEST(deepseek41_1214_matches_the_official_encoder_and_tokenizer) {
 
     const json cases = json::parse(ds41_fixture_text("deepseek41-1214/parity_cases.json"));
     REQUIRE(cases.is_array());
-    /* The five shipped official inputs must parse and agree with their checked-in golden outputs. */
+    /* The five shipped official inputs must parse, line up with their parity messages, and agree
+     * with their checked-in golden outputs. */
     for (int i = 1; i <= 5; ++i) {
         const std::string in = ds41_fixture_text("deepseek41-1214/official/test_input_" +
                                                  std::to_string(i) + ".json");
@@ -4139,10 +4160,28 @@ TEST(deepseek41_1214_matches_the_official_encoder_and_tokenizer) {
                                                   std::to_string(i) + ".txt");
         REQUIRE(!in.empty());
         REQUIRE(!out.empty());
-        CHECK(!json::parse(in, nullptr, false).is_discarded());
+        const json data = json::parse(in, nullptr, false);
+        CHECK(!data.is_discarded());
+        json input_cases = json::array();
+        if (data.is_object()) {
+            input_cases.push_back(data);
+        } else if (data.is_array() && !data.empty() && data[0].is_object() &&
+                   data[0].contains("role")) {
+            json wrapped = json::object();
+            wrapped["messages"] = data;
+            input_cases.push_back(std::move(wrapped));
+        } else if (data.is_array()) {
+            input_cases = data;
+        }
+        REQUIRE_EQ(input_cases.size(), size_t(1));
+        Json input_messages = input_cases[0].at("messages");
+        if (input_cases[0].contains("tools"))
+            input_messages[0]["tools"] = input_cases[0].at("tools");
+        ds41_openai_args_to_objects(input_messages);
         bool matched = false;
         for (const json& c : cases)
             if (c.at("name").get<std::string>() == "official_" + std::to_string(i) &&
+                c.at("messages") == input_messages &&
                 ds41_expected_prompt(c.at("expected_prompt").get<std::string>()) ==
                     ds41_expected_prompt(out))
                 matched = true;

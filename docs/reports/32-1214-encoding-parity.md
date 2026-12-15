@@ -74,23 +74,23 @@ Command and result:
 $ ctest --test-dir build -R 'deepseek41|chatparse|tokenizer' --output-on-failure
 Test project /home/don/llms/research/radiance-r25m/.worktrees/night/32-1214-encoding-parity/build
       Start 131: tokenizer_test
- 1/10 Test #131: tokenizer_test ...................   Passed    3.22 sec
+ 1/10 Test #131: tokenizer_test ...................   Passed    3.11 sec
       Start   3: chatparse_test_perf
- 2/10 Test   #3: chatparse_test_perf ..............   Passed    0.29 sec
+ 2/10 Test   #3: chatparse_test_perf ..............   Passed    0.38 sec
       Start   4: tokenizer_perf_test_perf
- 3/10 Test   #4: tokenizer_perf_test_perf .........   Passed    0.70 sec
+ 3/10 Test   #4: tokenizer_perf_test_perf .........   Passed    0.71 sec
       Start  62: chatparse_harmony_test
  4/10 Test  #62: chatparse_harmony_test ...........   Passed    0.05 sec
       Start  70: tokenizer_regex_test
  5/10 Test  #70: tokenizer_regex_test .............   Passed    0.07 sec
       Start 125: chatparse_test
- 6/10 Test #125: chatparse_test ...................   Passed    2.91 sec
+ 6/10 Test #125: chatparse_test ...................   Passed    2.93 sec
       Start 126: chatparse_gemma4_test
  7/10 Test #126: chatparse_gemma4_test ............   Passed    0.11 sec
       Start 127: chatparse_inkling2_test
  8/10 Test #127: chatparse_inkling2_test ..........   Passed    0.07 sec
       Start 132: tokenizer_perf_test
- 9/10 Test #132: tokenizer_perf_test ..............   Passed    0.43 sec
+ 9/10 Test #132: tokenizer_perf_test ..............   Passed    0.44 sec
       Start 151: deepseek41_test
 10/10 Test #151: deepseek41_test ..................   Passed    0.03 sec
 
@@ -106,28 +106,28 @@ is normalised to `<__media__>` in the engine, so its prompt pair differs only in
 
 | Case | Oracle prompt | Engine prompt | Oracle token ids | Engine token ids |
 |---|---|---|---|---|
-| `official_1` (system+tools, assistant call, tool result, assistant) | `2363B / 91f79aa955717b41` | `2363B / 91f79aa955717b41` | `548 / 5a1a7d6333e881a1` | `548 / 5a1a7d6333e881a1` |
-| `official_2` (multi-turn chat) | `250B / 9fa162587b73ab9b` | `250B / 9fa162587b73ab9b` | `40 / e9474ff95ec601a0` | `40 / e9474ff95ec601a0` |
-| `official_3` (mid-conversation system + reminder + tools) | `2241B / cf2b801d0738c88a` | `2241B / cf2b801d0738c88a` | `579 / 25bb5fc873cca4b5` | `579 / 25bb5fc873cca4b5` |
-| `official_4` (task/action token, mask) | `306B / 94433b68370dcc69` | `306B / 94433b68370dcc69` | `101 / 557944b76525a3c9` | `101 / 557944b76525a3c9` |
-| `official_5` (thinking, effort=max, image blocks) | `254B / 59cc9e6357f90d7f` | `266B / c69367d84d07dac1` | render-only (media marker) | render-only (media marker) |
-| `user_special_tokens` (` thinking`, `｜DSML｜`, `طريق` in user text) | `86B / 1bd49abb18a9c8c1` | `86B / 1bd49abb18a9c8c1` | `17 / e177e55f29307b5c` | `17 / e177e55f29307b5c` |
-| `previous_prompt_literal` (previous prompt in user and tool text) | `247B / de6abd586cdf0b14` | `247B / de6abd586cdf0b14` | `65 / 4446638f99e08914` | `65 / 4446638f99e08914` |
-| `grounding_tokens` (assistant grounding vs user/tool literal) | `396B / da88d49a662784da` | `396B / da88d49a662784da` | `104 / 90cb0275d0af41a9` | `104 / 90cb0275d0af41a9` |
-| `parallel_tool_calls_sorted` (two calls, reversed results) | `440B / 24a67f25e94281b2` | `440B / 24a67f25e94281b2` | `94 / 7287e25bcfb2c4cd` | `94 / 7287e25bcfb2c4cd` |
-| `non_user_content_blocks` (system and assistant content_blocks) | `113B / 32ace492b3566564` | `113B / 32ace492b3566564` | `17 / b3a49a6ec7835e80` | `17 / b3a49a6ec7835e80` |
-| `tool_result_content_blocks` (tool content_blocks array) | `291B / 5b282c42a9b9325d` | `291B / 5b282c42a9b9325d` | `59 / 54e00c02bf119f9c` | `59 / 54e00c02bf119f9c` |
+| `official_1` (system+tools, assistant call, tool result, assistant) | `2476B / 91f79aa955717b41` | `2476B / 91f79aa955717b41` | `548 / 5a1a7d6333e881a1` | `548 / 5a1a7d6333e881a1` |
+| `official_2` (multi-turn chat) | `294B / 9fa162587b73ab9b` | `294B / 9fa162587b73ab9b` | `40 / e9474ff95ec601a0` | `40 / e9474ff95ec601a0` |
+| `official_3` (mid-conversation system + reminder + tools) | `2481B / cf2b801d0738c88a` | `2481B / cf2b801d0738c88a` | `579 / 25bb5fc873cca4b5` | `579 / 25bb5fc873cca4b5` |
+| `official_4` (task/action token, mask) | `574B / 94433b68370dcc69` | `574B / 94433b68370dcc69` | `101 / 557944b76525a3c9` | `101 / 557944b76525a3c9` |
+| `official_5` (thinking, effort=max, image blocks) | `378B / 59cc9e6357f90d7f` | `386B / c69367d84d07dac1` | render-only (media marker) | render-only (media marker) |
+| `user_special_tokens` (` thinking`, `｜DSML｜`, `طريق` in user text) | `110B / 1bd49abb18a9c8c1` | `110B / 1bd49abb18a9c8c1` | `17 / e177e55f29307b5c` | `17 / e177e55f29307b5c` |
+| `previous_prompt_literal` (previous prompt in user and tool text) | `311B / de6abd586cdf0b14` | `311B / de6abd586cdf0b14` | `65 / 4446638f99e08914` | `65 / 4446638f99e08914` |
+| `grounding_tokens` (assistant grounding vs user/tool literal) | `496B / da88d49a662784da` | `496B / da88d49a662784da` | `104 / 90cb0275d0af41a9` | `104 / 90cb0275d0af41a9` |
+| `parallel_tool_calls_sorted` (two calls, reversed results) | `512B / 24a67f25e94281b2` | `512B / 24a67f25e94281b2` | `94 / 7287e25bcfb2c4cd` | `94 / 7287e25bcfb2c4cd` |
+| `non_user_content_blocks` (system and assistant content_blocks) | `141B / 32ace492b3566564` | `141B / 32ace492b3566564` | `17 / b3a49a6ec7835e80` | `17 / b3a49a6ec7835e80` |
+| `tool_result_content_blocks` (tool content_blocks array) | `347B / 5b282c42a9b9325d` | `347B / 5b282c42a9b9325d` | `59 / 54e00c02bf119f9c` | `59 / 54e00c02bf119f9c` |
 | `vision_marker_in_user_text` | refusal | refusal | — | — |
 | `vision_marker_in_tool_text` | refusal | refusal | — | — |
 | `vision_marker_in_content_block` | refusal | refusal | — | — |
 | `vision_marker_in_reasoning` | refusal | refusal | — | — |
-| `thinking_effort_low` (budget 50) | `158B / 9023d355795ab839` | `158B / 9023d355795ab839` | `31 / 43a58092d7b73952` | `31 / 43a58092d7b73952` |
-| `thinking_effort_max` (budget 100) | `159B / 63c0ce6d01febb73` | `159B / 63c0ce6d01febb73` | `31 / 176e1883776a42a6` | `31 / 176e1883776a42a6` |
-| `thinking_effort_default` (budget 75) | `158B / b5c4d1e6e59bd2d9` | `158B / b5c4d1e6e59bd2d9` | `31 / 8c51c19edb7300c1` | `31 / 8c51c19edb7300c1` |
-| `chat_mode_no_effort` (no effort/system token) | `55B / 5ec6ff56a432b916` | `55B / 5ec6ff56a432b916` | `5 / f47e43378418b481` | `5 / f47e43378418b481` |
-| `mid_conversation_system` (mid system triggers assistant header) | `214B / babbbc73946e8eaa` | `214B / babbbc73946e8eaa` | `41 / a539b52fd6bcd435` | `41 / a539b52fd6bcd435` |
-| `drop_thinking_with_tools` (tools disable dropping) | `382B / 1e71896b4c7afa11` | `382B / 1e71896b4c7afa11` | `80 / 3133eb2119d60d0b` | `80 / 3133eb2119d60d0b` |
-| `task_token_action` (`task: action`) | `185B / a1f9ff52cae356f5` | `185B / a1f9ff52cae356f5` | `20 / 04721236f97bc7a0` | `20 / 04721236f97bc7a0` |
+| `thinking_effort_low` (budget 50) | `178B / 9023d355795ab839` | `178B / 9023d355795ab839` | `31 / 43a58092d7b73952` | `31 / 43a58092d7b73952` |
+| `thinking_effort_max` (budget 100) | `179B / 63c0ce6d01febb73` | `179B / 63c0ce6d01febb73` | `31 / 176e1883776a42a6` | `31 / 176e1883776a42a6` |
+| `thinking_effort_default` (budget 75) | `178B / b5c4d1e6e59bd2d9` | `178B / b5c4d1e6e59bd2d9` | `31 / 8c51c19edb7300c1` | `31 / 8c51c19edb7300c1` |
+| `chat_mode_no_effort` (no effort/system token) | `71B / 5ec6ff56a432b916` | `71B / 5ec6ff56a432b916` | `5 / f47e43378418b481` | `5 / f47e43378418b481` |
+| `mid_conversation_system` (mid system triggers assistant header) | `250B / babbbc73946e8eaa` | `250B / babbbc73946e8eaa` | `41 / a539b52fd6bcd435` | `41 / a539b52fd6bcd435` |
+| `drop_thinking_with_tools` (tools disable dropping) | `450B / 1e71896b4c7afa11` | `450B / 1e71896b4c7afa11` | `80 / 3133eb2119d60d0b` | `80 / 3133eb2119d60d0b` |
+| `task_token_action` (`task: action`) | `233B / a1f9ff52cae356f5` | `233B / a1f9ff52cae356f5` | `20 / 04721236f97bc7a0` | `20 / 04721236f97bc7a0` |
 
 Vision-marker-in-text refusals also match the oracle's categories. The oracle raises:
 
