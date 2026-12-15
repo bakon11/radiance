@@ -2942,8 +2942,13 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
                  * every op but kv_g waits for the one before. Same kernels on the same operands. */
                 const auto q_a = [&] { lin_issue(x, m, L.q_a, T, brows(m.xn, T), L.wq_a, brows(m.qr, T)); };
                 const auto q_an = [&] { RAD_ISSUE_N(x, L.q_an, T, brows(m.qr, T), RAD_W(L.q_norm), brows(m.qrn, T)); };
-                const auto q_b = [&] { lin_issue(x, m, L.q_b, T, brows(m.qrn, T), L.wq_b, brows(m.q, T)); };
-                const auto q_rope = [&] { RAD_ISSUE_N(x, L.q_rope, T, brows(m.q, T), brows(cs, g.max_ctx), pos); };
+                const auto q_b = [&] {
+                    if (!kvonly) lin_issue(x, m, L.q_b, T, brows(m.qrn, T), L.wq_b, brows(m.q, T));
+                };
+                const auto q_rope = [&] {
+                    if (!kvonly)
+                        RAD_ISSUE_N(x, L.q_rope, T, brows(m.q, T), brows(cs, g.max_ctx), pos);
+                };
                 const auto kv_g = [&] { lin_issue(x, m, L.kv_g, T, brows(m.xn, T), L.wkv, brows(m.kv, T)); };
                 /* The window key's norm, rope and round trip: one op (kv_f) where declared, else
                  * kv_n here and kv_rope / kv_q at the next two points. */
@@ -3093,6 +3098,7 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
                 if (srcw) i_qq();
                 l_q(); k_q(); l_st(); k_st(); i_score();
 
+                if (!kvonly) {
                 if (r > 0) {
                     const int src = c.src_of[(size_t)l];
                     const auto* cb = kv_batch(batch, m.comp[r]);
@@ -3115,6 +3121,7 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
                 for (int j = 0; j < m.gr; ++j)
                     lin_issue(x, m, L.o_a[(size_t)j], T, bcol(m.o, j * gd, gd, T), L.wo_a[(size_t)j],
                               bcol(m.oa, j * c.o_rank, c.o_rank, T));
+                }   /* !kvonly */
                 if (late && !kvonly) mix_a();
                 if (!kvonly) lin_issue(x, m, L.o_b, T, brows(m.oa, T), L.wo_b, brows(m.attn_out, T));
             }
