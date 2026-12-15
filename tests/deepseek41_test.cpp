@@ -3,6 +3,7 @@
 #define RAD_ARCH_NO_EXPORTS 1
 
 #include "arch_fakes.h"
+#include "../arch/deepseek41/rad_deepseek41_chat.h"
 
 #include <cstring>
 #include <map>
@@ -449,6 +450,53 @@ TEST(ds41_sizing_declares_with_the_drafter_keep_its_query_planes) {
             CHECK(context > 0);
         }
     }
+}
+
+
+/* DeepSeek-V4.1-Flash-1214's reply format is data, and its encoder's separators must match the
+ * release's encoding/encoding.py byte for byte: spaced DSML tag names (` calls`, ` invoke`,
+ * ` parameter`), typed arguments, the reasoning block, and the generation prompt flag. */
+TEST(ds41_chat_format_matches_the_1214_encoder_spellings) {
+    const RadChatFormat* c = rad::arch::deepseek41_chat_format();
+    REQUIRE(c != nullptr);
+    const std::string DSML = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C";
+    CHECK_EQ(std::string(c->name), std::string("plugin:deepseek41"));
+    CHECK_EQ(std::string(c->reasoning_open), std::string("<\x74\x68\x69\x6e\x6b>"));
+    CHECK_EQ(std::string(c->reasoning_close), std::string("<\x2f\x74\x68\x69\x6e\x6b>"));
+    CHECK_EQ(std::string(c->section_open), "<" + DSML + " calls>");
+    CHECK_EQ(std::string(c->section_close), "</" + DSML + " calls>");
+    CHECK_EQ(std::string(c->name_prefix), "<" + DSML + " invoke name=\"");
+    CHECK_EQ(std::string(c->name_suffix), std::string("\">\n"));
+    CHECK_EQ(std::string(c->call_end), "</" + DSML + " invoke>");
+    CHECK_EQ(std::string(c->arg_prefix), "<" + DSML + " parameter name=\"");
+    CHECK_EQ(std::string(c->arg_name_suffix), std::string("\""));
+    CHECK_EQ(std::string(c->arg_value_prefix), std::string(" string=\"true\">"));
+    CHECK_EQ(std::string(c->arg_json_value_prefix), std::string(" string=\"false\">"));
+    CHECK_EQ(std::string(c->arg_value_suffix), "</" + DSML + " parameter>");
+    CHECK_EQ(c->string_value, RAD_CHAT_VALUE_RAW);
+    CHECK_EQ(c->other_value, RAD_CHAT_VALUE_JSON);
+    CHECK_EQ(c->reasoning_in_prompt, RAD_CHAT_THINK_FROM_PROMPT);
+    REQUIRE(c->reasoning_breaks != nullptr);
+    CHECK_EQ(c->n_reasoning_breaks, (uint32_t)1);
+    CHECK_EQ(std::string(c->reasoning_breaks[0]), "<" + DSML + " calls>");
+    CHECK(c->triggers != nullptr);
+    CHECK_EQ(c->n_triggers, (uint32_t)1);
+    CHECK_EQ(std::string(c->triggers[0]), "<" + DSML + " calls>");
+}
+
+/* The V4 spellings are not accepted as aliases: the declared section and argument tags carry the
+ * leading space in their tag names, not only the DSML prefix. */
+TEST(ds41_chat_format_does_not_declare_the_unspaced_v4_dsml_tags) {
+    const RadChatFormat* c = rad::arch::deepseek41_chat_format();
+    REQUIRE(c != nullptr);
+    const std::string spaced = std::string(c->section_open);
+    const std::string v4_block = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C" "calls>";
+    const std::string v4_invoke = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C" "invoke name=\"";
+    const std::string v4_param = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C" "parameter name=\"";
+    CHECK(spaced != v4_block);
+    CHECK(std::string(c->name_prefix) != v4_invoke);
+    CHECK(std::string(c->arg_prefix) != v4_param);
+    CHECK(std::string(c->call_end).find(" invoke>") != std::string::npos);
 }
 
 RAD_TEST_MAIN()
