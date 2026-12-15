@@ -28,7 +28,7 @@ bug amplified by a `aagent.py` grading asymmetry.**
 2. Both models' solutions consume iterators correctly: both iterate with
    `enumerate(values)` and never call `len(values)`/slice. Direct probe of the
    final repos gives `iter([1,5,2,6]),2 = [5, 5, 6]` and
-   `[1,3,2,5,4],3 = [3, 5, 5]` for uncensored and stock alike. All 4 other hidden
+   `[1,3,2,5,4],3 = [3, 5, 5]` for uncensored and stock alike. All 3 other hidden
    tests plus the 2 visible tests pass; only `test_accepts_iterator` fails, for
    both arms.
 3. Stock "passed" in slice 39 and in this control only because it used all 12
@@ -125,8 +125,9 @@ PID 295980. Stopped the timer, sent SIGTERM to the daily (`down_after=32s`,
   (`test_accepts_iterator`), same as uncensored.
 - Both arms' final solutions use `enumerate(values)` (streaming, no `len` or
   slicing), returning `[5, 5, 6]` for the iterator input and `[3, 5, 5]` for the
-  visible test input. The only differences are docstring wording and non-integer
-  `window` raising `TypeError` (stock) vs `ValueError` (uncensored).
+  visible test input. The differences are docstring wording, comment layout,
+  `ValueError` message text and non-integer `window` raising `TypeError` (stock)
+  vs `ValueError` (uncensored); the computed results are identical.
 
 ## Transcripts
 
