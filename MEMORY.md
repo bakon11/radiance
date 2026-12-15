@@ -26,5 +26,6 @@ Sections: **Decisions** (chosen, with the reason), **Dead ends** (tried, failed,
 ## Gotchas
 
 - 2026-12-13 · slice-14 window · the 2.7 freeze takes ~270 s to drain on SIGTERM and needs the down.sh SIGKILL fallback; the 2.9 build drains at once. The 2.9 spare YAML must drop `prefill-staging` (not a 2.9 key); everything else is the daily's `daily-host.yaml` with `port: 8011`.
+- 2026-12-14 · harbor-abl · 32-1214-encoding-parity · the 1214 template's `1 <= reasoning_effort <= 100` hits a vendored Jinja chain-comparison failure ("Unknown operator <= between Boolean and Integer"), so integer reasoning-effort vectors are not usable; parity cases use the `low`/`high`/`max` aliases.
 
 ## Open questions
