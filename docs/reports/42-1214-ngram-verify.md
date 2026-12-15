@@ -144,8 +144,9 @@ prompt 2 off   : # Bill of Materials (BOM) Schema + Recursive CTE
 `max-num-seqs: 3` with `spec-ngram: 12` (39 rows) restores byte-identical output to spec-off on all
 three prompts (hashes `a710…`, `f9d9…`, `e08d…`), with lookup speculation still active
 (624/162, 96/25, 144/14 draft tokens/accepted). This is consistent with the `T` threshold above
-(`T = 40/47 > 39`) and inconsistent with a 48-row kernel-band explanation (`48` is below the
-48-row cutoff yet still diverged; `39` is too but matched only because it is below `T`).
+(`T = 40/47 > 39`) and inconsistent with a 48-row kernel-band explanation (48 rows is within the
+48-row cutoff yet still diverged; 39 rows is also within it and matched only because it is below
+`T`).
 
 ### Per-request tokens and acceptance counters
 
@@ -153,7 +154,7 @@ All requests `temperature: 0`, `finish_reason: length`, `completion_tokens: 1024
 and 160 for the repeat prompt. `/metrics` deltas captured around each request
 (`s42/<arm>/metrics-*.txt`, `s42/<arm>/42-<arm>.json`):
 
-| arm | prompt | prompt_tok | draft_n/accepted | lookup proposals (held, held hits) | decode steps / unspec rows |
+| arm | prompt | prompt_tok | draft accepted / proposed | lookup proposals (held, held hits) | decode steps / unspec rows |
 |---|---|---:|---:|---|---|
 | off | 0 / 1 / 2 | 47 / 40 / 40 | 0 / 0 | 0 / 0 / 0 | 1023 / 1023 each |
 | n12s4 | 0 | 47 | 18 / 96 | 240 (232, 86) | 1005 / 997 |
@@ -175,7 +176,7 @@ The promoted daily config (`num-speculative-tokens: 5`, `spec-ngram: 0`, `draft-
 run on the same freeze/container. `hybrid_lookup`/`hybrid_head` are the `/metrics` deltas of
 `radiance:draft_hybrid_lookup_total` and `radiance:draft_hybrid_head_total` per request.
 
-| request | sha256 vs spec-off | chars | prompt/completion tok | hybrid_lookup | hybrid_head | draft_n/accepted | wall |
+| request | sha256 vs spec-off | chars | prompt/completion tok | hybrid_lookup | hybrid_head | draft accepted / proposed | wall |
 |---|---|---:|---:|---:|---:|---:|---:|
 | code0 | **identical** (`a7100729…`) | 3442 | 47 / 1024 | 10 | 8 | 799 / 1130 | 8.12 s |
 | code1 | **identical** (`f9d95ac1…`) | 4078 | 40 / 1024 | 2 | 2 | 800 / 1120 | 7.83 s |
