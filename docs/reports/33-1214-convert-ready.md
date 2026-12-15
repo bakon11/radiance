@@ -26,3 +26,12 @@ Acceptance: this report quotes 48/48 verification, plan-only output, full
 `rad-convert` exit status, output size and `rad-info`, names the exact `.rad`
 path, records binary/input hashes, and `:8010` remains on
 `ds41-29hybrid-20261214` with a passing health check.
+
+## Completed by slice 33b
+
+Slice 33's CPU conversion was killed at its 570 s timeout after writing the `.rad.part` and a
+journal with 4 DONE large weights. Slice 33b resumed that partial on GPU (`--resume`,
+`--gpus 0,1,2,3`, no `--cpu`), exited 0, sealed and renamed the container to
+`/home/don/llms/models/rad/deepseek/iq2/ds41-1214-iq2xxs-iq3xxs36-39.rad`, ran `rad-info -v`, and
+restored the `ds41-29hybrid-20261214` daily with the watchdog active. Full command, hashes,
+counts, and restore evidence are in `docs/reports/33b-1214-convert-gpu.md`.
