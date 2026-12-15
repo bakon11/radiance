@@ -38,7 +38,8 @@ checks (both quants):
   header_only_no_full_shard_read                true
 ```
 
-Range-read proof (never downloads a full shard):
+Range-read proof (weight shards are never read in full; shard 1 is the 5.78 MB
+metadata-only shard, `n_tensors=0`, which is read in full by design):
 
 | quant | shards | total shard bytes | HTTP requests | bytes read | read fraction | max single request |
 |---|---:|---:|---:|---:|---:|---:|
@@ -78,9 +79,11 @@ DSpark stages (only the 40 trunk `blk.0..39` layers are present).
 ### Per-layer allocation (trunk layers 0–39)
 
 Counts in the attention/shared columns are non-f32 tensors; f32 norms and router
-parameters are fp32 in both quants (571 f32 tensors total). `bf16:+` marks the
-indexer/compressor extras (2 bf16 tensors at layers 2, 8, 14; 1 compressor_kv
-bf16 tensor at layer 20).
+parameters are fp32 in both quants (571 f32 tensors total). `bf16:+N` marks the
+bf16 attention-side extras (compressor/indexer): 5 each at layers 2, 8, 14
+(compressor gate/kv + indexer attn_k/attn_q_b/proj), 4 at layer 20
+(compressor_kv + indexer attn_k/attn_q_b/proj), and 2 each at layers 24, 28, 32,
+36 (indexer attn_q_b/proj) — 27 bf16 tensors total.
 
 **UD-IQ2_XXS**
 
@@ -88,17 +91,17 @@ bf16 tensor at layer 20).
 |---|---|---|---|---|---:|
 | 0 | q8_0 ×5 | q8_0 ×3 | iq1_s | q2_K | — |
 | 1 | q8_0 ×5 | q8_0 ×3 | iq1_s | iq2_xs | q6_K ×1 |
-| 2 | bf16:+2, q8_0 ×5 | q8_0 ×3 | iq1_s | iq2_xxs | — |
+| 2 | bf16:+5, q8_0 ×5 | q8_0 ×3 | iq1_s | iq2_xxs | — |
 | 3–4 | q8_0 ×5 | q8_0 ×3 | iq1_s | iq2_xxs | — |
 | 5–7, 9 | q8_0 ×5 | q8_0 ×3 | iq1_s | iq2_xs | — |
-| 8 | bf16:+2, q8_0 ×5 | q8_0 ×3 | iq1_s | iq2_xs | — |
+| 8 | bf16:+5, q8_0 ×5 | q8_0 ×3 | iq1_s | iq2_xs | — |
 | 10–13, 15–19 | q8_0 ×5 | q8_0 ×3 | iq2_xxs | iq2_s | — |
-| 14 | bf16:+2, q8_0 ×5 | q8_0 ×3 | iq2_xxs | iq2_s | q6_K ×1 |
-| 20 | bf16:+1, q8_0 ×5 | q8_0 ×3 | iq2_xxs | iq3_xxs | — |
-| 21–24 | q8_0 ×5 | q8_0 ×3 | iq2_xxs | iq3_xxs | — |
+| 14 | bf16:+5, q8_0 ×5 | q8_0 ×3 | iq2_xxs | iq2_s | q6_K ×1 |
+| 20 | bf16:+4, q8_0 ×5 | q8_0 ×3 | iq2_xxs | iq3_xxs | — |
+| 21–24 | q8_0 ×5 (+bf16:+2 at 24) | q8_0 ×3 | iq2_xxs | iq3_xxs | — |
 | 25–26 | q8_0 ×5 | q8_0 ×3 | iq2_s | iq3_xxs | — |
-| 27–34 | q6_K ×5 | q5_K ×3 | iq2_s | iq3_xxs | — |
-| 35–39 | q6_K ×5 | q5_K ×3 | iq2_s | iq2_s | — |
+| 27–34 | q6_K ×5 (+bf16:+2 at 28, 32) | q5_K ×3 | iq2_s | iq3_xxs | — |
+| 35–39 | q6_K ×5 (+bf16:+2 at 36) | q5_K ×3 | iq2_s | iq2_s | — |
 
 Non-layer weights: `token_embd.weight` q8_0, `output.weight` q6_K,
 `per_layer_token_embd.weight` q5_K, `output_norm.weight` f32.
@@ -109,17 +112,17 @@ Non-layer weights: `token_embd.weight` q8_0, `output.weight` q6_K,
 |---|---|---|---|---|---:|
 | 0 | q8_0 ×5 | q8_0 ×3 | iq2_xs | mxfp4 | — |
 | 1 | q8_0 ×5 | q8_0 ×3 | iq2_xs | mxfp4 | q6_K ×1 |
-| 2 | bf16:+2, q8_0 ×5 | q8_0 ×3 | iq2_xxs | iq2_xxs | — |
+| 2 | bf16:+5, q8_0 ×5 | q8_0 ×3 | iq2_xxs | iq2_xxs | — |
 | 3–4 | q8_0 ×5 | q8_0 ×3 | iq2_xxs | iq2_xxs | — |
 | 5–7, 9–13 | q8_0 ×5 | q8_0 ×3 | iq2_xxs | iq3_xxs | — |
-| 8 | bf16:+2, q8_0 ×5 | q8_0 ×3 | iq2_xxs | iq3_xxs | — |
-| 14 | bf16:+2, q8_0 ×5 | q8_0 ×3 | iq2_xxs | iq3_xxs | q6_K ×1 |
+| 8 | bf16:+5, q8_0 ×5 | q8_0 ×3 | iq2_xxs | iq3_xxs | — |
+| 14 | bf16:+5, q8_0 ×5 | q8_0 ×3 | iq2_xxs | iq3_xxs | q6_K ×1 |
 | 15–19 | q8_0 ×5 | q8_0 ×3 | iq2_s | mxfp4 | — |
-| 20 | bf16:+1, q8_0 ×5 | q8_0 ×3 | iq2_s | iq3_s | — |
-| 21–24 | q8_0 ×5 | q8_0 ×3 | iq2_s | iq3_s | — |
+| 20 | bf16:+4, q8_0 ×5 | q8_0 ×3 | iq2_s | iq3_s | — |
+| 21–24 | q8_0 ×5 (+bf16:+2 at 24) | q8_0 ×3 | iq2_s | iq3_s | — |
 | 25–26 | q8_0 ×5 | q8_0 ×3 | iq3_xxs | iq3_s | — |
-| 27–29 | q6_K ×5 | q6_K ×3 | iq3_xxs | iq3_s | — |
-| 30–39 | q6_K ×5 | q6_K ×3 | iq3_xxs | iq3_xxs | — |
+| 27–29 | q6_K ×5 (+bf16:+2 at 28) | q6_K ×3 | iq3_xxs | iq3_s | — |
+| 30–39 | q6_K ×5 (+bf16:+2 at 32, 36) | q6_K ×3 | iq3_xxs | iq3_xxs | — |
 
 Non-layer weights: `token_embd.weight` q8_0, `output.weight` q6_K,
 `per_layer_token_embd.weight` q5_K, `output_norm.weight` f32.
@@ -193,7 +196,8 @@ Trunk allocation change by category:
 | Engram `blk.{1,14}.engram_kv` | q6_K | q6_K |
 
 `*` includes mapped unsupported types: layer 0 down q2_K→iq3_xxs; layers 1, 5–9
-down iq2_xs→iq2_xxs; layers 25–39 gate/up and 35–39 down iq2_s→iq3_xxs.
+down iq2_xs→iq2_xxs; layers 10–19 and 35–39 down iq2_s→iq3_xxs; layers 25–39
+gate/up iq2_s→iq3_xxs.
 
 Representative diff (`diff -u` of the two recipe files; first-match rules):
 
@@ -252,7 +256,7 @@ were never written.
 Output:
 
 - Path: `/home/don/llms/models-rad/deepseek/iq2/ds41-1214-ud-iq2xxs.rad`
-- Size: **312,218,279,936 bytes** (290.78 GiB); rad-info `291G`/`290.78 GiB`
+- Size: **312,218,279,936 bytes** (290.78 GiB; `ls -lh` 291G; rad-info reports 290.78 GiB)
 - SHA256: `72fb9b8449a409e9605dc1249d3b0c1d3a5069637243e889361481c3a812e59b`
 
 `rad-info`:
@@ -266,7 +270,7 @@ directory      33010 entries
 planes         184341
 vocab          129280 tokens, 127741 merges, chat template 17076 bytes
 data           290.76 GiB, 33010 entries
-n_layers 40, n_embed 5120, n_vocab 129280, n_expert 384, n_expert_used 6
+n_layers 40, n_embd 5120, n_vocab 129280, n_expert 384, n_expert_used 6
 ```
 
 (`rad-info -v` exit 0: 218,298 lines, 19,273,674 bytes; weight directory 33,010

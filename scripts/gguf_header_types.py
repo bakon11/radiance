@@ -474,8 +474,13 @@ def main():
         split_tensors_count is not None and len(all_tensors) == split_tensors_count)
     checks["no_duplicate_tensor_names"] = not duplicate_names
     checks["no_parse_errors"] = not errors
-    checks["header_only_no_full_shard_read"] = all(
-        s["bytes_read"] <= s["size"] for s in shards) and total_read < total_file_bytes
+    # Shard 1 of a split GGUF can be metadata-only (n_tensors == 0) and is read in
+    # full by design; every shard that carries tensors must be read only up to its
+    # tensor-info header, never its weight data.
+    checks["header_only_no_full_shard_read"] = (
+        all(s["bytes_read"] <= s["size"] for s in shards) and
+        all(s["bytes_read"] < s["size"] for s in shards if s["n_tensors"] > 0) and
+        total_read < total_file_bytes)
 
     type_counts, layer_summary = summarize(all_tensors)
 
