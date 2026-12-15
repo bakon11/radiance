@@ -389,6 +389,7 @@ struct Dsp {
     MoeQ::Wire mw{};
     rad_weight fc = 0, main_norm = 0, norm = 0, mk1 = 0, mk2 = 0;
     rad_op c_tab = 0, c_fc = 0, c_norm = 0, sizing = 0;
+    rad_op ffn_q = 0;   /* quant_act_fp8: d.act.x -> d.act.q/s, which the host MXFP4 gemm reads */
     rad_op embed = 0, embed_ar = 0, expand = 0, pre0 = 0, pre1 = 0, q_tab = 0, poff_op = 0, apos_op = 0;
     rad_op contract = 0, fnorm = 0, gather = 0, head = 0, topk = 0, pgather = 0, merge = 0, select = 0;
     /* The full-vocabulary walk (dspark-walk; dsp_walk_form). world > 1: a
@@ -1891,6 +1892,10 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
     s.cfg.route_scale = c.route_scale;
     s.cfg.swiglu_limit = c.swiglu_limit;
     s.cfg.shared_ungated = 1;
+    /* A container's own DSpark experts are OCP MXFP4, which r4d_ds41_mxfp4 serves. MXFP4 is retired
+     * for linears, but a container that carries a drafter declares its encoding (11-21 behaviour);
+     * the sidecar route is for non-expert weights only. */
+    s.cfg.allow_mxfp4 = 1;
     DS_TRY(MoeQ::probe(b, nm, l, s, &s.cfg));
     DS_TRY(L.moe.declare(b, nm, g, l, d.mw, s, false, false));
     L.post_f = op(b, "mhc_post", hcp, {}, { d.act.x, d.h1, d.post, d.comb }, { d.h0 });
@@ -1938,6 +1943,20 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     d.poff = decl_b(b, nm.f("dspark_pos_offset"), RAD_I32, { Q, 1 });
     d.apos = decl_b(b, nm.f("dspark_attn_pos"), RAD_I32, { Q, 1 });
     d.act.x = bf("dspark_ffn_normed", { Q, D });
+    /* MoeQ::declare validates the stage's activation pair when the experts are quantised (the
+     * device GEMM reads E4M3 codes plus their scales; a container's DSpark experts are OCP MXFP4),
+     * so declare them on the card and quantise into them. The pass issues dspark_ffn_q right
+     * before the MoE. A bf16 or GGUF-block drafter reads act.x alone. */
+    d.act.group = RAD_SCALE_GROUP;
+    d.act.q = decl_b(b, nm.f("dspark_ffn.q"), RAD_F8E4M3, { Q, D }, RAD_BUF_TRANSIENT);
+    d.act.s = decl_b(b, nm.f("dspark_ffn.s"), RAD_F32,
+                     { Q, (D + RAD_SCALE_GROUP - 1) / RAD_SCALE_GROUP }, RAD_BUF_TRANSIENT);
+    if (!d.act.q || !d.act.s) return RAD_E_INVAL;
+    d.ffn_q = op(b, "quant_act_fp8",
+                 { RAD_RANGE("M", 1, Q), RAD_INT("n", D), RAD_INT("group", RAD_SCALE_GROUP),
+                   RAD_STR("dtype", g.dtype) },
+                 {}, { d.act.x }, { d.act.q, d.act.s });
+    if (!d.ffn_q) return RAD_E_UNSUPPORTED;
     auto& mw = d.mw;
     mw.x = d.x;
     mw.h = d.act;
@@ -1950,6 +1969,14 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     mw.sorted = decl_b(b, nm.f("dspark_expert_sorted"), RAD_I32, { Q * d.top_k });
     mw.egu = bf("dspark_expert_gate_up", { Q * d.top_k, 2 * c.n_ff });
     mw.eff.x = bf("dspark_expert_ff", { Q * d.top_k, c.n_ff });
+    /* The down GEMM of a quantised expert reads the gated product's codes, so declare them; the
+     * block's gate quantiser writes them. A bf16 or GGUF-block drafter reads eff.x alone. */
+    mw.eff.group = RAD_SCALE_GROUP;
+    mw.eff.q = decl_b(b, nm.f("dspark_expert_ff.q"), RAD_F8E4M3, { Q * d.top_k, c.n_ff },
+                      RAD_BUF_TRANSIENT);
+    mw.eff.s = decl_b(b, nm.f("dspark_expert_ff.s"), RAD_F32,
+                      { Q * d.top_k, (c.n_ff + RAD_SCALE_GROUP - 1) / RAD_SCALE_GROUP },
+                      RAD_BUF_TRANSIENT);
     mw.edn = bf("dspark_expert_down", { Q * d.top_k, D });
     if (g.n_ff > 0) {
         mw.sgu = bf("dspark_shared_gate_up", { Q, 2 * g.n_ff });
@@ -2549,6 +2576,10 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
                     brows(d.pre_f, T), brows(d.post, T), brows(d.comb, T));
         RAD_ISSUE_N(x, L.col_f, T, brows(d.h1, T), brows(d.pre_a, T), brows(d.x, T));
         RAD_ISSUE_N(x, L.norm_f, T, brows(d.x, T), RAD_W(L.ffn_norm), brows(d.act.x, T));
+        /* The routed gate_up reads the normed input's codes when the stage's experts are
+         * quantised (a container's own DSpark experts are MXFP4); a bf16 drafter leaves the pair
+         * undeclared and the block reads act.x. */
+        if (d.ffn_q) RAD_ISSUE_N(x, d.ffn_q, T, brows(d.act.x, T), brows(d.act.q, T), brows(d.act.s, T));
         L.moe.step(x, batch);
         RAD_ISSUE_N(x, L.post_f, T, brows(d.act.x, T), brows(d.h1, T), brows(d.post, T), brows(d.comb, T),
                     brows(d.h0, T));
