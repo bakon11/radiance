@@ -85,8 +85,8 @@ Boot log (`S=~/.hermes/profiles/harbor-abl/cache/scratch/s34`):
 
 ```text
 I placement: encoder towers (925.85 MiB a rank) vram (default)
+I chat: template loaded (17134 bytes); tools=1 tool_calls=1 system=1 thinking=1 [1214 contract]
 I chat: reply format plugin:deepseek41: reasoning "<think>".."</think>"; section "<｜DSML｜ calls>".."</｜DSML｜ calls>"; calls """<｜DSML｜ invoke name=\""NAME"\">\n" "<｜DSML｜ parameter name=\""ARG"\""" string=\"true\">"|" string=\"false\">"VALUE"</｜DSML｜ parameter>" "</｜DSML｜ invoke>"""; grammar on "<｜DSML｜ calls>"
-I chat: reply format plugin:deepseek41: reasoning " thinking".."</think>"; section "｜DSML｜".."</s>"; calls """"<function="NAME">\n" "<parameter=\"ARG\"">"|" string="false">"VALUE"</parameter>" "</function>"""; grammar on "｜DSML｜"
 I media: images through 'vision'; an image resizes to at most 1806336 pixels (16380 patches a pass), a video to 1806336 pixels over all its frames
 I model DeepSeek-V4.1-Flash serves  (/v1/completions; /v1/chat/completions with tools and reasoning)
 I model DeepSeek-V4.1-Flash: ready
@@ -230,8 +230,9 @@ selection sha `394f0f7a05b6e2a523447ef89fc9913cb11d2ed81cac60bf8c5da95ae37213e6`
 
 The prose warm result matches the 2.9 hybrid daily. The code warm gap is prompt-lookup
 acceptance, not decode-step arithmetic: the 1214 code output differs from 2.9's, so the
-ngram lookup accepts far fewer drafts (`draft_n`/`draft_n_accepted` 60/3 and 36/2 here vs
-84/40 on 2.9), and prose has no drafts in either engine (`draft_n` absent vs 12/0).
+ngram lookup accepts far fewer drafts (1214 code `draft_n`/`draft_n_accepted` 60/3, 60/3,
+60/3, 48/3, 36/2 in pass 1 and 36/2 throughout pass 2, vs 84/40 on 2.9), and prose has no
+accepted drafts in either engine (2.9 proposes 12 and accepts 0; 1214 proposes none).
 
 ## Restore and close
 
@@ -262,8 +263,9 @@ $ sudo -n dmesg | grep -c 'MES(0) failed'
 2
 ```
 
-The timer tick at 22:34:47 ran with `serve-watchdog.service` result `success`, exit 0, and
-`:8010` still answered `/health`; `CURRENT` unchanged. No promotion.
+The watchdog ticks after restore (journalctl --user -u serve-watchdog.service: 22:32:47,
+22:34:53, 22:36:56, ...) all completed cleanly and `:8010` still answered `/health`;
+`CURRENT` unchanged. No promotion.
 
 ## Artifacts
 
