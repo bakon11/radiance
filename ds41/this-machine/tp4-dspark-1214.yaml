@@ -1,0 +1,42 @@
+# DeepSeek-V4.1-Flash-1214 uncensored with the container's native DSpark 5-token block
+# drafter + prompt-lookup hybrid, on the spare arm port (daily is :8010).
+# Same container, TP4 exact, 409600 ctx and fp8 KV as the daily; the DSpark keys:
+#   spec-ngram: 0              -- a declared draft head + spec-ngram is refused; the hybrid
+#                                 is draft-hybrid on with spec-ngram 0 (lookup fills in)
+#   num-speculative-tokens: 5  -- must equal the container's dspark.block_size
+#   draft-hybrid: on           -- prompt lookup (>=8-token match) verifies instead of head
+#   draft-expert-placement: host -- pin the drafter's ~1.68 GiB/rank MXFP4 experts in host pool
+#   host-pool-mib: 72000       -- trunk pool plus room for the host-pinned drafter experts
+#   prefill-room-gate: off     -- the 72 GiB host pool does not leave room for the gate
+# No drafter env is required: the 1214 container declares its MXFP4 DSpark experts itself
+# (deepseek41.cpp allow_mxfp4 + dspark_ffn.q/s declarations, source commit 6587ef94) and
+# the drafter dense weights are in the container, so no sidecar env is used.
+server:
+  host: 127.0.0.1
+  port: 8011
+models:
+  DeepSeek-V4.1-Flash:
+    model: /home/don/llms/models/rad/deepseek/iq2/ds41-1214-iq2xxs-iq3xxs36-39-atomic-uncensored.rad
+    tp: 4
+    tp-wire: exact
+    max-model-len: 409600
+    max-num-seqs: 4
+    prefill-staging: off
+    # 6144, not 8192: at 409600 the 8192-batch arena OOMs at startup (same as daily).
+    max-num-batched-tokens: 6144
+    busy-prefill-chunk: 1024
+    kv-cache-dtype: fp8
+    placement: expert_tiered
+    host-pool-mib: 72000
+    weights-disk-tier: true
+    ngram-placement: disk
+    prefix-resume: nearest
+    chat-template-kwargs: {"enable_thinking": false}
+    num-speculative-tokens: 5
+    spec-ngram: 0
+    draft-hybrid: on
+    draft-expert-placement: host
+    prefill-room-gate: off
+    checkpoint-interval: 8192
+    expert-profile: /home/don/llms/research/radiance/ds41-daily/xstats/expert-stats.json
+    expert-pin-top: 0.20
