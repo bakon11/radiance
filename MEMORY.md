@@ -21,6 +21,7 @@ Sections: **Decisions** (chosen, with the reason), **Dead ends** (tried, failed,
 - 2026-12-14 · harbor-abl · 31b-1214-encoding-fixes · gate 38908b84952b3e40 · passed
 - 2026-12-15 · harbor-abl · 32-1214-encoding-parity · gate 74c4b819e5e92065 · passed
 - 2026-12-14 · harbor-abl · 34-1214-stock-spare · stock 1214 boots on the slice build with its baked template (17134 B, [1214 contract]), embedded vision and no sidecar; HE 155/164 and GSM 196/200 pass the ±2 bar, cold 73.28/59.35 s, prose warm 53.39 tok/s matches 2.9 (53.19), code warm 49.05 vs 55.79 is prompt-lookup acceptance on 1214's different code output (2/36 drafts vs 40/84), not decode-step speed; no promotion, daily restored to ds41-29hybrid-20261214.
+- 2026-12-15 · harbor-abl · 34-1214-stock-spare · gate 5d9f3f68bd844810 · passed
 
 ## Dead ends
 
