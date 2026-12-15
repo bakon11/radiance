@@ -30,6 +30,7 @@ Sections: **Decisions** (chosen, with the reason), **Dead ends** (tried, failed,
 - 2026-12-15 · harbor-abl · 38-1214-tool-result-replay · gate 116817d22253fe7a · passed
 - 2026-12-15 · harbor-abl · 38-1214-tool-result-replay · gate 9e65effb040290ae · passed
 - 2026-12-15 · harbor-abl · 37-unsloth-dynamic-allocation · UD-IQ2_XXS dynamic allocation converted from the official 1214 source to `/home/don/llms/models-rad/deepseek/iq2/ds41-1214-ud-iq2xxs.rad` (312,218,279,936 B, 290.68 GiB weights, +25.39 GiB / +0.2858 bits-per-param vs stock) with `data/recipes/ds41-1214-unsloth-ud-iq2xxs.recipe` (1326 rules; +40 explicit `glm_router.correction_vl` casts, 583 changed, 0 removed; Unsloth `iq2_xs->iq2_xxs`, `iq2_s/q2_K->iq3_xxs`, `mxfp4->iq4_nl`, Engram-table q5_K->iq4_nl; no recipe-parser change needed). HE 161/164 (stock 155, uncensored daily 156), GSM 194/200 (stock/uncensored 196) — HE +6, GSM -2 within the ±2 bar; **future daily candidate**, `CURRENT` unchanged and daily `ds41-1214-uncensored-20261215` restored on `:8010` with watchdog active. The GGUF-header map reader and recipe generator are in `scripts/`; both Unsloth maps were read with 6.1 MB of range reads from 300-335 GB releases.
+- 2026-12-15 · harbor-abl · 37-unsloth-dynamic-allocation · gate 0915ba310f94f9ca · passed
 
 ## Dead ends
 
