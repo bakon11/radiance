@@ -3213,7 +3213,11 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
 static void step(RadCtx* x, const RadBatch* batch) {
     auto& m = *models[rad_rank(x)];
     /* The CED prefill keeps the 2.7 encoder/decoder split; decode stays on the 2.9 step. */
-    if (m.ced && m.ced_cut > 0 && batch->n_tok > 1024 && batch->n_out <= 1) {
+    /* The split assumes the attention world covers every rank (m.aw == m.g.world): at TP3 the
+     * attention-zero rank would otherwise take step_ced alone while the attention ranks take the
+     * full step, diverging on collective payloads/order. */
+    if (m.ced && m.ced_cut > 0 && m.aw == m.g.world && batch->n_tok > 1024 &&
+        batch->n_out <= 1) {
         step_ced(x, batch);
         return;
     }
