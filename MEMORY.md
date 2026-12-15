@@ -24,6 +24,7 @@ Sections: **Decisions** (chosen, with the reason), **Dead ends** (tried, failed,
 - 2026-12-15 · harbor-abl · 34-1214-stock-spare · gate 5d9f3f68bd844810 · passed
 - 2026-12-15 · harbor-abl · 35-1214-uncensored-build · gate b9cc2122c199ca37 · passed
 - 2026-12-15 · harbor-abl · 36-1214-daily-promote · promoted uncensored 1214 freeze ds41-1214-uncensored-20261215 to :8010, rollback ds41-29hybrid-20261214; gates on :8011: HE 156/164 (stock 1214 155, 2.9 160; judged on the 1214 baseline used in 34/35), GSM 196/200 (2.9 194), long4096 4/4, host soak PASS, mempress PASS (evicted 808-817 ms, MES 2->2), cold 73.44/59.17 s, warm 10-rep median code 48.74 / prose 53.08 tok/s, refusal 0.062, 25k prefill 3385 tok/s after promotion; tool_fire 02 tool-result replay is a known 400 follow-up.
+- 2026-12-15 · harbor-abl · 36-1214-daily-promote · gate 514a86f26f3686b7 · passed
 
 ## Dead ends
 
