@@ -28,5 +28,6 @@ Sections: **Decisions** (chosen, with the reason), **Dead ends** (tried, failed,
 
 - 2026-12-13 · slice-14 window · the 2.7 freeze takes ~270 s to drain on SIGTERM and needs the down.sh SIGKILL fallback; the 2.9 build drains at once. The 2.9 spare YAML must drop `prefill-staging` (not a 2.9 key); everything else is the daily's `daily-host.yaml` with `port: 8011`.
 - 2026-12-14 · harbor-abl · 32-1214-encoding-parity · the 1214 template's `1 <= reasoning_effort <= 100` hits a vendored Jinja chain-comparison failure ("Unknown operator <= between Boolean and Integer"), so integer reasoning-effort vectors are not usable; parity cases use the `low`/`high`/`max` aliases.
+- 2026-12-14 · harbor-abl · 33b-1214-convert-gpu · the conversion journal fingerprint binds the exact output path string: resuming the partial `.rad.part` needs `-o ...rad.part --resume` (passing `.rad` looks for `.rad.journal` and fails); the tool unlinks the journal on seal, then rename `.part` to `.rad`. The slice 33 journal also binds the scratch `1214-engram-tables.safetensors` (2-D `[2,4]`/`[2,24]` tables), not the canonical 1-D `native/engram-tables.safetensors`; do not swap them during a resume.
 
 ## Open questions
