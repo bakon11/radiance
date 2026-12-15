@@ -4083,6 +4083,24 @@ static std::string ds41_expected_prompt(std::string expected) {
     return expected;
 }
 
+/* The fixture stores the vision marker sanitized as «IMG» even in message text; the encoder's
+ * input is the real marker, so put its bytes back before ChatTemplate::apply. */
+static void ds41_expand_alias(Json& j) {
+    const std::string alias = "\xC2\xAB" "IMG" "\xC2\xBB";
+    const std::string marker = "<\xEF\xBD\x9C" "deepseek_image" "\xEF\xBD\x9C>";
+    if (j.is_string()) {
+        std::string s = j.get_ref<const std::string&>();
+        if (s.find(alias) == std::string::npos) return;
+        for (size_t at; (at = s.find(alias)) != std::string::npos;)
+            s.replace(at, alias.size(), marker);
+        j = Json(std::move(s));
+    } else if (j.is_array()) {
+        for (auto& v : j) ds41_expand_alias(v);
+    } else if (j.is_object()) {
+        for (auto kv : j.items()) ds41_expand_alias(kv.value());
+    }
+}
+
 static std::string ds41_ids(const std::vector<int32_t>& ids) {
     std::string out = "[";
     for (size_t i = 0; i < ids.size(); ++i) {
@@ -4138,8 +4156,10 @@ TEST(deepseek41_1214_matches_the_official_encoder_and_tokenizer) {
         opt.quiet = true;
         if (c.contains("reasoning_effort"))
             opt.template_kwargs["reasoning_effort"] = c.at("reasoning_effort").dump();
+        Json messages = c.at("messages");
+        ds41_expand_alias(messages);
         ChatPrompt p;
-        const int st = tmpl.apply(c.at("messages"), json(), opt, &p);
+        const int st = tmpl.apply(messages, json(), opt, &p);
         if (c.contains("refusal")) {
             if (st >= 0) {
                 ::radtest::fail(__FILE__, __LINE__,
