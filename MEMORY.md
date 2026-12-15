@@ -26,6 +26,7 @@ Sections: **Decisions** (chosen, with the reason), **Dead ends** (tried, failed,
 - 2026-12-15 · harbor-abl · 36-1214-daily-promote · promoted uncensored 1214 freeze ds41-1214-uncensored-20261215 to :8010, rollback ds41-29hybrid-20261214; gates on :8011: HE 156/164 (stock 1214 155, 2.9 160; judged on the 1214 baseline used in 34/35), GSM 196/200 (2.9 194), long4096 4/4, host soak PASS, mempress PASS (evicted 808-817 ms, MES 2->2), cold 73.44/59.17 s, warm 10-rep median code 48.74 / prose 53.08 tok/s, refusal 0.062, 25k prefill 3385 tok/s after promotion; tool_fire 02 tool-result replay is a known 400 follow-up.
 - 2026-12-15 · harbor-abl · 36-1214-daily-promote · gate 514a86f26f3686b7 · passed
 - 2026-12-15 · harbor-abl · 36-1214-daily-promote · gate 4e93429c0a36c63e · passed
+- 2026-12-15 · harbor-abl · 38-1214-tool-result-replay · shape_v41 now parses replayed OpenAI `tool_calls[].function.arguments` JSON strings into objects with the same bounds/wording as `bad_arguments`/`func_args_not_string` before the 1214 template runs (non-v41 2.9 path untouched); spare `:8011` tool_fire 3/3, 02 stream and non-stream 200 with the expected `labbox`/Ubuntu 26.04 answer; daily `ds41-1214-uncensored-20261215` restored on `:8010` with watchdog active, CURRENT unchanged; the frozen daily binary still carries the old unpatched build (no freeze refresh in this slice).
 
 ## Dead ends
 
