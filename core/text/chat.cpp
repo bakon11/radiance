@@ -792,12 +792,38 @@ static int v41_content(const ojson& m, const std::string& role, ojson* out, std:
     return RAD_E_INVAL;
 }
 
+/* OpenAI histories replay a call's arguments as a JSON string, while the 1214 template requires
+ * the parsed value. The non-v41 path gets this from the common-chat round-trip
+ * (func_args_not_string); render_v41 calls direct_apply with this shaped copy instead. Parse the
+ * strings here with the same bounds func_args_not_string uses -- bad_arguments has already
+ * probed them with those bounds for shape_v41. */
+static void v41_args_to_objects(ojson& m) {
+    const auto tcs = m.find("tool_calls");
+    if (tcs == m.end() || !tcs->is_array()) return;
+    for (ojson& tc : *tcs) {
+        if (!tc.is_object()) continue;
+        const auto fn = tc.find("function");
+        if (fn == tc.end() || !fn->is_object()) continue;
+        const auto args = fn->find("arguments");
+        if (args == fn->end() || !args->is_string()) continue;
+        bool over = false, deep = false;
+        ojson parsed = ojson::parse_bounded(args->get_ref<const std::string&>(),
+                                           kArgumentsValueBudget, kArgumentsMaxDepth,
+                                           &over, &deep);
+        if (!parsed.is_discarded() && !over && !deep) *args = std::move(parsed);
+    }
+}
+
 /* encoding.merge_tool_messages + sort_tool_results_by_call_order over the raw JSON. Everything
  * the common_chat_msg round-trip would drop (content_blocks, task, per-message tools, wo_eos,
  * mask) rides along on the copy. */
 static int shape_v41(const ojson& messages, ojson* out, std::string* why) {
     if (!messages.is_array()) {
         *why = "messages must be an array";
+        return RAD_E_INVAL;
+    }
+    if (const std::string bad = bad_arguments(messages); !bad.empty()) {
+        *why = bad;
         return RAD_E_INVAL;
     }
     out->clear();
@@ -818,6 +844,7 @@ static int shape_v41(const ojson& messages, ojson* out, std::string* why) {
         if (role != "user" && role != "tool") {
             ojson copy = m;
             copy["role"] = role;
+            v41_args_to_objects(copy);
             out->push_back(std::move(copy));
             continue;
         }

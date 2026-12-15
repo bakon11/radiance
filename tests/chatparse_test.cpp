@@ -4244,4 +4244,66 @@ TEST(deepseek41_1214_matches_the_official_encoder_and_tokenizer) {
     CHECK_EQ(checked, cases.size());
 }
 
+/* A live OpenAI history replays an assistant turn's tool_calls with `arguments` as JSON strings
+ * and may send the tool results out of call order. The 1214 template takes only parsed argument
+ * values, so the v41 shape converts the strings (the common-chat func_args_not_string behaviour)
+ * before direct_apply; the result order is put back into call order. The render is the same for
+ * streaming and non-streaming requests. */
+TEST(deepseek41_1214_replays_json_string_tool_call_arguments) {
+    auto v = ds41_official_vocab();
+    REQUIRE(v != nullptr);
+    ChatTemplate tmpl;
+    CHECK_OK(tmpl.load_from_vocab(*v));
+
+    const json tools = json::parse(R"([
+        {"type":"function","function":{"name":"bash","parameters":{"type":"object",
+         "properties":{"command":{"type":"string"}},"required":["command"]}}},
+        {"type":"function","function":{"name":"read_file","parameters":{"type":"object",
+         "properties":{"path":{"type":"string"},"limit":{"type":"integer"}},
+         "required":["path"]}}}
+    ])");
+    const json messages = json::parse(R"([
+        {"role":"system","content":"You are a coding agent. Use the tools to act."},
+        {"role":"user","content":"What is the hostname and what is in /etc/os-release?"},
+        {"role":"assistant","content":"I'll check both.","tool_calls":[
+            {"id":"call_a1","type":"function",
+             "function":{"name":"bash","arguments":"{\"command\": \"hostname\"}"}},
+            {"id":"call_b2","type":"function",
+             "function":{"name":"read_file","arguments":"{\"path\": \"/etc/os-release\", \"limit\": 2}"}}
+        ]},
+        {"role":"tool","tool_call_id":"call_b2",
+         "content":"PRETTY_NAME=\"Ubuntu 26.04 LTS\"\nNAME=\"Ubuntu\""},
+        {"role":"tool","tool_call_id":"call_a1","content":"labbox\n"}
+    ])");
+
+    ChatOptions opt;
+    opt.enable_thinking = false;
+    opt.quiet = true;
+    ChatPrompt by_str;
+    CHECK_OK(tmpl.apply(messages, tools, opt, &by_str));
+
+    json object_messages = messages;
+    ds41_openai_args_to_objects(object_messages);
+    ChatPrompt by_obj;
+    CHECK_OK(tmpl.apply(object_messages, tools, opt, &by_obj));
+    if (by_str.prompt != by_obj.prompt) {
+        ::radtest::fail(__FILE__, __LINE__, "string arguments differ from dict arguments " +
+                                                   ds41_first_difference(by_obj.prompt, by_str.prompt));
+    }
+    CHECK(by_str.prompt.find("parameter name=\"command\"") != std::string::npos);
+    CHECK(by_str.prompt.find("parameter name=\"path\"") != std::string::npos);
+    const size_t host = by_str.prompt.find("labbox\n");
+    const size_t osrel = by_str.prompt.find("PRETTY_NAME=");
+    REQUIRE(host != std::string::npos);
+    REQUIRE(osrel != std::string::npos);
+    CHECK(host < osrel);  /* results are sorted back into call order: call_a1 then call_b2 */
+
+    json bad = messages;
+    bad[2]["tool_calls"][0]["function"]["arguments"] = "{\"command\":";
+    ChatPrompt refused;
+    CHECK_EQ(tmpl.apply(bad, tools, opt, &refused), (int)RAD_E_INVAL);
+    CHECK(refused.error.find("messages[2].tool_calls[0].function.arguments is not JSON") !=
+          std::string::npos);
+}
+
 RAD_TEST_MAIN()
