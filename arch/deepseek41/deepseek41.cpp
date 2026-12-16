@@ -507,12 +507,18 @@ struct Model {
     bool ced = false;
     /* The band's staging copies: a cast each, in place (same dtype), rows [R0, R0+T) moved to
      * [0, T) and the final norm's rows [0, T) moved back to [R0, R0+T). The band's own {0, rows}
-     * cu_seqlens and its window group's `used` are transients written from one pinned host block
-     * (ced_bounds) every step the band runs. */
+     * cu_seqlens and its window group's `used` are transients written from an immutable pinned
+     * host triplet per distinct row count (ced_bounds) every step the band runs. */
     rad_op ced_h_in = 0, ced_p_in = 0, ced_h_out = 0;
     rad_buf ced_cu = 0, ced_used = 0;
-    int32_t* ced_cu_h = nullptr;   /* pinned: {0, rows, used} */
-    bool ced_cu_tried = false;
+    /* One immutable pinned {0, rows, rows} triplet per distinct band tail row count: a queued H2D
+     * copy may still read its block after the host starts the next step, so a block is never
+     * rewritten. Freed when the model is replaced or the plugin closes. */
+    std::map<int64_t, int32_t*> ced_bounds_h;
+    ~Model() {
+        for (auto& e : ced_bounds_h)
+            if (e.second) rad_dev_free(e.second, RAD_MEM_HOST_PINNED);
+    }
     /* kTrimOnes: the shared arm's ones plane filled once a step, not once a layer. */
     rad_op shared_one = 0;
 };
@@ -1140,8 +1146,8 @@ static int buffers(RadBuilder* b, Model& m) {
     /* attention.ced_replay: the band's staging (step()), a plane of the encoder half's shared
      * state each, moved to the front of the same plane; the row range is one band, window +
      * max_spec. `cast` with the same dtype either way is the copy. The band's own {0, rows}
-     * cu_seqlens and its window group's `used` are declared here, written from the pinned host
-     * copy (ced_bounds) every step the band runs. */
+     * cu_seqlens and its window group's `used` are declared here, written from an immutable pinned
+     * host triplet per distinct row count (ced_bounds) every step the band runs. */
     if (m.ced && m.ced_cut > 0) {
         const auto cpop = [&](rad_buf h, int64_t n, const char* dt) {
             return op(b, "cast",
@@ -2642,30 +2648,35 @@ static void mix_f_beside(RadCtx* x, void* a) {
 }
 
 /* attention.ced_replay: the band's {0, rows} cu_seqlens and its window group's `used`, on the
- * card. Both are transients, written on the step's stream from one pinned host block. `used` = the
- * band's rows puts the kernel's read floor (last + 1 - used) at the band's first row, which is why
- * the band's block table row is shifted by the same first block. Null when the band cannot run: no
- * pinned host memory, or no buffer. */
+ * card. Both are transients, written on the step's stream from one immutable pinned host triplet
+ * per distinct `rows` (ced_bounds_h): the block is written once and never rewritten, so a queued
+ * H2D copy of this step cannot read a value a later step put there. `used` = the band's rows puts
+ * the kernel's read floor (last + 1 - used) at the band's first row, which is why the band's
+ * block table row is shifted by the same first block. Null when the band cannot be put on the
+ * card; the caller fails the step rather than silently taking a different schedule on one rank. */
 static const int32_t* ced_bounds(RadCtx* x, Model& m, int64_t rows) {
     if (!m.ced_cu || !m.ced_used) return nullptr;
-    if (!m.ced_cu_h) {
-        if (m.ced_cu_tried) return nullptr;
-        m.ced_cu_tried = true;
-        m.ced_cu_h = (int32_t*)rad_dev_alloc(4 * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED);
-        if (!m.ced_cu_h) {
+    int32_t* h = nullptr;
+    const auto it = m.ced_bounds_h.find(rows);
+    if (it != m.ced_bounds_h.end()) {
+        h = it->second;
+    } else {
+        h = (int32_t*)rad_dev_alloc(4 * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED);
+        if (!h) {
             std::fprintf(stderr, "radiance: deepseek41: no pinned host memory for the CED band's "
-                                 "window bounds; the prefill split is off\n");
+                                 "window bounds (rows=%lld)\n", (long long)rows);
             return nullptr;
         }
+        h[0] = 0;
+        h[1] = (int32_t)rows;
+        h[2] = (int32_t)rows;   /* the group's `used`: one sequence in the band */
+        m.ced_bounds_h.emplace(rows, h);
     }
-    m.ced_cu_h[0] = 0;
-    m.ced_cu_h[1] = (int32_t)rows;
-    m.ced_cu_h[2] = (int32_t)rows;   /* the group's `used`: one sequence in the band */
     int32_t* d = (int32_t*)rad_buf_ptr(x, m.ced_cu);
     int32_t* u = (int32_t*)rad_buf_ptr(x, m.ced_used);
     if (!d || !u ||
-        rad_memcpy_async(d, m.ced_cu_h, 2 * (int64_t)sizeof(int32_t), rad_stream(x)) != RAD_OK ||
-        rad_memcpy_async(u, m.ced_cu_h + 2, (int64_t)sizeof(int32_t), rad_stream(x)) != RAD_OK)
+        rad_memcpy_async(d, h, 2 * (int64_t)sizeof(int32_t), rad_stream(x)) != RAD_OK ||
+        rad_memcpy_async(u, h + 2, (int64_t)sizeof(int32_t), rad_stream(x)) != RAD_OK)
         return nullptr;
     return d;
 }
@@ -2788,8 +2799,15 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
                 * `R0c >= bs_w` relaxation overlapped them and returned 0/32, KL 15.4.) */
                R0c >= ced_tail &&
                R0c / bs_w + (ced_tail + bs_w - 1) / bs_w <= wb->block_table_pitch;
-    const int32_t* ced_cu = ced ? ced_bounds(x, m, ced_tail) : nullptr;
-    if (!ced_cu) ced = false;
+    const int32_t* ced_cu = nullptr;
+    if (ced) {
+        ced_cu = ced_bounds(x, m, ced_tail);
+        if (!ced_cu) {
+            rad_step_fail(x, "deepseek41: the CED band's window bounds could not be put on the card "
+                             "(no pinned host memory, or the copy failed)");
+            return;
+        }
+    }
     const int64_t R0 = ced ? R0c : 0;   /* the band's first row */
     /* The encoder pass runs layers 0..cut-1 whole *and* the cut layer's KV-only duty (its
      * compressor, indexer and window store over every row) -- that is the loop bound cut+1, and
