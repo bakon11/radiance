@@ -268,7 +268,10 @@ GIT_TERMINAL_PROMPT=0 bun workflow/src/cli.ts gate radiance-1214-hip \
   --repo /home/don/llms/research/radiance-r25m/.worktrees/night/46-ced-ab --json
 ```
 
-Result: pending final run (pre-report run passed: digest `6c7f6223978dc5e0`).
+Result: `verdict: pass`, `status: passed`, digest `680bb64da6ebd034`; configure exit 0, build
+exit 0. Evidence:
+`/home/don/llms/research/harbor/.harbor/evidence/2026-12-16T02-24-20-088Z-radiance-1214-hip-680bb64da6ebd034.json`;
+`build/bin/radiance` present (24,752,016 B).
 
 ## Artifacts
 
