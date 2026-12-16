@@ -3662,6 +3662,25 @@ static void step(RadCtx* x, const RadBatch* batch) {
     }
 }
 
+/* rad_arch_pass_key. A pass that step() routes to step_ced() issues the band's bounds outside the
+ * op graph: ced_bounds() writes the pinned host triplet and enqueues its H2D copies on the step's
+ * stream, but a recorded pass skips arch_step() on replay, so those copies are not refreshed (and
+ * the pinned source can change under a later live step). Such a pass must run live every time, so
+ * it returns 0. Every other pass issues the stock step(), whose geometry is already in the
+ * batch's shapes/pointers that Ctx::pass_key mixes; a nonzero key keeps its tape. */
+static uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t*) {
+    if (!c || !batch) return 0;
+    const int rank = rad_rank(c);
+    if (rank < 0 || rank >= MAX_RANKS || !models[rank]) return 0;
+    const Model& m = *models[rank];
+    /* step()'s dispatch to step_ced(): a single-chunk prefill when the model's shape admits the
+     * encoder/decoder split and the attention world covers every rank. */
+    if (m.ced && m.ced_cut > 0 && m.aw == m.g.world && batch->n_tok > 1024 &&
+        batch->n_out <= 1)
+        return 0;
+    return 1;
+}
+
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     /* --kv-cache-dtype fp8: the compressed latent and index keys as exact E4M3 entries (declare) */
@@ -3697,4 +3716,8 @@ RAD_ARCH_CHAT_FORMAT(deepseek41)
 RAD_ARCH_PLUGIN(deepseek41, "deepseek41", "", "0.1.0",
                 "DeepSeek-V4.1: hyper-connection streams, window + sparse compressed latent "
                 "attention, sqrt(softplus) MoE, Engram")
+extern "C" uint64_t rad_arch_pass_key(RadCtx* c, const RadBatch* batch,
+                                      const int32_t* used_max_h) {
+    return deepseek41::pass_key(c, batch, used_max_h);
+}
 #endif
