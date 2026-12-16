@@ -2717,6 +2717,49 @@ static bool ced_taps_safe(const Dsp& d, int ced_cut, int64_t ced_tail, int64_t w
     return !above || ced_tail >= window;
 }
 
+/* The CED split's exact gate: the conditions step_ced() checks before it runs the encoder half
+ * over every row and the decoder band over the tail. Shared with pass_key(), which returns 0
+ * only when step() routes a pass to step_ced() and this gate takes the split (the band's bounds
+ * are then issued outside the op graph through ced_bounds()). A fallback pass -- multi-sequence,
+ * mixed prefill+decode, draft or encoder pass, sub-band chunk, or a wskip/DSpark-tap refusal --
+ * keeps its tape. */
+static bool ced_split_gate(const Model& m, const RadBatch* batch, const RadKVGroupBatch* wb,
+                           CedBandGeom* geom_out, int64_t* wskip_out) {
+    const auto& c = m.c;
+    const auto& g = m.g;
+    const int64_t T = batch ? batch->n_tok : 0;
+    const int64_t n_issue = (int64_t)m.layers.size();
+    const int64_t bs_w = m.win_bs > 1 ? m.win_bs : 16;
+    const CedBandGeom bg = ced_band_geom(T, n_issue, m.ced_cut, c.window, g.max_spec,
+                                         m.c.ced_band_rows, bs_w);
+    if (geom_out) *geom_out = bg;
+    if (wskip_out) *wskip_out = 0;
+    if (!batch) return false;
+    int64_t wskip = 0;
+    const bool ok = m.ced && m.ced_cut > 0 && !m.zero &&
+                    batch->draft_pass == 0 && batch->enc_n_patch <= 0 &&
+                    batch->n_seq_decode == 0 && batch->n_seq == 1 && batch->n_spec <= 0 &&
+                    batch->n_out <= 1 && (bg.R0c >= bg.band_rows || m.c.ced_force > 0) &&
+                    /* The staging copies move [R0, R0 + tail) to [0, tail): the gate keeps the
+                     * copy's source and destination disjoint. band_rows is the depth the replay
+                     * needs; the tail is what the copy moves, and block-aligned R0c can sit up to
+                     * a block below it at the boundary, so state the copy's own condition rather
+                     * than infer it. (The 12-06 `R0c >= bs_w` relaxation overlapped them and
+                     * returned 0/32, KL 15.4.) */
+                    bg.R0c >= bg.ced_tail &&
+                    /* The window-table rebasing must be in range and block-aligned; a null host
+                     * mirror or a non-aligned/out-of-pitch shift refuses the split cleanly (the
+                     * same answer on every rank) rather than reading a wrong row. */
+                    ced_wskip(wb, T, bg.ced_tail, bs_w, &wskip) &&
+                    /* DSpark taps above the cut are written only over the band; their drafter
+                     * reads the trailing cache window, so the split needs a band tail covering
+                     * it. */
+                    ced_taps_safe(m.dsp, m.ced_cut, bg.ced_tail,
+                                  c.window + m.dsp.block + (g.max_spec > 0 ? g.max_spec : 0));
+    if (ok && wskip_out) *wskip_out = wskip;
+    return ok;
+}
+
 /* attention.ced_replay: the band's {0, rows} cu_seqlens and its window group's `used`, on the
  * card. Both are transients, written on the step's stream from one immutable pinned host triplet
  * per distinct `rows` (ced_bounds_h): the block is written once and never rewritten, so a queued
@@ -2852,30 +2895,11 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
      * back, so an exact replay needs one window a decoder layer (measured: 2,575 rows bit-exact,
      * window+spec 133 not). attention.ced_band_rows overrides it for experiments. */
     const int64_t n_issue = (int64_t)m.layers.size();
-    const int64_t bs_w = m.win_bs > 1 ? m.win_bs : 16;
-    const CedBandGeom bg = ced_band_geom(T, n_issue, m.ced_cut, c.window, g.max_spec,
-                                         m.c.ced_band_rows, bs_w);
-    const int64_t band_rows = bg.band_rows;
+    CedBandGeom bg{};
+    int64_t wskip_ced = 0;
+    const bool ced = ced_split_gate(m, batch, wb, &bg, &wskip_ced);
     const int64_t R0c = bg.R0c;
     const int64_t ced_tail = bg.ced_tail;
-    int64_t wskip_ced = 0;
-    bool ced = m.ced && m.ced_cut > 0 && !m.zero &&
-               batch->n_seq_decode == 0 && batch->n_seq == 1 && batch->n_spec <= 0 &&
-               batch->n_out <= 1 && (R0c >= band_rows || m.c.ced_force > 0) &&
-               /* The staging copies move [R0, R0 + tail) to [0, tail): the gate keeps the copy's
-                * source and destination disjoint. band_rows is the depth the replay needs; the tail
-                * is what the copy moves, and block-aligned R0c can sit up to a block below it at the
-                * boundary, so state the copy's own condition rather than infer it. (The 12-06
-                * `R0c >= bs_w` relaxation overlapped them and returned 0/32, KL 15.4.) */
-               R0c >= ced_tail &&
-               /* The window-table rebasing must be in range and block-aligned; a null host
-                * mirror or a non-aligned/out-of-pitch shift refuses the split cleanly (the same
-                * answer on every rank) rather than reading a wrong row. */
-               ced_wskip(wb, batch->n_tok, ced_tail, bs_w, &wskip_ced) &&
-               /* DSpark taps above the cut are written only over the band; their drafter reads
-                * the trailing cache window, so the split needs a band tail covering it. */
-               ced_taps_safe(m.dsp, m.ced_cut, ced_tail,
-                             c.window + m.dsp.block + (g.max_spec > 0 ? g.max_spec : 0));
     const int32_t* ced_cu = nullptr;
     if (ced) {
         ced_cu = ced_bounds(x, m, ced_tail);
@@ -3767,12 +3791,13 @@ static void step(RadCtx* x, const RadBatch* batch) {
     }
 }
 
-/* rad_arch_pass_key. A pass that step() routes to step_ced() issues the band's bounds outside the
- * op graph: ced_bounds() writes the pinned host triplet and enqueues its H2D copies on the step's
- * stream, but a recorded pass skips arch_step() on replay, so those copies are not refreshed (and
- * the pinned source can change under a later live step). Such a pass must run live every time, so
- * it returns 0. Every other pass issues the stock step(), whose geometry is already in the
- * batch's shapes/pointers that Ctx::pass_key mixes; a nonzero key keeps its tape. */
+/* rad_arch_pass_key. A pass that step() routes to step_ced() and that actually takes the CED
+ * split issues the band's bounds outside the op graph: ced_bounds() writes the pinned host
+ * triplet and enqueues its H2D copies on the step's stream, but a recorded pass skips
+ * arch_step() on replay, so those copies are not refreshed (and the pinned source can change
+ * under a later live step). Such a pass must run live every time, so it returns 0. A fallback
+ * pass -- one that runs step_ced()'s full path or step()'s stock path -- issues no band bounds
+ * and keeps its tape: 1 is the normal key. */
 static uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t*) {
     if (!c || !batch) return 0;
     const int rank = rad_rank(c);
@@ -3780,8 +3805,11 @@ static uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t*) {
     const Model& m = *models[rank];
     /* step()'s dispatch to step_ced(): a single-chunk prefill when the model's shape admits the
      * encoder/decoder split and the attention world covers every rank. */
-    if (ced_prefill_dispatch(m, batch)) return 0;
-    return 1;
+    if (!ced_prefill_dispatch(m, batch)) return 1;
+    /* Only step_ced()'s exact split gate needs the live pass; a multi-seq, mixed, draft/encoder,
+     * sub-band or refused-wskip/tap prefill stays keyed. */
+    const RadKVGroupBatch* wb = kv_batch(batch, m.win);
+    return ced_split_gate(m, batch, wb, nullptr, nullptr) ? 0 : 1;
 }
 
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
