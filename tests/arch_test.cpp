@@ -20461,6 +20461,14 @@ TEST(deepseek41_ced_pass_key_is_exact_split_gate) {
     CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
     used = 6144;
 
+    /* The window group must carry its slot mapping and be present in the batch. */
+    kvb.slot_mapping = nullptr;
+    CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
+    kvb.slot_mapping = slot_mapping;
+    b.n_kv_groups = 0;
+    CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
+    b.n_kv_groups = 1;
+
     /* DSpark tap above the cut needs the band tail to cover the drafter window. */
     deepseek41::models[0]->c.window = 1;
     deepseek41::models[0]->g.max_spec = 0;

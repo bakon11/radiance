@@ -2749,7 +2749,10 @@ static bool ced_split_gate(const Model& m, const RadBatch* batch, const RadKVGro
                     bg.R0c >= bg.ced_tail &&
                     /* The window-table rebasing must be in range and block-aligned; a null host
                      * mirror or a non-aligned/out-of-pitch shift refuses the split cleanly (the
-                     * same answer on every rank) rather than reading a wrong row. */
+                     * same answer on every rank) rather than reading a wrong row. The window
+                     * group must also carry its slot mapping (step_ced refuses the step without
+                     * it before the split gate). */
+                    wb && wb->slot_mapping &&
                     ced_wskip(wb, T, bg.ced_tail, bs_w, &wskip) &&
                     /* DSpark taps above the cut are written only over the band; their drafter
                      * reads the trailing cache window, so the split needs a band tail covering
