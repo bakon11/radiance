@@ -20366,34 +20366,122 @@ TEST(deepseek41_ced_taps_safe_requires_band_to_cover_drafter_window) {
     CHECK(ced_taps_safe(d, 20, 0, 138));
 }
 
-/* rad_arch_pass_key returns 0 exactly for the passes step() routes to step_ced(); every decode,
- * normal prefill, non-CED and attention-zero (TP3) pass stays keyed (1). */
-TEST(deepseek41_ced_prefill_dispatch_is_the_unkeyed_pass_key_predicate) {
+/* rad_arch_pass_key returns 0 exactly when step() routes a pass to step_ced() AND step_ced()'s
+ * split gate takes the CED split (where ced_bounds() is issued outside the op graph). Multi-seq,
+ * mixed/decode, spec/draft/encoder, sub-band, wskip/tap-refused and non-CED/attention-zero
+ * passes stay keyed (1) so tape replay is preserved. */
+TEST(deepseek41_ced_pass_key_is_exact_split_gate) {
     auto saved = std::move(deepseek41::models[0]);
     auto m = std::make_unique<deepseek41::Model>();
     m->ced = true;
     m->ced_cut = 20;
     m->aw = 4;
     m->g.world = 4;
+    m->layers.resize(40);
+    m->c.window = 128;
+    m->g.max_spec = 5;
+    m->win_bs = 16;
+    m->win = 7;
+    m->dsp.on = true;
+    m->dsp.block = 5;
+    m->dsp.taps = { 37, 38, 39 };
     deepseek41::models[0] = std::move(m);
+
+    int32_t block_table[64] = {}, slot_mapping[8192] = {};
+    int32_t used = 6144;
+    RadKVGroupBatch kvb{};
+    kvb.group = deepseek41::models[0]->win;
+    kvb.block_table = block_table;
+    kvb.slot_mapping = slot_mapping;
+    kvb.block_table_pitch = 1024;
+    kvb.seqused_h = &used;
 
     RadCtx ctx{};
     ctx.rank = 0;
     RadBatch b{};
     b.n_tok = 6144;
+    b.n_seq = 1;
     b.n_out = 1;
+    b.n_seq_decode = 0;
+    b.n_spec = 0;
+    b.n_kv_groups = 1;
+    b.kv = &kvb;
+
+    /* Single-seq CED-eligible prefill: key 0. */
     CHECK(deepseek41::ced_prefill_dispatch(*deepseek41::models[0], &b));
     CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)0);
 
+    /* Multi-sequence prefill stays keyed. */
+    b.n_seq = 2;
+    CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
+    b.n_seq = 1;
+
+    /* Mixed prefill+decode (and pure decode) stays keyed. */
+    b.n_seq_decode = 1;
+    CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
+    b.n_tok = 1;
+    used = 1;
+    b.n_seq = 1;
+    b.n_out = 1;
+    b.n_tok_decode = 1;
+    CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
+    b.n_tok = 6144;
+    used = 6144;
+    b.n_seq_decode = 0;
+    b.n_tok_decode = 0;
+
+    /* Speculative verify rows and the draft/encoder passes stay keyed. */
+    b.n_spec = 1;
+    CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
+    b.n_spec = 0;
+    b.draft_pass = -1;
+    CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
+    b.draft_pass = 3;
+    CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
+    b.draft_pass = 0;
+    b.enc_n_patch = 9;
+    CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
+    b.enc_n_patch = 0;
+
+    /* Sub-band chunk: 5,140 refuses (R0c 2560 < tail 2580); 5,141 splits. */
+    b.n_tok = 5141;
+    used = 5141;
+    CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)0);
+    b.n_tok = 5140;
+    used = 5140;
+    CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
+    b.n_tok = 6144;
+    used = 6144;
+
+    /* wskip refusal: no host mirror, or a span that is not block-aligned. */
+    kvb.seqused_h = nullptr;
+    CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
+    kvb.seqused_h = &used;
+    used = 6143;
+    CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
+    used = 6144;
+
+    /* DSpark tap above the cut needs the band tail to cover the drafter window. */
+    deepseek41::models[0]->c.window = 1;
+    deepseek41::models[0]->g.max_spec = 0;
+    deepseek41::models[0]->dsp.block = 100;
+    CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
+    deepseek41::models[0]->c.window = 128;
+    deepseek41::models[0]->g.max_spec = 5;
+    deepseek41::models[0]->dsp.block = 5;
+
+    /* Dispatch threshold / n_out / attention world / CED shape gates stay keyed. */
     b.n_out = 2;
-    CHECK(!deepseek41::ced_prefill_dispatch(*deepseek41::models[0], &b));
     CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
     b.n_out = 1;
     b.n_tok = 1024;
+    used = 1024;
     CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
     b.n_tok = 1025;
-    CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)0);
-
+    used = 1025;
+    CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);  /* still sub-band */
+    b.n_tok = 6144;
+    used = 6144;
     deepseek41::models[0]->aw = 3;   /* TP3: attention-zero rank stays on the stock path */
     CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
     deepseek41::models[0]->aw = 4;
@@ -20403,6 +20491,9 @@ TEST(deepseek41_ced_prefill_dispatch_is_the_unkeyed_pass_key_predicate) {
     deepseek41::models[0]->ced = false;
     CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
     deepseek41::models[0]->ced = true;
+    deepseek41::models[0]->zero = true;
+    CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
+    deepseek41::models[0]->zero = false;
 
     CHECK_EQ(deepseek41::pass_key(nullptr, &b, nullptr), (uint64_t)0);
     CHECK_EQ(deepseek41::pass_key(&ctx, nullptr, nullptr), (uint64_t)0);
