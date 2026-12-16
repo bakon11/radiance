@@ -97,6 +97,13 @@ namespace llama_dense_fp8 = llama_fp8;
 #include "../arch/qwenimageeditplus/qwenimageeditplus.cpp"
 /* Ideogram 4.6: thirteen tapped layers of Qwen3-VL, a single-stream DiT and FLUX.2's VAE. */
 #include "../arch/ideogram46/ideogram46.cpp"
+/* DeepSeek-V4.1: its CED prefill split's pure gates (cut/shape, band geometry, window-table
+ * shift, DSpark tap window, unkeyed-prefill pass key). */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "../arch/deepseek41/deepseek41.cpp"
+#pragma GCC diagnostic pop
+#undef DS_TRY
 
 /* ==================================================================== fixtures and helpers */
 namespace {
@@ -20189,4 +20196,215 @@ TEST(ideogram46_serves_iq8r_linears_on_int8_activations) {
             for (const auto& buf : b.bufs) CHECK(buf.d.dtype != (uint32_t)RAD_F8E4M3);
             ideo_run_passes(b, rank, world);
         }
+}
+
+/* ==================================================================== DeepSeek-V4.1 CED gates */
+
+/* The split is only the card's schedule at half depth with a ratio<=1 cut and decoder half and no
+ * Engram layer at or past the cut; the last kv source is the cut. */
+TEST(deepseek41_ced_shape_gate_requires_half_depth_cut_ratio_and_early_engram) {
+    auto base = [] {
+        deepseek41::Cfg c;
+        c.n_layer = 40;
+        c.kv_src = { 2, 8, 14, 20 };
+        c.ratio.assign(40, 1);
+        c.ple = { 1, 14 };
+        return c;
+    };
+    int cut = -99;
+    {
+        const auto c = base();
+        CHECK(deepseek41::ced_shape_gate(c, &cut));
+        CHECK_EQ(cut, 20);
+    }
+    {
+        auto c = base();
+        c.kv_src.clear();
+        cut = -99;
+        CHECK(!deepseek41::ced_shape_gate(c, &cut));
+        CHECK_EQ(cut, -1);
+    }
+    {
+        auto c = base();
+        c.kv_src = { 2, 8, 14, 19 };
+        cut = -99;
+        CHECK(!deepseek41::ced_shape_gate(c, &cut));
+        CHECK_EQ(cut, 19);
+    }
+    {
+        auto c = base();
+        c.ratio[20] = 2;
+        CHECK(!deepseek41::ced_shape_gate(c, &cut));
+    }
+    {
+        auto c = base();
+        c.ratio[39] = 2;
+        CHECK(!deepseek41::ced_shape_gate(c, &cut));
+    }
+    {
+        auto c = base();
+        c.ple = { 1, 20 };
+        CHECK(!deepseek41::ced_shape_gate(c, &cut));
+    }
+    {
+        auto c = base();
+        c.ratio.resize(20);
+        CHECK(!deepseek41::ced_shape_gate(c, &cut));
+    }
+}
+
+/* The band depth is one window a decoder layer (2,565 rows at 40 layers, cut 20, window 128,
+ * max_spec 5), R0c is block-aligned, and the disjoint-staging gate (R0c>=band_rows and
+ * R0c>=ced_tail) first engages at 5,141 tokens: 4,096 gives R0c=1,520 < tail=2,576 and refuses. */
+TEST(deepseek41_ced_band_gate_refuses_4k_and_engages_at_5141) {
+    using deepseek41::ced_band_geom;
+    const auto g4k = ced_band_geom(4096, 40, 20, 128, 5, 0, 16);
+    CHECK_EQ(g4k.band_min, (int64_t)2565);
+    CHECK_EQ(g4k.band_rows, (int64_t)2565);
+    CHECK_EQ(g4k.R0c, (int64_t)1520);
+    CHECK_EQ(g4k.ced_tail, (int64_t)2576);
+    CHECK(!(g4k.R0c >= g4k.band_rows && g4k.R0c >= g4k.ced_tail));
+
+    const auto g5140 = ced_band_geom(5140, 40, 20, 128, 5, 0, 16);
+    CHECK_EQ(g5140.R0c, (int64_t)2560);
+    CHECK_EQ(g5140.ced_tail, (int64_t)2580);
+    CHECK(!(g5140.R0c >= g5140.band_rows && g5140.R0c >= g5140.ced_tail));
+
+    const auto g5141 = ced_band_geom(5141, 40, 20, 128, 5, 0, 16);
+    CHECK_EQ(g5141.R0c, (int64_t)2576);
+    CHECK_EQ(g5141.ced_tail, (int64_t)2565);
+    CHECK(g5141.R0c >= g5141.band_rows && g5141.R0c >= g5141.ced_tail);
+
+    const auto g5152 = ced_band_geom(5152, 40, 20, 128, 5, 0, 16);
+    CHECK_EQ(g5152.R0c, (int64_t)2576);
+    CHECK_EQ(g5152.ced_tail, (int64_t)2576);
+    CHECK(g5152.R0c >= g5152.band_rows && g5152.R0c >= g5152.ced_tail);
+
+    /* attention.ced_band_rows raises the depth only; max_spec <= 0 counts as 0. */
+    const auto raised = ced_band_geom(6000, 40, 20, 128, 5, 3000, 16);
+    CHECK_EQ(raised.band_rows, (int64_t)3000);
+    CHECK_EQ(raised.R0c, (int64_t)2992);
+    const auto lower = ced_band_geom(6000, 40, 20, 128, 5, 1000, 16);
+    CHECK_EQ(lower.band_rows, (int64_t)2565);
+    CHECK_EQ(ced_band_geom(4096, 40, 20, 128, 0, 0, 16).band_min,
+             ced_band_geom(4096, 40, 20, 128, -7, 0, 16).band_min);
+}
+
+/* The window-table shift is taken only from a present host mirror whose held span covers the
+ * step, whose band start is block-aligned, and whose rebased row stays inside the table pitch. */
+TEST(deepseek41_ced_wskip_validates_host_mirror_alignment_and_pitch) {
+    using deepseek41::ced_wskip;
+    int32_t bt[640] = {};
+    int32_t used = 6153;
+    RadKVGroupBatch wb{};
+    wb.block_table = bt;
+    wb.block_table_pitch = 400;
+    wb.seqused_h = &used;
+    int64_t wskip = -1;
+    /* T=6153, tail=2569: span 3584 = 224 blocks, ceil(2569/16)=161, 224+161=385 <= 400. */
+    CHECK(ced_wskip(&wb, 6153, 2569, 16, &wskip));
+    CHECK_EQ(wskip, (int64_t)224);
+
+    /* All five refusals: missing host mirror, short span, negative span, non-aligned start,
+     * over-pitch row. None leaves `wskip` as a stale/negative row. */
+    wb.seqused_h = nullptr;
+    CHECK(!ced_wskip(&wb, 6153, 2569, 16, &wskip));
+    CHECK_EQ(wskip, (int64_t)0);
+    wb.seqused_h = &used;
+    used = 6152;   /* used < n_tok */
+    CHECK(!ced_wskip(&wb, 6153, 2569, 16, &wskip));
+    used = 6153;
+    CHECK(!ced_wskip(&wb, 6153, 6154, 16, &wskip));
+    used = 6154;   /* 3585 positions is not a whole block */
+    CHECK(!ced_wskip(&wb, 6153, 2569, 16, &wskip));
+    used = 6153;
+    wb.block_table_pitch = 384;    /* 385 blocks needed */
+    CHECK(!ced_wskip(&wb, 6153, 2569, 16, &wskip));
+    wb.block_table_pitch = 385;
+    CHECK(ced_wskip(&wb, 6153, 2569, 16, &wskip));
+    CHECK_EQ(wskip, (int64_t)224);
+
+    CHECK(!ced_wskip(&wb, 6153, 2569, 0, &wskip));
+    wb.block_table = nullptr;
+    CHECK(!ced_wskip(&wb, 6153, 2569, 16, &wskip));
+
+    /* A later chunk's rebased table: used=10000, tail=2560 -> span 7440 = 465 blocks,
+     * ceil(2560/16)=160, total 625. */
+    int32_t bt2[640] = {};
+    int32_t used2 = 10000;
+    RadKVGroupBatch wb2{};
+    wb2.block_table = bt2;
+    wb2.block_table_pitch = 625;
+    wb2.seqused_h = &used2;
+    CHECK(ced_wskip(&wb2, 6153, 2560, 16, &wskip));
+    CHECK_EQ(wskip, (int64_t)465);
+    wb2.block_table_pitch = 624;
+    CHECK(!ced_wskip(&wb2, 6153, 2560, 16, &wskip));
+}
+
+/* DSpark taps above the CED cut (live container: 37/38/39 > 20) are written only over the band
+ * rows; the drafter reads its trailing cache window (128+5+5=138), so the split requires the band
+ * tail to cover it. Taps at or below the cut are written for every row by the encoder pass. */
+TEST(deepseek41_ced_taps_safe_requires_band_to_cover_drafter_window) {
+    using deepseek41::ced_taps_safe;
+    deepseek41::Dsp d;
+    d.on = true;
+    d.taps = { 37, 38, 39 };
+    CHECK(ced_taps_safe(d, 20, 138, 138));
+    CHECK(!ced_taps_safe(d, 20, 137, 138));
+    CHECK(ced_taps_safe(d, 20, 2565, 138));   /* live band tail 2,565 */
+
+    d.taps = { 1, 14, 20 };
+    CHECK(ced_taps_safe(d, 20, 0, 138));
+    d.taps = { 20, 21 };
+    CHECK(!ced_taps_safe(d, 20, 0, 138));
+    CHECK(ced_taps_safe(d, 20, 138, 138));
+    d.taps.clear();
+    CHECK(ced_taps_safe(d, 20, 0, 138));
+    d.taps = { 37 };
+    d.on = false;
+    CHECK(ced_taps_safe(d, 20, 0, 138));
+}
+
+/* rad_arch_pass_key returns 0 exactly for the passes step() routes to step_ced(); every decode,
+ * normal prefill, non-CED and attention-zero (TP3) pass stays keyed (1). */
+TEST(deepseek41_ced_prefill_dispatch_is_the_unkeyed_pass_key_predicate) {
+    auto saved = std::move(deepseek41::models[0]);
+    auto m = std::make_unique<deepseek41::Model>();
+    m->ced = true;
+    m->ced_cut = 20;
+    m->aw = 4;
+    m->g.world = 4;
+    deepseek41::models[0] = std::move(m);
+
+    RadCtx ctx{};
+    ctx.rank = 0;
+    RadBatch b{};
+    b.n_tok = 6144;
+    b.n_out = 1;
+    CHECK(deepseek41::ced_prefill_dispatch(*deepseek41::models[0], &b));
+    CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)0);
+
+    b.n_out = 2;
+    CHECK(!deepseek41::ced_prefill_dispatch(*deepseek41::models[0], &b));
+    CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
+    b.n_out = 1;
+    b.n_tok = 1024;
+    CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
+    b.n_tok = 1025;
+    CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)0);
+
+    deepseek41::models[0]->aw = 3;   /* TP3: attention-zero rank stays on the stock path */
+    CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
+    deepseek41::models[0]->aw = 4;
+    deepseek41::models[0]->ced_cut = 0;
+    CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
+    deepseek41::models[0]->ced_cut = 20;
+    deepseek41::models[0]->ced = false;
+    CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
+    deepseek41::models[0]->ced = true;
+
+    CHECK_EQ(deepseek41::pass_key(nullptr, &b, nullptr), (uint64_t)0);
+    CHECK_EQ(deepseek41::pass_key(&ctx, nullptr, nullptr), (uint64_t)0);
+    deepseek41::models[0] = std::move(saved);
 }
