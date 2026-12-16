@@ -42,6 +42,7 @@ Sections: **Decisions** (chosen, with the reason), **Dead ends** (tried, failed,
 - 2026-12-15 · harbor-abl · 42-1214-ngram-verify · gate cc8d849e24469967 · passed
 - 2026-12-15 · harbor-abl · 43-ced-audit-fixes · gate 1542700523bdf8f7 · passed
 - 2026-12-15 · harbor-abl · 43-ced-audit-fixes · gate c9b381804e98b138 · passed
+- 2026-12-16 · harbor-abl · 44-ced-runtime-verify · gate 83a15c330ef38100 · passed
 
 ## Dead ends
 
