@@ -83,6 +83,24 @@ struct Cfg {
     }
 };
 
+/* attention.ced_replay: the split's cut/shape gate. The card's causal encoder-decoder makes the
+ * last kv source the last encoder layer, so the split is only the card's schedule at half the
+ * depth, with no compressing layer and no Engram layer past it: the decoder half then holds no
+ * compressor to write and no table row to gather, only window keys and the global KV of the cut
+ * layer's source. Returns false and still fills `cut_out` with the last kv source when the shape
+ * does not admit the split. */
+static bool ced_shape_gate(const Cfg& c, int* cut_out) {
+    int64_t cut = -1;
+    for (int64_t s : c.kv_src) cut = std::max(cut, s);
+    bool ok = cut > 0 && cut * 2 == c.n_layer && (size_t)cut < c.ratio.size() &&
+              c.ratio[(size_t)cut] <= 1;
+    for (int64_t l = cut; ok && l < c.n_layer; ++l)
+        ok = (size_t)l < c.ratio.size() && c.ratio[(size_t)l] <= 1;
+    for (int64_t p : c.ple) ok = ok && p < cut;
+    if (cut_out) *cut_out = (int)cut;
+    return ok;
+}
+
 static std::string key(const char* k) { return std::string("deepseek41.") + k; }
 /* DeepSeek's release states the same values in its config.json (text_config's keys, which the
  * core also reads bare). Each deepseek41.* key read here and the release's name for it; a key the
@@ -2296,12 +2314,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * cut layer's source. */
     {
         m.ced = m.c.ced_replay != 0;
-        int64_t cut = -1;
-        for (int64_t s : m.c.kv_src) cut = std::max(cut, s);
-        bool ok = cut > 0 && cut * 2 == m.c.n_layer && m.c.ratio[(size_t)cut] <= 1;
-        for (int64_t l = cut; ok && l < m.c.n_layer; ++l) ok = m.c.ratio[(size_t)l] <= 1;
-        for (int64_t p : m.c.ple) ok = ok && p < cut;
-        m.ced_cut = ok ? (int)cut : -1;
+        int cut = -1;
+        const bool ok = ced_shape_gate(m.c, &cut);
+        m.ced_cut = ok ? cut : -1;
         /* One line, so an A/B that reads flat can say whether the split engaged at all. */
         std::fprintf(stderr, "radiance: deepseek41: ced=%d cut=%d n_layer=%lld kv_max=%lld\n",
                      (int)m.ced, m.ced_cut, (long long)m.c.n_layer, (long long)cut);
@@ -2647,6 +2662,61 @@ static void mix_f_beside(RadCtx* x, void* a) {
                 RAD_W(L.hc_f_base), brows(m.pre_f, T), brows(m.post, T), brows(m.comb, T));
 }
 
+/* attention.ced_replay: the band's depth and block-aligned first row. The depth must cover one
+ * sliding window for the cut layer's replay plus one per decoder layer, so the decoder half sees
+ * an exact window; `attention.ced_band_rows` may only raise it. R0c is a whole window block,
+ * `ced_tail = T - R0c` is the band's row count. */
+struct CedBandGeom {
+    int64_t band_min = 0, band_rows = 0, R0c = 0, ced_tail = 0;
+};
+
+static CedBandGeom ced_band_geom(int64_t n_tok, int64_t n_layers, int64_t cut, int64_t window,
+                                 int64_t max_spec, int64_t override_rows, int64_t bs_w) {
+    CedBandGeom b;
+    const int64_t spec = max_spec > 0 ? max_spec : 0;
+    b.band_min = std::max<int64_t>(window + spec, (n_layers - cut) * window + spec);
+    b.band_rows = override_rows > b.band_min ? override_rows : b.band_min;
+    const int64_t bs = bs_w > 1 ? bs_w : 16;
+    b.R0c = n_tok > b.band_rows ? ((n_tok - b.band_rows) / bs) * bs : 0;
+    b.ced_tail = n_tok - b.R0c;
+    return b;
+}
+
+/* attention.ced_replay: the band's window block-table shift, validated before it rebases the
+ * row. The window table is rebased at the sequence's first held position (`first_block_pos`), so
+ * the band's first row sits `used - ced_tail` positions into its row; `wskip` is that span in
+ * blocks. Refuse the split when the host mirror is absent, the span is shorter than the step (or
+ * negative), not block-aligned (the kernel recovers its read floor from the band's `used`), or
+ * the rebased row would run past `block_table_pitch`. */
+static bool ced_wskip(const RadKVGroupBatch* wb, int64_t n_tok, int64_t ced_tail, int64_t bs_w,
+                      int64_t* wskip_out) {
+    if (wskip_out) *wskip_out = 0;
+    if (!wb || !wb->block_table || !wb->seqused_h || bs_w <= 0) return false;
+    const int64_t used = (int64_t)wb->seqused_h[0];
+    if (used < n_tok || used < ced_tail) return false;
+    const int64_t span = used - ced_tail;
+    if (span < 0 || span % bs_w != 0) return false;
+    const int64_t wskip = span / bs_w;
+    const int64_t blocks = (ced_tail + bs_w - 1) / bs_w;
+    if (wskip < 0 || blocks < 0) return false;
+    if (wb->block_table_pitch < 0 || wskip + blocks > wb->block_table_pitch) return false;
+    if (wskip_out) *wskip_out = wskip;
+    return true;
+}
+
+/* attention.ced_replay + DSpark: the encoder pass writes a target layer's tap over every row
+ * only at layers <= ced_cut; a tap above the cut is written by the decoder band, rows
+ * [R0, R0+ced_tail). The drafter's query reads only the last `window` positions
+ * (c.window + block + max_spec) before its anchor and its context pass fills the same window
+ * cache in order, so a band tail covering that window leaves no stale key in the cache it reads.
+ * A tap at or below the cut is written whole and needs no band. */
+static bool ced_taps_safe(const Dsp& d, int ced_cut, int64_t ced_tail, int64_t window) {
+    if (!d.on) return true;
+    bool above = false;
+    for (int64_t t : d.taps) above = above || t > ced_cut;
+    return !above || ced_tail >= window;
+}
+
 /* attention.ced_replay: the band's {0, rows} cu_seqlens and its window group's `used`, on the
  * card. Both are transients, written on the step's stream from one immutable pinned host triplet
  * per distinct `rows` (ced_bounds_h): the block is written once and never rewritten, so a queued
@@ -2766,29 +2836,29 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
      * KV-only duty there too -- its compressor and indexer write the global KV and the selection
      * for all rows, its window key every row's entry. The rest of that layer and the decoder half
      * (cut+1..) then run over the step's last rows only, staged at the front of the planes they
-     * share with the encoder half. A 4096-row chunk then costs 20*T + 20*k token-layers instead of
-     * 40*T. The tail keeps its absolute positions, so every row writes its own window slot; the
-     * band starts on a window block (`window + max_spec` rounded down) and its window operands are
-     * shifted with it -- the table row is offset by the band's first block and `used` is the band's
-     * own row count, so the kernel's read floor is the band's first row (the group's table is
-     * linear, a block a block-size positions). Rows the band does not run keep no key of these
-     * layers at all, which is the card's bounded replay: the last `window` rows -- the ones a
-     * decode continues from, and the ones the sampler reads -- are computed here, and they see a
-     * full window. The selection and the candidate mask stay in their own absolute rows (the band
-     * reads and writes them at R0 + its own row). Off unless attention.ced_replay is set; decode,
-     * multi-sequence and verify steps keep the full path. */
+     * share with the encoder half. A 5,141-row chunk then costs 20*T + 20*k token-layers instead
+     * of 40*T (the gate below refuses smaller steps: a 4,096-row chunk puts R0c=1,520 below its
+     * 2,576-row tail). The tail keeps its absolute positions, so every row writes its own window
+     * slot; the band starts on a window block (`window + max_spec` rounded down) and its window
+     * operands are shifted with it -- the table row is offset by the band's first block and
+     * `used` is the band's own row count, so the kernel's read floor is the band's first row (the
+     * group's table is linear, a block a block-size positions). Rows the band does not run keep
+     * no key of these layers at all, which is the card's bounded replay: the last `window` rows --
+     * the ones a decode continues from, and the ones the sampler reads -- are computed here, and
+     * they see a full window. The selection and the candidate mask stay in their own absolute rows
+     * (the band reads and writes them at R0 + its own row). Off unless attention.ced_replay is
+     * set; decode, multi-sequence and verify steps keep the full path. */
     /* The band's depth: the cut layer plus every layer above it reaches one more sliding window
      * back, so an exact replay needs one window a decoder layer (measured: 2,575 rows bit-exact,
      * window+spec 133 not). attention.ced_band_rows overrides it for experiments. */
     const int64_t n_issue = (int64_t)m.layers.size();
-    const int64_t band_min = std::max<int64_t>(
-        c.window + (g.max_spec > 0 ? g.max_spec : 0),
-        (n_issue - (int64_t)m.ced_cut) * c.window + (g.max_spec > 0 ? g.max_spec : 0));
-    const int64_t cedt = m.c.ced_band_rows;   /* attention.ced_band_rows overrides the depth */
-    const int64_t band_rows = cedt > band_min ? cedt : band_min;
     const int64_t bs_w = m.win_bs > 1 ? m.win_bs : 16;
-    const int64_t R0c = T > band_rows ? ((T - band_rows) / bs_w) * bs_w : 0;
-    const int64_t ced_tail = T - R0c;
+    const CedBandGeom bg = ced_band_geom(T, n_issue, m.ced_cut, c.window, g.max_spec,
+                                         m.c.ced_band_rows, bs_w);
+    const int64_t band_rows = bg.band_rows;
+    const int64_t R0c = bg.R0c;
+    const int64_t ced_tail = bg.ced_tail;
+    int64_t wskip_ced = 0;
     bool ced = m.ced && m.ced_cut > 0 && !m.zero &&
                batch->n_seq_decode == 0 && batch->n_seq == 1 && batch->n_spec <= 0 &&
                batch->n_out <= 1 && (R0c >= band_rows || m.c.ced_force > 0) &&
@@ -2798,7 +2868,14 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
                 * boundary, so state the copy's own condition rather than infer it. (The 12-06
                 * `R0c >= bs_w` relaxation overlapped them and returned 0/32, KL 15.4.) */
                R0c >= ced_tail &&
-               R0c / bs_w + (ced_tail + bs_w - 1) / bs_w <= wb->block_table_pitch;
+               /* The window-table rebasing must be in range and block-aligned; a null host
+                * mirror or a non-aligned/out-of-pitch shift refuses the split cleanly (the same
+                * answer on every rank) rather than reading a wrong row. */
+               ced_wskip(wb, batch->n_tok, ced_tail, bs_w, &wskip_ced) &&
+               /* DSpark taps above the cut are written only over the band; their drafter reads
+                * the trailing cache window, so the split needs a band tail covering it. */
+               ced_taps_safe(m.dsp, m.ced_cut, ced_tail,
+                             c.window + m.dsp.block + (g.max_spec > 0 ? g.max_spec : 0));
     const int32_t* ced_cu = nullptr;
     if (ced) {
         ced_cu = ced_bounds(x, m, ced_tail);
@@ -2830,8 +2907,10 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
          * count: the kernel drops every key below that floor, which is the band's first row. The
          * table itself is rebased at the sequence's first held position, not the step's, so the
          * band's row 0 sits `used - k` positions in -- R0 only while the step starts the sequence
-         * (a single-chunk prefill); the second chunk of a longer one starts `ctx_len` higher. */
-        const int64_t wskip = band ? ((int64_t)wb->seqused_h[0] - T) / bs_w : 0;
+         * (a single-chunk prefill); the second chunk of a longer one starts `ctx_len` higher.
+         * `wskip_ced` was validated against `seqused_h`, block alignment and `block_table_pitch`
+         * by the split gate above. */
+        const int64_t wskip = band ? wskip_ced : 0;
         const RadOperand wbt = band ? praw2(wb->block_table + wskip, RAD_I32, S,
                                             wb->block_table_pitch - wskip)
                                     : praw2(wb->block_table, RAD_I32, S, wb->block_table_pitch);
@@ -3238,14 +3317,22 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
 }
 
 
+/* Whether step() routes a pass to step_ced(): a single-chunk prefill when the model's shape
+ * admits the encoder/decoder split, the attention world covers every rank and the pass asks for
+ * at most one sampled row. rad_arch_pass_key mirrors this predicate: step_ced issues the band's
+ * bounds outside the op graph, so such a pass must run live (key 0). */
+static bool ced_prefill_dispatch(const Model& m, const RadBatch* batch) {
+    return batch && m.ced && m.ced_cut > 0 && m.aw == m.g.world && batch->n_tok > 1024 &&
+           batch->n_out <= 1;
+}
+
 static void step(RadCtx* x, const RadBatch* batch) {
     auto& m = *models[rad_rank(x)];
     /* The CED prefill keeps the 2.7 encoder/decoder split; decode stays on the 2.9 step. */
     /* The split assumes the attention world covers every rank (m.aw == m.g.world): at TP3 the
      * attention-zero rank would otherwise take step_ced alone while the attention ranks take the
      * full step, diverging on collective payloads/order. */
-    if (m.ced && m.ced_cut > 0 && m.aw == m.g.world && batch->n_tok > 1024 &&
-        batch->n_out <= 1) {
+    if (ced_prefill_dispatch(m, batch)) {
         step_ced(x, batch);
         return;
     }
@@ -3693,9 +3780,7 @@ static uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t*) {
     const Model& m = *models[rank];
     /* step()'s dispatch to step_ced(): a single-chunk prefill when the model's shape admits the
      * encoder/decoder split and the attention world covers every rank. */
-    if (m.ced && m.ced_cut > 0 && m.aw == m.g.world && batch->n_tok > 1024 &&
-        batch->n_out <= 1)
-        return 0;
+    if (ced_prefill_dispatch(m, batch)) return 0;
     return 1;
 }
 
