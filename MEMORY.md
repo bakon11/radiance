@@ -47,6 +47,7 @@ Sections: **Decisions** (chosen, with the reason), **Dead ends** (tried, failed,
 - 2026-12-16 · harbor-abl · 45-ced-replay-fix · gate ecb8ee63d8ea215f · passed
 - 2026-12-16 · harbor-abl · 46-ced-ab · controlled A/B on spare `:8011` (same container/config, 5 probes A–E × 3 salted cold reps, cache 0 45/45, max_tokens 3): fixed (45 `b7b2354b`) CED-on median 4602.41 tok/s / weighted 4395.18 vs fixed CED-off 3482.78 / 3414.20 = **1.321× median / 1.287× weighted**; baseline (43 `6b00b345`) CED-on 4579.99 / 4384.48 = **1.315× / 1.284×** (same gain); baseline-vs-fixed **-0.5% median / -0.2% weighted** (speed-neutral on clean runs); content+logprob hashes identical across all three arms (0/15 mismatches); prompt C 4063 tok is below the CED band gate so neutral (1.003×); no crashes, daily `ds41-1214-uncensored-dspark-20261215` restored with watchdog active; gate `680bb64da6ebd034` passed.
 - 2026-12-16 · harbor-abl · 46-ced-ab · gate 941a26c8c622e5aa · passed
+- 2026-12-16 · harbor-abl · 46-ced-ab · gate e788d246129f603b · passed
 
 ## Dead ends
 
