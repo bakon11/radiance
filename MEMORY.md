@@ -50,6 +50,7 @@ Sections: **Decisions** (chosen, with the reason), **Dead ends** (tried, failed,
 - 2026-12-16 · harbor-abl · 46-ced-ab · gate e788d246129f603b · passed
 - 2026-12-16 · harbor-abl · 47-ced-hardening · CED hardened and promoted: `step_ced` gates the split on `ced_wskip` (non-null `seqused_h`, `used>=n_tok`, non-negative block-aligned shift, `wskip+ceil(ced_tail/bs_w)<=block_table_pitch`; refusal falls back to the full path identically on every rank) and on `ced_taps_safe` (live DSpark taps 37/38/39 > cut 20 are written only over band rows; drafter cache window `128+5+5=138`, live band tail 2565, so a tail >=138 is required); CED band gate first engages at 5141 tokens (not 4096) for 40L/cut20/window128/max_spec5/bs16; 5 new pure `arch_test` cases (348 cases/304650 checks pass). Spare `:8011` DSpark-hybrid smoke (6153 tok salted prompt, cache 0): CED-on vs CED-off content `7f9a4b41…` / lp `414e66f9…` identical, 1.54 vs 1.96 s, OK/391, cold prefill 3529/3779 tok/s; promoted freeze `ds41-1214-uncensored-ced-20261216` (sourceHead `756ae926`, binary `d07b88c0…`, deepseek41.so `3ba42d1c…`, daily-host.yaml identical to old with all five DSpark keys, rollback `ds41-1214-uncensored-dspark-20261215`), live PID 737643 with `ced=1 cut=20` and DSpark 5-token startup line, health ok, answers PASS, watchdog active/enabled fails=0; `harbor promote` ok; gate `a1419d6e56aad806` passed.
 - 2026-12-16 · harbor-abl · 47-ced-hardening · gate 73d7968c965616f0 · passed
+- 2026-12-16 · harbor-abl · 47-ced-hardening · gate ba376d683b881a78 · passed
 
 ## Dead ends
 
