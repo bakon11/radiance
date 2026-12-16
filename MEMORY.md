@@ -44,6 +44,7 @@ Sections: **Decisions** (chosen, with the reason), **Dead ends** (tried, failed,
 - 2026-12-15 · harbor-abl · 43-ced-audit-fixes · gate c9b381804e98b138 · passed
 - 2026-12-16 · harbor-abl · 44-ced-runtime-verify · gate 83a15c330ef38100 · passed
 - 2026-12-16 · harbor-abl · 45-ced-replay-fix · deepseek41 `rad_arch_pass_key` returns 0 for every pass `step()` routes to `step_ced` (`m.ced && m.ced_cut > 0 && m.aw == m.g.world && batch->n_tok > 1024 && batch->n_out <= 1`), so CED prefills run live unkeyed (decode/normal passes stay keyed=1); `ced_bounds` caches one immutable pinned `{0, rows, rows}` triplet per distinct tail row count in `Model::ced_bounds_h` (freed in `~Model`, step fails via `rad_step_fail` if bounds setup fails). Spare `:8011` fixed s44 repro: P before/after L/H/A all content `67e53bcd…` / lp `d4cf50ed…` and A lp `b146a147…` match CED-off exactly, P prefill `issued_unkeyed=4` per request with `recorded/played/audited=0`; F 17893 tok `37107db3…` matches CED-off; A 6144 cold/warm 4308.98/4823.10 tok/s vs off 3251.97/3602.07; gate `8af2ba709fa77829` pass; daily restored on `ds41-1214-uncensored-dspark-20261215`, watchdog active.
+- 2026-12-16 · harbor-abl · 45-ced-replay-fix · gate ecb8ee63d8ea215f · passed
 
 ## Dead ends
 
