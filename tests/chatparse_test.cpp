@@ -4101,6 +4101,46 @@ static void ds41_expand_alias(Json& j) {
     }
 }
 
+static bool ds41_is_literal_marker_case(const std::string& name) {
+    return name == "vision_marker_in_user_text" || name == "vision_marker_in_tool_text" ||
+           name == "vision_marker_in_content_block" || name == "vision_marker_in_reasoning";
+}
+
+static const std::string& ds41_img_marker() {
+    static const std::string s = "<\xEF\xBD\x9C" "deepseek_image" "\xEF\xBD\x9C>";
+    return s;
+}
+
+/* A literal marker is caller text: present in the prompt, not rewritten to <__media__>, and
+ * outside special_spans so encode_prompt reads it as ordinary bytes. */
+static void ds41_require_literal_marker(const std::string& where, const ChatPrompt& p,
+                                        bool must_contain) {
+    const std::string& img = ds41_img_marker();
+    const std::string media = "<__media__>";
+    if (p.prompt.find(media) != std::string::npos) {
+        ::radtest::fail(__FILE__, __LINE__, where + ": literal marker became <__media__>");
+        return;
+    }
+    const size_t at = p.prompt.find(img);
+    if (must_contain && at == std::string::npos) {
+        ::radtest::fail(__FILE__, __LINE__, where + ": prompt dropped the literal marker");
+        return;
+    }
+    if (at == std::string::npos) return;
+    bool in_input = false;
+    for (const auto& i : p.input_spans)
+        in_input = in_input || (i.first <= at && i.second >= at + img.size());
+    if (!in_input)
+        ::radtest::fail(__FILE__, __LINE__, where + ": literal marker is not inside input_spans");
+    for (const auto& s : p.special_spans) {
+        if (s.first < at + img.size() && s.second > at) {
+            ::radtest::fail(__FILE__, __LINE__,
+                            where + ": literal marker overlapped a special span");
+            return;
+        }
+    }
+}
+
 /* The fixture's official inputs are OpenAI-shaped: tool call arguments are JSON strings, while the
  * 1214 template's direct path expects argument objects. Parse the strings in place. */
 static void ds41_openai_args_to_objects(Json& messages) {
@@ -4200,6 +4240,22 @@ TEST(deepseek41_1214_matches_the_official_encoder_and_tokenizer) {
         ChatPrompt p;
         const int st = tmpl.apply(messages, json(), opt, &p);
         if (c.contains("refusal")) {
+            /* The engine accepts a literal 1214 image marker as ordinary text. The fixture still
+             * records the official encoder's refusal; the raw Jinja template in tokenizer_test
+             * keeps that raise_exception. */
+            if (ds41_is_literal_marker_case(name)) {
+                if (st < 0) {
+                    ::radtest::fail(__FILE__, __LINE__,
+                                    name + ": engine refused a literal image marker: " + p.error);
+                } else {
+                    ds41_require_literal_marker(name, p, name != "vision_marker_in_reasoning");
+                    std::vector<int32_t> ids;
+                    if (tok.encode_prompt(p.prompt, ids, p.special_spans) < 0)
+                        ::radtest::fail(__FILE__, __LINE__, name + ": encode_prompt failed");
+                }
+                ++checked;
+                continue;
+            }
             if (st >= 0) {
                 ::radtest::fail(__FILE__, __LINE__,
                                 name + ": oracle refused (" + c.at("refusal").get<std::string>() +
@@ -4304,6 +4360,147 @@ TEST(deepseek41_1214_replays_json_string_tool_call_arguments) {
     CHECK_EQ(tmpl.apply(bad, tools, opt, &refused), (int)RAD_E_INVAL);
     CHECK(refused.error.find("messages[2].tool_calls[0].function.arguments is not JSON") !=
           std::string::npos);
+}
+
+TEST(deepseek41_1214_keeps_a_literal_image_marker_as_text) {
+    auto v = ds41_official_vocab();
+    REQUIRE(v != nullptr);
+    ChatTemplate tmpl;
+    CHECK_OK(tmpl.load_from_vocab(*v));
+    Tokenizer tok;
+    CHECK_OK(tok.init(v));
+
+    const std::string& img = ds41_img_marker();
+    const std::string media = "<__media__>";
+    const std::string sentinel = "<|rad_img_literal_sn|>";
+
+    auto apply_ok = [&](const json& messages, bool thinking, ChatPrompt* p) {
+        ChatOptions opt;
+        opt.enable_thinking = thinking;
+        opt.quiet = true;
+        const int st = tmpl.apply(messages, json(), opt, p);
+        if (st < 0)
+            ::radtest::fail(__FILE__, __LINE__, "apply refused: " + p->error);
+        return st;
+    };
+
+    auto encode_keeps_marker = [&](const std::string& where, const ChatPrompt& p) {
+        std::vector<int32_t> ids;
+        if (tok.encode_prompt(p.prompt, ids, p.special_spans) < 0) {
+            ::radtest::fail(__FILE__, __LINE__, where + ": encode_prompt failed");
+            return;
+        }
+        if (tok.decode(ids, true).find(img) == std::string::npos)
+            ::radtest::fail(__FILE__, __LINE__, where + ": decode dropped the literal marker");
+        if (p.prompt.find(sentinel) != std::string::npos)
+            ::radtest::fail(__FILE__, __LINE__, where + ": sentinel leaked into the prompt");
+    };
+
+    /* 1. user string */
+    {
+        json messages = json::array({ json{ { "role", "user" }, { "content", "hi " + img } } });
+        ChatPrompt p;
+        CHECK_OK(apply_ok(messages, false, &p));
+        ds41_require_literal_marker("user string", p, true);
+        encode_keeps_marker("user string", p);
+    }
+    /* 2. tool-result string */
+    {
+        json messages = json::array(
+            { json{ { "role", "user" }, { "content", "q" } },
+              json{ { "role", "assistant" },
+                    { "content", "" },
+                    { "tool_calls",
+                      json::array({ json{ { "id", "c1" },
+                                          { "type", "function" },
+                                          { "function", json{ { "name", "lookup" },
+                                                              { "arguments", json::object() } } } } }) } },
+              json{ { "role", "tool" }, { "tool_call_id", "c1" }, { "content", "hi " + img } } });
+        ChatPrompt p;
+        CHECK_OK(apply_ok(messages, false, &p));
+        ds41_require_literal_marker("tool-result string", p, true);
+        encode_keeps_marker("tool-result string", p);
+    }
+    /* 3. text block */
+    {
+        json messages = json::array({ json{
+            { "role", "user" },
+            { "content", json::array({ json{ { "type", "text" }, { "text", "hi " + img } } }) } } });
+        ChatPrompt p;
+        CHECK_OK(apply_ok(messages, false, &p));
+        ds41_require_literal_marker("text block", p, true);
+        encode_keeps_marker("text block", p);
+    }
+    /* 4. reasoning_content (thinking on so the template writes it) */
+    {
+        json messages = json::array(
+            { json{ { "role", "user" }, { "content", "q" } },
+              json{ { "role", "assistant" },
+                    { "reasoning_content", "r " + img },
+                    { "content", "a" } } });
+        ChatPrompt p;
+        CHECK_OK(apply_ok(messages, true, &p));
+        ds41_require_literal_marker("reasoning_content", p, true);
+        encode_keeps_marker("reasoning_content", p);
+    }
+    /* system / assistant content and a tool-call argument string: template-rendered text that
+     * is not one of the four shape_v41 refusal sites, but would still raise or become a media
+     * part if left as the real marker. */
+    {
+        json messages = json::array(
+            { json{ { "role", "system" }, { "content", "sys " + img } },
+              json{ { "role", "user" }, { "content", "q" } },
+              json{ { "role", "assistant" },
+                    { "content", "ans " + img },
+                    { "tool_calls",
+                      json::array({ json{ { "id", "c1" },
+                                          { "type", "function" },
+                                          { "function",
+                                            json{ { "name", "f" },
+                                                  { "arguments", json{ { "q", "arg " + img } } } } } } }) } } });
+        ChatPrompt p;
+        CHECK_OK(apply_ok(messages, false, &p));
+        CHECK(p.prompt.find(media) == std::string::npos);
+        CHECK(p.prompt.find("sys " + img) != std::string::npos);
+        CHECK(p.prompt.find("ans " + img) != std::string::npos);
+        CHECK(p.prompt.find("arg " + img) != std::string::npos);
+        encode_keeps_marker("system/assistant/arguments", p);
+    }
+    /* Real image blocks still render the server media marker, not the 1214 spelling. */
+    {
+        json messages = json::array({ json{
+            { "role", "user" },
+            { "content",
+              json::array({ json{ { "type", "text" }, { "text", "look" } },
+                            json{ { "type", "image_url" },
+                                  { "image_url", json{ { "url", "x.png" } } } } }) } } });
+        ChatPrompt p;
+        CHECK_OK(apply_ok(messages, false, &p));
+        CHECK(p.prompt.find(media) != std::string::npos);
+        CHECK(p.prompt.find(img) == std::string::npos);
+    }
+    /* Mixed: a literal marker in text next to a real picture. */
+    {
+        json messages = json::array({ json{
+            { "role", "user" },
+            { "content",
+              json::array({ json{ { "type", "text" }, { "text", "see " + img } },
+                            json{ { "type", "image_url" },
+                                  { "image_url", json{ { "url", "x.png" } } } } }) } } });
+        ChatPrompt p;
+        CHECK_OK(apply_ok(messages, false, &p));
+        CHECK(p.prompt.find(img) != std::string::npos);
+        CHECK(p.prompt.find(media) != std::string::npos);
+        const size_t at = p.prompt.find(img);
+        for (const auto& s : p.special_spans) {
+            if (s.first < at + img.size() && s.second > at)
+                ::radtest::fail(__FILE__, __LINE__,
+                                "mixed: literal marker overlapped a special span");
+        }
+        std::vector<int32_t> ids;
+        CHECK_OK(tok.encode_prompt(p.prompt, ids, p.special_spans));
+        CHECK(tok.decode(ids, true).find(img) != std::string::npos);
+    }
 }
 
 RAD_TEST_MAIN()
