@@ -52,6 +52,8 @@ Sections: **Decisions** (chosen, with the reason), **Dead ends** (tried, failed,
 - 2026-12-16 · harbor-abl · 47-ced-hardening · gate 73d7968c965616f0 · passed
 - 2026-12-16 · harbor-abl · 47-ced-hardening · gate ba376d683b881a78 · passed
 
+- 2026-12-18 · mac/metal · boot · branch mac/metal cut from base/daily-574b1750 (daily pin) in worktree ~/llms/research/radiance-mac; goal, slices 70-76 and gate recipe radiance-mac live; TensorFold stays sole Mac inference on :8000 until slice 76 shows a passing comparison.
+
 ## Dead ends
 
 
@@ -74,3 +76,5 @@ Sections: **Decisions** (chosen, with the reason), **Dead ends** (tried, failed,
 - 2026-12-16 · harbor-abl · 47-ced-hardening · a foreground `terminal()` call that wraps a `systemd-run --scope` build is killed at the 600 s tool cap and leaves ninja mid-link (the gate JSON empty, remaining targets unbuilt); run the build as a tracked `background=true` process and wait with `process_manage`, then the incremental `radiance-1214-hip` gate finishes in <1 s.
 
 ## Open questions
+
+- 2026-12-18 · mac/metal · which quant formats does the abliterated 1214 Flash tree actually hit (mxfp4/fp8/tfq6)? Slice 75 reads the tree's quant metadata before porting any decoder.

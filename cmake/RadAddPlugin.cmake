@@ -108,6 +108,11 @@ function(rad_add_plugin name kind)
     list(APPEND srcs ${P_HIP_SOURCES})
   endif()
   add_library(${name} MODULE ${srcs})
+  # A plugin resolves the engine's rad_* symbols from the host at dlopen time, as on ELF. A Mach-O
+  # bundle must be told to leave them undefined (-undefined dynamic_lookup), or the link fails.
+  if(APPLE)
+    target_link_options(${name} PRIVATE -undefined dynamic_lookup)
+  endif()
   target_link_libraries(${name} PRIVATE radiance::abi ${P_LIBS})
   target_include_directories(${name} PRIVATE ${P_INCLUDES})
   # The build tree is a working $RADIANCE_HOME. Create the kind directory at configure time: the

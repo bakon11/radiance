@@ -144,12 +144,13 @@ public:
         }
     }
     Json(bool b) : v_(b) {}
-    Json(int i) : v_((int64_t)i) {}
-    Json(int64_t i) : v_(i) {}
-    Json(long long i) : v_((int64_t)i) {}
-    Json(unsigned u) : v_((uint64_t)u) {}
-    Json(uint64_t u) : v_(u) {}
-    Json(unsigned long long u) : v_((uint64_t)u) {}
+    /* One constrained template per signedness instead of concrete overloads: int64_t is `long` on LP64
+     * Linux and `long long` on Apple silicon, so fixed overloads either collide or leave `long`
+     * ambiguous there. */
+    template <class T, std::enable_if_t<std::is_integral_v<T> && std::is_signed_v<T> && !std::is_same_v<T, bool>, int> = 0>
+    Json(T i) : v_((int64_t)i) {}
+    template <class T, std::enable_if_t<std::is_integral_v<T> && std::is_unsigned_v<T> && !std::is_same_v<T, bool>, int> = 0>
+    Json(T u) : v_((uint64_t)u) {}
     Json(double d) : v_(d) {}
     Json(float f) : v_((double)f) {}
     Json(const char* s) : v_(string_t(s)) {}
