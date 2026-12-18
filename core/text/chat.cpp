@@ -22,8 +22,20 @@ using ojson = Json;
 
 /* The 1214 contract's spellings, as bytes rather than literals: the image marker's vertical bar
  * is U+FF5C, which the model API this repo is developed against rejects in message text. */
+static const char kImgMarker[] = "<\xEF\xBD\x9C" "deepseek_image" "\xEF\xBD\x9C>";
+/* Same length as kImgMarker. Substituted for a caller-text occurrence of the picture marker so
+ * the 1214 template's `IMG in ...` checks do not fire, then put back after pictures have been
+ * rewritten to the server marker. ASCII, JSON-stable (no quote/backslash/control), and not a
+ * substring of the template. */
+static const char kImgLiteralSentinel[] = "<|rad_img_literal_sn|>";
+static_assert(sizeof kImgMarker == sizeof kImgLiteralSentinel);
+
 static const std::string& img_marker() {
-    static const std::string s = "<\xEF\xBD\x9C" "deepseek_image" "\xEF\xBD\x9C>";
+    static const std::string s = kImgMarker;
+    return s;
+}
+static const std::string& img_literal_sentinel() {
+    static const std::string s = kImgLiteralSentinel;
     return s;
 }
 /* The server's own picture marker (`RAD_MEDIA_MARKER`, core/server/iface.h); the media path
@@ -37,6 +49,70 @@ static const std::string& media_marker() {
 static const std::string& img_marker_alias() {
     static const std::string s = "\xC2\xAB" "IMG" "\xC2\xBB";
     return s;
+}
+
+/* True if any string value in `j` contains `needle`. */
+static bool json_has_string(const ojson& j, const std::string& needle) {
+    if (needle.empty()) return false;
+    if (j.is_string())
+        return j.get_ref<const std::string&>().find(needle) != std::string::npos;
+    if (j.is_array() || j.is_object()) {
+        for (auto it = j.begin(); it != j.end(); ++it)
+            if (json_has_string(*it, needle)) return true;
+    }
+    return false;
+}
+
+/* Same-length replace of `from` with `to` in every string value. Length is kept so input_spans
+ * recorded during the template render still name the restored marker. */
+static void json_replace_string(ojson& j, const std::string& from, const std::string& to) {
+    if (from.empty() || from.size() != to.size()) return;
+    if (j.is_string()) {
+        const std::string& src = j.get_ref<const std::string&>();
+        if (src.find(from) == std::string::npos) return;
+        std::string s = src;
+        for (size_t at = 0; (at = s.find(from, at)) != std::string::npos; at += to.size())
+            s.replace(at, from.size(), to);
+        j = std::move(s);
+        return;
+    }
+    if (j.is_array() || j.is_object()) {
+        for (auto it = j.begin(); it != j.end(); ++it) json_replace_string(*it, from, to);
+    }
+}
+
+/* A sentinel that does not already occur in the request, so restoring it cannot rewrite caller
+ * text that happened to spell the default. The family is `<|rad_img_literal_XX|>` (22 bytes). */
+static std::string v41_literal_sentinel(const ojson& shaped, const ojson& tools,
+                                        const ChatOptions& opt) {
+    auto taken = [&](const std::string& cand) {
+        if (json_has_string(shaped, cand) || json_has_string(tools, cand)) return true;
+        if (!opt.json_schema.empty() && opt.json_schema.find(cand) != std::string::npos)
+            return true;
+        for (const auto& kv : opt.template_kwargs) {
+            if (kv.first.find(cand) != std::string::npos) return true;
+            if (kv.second.find(cand) != std::string::npos) return true;
+        }
+        return false;
+    };
+    std::string s = img_literal_sentinel();
+    if (!taken(s)) return s;
+    static const char kAlpha[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    for (int i = 0; i < 36; ++i) {
+        for (int k = 0; k < 36; ++k) {
+            s[18] = kAlpha[i];
+            s[19] = kAlpha[k];
+            if (!taken(s)) return s;
+        }
+    }
+    return img_literal_sentinel();
+}
+
+static void v41_restore_literal_markers(std::string* prompt, const std::string& sentinel) {
+    if (!prompt || sentinel.empty() || sentinel.size() != img_marker().size()) return;
+    const std::string& img = img_marker();
+    for (size_t at = 0; (at = prompt->find(sentinel, at)) != std::string::npos; at += img.size())
+        prompt->replace(at, sentinel.size(), img);
 }
 
 /* Whether a template is 1214's: it works on content blocks, writes the numeric reasoning effort,
@@ -674,8 +750,9 @@ static bool spans_hold(const std::vector<std::pair<size_t, size_t>>& spans, size
 }
 
 /* One block list in 1214's shapes (encoding._process_image_blocks): a picture becomes an image
- * block, a text block is checked for the picture marker, a tool_result's own block list recurses.
- * Anything else is left for the template, which writes it as unsupported. */
+ * block, a text block is kept as text (a literal picture-marker spelling is caller text, hidden
+ * from the template before render), a tool_result's own block list recurses. Anything else is
+ * left for the template, which writes it as unsupported. */
 static int v41_blocks(const ojson& blocks, ojson* out, std::string* why) {
     if (!blocks.is_array()) {
         *why = "content_blocks must be an array";
@@ -690,10 +767,6 @@ static int v41_blocks(const ojson& blocks, ojson* out, std::string* why) {
         if (type == "text") {
             const auto t = b.find("text");
             const std::string text = t != b.end() && t->is_string() ? t->get<std::string>() : "";
-            if (text.find(img_marker()) != std::string::npos) {
-                *why = "a text block contains the image placeholder; pictures are image blocks";
-                return RAD_E_INVAL;
-            }
             out->push_back(ojson{ { "type", "text" }, { "text", text } });
         } else if (type == "image" || type == "image_url" || type == "media_marker") {
             const auto t = b.find("text");
@@ -741,10 +814,6 @@ static int v41_content(const ojson& m, const std::string& role, ojson* out, std:
         }
         if (content->is_string()) {
             const std::string& s = content->get_ref<const std::string&>();
-            if (s.find(img_marker()) != std::string::npos) {
-                *why = "message content contains the image placeholder; pictures are image blocks";
-                return RAD_E_INVAL;
-            }
             *out = ojson::array({ ojson{ { "type", "text" }, { "text", s } } });
             return RAD_OK;
         }
@@ -774,11 +843,6 @@ static int v41_content(const ojson& m, const std::string& role, ojson* out, std:
         return RAD_OK;
     }
     if (content->is_string()) {
-        const std::string& s = content->get_ref<const std::string&>();
-        if (s.find(img_marker()) != std::string::npos) {
-            *why = "message content contains the image placeholder; pictures are image blocks";
-            return RAD_E_INVAL;
-        }
         *out = *content;
         return RAD_OK;
     }
@@ -830,13 +894,6 @@ static int shape_v41(const ojson& messages, ojson* out, std::string* why) {
     for (const ojson& m : messages) {
         if (!m.is_object()) {
             *why = "a message must be an object";
-            return RAD_E_INVAL;
-        }
-        /* The marker is refused wherever a message keeps one as text, before merging can move it. */
-        if (const auto rc = m.find("reasoning_content");
-            rc != m.end() && rc->is_string() &&
-            rc->get_ref<const std::string&>().find(img_marker()) != std::string::npos) {
-            *why = "reasoning_content contains the image placeholder";
             return RAD_E_INVAL;
         }
         std::string role = m.value("role", "");
@@ -1190,7 +1247,7 @@ static void v41_to_media_markers(std::string* prompt,
 static int render_v41(const common_chat_template& tpl, const std::vector<std::string>& ctrl,
                       const std::string& src, const ojson& shaped, const ojson& tools,
                       const ChatOptions& opt, const common_chat_templates_inputs& in,
-                      ChatPrompt* out) {
+                      const std::string& lit_sentinel, ChatPrompt* out) {
     autoparser::generation_params gp;
     /* The template reads response_format off a system message; direct_apply ignores
      * gp.json_schema. Put the request schema on the leading system turn, or make an empty one to
@@ -1213,8 +1270,14 @@ static int render_v41(const common_chat_template& tpl, const std::vector<std::st
             }
         }
     }
+    const bool hide = lit_sentinel.size() == img_marker().size();
+    if (hide) json_replace_string(rendered, img_marker(), lit_sentinel);
     gp.messages              = std::move(rendered);
-    if (tools.is_array()) gp.tools = tools;
+    if (tools.is_array()) {
+        ojson tools_h = tools;
+        if (hide) json_replace_string(tools_h, img_marker(), lit_sentinel);
+        gp.tools = std::move(tools_h);
+    }
     gp.tool_choice           = in.tool_choice;
     gp.reasoning_format      = in.reasoning_format;
     gp.enable_thinking       = in.enable_thinking;
@@ -1222,11 +1285,15 @@ static int render_v41(const common_chat_template& tpl, const std::vector<std::st
     gp.add_bos               = in.add_bos;
     gp.add_eos               = in.add_eos;
     gp.parallel_tool_calls   = in.parallel_tool_calls;
-    if (!opt.json_schema.empty()) gp.json_schema = ojson::parse(opt.json_schema);
+    if (!opt.json_schema.empty()) {
+        gp.json_schema = ojson::parse(opt.json_schema);
+        if (hide) json_replace_string(gp.json_schema, img_marker(), lit_sentinel);
+    }
     if (!opt.template_kwargs.empty()) {
         gp.extra_context = ojson::object();
         for (const auto& [key, value] : opt.template_kwargs)
             gp.extra_context[key] = ojson::parse(value, nullptr, false);
+        if (hide) json_replace_string(gp.extra_context, img_marker(), lit_sentinel);
     }
 
     std::vector<std::pair<size_t, size_t>> in_spans;
@@ -1246,6 +1313,7 @@ static int render_v41(const common_chat_template& tpl, const std::vector<std::st
     }
     v41_special_spans(shaped, ctrl, src, out->prompt, &in_spans, &out->special_spans);
     v41_to_media_markers(&out->prompt, &in_spans, &out->special_spans);
+    v41_restore_literal_markers(&out->prompt, lit_sentinel);
     out->input_spans = std::move(in_spans);
     return RAD_OK;
 }
@@ -1302,11 +1370,16 @@ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOpt
      * which truncates and appends the final message itself. */
     const bool v41 = impl_->v41 && opt.continue_final.empty();
     ojson shaped, flat;
+    std::string lit_sentinel;
     if (v41) {
         if (const int r = shape_v41(msgs, &shaped, &out->error); r < 0) {
             RAD_WARN("chat: request did not parse: %s", out->error.c_str());
             return r;
         }
+        /* Hide caller-text markers before flatten/analysis: that path runs the same template and
+         * would raise on `IMG in content`. Real image blocks still emit the marker themselves. */
+        lit_sentinel = v41_literal_sentinel(shaped, tools, opt);
+        json_replace_string(shaped, img_marker(), lit_sentinel);
         flat = flatten_v41(shaped);
     }
 
@@ -1385,7 +1458,8 @@ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOpt
     }
 
     if (v41) {
-        const int rs = render_v41(*impl_->tpl, impl_->ctrl, impl_->src, shaped, tools, opt, in, out);
+        const int rs = render_v41(*impl_->tpl, impl_->ctrl, impl_->src, shaped, tools, opt, in,
+                                  lit_sentinel, out);
         if (rs < 0) return rs;
     } else {
         out->prompt      = std::move(p.prompt);
