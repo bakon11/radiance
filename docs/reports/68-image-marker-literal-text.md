@@ -32,9 +32,9 @@ Plan:
 5. Update `tests/chatparse_test.cpp`: the four `vision_marker_in_*` cases are accepted
    (prompt contains the exact marker, no `<__media__>` / no media part when there is no
    picture block). Add a direct unit check for user string, tool-result string, text block,
-   and `reasoning_content`, plus a real-image control. Leave `tests/tokenizer_test.cpp` as-is
-   (raw Jinja `raise_exception` stays; the engine accepts what the reference template
-   refuses). Grep and list every test touched.
+   and `reasoning_content`, plus a real-image control. Update
+   `tests/tokenizer_test.cpp` (`chat_1214_accepts_the_picture_marker_in_text`) to assert
+   the same literal acceptance. Grep and list every test touched.
 6. Run focused `chatparse_test` and the `radiance-1214-hip` gate (configure + build, no card).
 7. Finish this report (name the sentinel and every claimed file), append MEMORY.md, commit,
    push `night/68-image-marker-literal-text` to `fork`.
@@ -90,11 +90,11 @@ Grep of `image placeholder` / `vision_marker_in_` in `*.cpp`:
     literal+picture. Literal cases keep the marker, stay in `input_spans`, stay
     out of `special_spans`, decode round-trips the marker, and do not leak the
     sentinel. Real images still render `<__media__>` with no 1214 marker.
-- `tests/tokenizer_test.cpp` — **not edited** (outside Files). The embedded
-  `kV41Template` `raise_exception` strings stay. `TEST(chat_1214_refuses_the_picture_marker_in_text)`
-  still expects `ChatTemplate::apply` → `RAD_E_INVAL`; that is now the engine path
-  (returns 0). Confirmed FAIL 3/3 if run. Follow-up if a later gate includes
-  `tokenizer_test`.
+- `tests/tokenizer_test.cpp` — `TEST(chat_1214_accepts_the_picture_marker_in_text)` (renamed
+  from `..._refuses_...`) now asserts `ChatTemplate::apply` returns `RAD_OK`, the prompt
+  keeps the literal `kImg`, and no `<__media__>` is produced. The embedded raw
+  `kV41Template` `raise_exception` strings stay for direct template tests.
+  `rad_suite_tokref chat_1214_accepts_the_picture_marker_in_text` → 8 checks pass.
 - Not 1214 chat: `core/server/adapters/nemotron35.cpp`, `core/mm/processor.h`,
   `core/mm/item.cpp` — unrelated "image placeholder" comments, untouched.
 
@@ -134,6 +134,7 @@ exit 0, build 428 ms exit 0). Evidence:
 
 - `core/text/chat.cpp`
 - `tests/chatparse_test.cpp`
+- `tests/tokenizer_test.cpp`
 - `docs/reports/68-image-marker-literal-text.md`
 - `MEMORY.md`
 

@@ -2152,8 +2152,8 @@ TEST(chat_1214_task_token_is_rendered_and_marked) {
     CHECK_EQ(std::count(ids.begin(), ids.end(), f->query), 1);
 }
 
-/* A picture marker inside a text block is refused, pictures must be blocks. */
-TEST(chat_1214_refuses_the_picture_marker_in_text) {
+/* A picture marker inside caller text stays literal text now; no media marker is produced. */
+TEST(chat_1214_accepts_the_picture_marker_in_text) {
     V41Vocab* f = v41_vocab();
     REQUIRE(f->v != nullptr);
     ChatTemplate t;
@@ -2164,11 +2164,14 @@ TEST(chat_1214_refuses_the_picture_marker_in_text) {
     Json block = Json::array({ Json{ { "type", "text" }, { "text", "see " + kImg } } });
     Json messages = Json::array(
         { Json{ { "role", "user" }, { "content", block } } });
-    CHECK_EQ(t.apply(messages, Json(), opt, &p), RAD_E_INVAL);
-    CHECK(p.error.find("image placeholder") != std::string::npos);
+    CHECK_EQ(t.apply(messages, Json(), opt, &p), RAD_OK);
+    CHECK(p.prompt.find(kImg) != std::string::npos);
+    CHECK(p.prompt.find(kMedia) == std::string::npos);
 
     messages = Json::array({ Json{ { "role", "user" }, { "content", "see " + kImg } } });
-    CHECK_EQ(t.apply(messages, Json(), opt, &p), RAD_E_INVAL);
+    CHECK_EQ(t.apply(messages, Json(), opt, &p), RAD_OK);
+    CHECK(p.prompt.find(kImg) != std::string::npos);
+    CHECK(p.prompt.find(kMedia) == std::string::npos);
 }
 
 
