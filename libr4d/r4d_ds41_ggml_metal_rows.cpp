@@ -33,6 +33,16 @@ static const RadConstraint cMetalQuantFp8[] = {
 static const RadConstraint cMetalQuantFp8G32[] = {
     C_DIV("n", 32), C_EQ("group", 32), C_IN("dtype", "bf16"),
 };
+/* Slice 77 dense rows: the plain gemm_nt, gemm_nt_f32 and rmsnorm as the DS41 graph issues them. */
+static const RadConstraint cMetalGemmNt[] = {
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalGemmNtF32[] = {
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalRmsnorm[] = {
+    C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
+};
 
 static const RadKernelInfo kKernels[] = {
 #define R4D_DS41_ROWS
@@ -83,6 +93,24 @@ static const RadKernelInfo kKernels[] = {
         "bf16 in, E4M3 out in plain row-major order with an f32 scale per (row, 32 columns)",
         R4D_PRIO_ONLY, cMetalQuantFp8G32, r4d_rad_quant_act_fp8, nullptr, nullptr, nullptr,
         r4d_shape_quant_act_fp8),
+    ROW_DEV_NOTUNE("gemm_bf16_nt", "gemm_nt", "gemm",
+        "C[M,N] = A[M,K] @ W[N,K]^T, one simdgroup a column: 32 lanes over K, f32 accumulate",
+        "any M, N and K; row pitches honoured for A, W and C",
+        "bf16 A / W / C, f32 accumulate",
+        R4D_PRIO_ONLY, cMetalGemmNt, r4d_rad_gemm_nt_bf16, nullptr, nullptr, nullptr,
+        r4d_shape_gemm_nt),
+    ROW_DEV_NOTUNE("gemm_nt_f32_bf16", "gemm_nt_f32", "gemm",
+        "BF16 activations times F32 or BF16 weights, F32 accumulation and output",
+        "any M, N and K; row pitches honoured",
+        "bf16 A, f32 or bf16 W, f32 Y",
+        R4D_PRIO_ONLY, cMetalGemmNtF32, r4d_rad_gemm_nt_f32_bf16, nullptr, nullptr, nullptr,
+        r4d_shape_gemm_nt_f32),
+    ROW_DEV_NOTUNE("rmsnorm_bf16", "rmsnorm", "norm",
+        "root-mean-square norm with a gain, one threadgroup a row, two passes over it",
+        "any M and n; gain f32, bf16 or absent; wadd and mult",
+        "bf16 x / y, f32 or bf16 gain, fp32 reduction",
+        R4D_PRIO_ONLY, cMetalRmsnorm, r4d_rad_rmsnorm_bf16, nullptr, nullptr, nullptr,
+        r4d_shape_rmsnorm),
 };
 
 static const RadPluginInfo kInfo = {

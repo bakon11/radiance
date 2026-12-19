@@ -1055,6 +1055,11 @@ int r4d_fuse_attn_paged_gate_had_quant(const RadParam*, int, uint64_t, int, RadF
 int r4d_rad_attn_umt5(const RadArgs*, RadStream);
 int r4d_rad_attn_dense_ref_h128(const RadArgs*, RadStream);
 
+/* Slice 77: the plain dense rows' Metal shims (r4d_ds41_dense_metal.mm on Apple). */
+int r4d_rad_gemm_nt_bf16(const RadArgs*, RadStream);
+int r4d_rad_gemm_nt_f32_bf16(const RadArgs*, RadStream);
+int r4d_rad_rmsnorm_bf16(const RadArgs*, RadStream);
+
 /* DeepSeek-V4.1's ops and the GEMMs over llama.cpp's native blocks: launches (r4d_ds41_<group>.hip)
  * and shapes (r4d_ds41_<group>_shapes.inc). */
 #include "r4d_ds41_elem.h"
