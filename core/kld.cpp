@@ -224,11 +224,15 @@ RowSums row_sums_avx2(const float* l, int64_t n, float m, float thr, const uint8
 #undef RAD_KLD_ROW_BODY
 
 RowSums row_sums(const float* l, int64_t n, float m, float thr, const uint8_t* mark) {
+#if defined(__x86_64__)
     static const bool avx2 = [] {
         __builtin_cpu_init();
         return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
     }();
     return avx2 ? row_sums_avx2(l, n, m, thr, mark) : row_sums_base(l, n, m, thr, mark);
+#else
+    return row_sums_base(l, n, m, thr, mark);
+#endif
 }
 
 }  /* namespace */

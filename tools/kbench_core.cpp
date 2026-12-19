@@ -11,9 +11,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
-#include <elf.h>
 #include <fcntl.h>
+#if defined(__linux__)
+#include <elf.h>
 #include <link.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -804,6 +806,15 @@ uint64_t fingerprint(const void* p, size_t n) {
 
 namespace {
 
+std::string real_path(const std::string& p) {
+    char buf[4096];
+    if (::realpath(p.c_str(), buf)) return buf;
+    return p;
+}
+
+struct Loaded { std::string path, build_id; };
+
+#if defined(__linux__)
 /* The NT_GNU_BUILD_ID descriptor of one loaded object, from its PT_NOTE segments in memory. */
 std::string build_id_in(const dl_phdr_info* info) {
     for (int i = 0; i < info->dlpi_phnum; ++i) {
@@ -830,14 +841,6 @@ std::string build_id_in(const dl_phdr_info* info) {
     return std::string();
 }
 
-std::string real_path(const std::string& p) {
-    char buf[4096];
-    if (::realpath(p.c_str(), buf)) return buf;
-    return p;
-}
-
-struct Loaded { std::string path, build_id; };
-
 std::vector<Loaded> loaded_objects() {
     std::vector<Loaded> v;
     dl_iterate_phdr([](dl_phdr_info* info, size_t, void* data) -> int {
@@ -849,6 +852,12 @@ std::vector<Loaded> loaded_objects() {
     }, &v);
     return v;
 }
+#else
+/* shortcut: Mach-O has no ELF build-id and no PT_NOTE build-id descriptor; no loaded objects are
+ * named, so the kbench reference cache stays off on Darwin until a Mach-O identity is written. */
+std::string build_id_in(const void*) { return std::string(); }
+std::vector<Loaded> loaded_objects() { return {}; }
+#endif
 
 /* The CPU's model name and feature flags: libm resolves FMA or non-FMA implementations of exp, log
  * and pow at load from them, and those differ in the last bit. */

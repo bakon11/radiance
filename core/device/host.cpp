@@ -996,6 +996,16 @@ int h_vmem_swap(void* a, void* b, int64_t bytes) {
         return RAD_E_INVAL;
     }
     const size_t n = (size_t)bytes;
+#if defined(__APPLE__)
+    /* Darwin has no mremap: exchange the bytes through a heap buffer instead of the page tables.
+     * shortcut: a copy, not a page move; upgrade to vm_remap if host KV parking gets hot. */
+    void* buf = std::malloc(n);
+    if (!buf) return RAD_E_NOMEM;
+    std::memcpy(buf, a, n);
+    std::memcpy(a, b, n);
+    std::memcpy(b, buf, n);
+    std::free(buf);
+#else
     void* t = ::mmap(nullptr, n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (t == MAP_FAILED) return RAD_E_NOMEM;
     if (::mremap(a, n, n, MREMAP_MAYMOVE | MREMAP_FIXED, t) != t ||
@@ -1005,6 +1015,7 @@ int h_vmem_swap(void* a, void* b, int64_t bytes) {
         device_set_error("vmem_swap(%p, %p, %lld): mremap failed", a, b, (long long)bytes);
         return RAD_E_INVAL;
     }
+#endif
     std::lock_guard<std::mutex> lk(g_hostkind_mu);
     std::vector<std::pair<uintptr_t, uintptr_t>> ra, rb;
     hostkind_collect_locked(ua, ua + un, ra);

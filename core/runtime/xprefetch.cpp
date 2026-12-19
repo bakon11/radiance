@@ -5,11 +5,16 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cpuid.h>
 #include <cstring>
+#include <pthread.h>
+#if defined(__x86_64__)
+#include <cpuid.h>
 #include <immintrin.h>
 #include <x86intrin.h>   // Clang keeps MONITORX/MWAITX here, not in immintrin.h
-#include <pthread.h>
+#define RAD_XP_X86 1
+#else
+#define RAD_XP_X86 0
+#endif
 
 #if !(defined(RAD_HAVE_HIP) && RAD_HAVE_HIP)
 /* A build without HIP has no kernels to launch: rad_xp_supported is 0 there, so nothing calls these. */
@@ -62,6 +67,16 @@ constexpr uint32_t kXpSpinsPerLook = 1023;
 constexpr uint32_t kXpNapCycles   = 100000;
 constexpr uint32_t kXpNapsPerLook = 63;
 
+/* Pause hint: PAUSE on x86, YIELD on arm64. */
+inline void xp_cpu_pause() {
+#if RAD_XP_X86
+    _mm_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
+
+#if RAD_XP_X86
 /* AMD's MONITORX/MWAITX run at user level (CPUID 0x80000001 ECX bit 29). */
 bool xp_have_mwaitx() {
     static const bool have = [] {
@@ -78,6 +93,11 @@ __attribute__((target("mwaitx"))) void xp_arm(const volatile void* line) {
 __attribute__((target("mwaitx"))) void xp_nap() {
     _mm_mwaitx(2 /* timer on */, 0, kXpNapCycles);
 }
+#else
+bool xp_have_mwaitx() { return false; }
+void xp_arm(const volatile void*) {}
+void xp_nap() {}
+#endif
 
 /* Waits until done() holds, `line` being where the awaited store lands. False once `limit` passed
  * or *stop was set first. A mailbox is waited on for as long as the host runs ahead of the GPU, a
@@ -95,7 +115,7 @@ bool xp_wait(const volatile void* line, Done done, std::chrono::steady_clock::du
             if (done()) return true;
             xp_nap();
         } else {
-            _mm_pause();
+            xp_cpu_pause();
         }
         if (done()) return true;
         if ((k & mask) == 0 && ((stop && stop->load(std::memory_order_relaxed)) ||
@@ -234,7 +254,7 @@ void Ctx::xp_close() {
 
 /* Host thread: hands each request's mailbox to the DMA queue once the plan has written it. */
 void Ctx::xp_serve(XpState& x) {
-    pthread_setname_np(pthread_self(), "rad-xp");
+    rad_thread_name("rad-xp");
     for (;;) {
         XpReq r;
         {

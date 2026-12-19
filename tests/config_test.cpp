@@ -676,6 +676,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--mixed-step-target-ms", { "150" } },
         { "--long-prefill-token-threshold", { "1024" } },
         { "--prefill-room-gate", { "off" } },
+        { "--prefill-staging", { "off" } },
         { "--preempt-wait-ms", { "5000" } },
         { "--sched-policy", { "throughput" } },
         { "--sched-max-wait-ms", { "120000" } },

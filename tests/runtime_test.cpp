@@ -29,6 +29,11 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#if defined(__APPLE__)
+using rad_mincore_word = char;  /* Darwin's mincore takes char*, Linux's unsigned char* */
+#else
+using rad_mincore_word = unsigned char;
+#endif
 #include <unistd.h>
 
 #include <algorithm>
@@ -3289,7 +3294,9 @@ struct ColdTable {
         }
         if (::write(fd, buf.data(), (size_t)n) != (ssize_t)n) return;
         ::fsync(fd);
+#if !defined(__APPLE__)
         ::posix_fadvise(fd, 0, n, POSIX_FADV_DONTNEED);
+#endif
         void* m = ::mmap(nullptr, (size_t)n, PROT_READ, MAP_PRIVATE, fd, 0);
         if (m == MAP_FAILED) return;
         base = (uint8_t*)m;
@@ -3303,10 +3310,10 @@ struct ColdTable {
     int64_t resident_pages(int64_t off, int64_t len) const {
         const int64_t pg = rad::row_prefetch_page();
         const int64_t a = off / pg * pg, n = (off + len + pg - 1) / pg - off / pg;
-        std::vector<unsigned char> v((size_t)n);
+        std::vector<rad_mincore_word> v((size_t)n);
         if (::mincore(base + a, (size_t)(n * pg), v.data()) != 0) return -1;
         int64_t r = 0;
-        for (unsigned char c : v) r += c & 1;
+        for (rad_mincore_word c : v) r += c & 1;
         return r;
     }
 };
@@ -3326,7 +3333,7 @@ int k_cold_gather(const RadArgs* a, RadStream) {
     const auto t0 = std::chrono::steady_clock::now();
     const int64_t pg = rad::row_prefetch_page();
     const int64_t np = (g_cold_rows * g_cold_rb + pg - 1) / pg;
-    std::vector<unsigned char> v((size_t)np);
+    std::vector<rad_mincore_word> v((size_t)np);
     g_cold_rows_in = false;
     for (;;) {
         /* One mincore over the table, then the named rows' pages from it. */
@@ -3511,7 +3518,9 @@ TEST(a_long_host_gather_reads_its_rows_ahead_beside_its_kernel_when_they_are_res
         CHECK(rad::row_pages_resident(rp, t[0], n, t));
         const int64_t first = ids[(size_t)(n / (2 * rad::kRowAheadSample))];
         ::madvise(ct.base + first * rb, 4096, MADV_DONTNEED);
+#if !defined(__APPLE__)
         ::posix_fadvise(ct.fd, first * rb, 4096, POSIX_FADV_DONTNEED);
+#endif
         CHECK(!rad::row_pages_resident(rp, t[0], n, t));
     }
 }

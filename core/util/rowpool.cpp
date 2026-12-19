@@ -1,5 +1,6 @@
 /* rowpool.cpp -- see rowpool.h. */
 #include "util/rowpool.h"
+#include "rad_internal.h"
 
 #include <algorithm>
 #include <atomic>
@@ -92,7 +93,7 @@ private:
     }
 
     void work() {
-        pthread_setname_np(pthread_self(), "rad-rows");
+        rad_thread_name("rad-rows");
         std::unique_lock<std::mutex> lk(mu_);
         for (;;) {
             Loop* L = nullptr;

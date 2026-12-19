@@ -14,7 +14,9 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#if defined(__linux__)
 #include <sys/sysmacros.h>
+#endif
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -136,7 +138,9 @@ void RadFile::drop_blob_cache() const {
      * ranges that are not kept (keep_cached); with none kept this is the whole blob. */
     for (const auto& r : rad_keep_complement(tables, size_, keep_)) {
         ::madvise(base_ + r.first, (size_t)r.second, MADV_DONTNEED);
+#if !defined(__APPLE__)
         ::posix_fadvise(fd_, (off_t)r.first, (off_t)r.second, POSIX_FADV_DONTNEED);
+#endif
     }
 }
 
@@ -144,7 +148,11 @@ void RadFile::drop_blob_cache() const {
  * read through the mapping (a Tier::Mapped table) is never passed here. */
 void RadFile::drop_range(int64_t off, int64_t bytes) const {
     if (fd_ < 0 || bytes <= 0) return;
+#if defined(__APPLE__)
+    (void)off;  /* shortcut: Darwin has no posix_fadvise; the cache pages go under memory pressure */
+#else
     ::posix_fadvise(fd_, (off_t)off, (off_t)bytes, POSIX_FADV_DONTNEED);
+#endif
 }
 
 int RadFile::open(const char* path) {
@@ -809,7 +817,11 @@ int RadWriter::mark_weight_done(int64_t idx) {
 
 int RadWriter::sync() {
     if (fd_out_ < 0) return RAD_OK;
+#if defined(__APPLE__)
+    return ::fsync(fd_out_) == 0 ? RAD_OK : RAD_E_IO;  /* Darwin has no fdatasync */
+#else
     return ::fdatasync(fd_out_) == 0 ? RAD_OK : RAD_E_IO;
+#endif
 }
 
 /* Deliberate checkpoint: keep what was written for a resume, unlike abort()'s discard. */

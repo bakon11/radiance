@@ -1607,7 +1607,12 @@ json transcribe(int port, const std::string& wav, int* status) {
                 "\r\n";
     body += "--" + b + "--\r\n";
     Call c;
+#if defined(__APPLE__)
+    c.fd = socket(AF_INET, SOCK_STREAM, 0);  /* Darwin has no SOCK_CLOEXEC */
+    if (c.fd >= 0) (void)fcntl(c.fd, F_SETFD, FD_CLOEXEC);
+#else
     c.fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#endif
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_port = htons((uint16_t)port);

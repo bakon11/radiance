@@ -45,7 +45,9 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#if defined(__linux__)
 #include <malloc.h>
+#endif
 #include <memory>
 #include <random>
 #include <string>
@@ -332,7 +334,9 @@ TEST(a_picture_of_an_awkward_width_converts_inside_its_buffer) {
     if (!decoder_available()) SKIP("no media decoder in this build");
     const std::vector<uint8_t> b = media_file("red-1788x282.jpg");
     REQUIRE(!b.empty());
+#if defined(__linux__)
     mallopt(M_MMAP_THRESHOLD, 64 << 20);
+#endif
     for (int i = 0; i < 8; ++i) {
         Frame f;
         std::string why;
@@ -347,7 +351,9 @@ TEST(a_picture_of_an_awkward_width_converts_inside_its_buffer) {
         std::vector<uint8_t> behind(4096, 1);
         CHECK_EQ(behind[0], 1);
     }
+#if defined(__linux__)
     mallopt(M_MMAP_THRESHOLD, 128 << 10);
+#endif
 }
 
 TEST(every_admitted_video_format_decodes) {

@@ -402,7 +402,11 @@ foreach(t ${RAD_TESTS})
       # Exercise the actual request parser without pulling the unrelated core runtime into the
       # recording-builder test. Unused completion/response helpers are discarded at link time.
       target_compile_options(${n} PRIVATE -ffunction-sections -fdata-sections)
-      target_link_options(${n} PRIVATE -Wl,--gc-sections)
+      if(APPLE)
+        target_link_options(${n} PRIVATE -Wl,-dead_strip)
+      else()
+        target_link_options(${n} PRIVATE -Wl,--gc-sections)
+      endif()
       file(GLOB NEMOTRON_TEST_TOKENIZER CONFIGURE_DEPENDS
            ${CMAKE_SOURCE_DIR}/core/text/tokenizer*.cpp ${CMAKE_SOURCE_DIR}/core/text/unicode_norm*.cpp)
       target_sources(${n} PRIVATE ${NEMOTRON_TEST_TOKENIZER})
@@ -426,7 +430,11 @@ foreach(t ${RAD_TESTS})
     target_link_libraries(r3d_iqr_fixture PRIVATE radiance::abi)
     if(TARGET libr3d)
       target_compile_definitions(r3d_iqr_fixture PRIVATE R3D_IQR_SHIPPED_CATALOGUE)
-      target_link_libraries(r3d_iqr_fixture PRIVATE -Wl,--no-as-needed $<TARGET_FILE:libr3d> -Wl,--as-needed)
+      if(APPLE)
+        target_link_libraries(r3d_iqr_fixture PRIVATE $<TARGET_FILE:libr3d>)
+      else()
+        target_link_libraries(r3d_iqr_fixture PRIVATE -Wl,--no-as-needed $<TARGET_FILE:libr3d> -Wl,--as-needed)
+      endif()
       add_dependencies(r3d_iqr_fixture libr3d)
     else()
       target_sources(r3d_iqr_fixture PRIVATE ${CMAKE_SOURCE_DIR}/libr3d/r3d_iqr_layout.cpp
@@ -586,6 +594,14 @@ endif()
 # needs rad_test_lq_ggml.
 if(TARGET ref_test)
   target_include_directories(ref_test PRIVATE ${CMAKE_SOURCE_DIR}/libquant)
+  if(APPLE)
+    # The plugin symbols are optional at link time (tests/ref_test.cpp): Mach-O needs each absent-ok
+    # symbol named rather than the ELF weak-undefined rule.
+    target_link_options(ref_test PRIVATE
+      -Wl,-U,_rad_kernel_count -Wl,-U,_rad_kernel_at
+      -Wl,-U,_rad_kernel_schema_count -Wl,-U,_rad_kernel_schema_at
+      -Wl,-U,_rad_plugin_abi_version -Wl,-U,_rad_plugin_info)
+  endif()
 endif()
 
 if(TARGET nemotronh_test)

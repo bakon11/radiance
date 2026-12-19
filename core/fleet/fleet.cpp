@@ -3641,7 +3641,7 @@ void Fleet::history_loop() {
     /* At the ordinary priority, although about a millisecond of work a second would not be missed
      * at the lowest: a sample holds the front's lock for an instant, and a thread the kernel may
      * leave waiting for a core while it holds that lock would hold up every request's admission. */
-    (void)pthread_setname_np(pthread_self(), "rad-history");
+    rad_thread_name("rad-history");
     using clock = std::chrono::steady_clock;
     auto next_row = clock::now();
     std::set<std::string> open;   /* the models that had a row since they last opened */

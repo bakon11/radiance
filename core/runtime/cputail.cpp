@@ -10,19 +10,27 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
-#include <cpuid.h>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <immintrin.h>
-#include <x86intrin.h>   /* _mm_monitorx / _mm_mwaitx: clang declares them here, not in immintrin.h */
-#include <linux/futex.h>
 #include <fstream>
 #include <mutex>
 #include <pthread.h>
 #include <sched.h>
 #include <string>
-#include <sys/syscall.h>
 #include <unistd.h>
+#if defined(__x86_64__)
+#include <cpuid.h>
+#include <immintrin.h>
+#include <x86intrin.h>   /* _mm_monitorx / _mm_mwaitx: clang declares them here, not in immintrin.h */
+#define RAD_CT_X86 1     /* AVX-512 VNNI int8 kernels exist; arm64 has none (ct_isa() = 0) */
+#else
+#define RAD_CT_X86 0
+#endif
+#if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#endif
 #include <unordered_map>
 
 #if !(defined(RAD_HAVE_HIP) && RAD_HAVE_HIP)
@@ -47,12 +55,23 @@ namespace {
 constexpr int kGuChunk = 32;     /* gate_up weight rows an item */
 constexpr int kDnChunk = 64;     /* down weight rows an item */
 constexpr uint32_t kNapCycles = 20000;   /* MWAITX timer, TSC cycles (~4 us) */
+constexpr int kCpuSetSize = 1024;        /* Linux's CPU_SETSIZE; arm64 macOS has no cpu_set_t */
 
 int env_int(const char* k, int dflt) {
     const char* v = std::getenv(k);
     return v && *v ? std::atoi(v) : dflt;
 }
 
+/* Pause hint: PAUSE on x86, YIELD on arm64. */
+inline void ct_cpu_pause() {
+#if RAD_CT_X86
+    _mm_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
+
+#if RAD_CT_X86
 bool ct_have_mwaitx() {
     static const bool have = [] {
         unsigned a, b, c, d;
@@ -78,7 +97,17 @@ __attribute__((target("waitpkg"))) void ct_arm_u(const volatile void* line) {
     _umonitor(const_cast<void*>(line));
 }
 __attribute__((target("waitpkg"))) void ct_nap_u() { (void)_umwait(0, __rdtsc() + kNapCycles); }
+#else
+/* The tail is HIP-only (ct_open refuses without it), so arm64 carries no nap. */
+bool ct_have_mwaitx() { return false; }
+bool ct_have_waitpkg() { return false; }
+void ct_arm(const volatile void*) {}
+void ct_nap() {}
+void ct_arm_u(const volatile void*) {}
+void ct_nap_u() {}
+#endif
 
+#if defined(__linux__)
 void futex_wait(std::atomic<uint32_t>* w, uint32_t v, long ms) {
     timespec ts{ ms / 1000, (ms % 1000) * 1000000L };
     syscall(SYS_futex, (uint32_t*)w, FUTEX_WAIT_PRIVATE, v, &ts, nullptr, 0);
@@ -86,6 +115,18 @@ void futex_wait(std::atomic<uint32_t>* w, uint32_t v, long ms) {
 void futex_wake_all(std::atomic<uint32_t>* w) {
     syscall(SYS_futex, (uint32_t*)w, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
 }
+#elif defined(__APPLE__)
+/* Darwin's ulock is what libc++ builds atomic waits on: same compare-and-wait, timeout in us. */
+extern "C" int __ulock_wait(uint32_t op, void* addr, uint64_t val, uint32_t timeout_us);
+extern "C" int __ulock_wake(uint32_t op, void* addr, uint64_t wake_value);
+void futex_wait(std::atomic<uint32_t>* w, uint32_t v, long ms) {
+    const long long us = (long long)ms * 1000;
+    __ulock_wait(1 /* UL_COMPARE_AND_WAIT */, (void*)w, v, us > UINT32_MAX ? UINT32_MAX : (uint32_t)us);
+}
+void futex_wake_all(std::atomic<uint32_t>* w) {
+    __ulock_wake(1 /* UL_COMPARE_AND_WAIT */ | 0x100 /* ULF_WAKE_ALL */, (void*)w, 0);
+}
+#endif
 
 /* Waits until done() or *stop; spins a while, then naps with MWAITX on `line` (a store there wakes
  * it). Every ~1 ms of naps it asks idle(), which may block the thread on a futex (and must return
@@ -95,7 +136,7 @@ bool ct_wait(const volatile void* line, Done done, Idle idle, const std::atomic<
     if (stop.load(std::memory_order_acquire)) return false;
     for (int i = 0; i < 4000; ++i) {
         if (done()) return true;
-        _mm_pause();
+        ct_cpu_pause();
     }
     if (stop.load(std::memory_order_acquire)) return false;
     const int nap = ct_have_mwaitx() ? 1 : ct_have_waitpkg() ? 2 : 0;
@@ -106,7 +147,7 @@ bool ct_wait(const volatile void* line, Done done, Idle idle, const std::atomic<
             if (stop.load(std::memory_order_acquire)) return false;
             if (nap == 1) ct_nap(); else ct_nap_u();
         } else {
-            _mm_pause();
+            ct_cpu_pause();
         }
         if (done()) return true;
         if (stop.load(std::memory_order_acquire)) return false;
@@ -130,6 +171,7 @@ void fwht128(float* v) {
             }
 }
 
+#if RAD_CT_X86
 /* Signed activation codes and per-lane 128*sum(a) bias for each 128-element block (n % 128 == 0).
  * Biasing weights to unsigned (w ^ 0x80) and subtracting this per-lane bias avoids int8_t(-128)
  * negation overflow when a < 0 and w == -128 (clamp=full). */
@@ -266,6 +308,12 @@ inline void dot_sel(int isa, const int8_t* w, const uint16_t* ws, int nb, const 
     if (isa == 2) dot_any(w, ws, nb, aq, abias, asc, ash, nr, out);
     else dot_any_256(w, ws, nb, aq, abias, asc, ash, nr, out);
 }
+#else
+/* No int8 kernels on arm64: the tail never runs there (ct_isa() is 0, ct_open is HIP-only). */
+inline void prep_sel(int, const int8_t*, int, int8_t*, int32_t*) {}
+inline void dot_sel(int, const int8_t*, const uint16_t*, int, const int8_t* const*,
+                    const int32_t* const*, const float* const*, int, int, float*) {}
+#endif
 
 struct CtGroupRegistry {
     std::mutex mu;
@@ -279,6 +327,7 @@ CtGroupRegistry& ct_groups() {
 }  // namespace
 
 int ct_isa() {
+#if RAD_CT_X86
     static const int isa = [] {
         const bool v512 = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
                           __builtin_cpu_supports("avx512vnni");
@@ -293,6 +342,9 @@ int ct_isa() {
         return v512 ? 2 : v256 ? 1 : 0;
     }();
     return isa;
+#else
+    return 0;
+#endif
 }
 
 std::vector<int> ct_parse_cpulist(const std::string& s) {
@@ -309,7 +361,7 @@ std::vector<int> ct_parse_cpulist(const std::string& s) {
             hi = 0;
             while (i < s.size() && s[i] >= '0' && s[i] <= '9') hi = hi * 10 + (s[i++] - '0');
         }
-        if (hi < lo || hi >= CPU_SETSIZE) break;
+        if (hi < lo || hi >= kCpuSetSize) break;
         for (long c = lo; c <= hi; ++c) out.push_back((int)c);
     }
     return out;
@@ -352,7 +404,7 @@ int ct_worker_cpu(int rank, int nthr, int id, int base, int ncpus) {
         /* Beyond 8 threads per rank, stride by `nthr` so ranks never go negative or overlap. */
         cpu = (int64_t)rank * nthr + id;
     }
-    if (cpu < 0 || cpu >= CPU_SETSIZE) return -1;
+    if (cpu < 0 || cpu >= kCpuSetSize) return -1;
     if (ncpus > 0 && cpu >= ncpus) return -1;
     return (int)cpu;
 }
@@ -399,7 +451,8 @@ void ct_stop_workers(CtState& x) {
 void ct_worker(CtState& x, int id) {
     char nm[16];
     std::snprintf(nm, sizeof nm, "rad-ct%d.%d", x.rank, id);
-    pthread_setname_np(pthread_self(), nm);
+    rad_thread_name(nm);
+#if defined(__linux__)
     {
         const int base = env_int("RADIANCE_CPU_TAIL_CPU0", -1);
         const long ncpu_l = sysconf(_SC_NPROCESSORS_ONLN);
@@ -415,6 +468,7 @@ void ct_worker(CtState& x, int id) {
             pthread_setaffinity_np(pthread_self(), sizeof s, &s);
         }
     }
+#endif
     uint32_t last = 0;
     uint64_t epoch = 0;
     const int n_thr = x.nthr;
@@ -422,7 +476,7 @@ void ct_worker(CtState& x, int id) {
     auto barrier = [&] {
         const uint64_t target = (++epoch) * (uint64_t)n_thr;
         x.bar.fetch_add(1, std::memory_order_acq_rel);
-        while (x.bar.load(std::memory_order_acquire) < target) _mm_pause();
+        while (x.bar.load(std::memory_order_acquire) < target) ct_cpu_pause();
     };
     auto wake_helpers_stop = [&] {
         x.go_stop.store(true, std::memory_order_release);
@@ -633,7 +687,7 @@ void ct_worker(CtState& x, int id) {
         barrier();
 
         if (id == 0) {
-            _mm_sfence();
+            std::atomic_thread_fence(std::memory_order_seq_cst);
             __atomic_store_n(x.done, seq, __ATOMIC_RELEASE);
             const uint64_t t1 = rad_mono_ns();
             ++x.n_layers;

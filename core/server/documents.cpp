@@ -364,8 +364,15 @@ int DocReader::run(const std::vector<uint8_t>& pdf, int64_t page_pixels, int64_t
     int st = 0;
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
 
+#if defined(__APPLE__)
+    /* Darwin has no sigtimedwait; drain SIGPIPE while it is pending instead. */
+    sigset_t pend;
+    int sig = 0;
+    while (sigpending(&pend) == 0 && sigismember(&pend, SIGPIPE) && sigwait(&pipe_set, &sig) == 0) {}
+#else
     const struct timespec zero = { 0, 0 };
     while (sigtimedwait(&pipe_set, nullptr, &zero) > 0) {}
+#endif
     pthread_sigmask(SIG_SETMASK, &old_set, nullptr);
 
     while (!err_text.empty() && (err_text.back() == '\n' || err_text.back() == '\r'))

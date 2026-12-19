@@ -78,11 +78,19 @@ int table_copy_make(const RadFile& file, const uint8_t* src, int64_t n, int64_t 
         return RAD_E_NOMEM;
     }
     (void)::madvise(m, sz, MADV_HUGEPAGE);
+#if defined(__APPLE__)
+    /* shortcut: Darwin has no mlock2(MLOCK_ONFAULT); lock it all, and carry on unlocked when the
+     * wired limit refuses. */
+    if (::mlock(m, sz) != 0)
+        RAD_WARN("table_copy: mlock of %s: %s; continuing unlocked", humanb((int64_t)sz).c_str(),
+                 std::strerror(errno));
+#else
     if (::mlock2(m, sz, MLOCK_ONFAULT) != 0) {
         *why = fmt("mlock2 of %s: %s", humanb((int64_t)sz).c_str(), std::strerror(errno));
         ::munmap(m, sz);
         return RAD_E_NOMEM;
     }
+#endif
     const int rc = table_copy_fill(file, src, n, foff, static_cast<uint8_t*>(m), why);
     if (rc != RAD_OK) {
         ::munlock(m, sz);

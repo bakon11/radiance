@@ -15,8 +15,39 @@
 #include <string_view>
 #include <vector>
 #include <cstdint>
+#include <pthread.h>
 
 namespace rad {
+
+/* Names a thread for debuggers and tools. Apple's pthread_setname_np takes the thread itself and
+ * keeps 15 bytes. */
+inline void rad_thread_name(const char* nm) {
+#if defined(__APPLE__)
+    pthread_setname_np(nm);
+#else
+    pthread_setname_np(pthread_self(), nm);
+#endif
+}
+
+/* ---- Darwin shims for Linux names the core uses as written ---- */
+#if defined(__APPLE__)
+#define st_mtim st_mtimespec       /* Darwin's name for the timespec member of struct stat */
+#ifndef MADV_HUGEPAGE
+#define MADV_HUGEPAGE MADV_NORMAL  /* no transparent huge pages: plain advice, a no-op */
+#endif
+#define O_DIRECT 0                 /* none on Darwin; DirectFile keeps its aligned path */
+extern "C" char*** _NSGetEnviron(void);  /* declared here: the SDK header clashes on re-include */
+#define RAD_ENVIRON (*_NSGetEnviron())
+#else
+#define RAD_ENVIRON environ
+#endif
+
+/* mincore(2) writes one byte per page: Darwin's signature takes char*, Linux's unsigned char*. */
+#if defined(__APPLE__)
+using rad_mincore_word = char;
+#else
+using rad_mincore_word = unsigned char;
+#endif
 
 /* ------------------------------------------------------------------ logging */
 /* Normal operation is a few lines. Everything verbose is off by default (spec §16). */

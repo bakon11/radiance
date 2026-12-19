@@ -663,7 +663,7 @@ std::string dump_graph_json(const Program& p, Registry* r) {
         if (!o.ranged_key.empty()) { j["range_lo"] = o.range_lo; j["range_hi"] = o.range_hi; }
         /* Read through an atomic_ref: the step path stores this flag from the engine thread
          * (Ctx::flush_issued); a plain read here would race it. */
-        j["issued"] = std::atomic_ref<const bool>(o.issued).load(std::memory_order_relaxed);
+        j["issued"] = std::atomic_ref<bool>(const_cast<bool&>(o.issued)).load(std::memory_order_relaxed);
         j["schema"]   = schema_json(o.schema ? o.schema : reg.schema(o.op));
 
         json ws = json::array();

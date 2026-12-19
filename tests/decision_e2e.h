@@ -166,7 +166,12 @@ struct Call {
         return false;
     }
     bool send(int port, const char* method, const std::string& path, const std::string& body) {
+#if defined(__APPLE__)
+        fd = socket(AF_INET, SOCK_STREAM, 0);  /* Darwin has no SOCK_CLOEXEC */
+        if (fd >= 0) (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#else
         fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#endif
         if (fd < 0) return fail("socket");
         sockaddr_in a{};
         a.sin_family = AF_INET;

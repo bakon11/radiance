@@ -21,6 +21,12 @@
  * host backend; the tensor names are the ones the Hugging Face release uses.
  */
 #pragma once
+#if defined(__APPLE__)
+extern "C" char*** _NSGetEnviron(void);  // declared here: the SDK header clashes on re-include
+#define RAD_TEST_ENVIRON (*_NSGetEnviron())
+#else
+#define RAD_TEST_ENVIRON environ
+#endif
 #include "rad_plugin.h"
 #include "rad_test.h"
 
@@ -1327,7 +1333,7 @@ inline const char* kLlamaI8HeadRule =
  * removes it, and a later entry for a name overrides an earlier one. */
 inline std::vector<std::string> environment(const std::vector<std::string>& set) {
     std::vector<std::string> env;
-    for (char** e = environ; *e; ++e) env.push_back(*e);
+    for (char** e = RAD_TEST_ENVIRON; *e; ++e) env.push_back(*e);
     for (const std::string& s : set) {
         const size_t eq = s.find('=');
         const std::string name = (eq == std::string::npos ? s : s.substr(0, eq)) + "=";

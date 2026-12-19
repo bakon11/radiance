@@ -84,7 +84,11 @@ bool row_pages_resident(const RowPrefetch& rp, const RadTensor& ids, int64_t m, 
             const uintptr_t a = (uintptr_t)(base + id * rp.row_bytes[k]);
             /* The row's first and last page. */
             for (const uintptr_t p : { a & mask, (a + (uintptr_t)rp.row_bytes[k] - 1) & mask }) {
+#if defined(__APPLE__)
+                char v = 0;  /* Darwin's mincore takes char*, Linux's unsigned char* */
+#else
                 unsigned char v = 0;
+#endif
                 if (::mincore((void*)p, (size_t)pg, &v) != 0 || !(v & 1)) return false;
             }
         }

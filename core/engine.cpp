@@ -3,6 +3,7 @@
  * their own files (engine_priv.h).
  */
 #include "engine_priv.h"
+#include "rad_internal.h"
 #include "place/expert_memory.h"
 #include "gen/driver.h"
 #include "gen/audio_driver.h"
@@ -220,7 +221,7 @@ TpCardPause::~TpCardPause() {
 /* The operator's RADIANCE_* names, captured at construction for the diagnostics report. */
 Engine::Engine(Config cfg)
     : cfg_(std::move(cfg)), owner_(g_next_owner.fetch_add(1)),
-      env_set_(diag::env_names(environ, "RADIANCE_")) {}
+      env_set_(diag::env_names(RAD_ENVIRON, "RADIANCE_")) {}
 
 /* Every rank's compute stream, the mover's transfer stream and the KV tiers' copy stream,
  * synchronised. A tier copy reads the KV pool long after the step that issued it, and nothing on

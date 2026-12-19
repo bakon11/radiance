@@ -14,7 +14,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#if defined(__linux__)
 #include <linux/futex.h>
+#endif
 #include <memory>
 #include <set>
 #include <sys/syscall.h>
@@ -109,7 +111,11 @@ void ref_row(const Expert& x, const int8_t* a, const float* as, int ag, float* o
 }
 
 void futex_wake(std::atomic<uint32_t>* w) {
+#if defined(__linux__)
     syscall(SYS_futex, (uint32_t*)w, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+#else
+    (void)w;  /* Darwin: the cputail idle path has no futex to wake */
+#endif
 }
 
 /* A CtState as Ctx::ct_open lays it out, in ordinary host memory, and its workers. */

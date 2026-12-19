@@ -43,13 +43,18 @@ using namespace ref;
  * Weak references first: linked directly against the plugin sources, the symbols are present.
  * Built by CMake it links rad_core only, the weak references stay null, and the plugin is
  * dlopen'd from $RADIANCE_HOME as the engine loads it. Both paths exercise the same table. */
+#if defined(__APPLE__)
+#define RAD_WEAK_REF __attribute__((weak_import))  /* Mach-O spells an absent-ok reference this way */
+#else
+#define RAD_WEAK_REF __attribute__((weak))
+#endif
 extern "C" {
-__attribute__((weak)) int                  rad_kernel_count(void);
-__attribute__((weak)) const RadKernelInfo* rad_kernel_at(int);
-__attribute__((weak)) int                  rad_kernel_schema_count(void);
-__attribute__((weak)) const RadOpSchema*   rad_kernel_schema_at(int);
-__attribute__((weak)) uint32_t             rad_plugin_abi_version(void);
-__attribute__((weak)) const RadPluginInfo* rad_plugin_info(void);
+RAD_WEAK_REF int                  rad_kernel_count(void);
+RAD_WEAK_REF const RadKernelInfo* rad_kernel_at(int);
+RAD_WEAK_REF int                  rad_kernel_schema_count(void);
+RAD_WEAK_REF const RadOpSchema*   rad_kernel_schema_at(int);
+RAD_WEAK_REF uint32_t             rad_plugin_abi_version(void);
+RAD_WEAK_REF const RadPluginInfo* rad_plugin_info(void);
 }
 
 namespace {
