@@ -4062,31 +4062,31 @@ bool gg_moe_i8_on() {
     const char* e = std::getenv("RADIANCE_MOE_IQ2_I8");
     return e && !std::strcmp(e, "1");
 }
-/* One device scratch per rank for the quantised activations, grown when a larger call needs it.
- * q is the first bytes aligned 256, the f32 scales follow; it lives for the process (the engine
- * allocates its own pools at init, so this isn't counted in its free-VRAM measurement). */
+/* Device scratch per rank for the quantised activations. A larger call allocates another
+ * buffer and keeps the old one (a freed one could still be read by a kernel queued on the
+ * stream, and a device synchronise here would stall the rank threads against each other);
+ * the GEMM's two shapes leave at most two generations, tens of MiB each. It lives for the
+ * process (the engine allocates its own pools at init, so this isn't counted in its
+ * free-VRAM measurement). */
 struct GgI8Scratch {
-    void* p = nullptr;
-    size_t cap = 0;
+    void* p[8] = {};
+    size_t cap[8] = {};
+    int n = 0;
 };
 GgI8Scratch g_gg_i8_scratch[16];
 std::mutex g_gg_i8_mu;
 void* gg_i8_scratch(int dev, size_t bytes) {
     std::lock_guard<std::mutex> lk(g_gg_i8_mu);
     GgI8Scratch& b = g_gg_i8_scratch[dev & 15];
-    if (b.cap < bytes) {
-        if (b.p) {
-            (void)hipDeviceSynchronize();
-            (void)hipFree(b.p);
-            b.p = nullptr;
-            b.cap = 0;
-        }
-        void* p = nullptr;
-        if (hipMalloc(&p, bytes) != hipSuccess) return nullptr;
-        b.p = p;
-        b.cap = bytes;
-    }
-    return b.p;
+    for (int i = 0; i < b.n; ++i)
+        if (b.cap[i] >= bytes) return b.p[i];
+    if (b.n >= 8) return nullptr;
+    void* p = nullptr;
+    if (hipMalloc(&p, bytes) != hipSuccess) return nullptr;
+    b.p[b.n] = p;
+    b.cap[b.n] = bytes;
+    ++b.n;
+    return p;
 }
 
 int gg_launch_embed(RadStream s, int ty, const int32_t* tok, const uint8_t* w, long long w_ld,
