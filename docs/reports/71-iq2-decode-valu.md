@@ -82,7 +82,8 @@ lines changed.
 ## Tests and gate
 
 - **`radiance-1214-hip` gate:** **pass**; initial code digest `99e10283366bdade`
-  (configure 599 ms, build 32 ms, configure/build exit 0). Final digest recorded below.
+  (configure 599 ms, build 32 ms, configure/build exit 0); final tree digest
+  `20a0e92458ee5073` (configure 646 ms, build 78 ms, both exit 0).
 - **`ctest --test-dir build -R 'deepseek41|arch|ref' --output-on-failure`:** **15/15
   passed** (real 121.21 s; includes `deepseek41_test`, `arch_test`, `ref_test`).
 - **Focused device test** (`build/tests/r4d_ggml_wmma_device_test`, base 68 has no
