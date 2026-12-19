@@ -1,7 +1,7 @@
 # 68 — Accept the 1214 image marker as literal text
 
 **Branch:** `night/68-image-marker-literal-text` (base `base/daily-574b1750`)
-**Status:** complete — `radiance-1214-hip` gate passed (digest `009339528e91b398`);
+**Status:** complete — `radiance-1214-hip` gate passed (final digest `c8d6b8c7cfd97f6a`);
 `chatparse_test` 27914 checks / 86 cases including the four literal-marker cases and
 `official_5`. Sentinel `<|rad_img_literal_sn|>`. Daily `:8010` unchanged,
 `serve-watchdog.timer` active.
@@ -122,9 +122,10 @@ GIT_TERMINAL_PROMPT=0 bun workflow/src/cli.ts gate radiance-1214-hip \
   --repo /home/don/llms/research/radiance-r25m/.worktrees/night/68-image-marker-literal-text --json
 ```
 
-Result: `verdict: pass`, `status: passed`, digest `009339528e91b398` (configure 523 ms
-exit 0, build 428 ms exit 0). Evidence:
-`/home/don/llms/research/harbor/.harbor/evidence/2026-12-19T00-06-52-814Z-radiance-1214-hip-009339528e91b398.json`.
+Result: `verdict: pass`, `status: passed`, final digest `c8d6b8c7cfd97f6a` (configure 395 ms
+exit 0, build 34 ms exit 0; re-run after the tokenizer test update; code gate `009339528e91b398`
+was the first pass). Evidence:
+`/home/don/llms/research/harbor/.harbor/evidence/2026-12-19T00-17-01-132Z-radiance-1214-hip-c8d6b8c7cfd97f6a.json`.
 
 `build/bin/radiance` sha256 `680f56fce5b3e4d861267b2377567cded384f3cd20210dc11c250517028163ed`
 (24,757,896 B); `build/radiance_home/architectures/deepseek41.so` sha256
