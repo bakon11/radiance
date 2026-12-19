@@ -143,38 +143,9 @@ static int mrun(int which, const char* who, RadStream s, void** bufs, const int6
         std::fprintf(stderr, "[libr4d metal] %s: Metal pipelines unavailable\n", who);
         return RAD_E_DEVICE;
     }
-    void* qh = rad_metal_queue(s);
-    if (!s || !qh) {
-        std::fprintf(stderr, "[libr4d metal] %s: no stream command queue\n", who);
-        return RAD_E_INVAL;
-    }
-    int rc = RAD_OK;
-    @autoreleasepool {
-        id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)qh;
-        id<MTLCommandBuffer> cb = [q commandBuffer];
-        id<MTLComputeCommandEncoder> enc = cb ? [cb computeCommandEncoder] : nil;
-        if (!cb || !enc) {
-            std::fprintf(stderr, "[libr4d metal] %s: command buffer/encoder unavailable\n", who);
-            rc = RAD_E_DEVICE;
-        } else {
-            [enc setComputePipelineState:pipe];
-            for (int i = 0; i < nb; ++i)
-                [enc setBuffer:(__bridge id<MTLBuffer>)bufs[i] offset:(NSUInteger)offs[i]
-                        atIndex:(NSUInteger)i];
-            [enc setBytes:args length:args_sz atIndex:(NSUInteger)nb];
-            MTLSize g = MTLSizeMake((NSUInteger)gx, (NSUInteger)gy, 1);
-            MTLSize t = MTLSizeMake((NSUInteger)tg, 1, 1);
-            if (groups) [enc dispatchThreadgroups:g threadsPerThreadgroup:t];
-            else [enc dispatchThreads:g threadsPerThreadgroup:t];
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-            if ([cb status] == MTLCommandBufferStatusError) {
-                mlog_err([cb error]);
-                rc = RAD_E_DEVICE;
-            }
-        }
-    }
+    const int rc = rad_metal_dispatch(s, (__bridge void*)pipe, bufs, offs, nb, args, args_sz,
+                                      gx, gy, tg, groups ? 1 : 0);
+    if (rc < 0) std::fprintf(stderr, "[libr4d metal] %s: launch %s\n", who, rad_strerror(rc));
     return rc;
 }
 

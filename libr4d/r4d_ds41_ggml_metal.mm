@@ -111,6 +111,7 @@ static int metal_slice(const void* p, int64_t bytes, void** buf, int64_t* off, c
     return RAD_OK;
 }
 
+/* Append the dispatch to the stream's open encoder (rad_metal.h, batched command buffer). */
 static int metal_launch(const char* who, id<MTLComputePipelineState> pipe, RadStream s,
                         void** bufs, const int64_t* offs, int nb, const void* args, size_t args_sz,
                         int gx, int gy) {
@@ -118,35 +119,9 @@ static int metal_launch(const char* who, id<MTLComputePipelineState> pipe, RadSt
         std::fprintf(stderr, "[libr4d metal] %s: Metal pipelines unavailable\n", who);
         return RAD_E_DEVICE;
     }
-    void* qh = rad_metal_queue(s);
-    if (!s || !qh) {
-        std::fprintf(stderr, "[libr4d metal] %s: no stream command queue\n", who);
-        return RAD_E_INVAL;
-    }
-    int rc = RAD_OK;
-    @autoreleasepool {
-        id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)qh;
-        id<MTLCommandBuffer> cb = [q commandBuffer];
-        id<MTLComputeCommandEncoder> enc = cb ? [cb computeCommandEncoder] : nil;
-        if (!cb || !enc) {
-            std::fprintf(stderr, "[libr4d metal] %s: command buffer/encoder unavailable\n", who);
-            rc = RAD_E_DEVICE;
-        } else {
-            [enc setComputePipelineState:pipe];
-            for (int i = 0; i < nb; ++i)
-                [enc setBuffer:(__bridge id<MTLBuffer>)bufs[i] offset:(NSUInteger)offs[i] atIndex:(NSUInteger)i];
-            [enc setBytes:args length:args_sz atIndex:(NSUInteger)nb];
-            [enc dispatchThreads:MTLSizeMake((NSUInteger)gx, (NSUInteger)gy, 1)
-    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-            if ([cb status] == MTLCommandBufferStatusError) {
-                mlog_err([cb error]);
-                rc = RAD_E_DEVICE;
-            }
-        }
-    }
+    const int rc = rad_metal_dispatch(s, (__bridge void*)pipe, bufs, offs, nb, args, args_sz,
+                                      (uint32_t)gx, (uint32_t)gy, 32u, 0);
+    if (rc < 0) std::fprintf(stderr, "[libr4d metal] %s: launch %s\n", who, rad_strerror(rc));
     return rc;
 }
 

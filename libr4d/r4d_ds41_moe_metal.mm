@@ -73,30 +73,9 @@ static int mrun(int which, const char* who, RadStream s, void** bufs, const int6
                 const void* args, size_t args_sz, uint32_t gx, uint32_t gy, uint32_t tg) {
     if (!g_ok) metal_init();
     if (!g_ok) return RAD_E_DEVICE;
-    id<MTLComputePipelineState> pipe = g_pipes[which];
-    void* qh = rad_metal_queue(s);
-    if (!s || !qh) return RAD_E_INVAL;
-    int rc = RAD_OK;
-    @autoreleasepool {
-        id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)qh;
-        id<MTLCommandBuffer> cb = [q commandBuffer];
-        id<MTLComputeCommandEncoder> enc = cb ? [cb computeCommandEncoder] : nil;
-        if (!cb || !enc) { rc = RAD_E_DEVICE; }
-        else {
-            [enc setComputePipelineState:pipe];
-            for (int i = 0; i < nb; ++i)
-                [enc setBuffer:(__bridge id<MTLBuffer>)bufs[i] offset:(NSUInteger)offs[i]
-                        atIndex:(NSUInteger)i];
-            [enc setBytes:args length:args_sz atIndex:(NSUInteger)nb];
-            MTLSize g = MTLSizeMake((NSUInteger)gx, (NSUInteger)gy, 1);
-            MTLSize t = MTLSizeMake((NSUInteger)tg, 1, 1);
-            [enc dispatchThreads:g threadsPerThreadgroup:t];
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-            if ([cb status] == MTLCommandBufferStatusError) { mlog_err([cb error]); rc = RAD_E_DEVICE; }
-        }
-    }
+    const int rc = rad_metal_dispatch(s, (__bridge void*)g_pipes[which], bufs, offs, nb, args,
+                                      args_sz, gx, gy, tg, 0);
+    if (rc < 0) std::fprintf(stderr, "[libr4d metal moe] %s: launch %s\n", who, rad_strerror(rc));
     return rc;
 }
 

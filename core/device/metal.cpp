@@ -3,11 +3,11 @@
  * Compiled as Objective-C++ only on APPLE with RAD_WITH_METAL; elsewhere the guard leaves an
  * empty translation unit. Allocations are shared-storage MTLBuffers: one address space, so the
  * host pointer is the device pointer and the vram ledger is the machine's RAM. Copies and fills
- * that land inside registered buffers go through a per-stream command queue; everything else
- * falls back to CPU memory, which is coherent because the storage is shared. Streams are
- * synchronous (no command buffer left in flight), so a sync is already satisfied and events
- * complete at record time.
- */
+ * that land inside registered buffers go through the stream's open command buffer; everything else
+ * falls back to CPU memory, which is coherent because the storage is shared. A stream batches its
+ * submissions into an open command buffer and commits it at sync and event points; blits encoded
+ * into that buffer order against the dispatches beside them, and an event's signal/wait ordering
+ * is the Metal event's. */
 #include "metal.h"
 
 #if defined(RAD_WITH_METAL) && RAD_WITH_METAL
@@ -26,6 +26,7 @@
 #include <map>
 #include <mutex>
 #include <new>
+#include <vector>
 
 #include <mach/mach_host.h>
 #include <mach/vm_statistics.h>
@@ -272,16 +273,27 @@ bool span_of(const void* p, int64_t bytes, id<MTLBuffer>* out_buf, NSUInteger* o
 }
 
 /* ------------------------------------------------------------------ streams and events */
+/* A stream keeps one command buffer open; dispatches and blits append to it and it is committed
+ * at sync and at event records instead of after every launch. Committed buffers stay in flight (in
+ * stream order) until a wait, or behind a closed gate until rad_gate_open commits them all. */
 
 struct MStream {
     id<MTLCommandQueue> q = nil;
     std::mutex          m;        /* serialises command submission on this stream */
+    id<MTLCommandBuffer> cb = nil;          /* open command buffer (retained) */
+    id<MTLComputeCommandEncoder> enc = nil; /* open compute encoder on cb (retained) */
+    std::vector<id<MTLCommandBuffer>> pending; /* committed, not yet waited (retained) */
+    std::vector<id<MTLCommandBuffer>> held;    /* finished behind a closed gate (retained) */
+    int                                gates = 0;
 };
 
 struct MEvent {
     std::mutex          m;
     bool                host = false;   /* RAD_EVENT_HOST_WAIT */
     uint64_t            recorded = 0;
+    uint64_t            value = 0;      /* latest signal value on shared */
+    id<MTLSharedEvent>  shared = nil;   /* created at the first record */
+    id<MTLCommandBuffer> cb = nil;      /* command buffer of the latest record (retained) */
     Clock::time_point   stamp{};
 };
 
@@ -290,6 +302,62 @@ int check_stream(RadStream s, const char* who) {
     device_set_error("%s: null stream -- radiance does not use the default stream, "
                      "create one with rad_stream_create", who);
     return RAD_E_INVAL;
+}
+
+/* Caller holds s->m. Opens a command buffer on the stream's queue if none is open. */
+static bool open_cb_locked(MStream* s) {
+    if (s->cb) return true;
+    @autoreleasepool { s->cb = [[s->q commandBuffer] retain]; }
+    if (!s->cb) {
+        device_set_error("metal: the stream's queue returned no command buffer");
+        return false;
+    }
+    return true;
+}
+
+/* Caller holds s->m. Ends the open compute encoder and closes the open command buffer: committed,
+ * or held behind a closed gate. */
+static void close_cb_locked(MStream* s) {
+    if (s->enc) { [s->enc endEncoding]; [s->enc release]; s->enc = nil; }
+    if (!s->cb) return;
+    @autoreleasepool {
+        if (s->gates) s->held.push_back(s->cb);
+        else { [s->cb commit]; s->pending.push_back(s->cb); }
+    }
+    s->cb = nil;
+}
+
+/* Caller holds s->m. Commits the open buffer and waits for every buffer committed so far. */
+static int sync_locked(MStream* s) {
+    close_cb_locked(s);
+    if (!s->held.empty()) {
+        for (id<MTLCommandBuffer> cb : s->held) { [cb commit]; s->pending.push_back(cb); }
+        s->held.clear();
+    }
+    int rc = RAD_OK;
+    for (id<MTLCommandBuffer> cb : s->pending) {
+        @autoreleasepool {
+            [cb waitUntilCompleted];
+            if ([cb status] == MTLCommandBufferStatusError) {
+                NSError* err = [cb error];
+                const char* why = (err && err.localizedDescription)
+                                      ? err.localizedDescription.UTF8String : "unknown";
+                device_set_error("Metal command buffer failed: %s", why);
+                rc = RAD_E_DEVICE;
+            }
+        }
+        [cb release];
+    }
+    s->pending.clear();
+    return rc;
+}
+
+/* Caller holds s->m and has an open command buffer. Ends its compute encoder (if any) and starts a
+ * blit encoder on the same buffer; the caller ends it after encoding. */
+static id<MTLBlitCommandEncoder> blit_begin_locked(MStream* s) {
+    if (s->enc) { [s->enc endEncoding]; [s->enc release]; s->enc = nil; }
+    if (!open_cb_locked(s)) return nil;
+    return [s->cb blitCommandEncoder];
 }
 
 int m_stream_create(RadStream* out, int high_priority) {
@@ -314,6 +382,10 @@ int m_stream_create(RadStream* out, int high_priority) {
 void m_stream_destroy(RadStream st) {
     if (!st) return;
     auto* s = (MStream*)st;
+    {
+        std::lock_guard<std::mutex> lk(s->m);
+        (void)sync_locked(s);
+    }
     if (s->q) [s->q release];
     delete s;
 }
@@ -325,7 +397,11 @@ int m_stream_sync(RadStream st) {
     }
     auto* s = (MStream*)st;
     std::lock_guard<std::mutex> lk(s->m);
-    return RAD_OK;   /* every submission already waited for its command buffer */
+    if (s->gates) {
+        device_set_error("rad_stream_sync: stream has a closed gate -- a host wait could only end when it opens");
+        return RAD_E_STATE;
+    }
+    return sync_locked(s);
 }
 
 int m_event_create(RadEvent* out, unsigned flags) {
@@ -337,18 +413,60 @@ int m_event_create(RadEvent* out, unsigned flags) {
     return RAD_OK;
 }
 
-void m_event_destroy(RadEvent ev) { if (ev) delete (MEvent*)ev; }
+void m_event_destroy(RadEvent ev) {
+    if (!ev) return;
+    auto* e = (MEvent*)ev;
+    std::lock_guard<std::mutex> lk(e->m);
+    if (e->cb) { [e->cb release]; e->cb = nil; }
+    if (e->shared) { [e->shared release]; e->shared = nil; }
+    delete e;
+}
+
+/* Caller holds s->m then e->m. Ends the open encoder, signals `e` at the end of the open command
+ * buffer, and closes it: the event completes when every submission before this point has. */
+static int record_event_locked(MStream* s, MEvent* e) {
+    if (s->enc) { [s->enc endEncoding]; [s->enc release]; s->enc = nil; }
+    /* An event with no new work since the last flush sits at the end of the command buffer that
+     * already holds that work (behind a closed gate it can still be signalled there); only a
+     * stream with nothing closed opens a signal-only buffer. */
+    id<MTLCommandBuffer> target = s->cb;
+    const bool reuse_held = !target && s->gates && !s->held.empty();
+    if (reuse_held) target = s->held.back();
+    if (!target) {
+        if (!open_cb_locked(s)) return RAD_E_DEVICE;
+        target = s->cb;
+    }
+    if (!e->shared) {
+        @autoreleasepool { e->shared = [metal_dev() newSharedEvent]; }
+        if (!e->shared) { device_set_error("rad_event_record: no Metal shared event"); return RAD_E_DEVICE; }
+    }
+    const uint64_t v = ++e->value;
+    [target encodeSignalEvent:e->shared value:v];
+    id<MTLCommandBuffer> keep = [target retain];
+    if (!reuse_held && s->cb) {
+        @autoreleasepool {
+            if (s->gates) s->held.push_back(s->cb);
+            else { [s->cb commit]; s->pending.push_back(s->cb); }
+        }
+        s->cb = nil;
+    }
+    if (e->cb) [e->cb release];
+    e->cb = keep;
+    ++e->recorded;
+    e->stamp = Clock::now();
+    return RAD_OK;
+}
 
 int m_event_record(RadEvent ev, RadStream st) {
     if (!ev || !st) {
         device_set_error("rad_event_record: null %s", ev ? "stream" : "event");
         return RAD_E_INVAL;
     }
+    auto* s = (MStream*)st;
     auto* e = (MEvent*)ev;
-    std::lock_guard<std::mutex> lk(e->m);
-    ++e->recorded;
-    e->stamp = Clock::now();   /* stream is synchronous: the record completes at once */
-    return RAD_OK;
+    std::lock_guard<std::mutex> lk(s->m);
+    std::lock_guard<std::mutex> elk(e->m);
+    return record_event_locked(s, e);
 }
 
 int m_event_wait(RadStream st, RadEvent ev) {
@@ -356,13 +474,34 @@ int m_event_wait(RadStream st, RadEvent ev) {
         device_set_error("rad_event_wait: null %s", ev ? "stream" : "event");
         return RAD_E_INVAL;
     }
-    return RAD_OK;   /* ordering is already satisfied; every earlier submission completed */
+    auto* s = (MStream*)st;
+    auto* e = (MEvent*)ev;
+    std::lock_guard<std::mutex> lk(s->m);
+    std::lock_guard<std::mutex> elk(e->m);
+    const uint64_t want = e->value;
+    id<MTLSharedEvent> sh = e->shared;
+    if (want == 0 || !sh) return RAD_OK;   /* recorded on nothing yet */
+    if (!open_cb_locked(s)) return RAD_E_DEVICE;
+    if (s->enc) { [s->enc endEncoding]; [s->enc release]; s->enc = nil; }
+    [s->cb encodeWaitForEvent:sh value:want];
+    return RAD_OK;
 }
 
 int m_event_query(RadEvent ev) {
     if (!ev) return RAD_E_INVAL;
-    /* A recorded event has already completed: streams do not leave work in flight. */
-    return 1;
+    auto* e = (MEvent*)ev;
+    std::lock_guard<std::mutex> lk(e->m);
+    if (e->recorded == 0 || e->value == 0 || !e->shared) return 1;
+    @autoreleasepool {
+        if (e->cb && [e->cb status] == MTLCommandBufferStatusError) {
+            NSError* err = [e->cb error];
+            const char* why = (err && err.localizedDescription)
+                                  ? err.localizedDescription.UTF8String : "unknown";
+            device_set_error("Metal event command buffer failed: %s", why);
+            return RAD_E_DEVICE;
+        }
+        return e->shared.signaledValue >= e->value ? 1 : 0;
+    }
 }
 
 int m_event_sync(RadEvent ev) {
@@ -372,62 +511,55 @@ int m_event_sync(RadEvent ev) {
         device_set_error("rad_event_sync: the event was made without RAD_EVENT_HOST_WAIT");
         return RAD_E_INVAL;
     }
+    std::lock_guard<std::mutex> lk(e->m);
+    if (!e->cb) return RAD_OK;
+    @autoreleasepool {
+        [e->cb waitUntilCompleted];
+        if ([e->cb status] == MTLCommandBufferStatusError) {
+            NSError* err = [e->cb error];
+            const char* why = (err && err.localizedDescription)
+                                  ? err.localizedDescription.UTF8String : "unknown";
+            device_set_error("Metal event command buffer failed: %s", why);
+            return RAD_E_DEVICE;
+        }
+    }
+    return RAD_OK;
+}
+
+static int event_stamp(MEvent* e, double* gpu_end, bool* have_gpu, Clock::time_point* host) {
+    std::lock_guard<std::mutex> lk(e->m);
+    if (e->recorded == 0) return RAD_E_STATE;
+    *host = e->stamp;
+    *have_gpu = false;
+    if (e->cb && [e->cb status] == MTLCommandBufferStatusCompleted) {
+        const double g = (double)[e->cb GPUEndTime];
+        if (g > 0.0) { *gpu_end = g; *have_gpu = true; }
+    }
     return RAD_OK;
 }
 
 int m_event_elapsed_ms(RadEvent a, RadEvent b, float* out) {
     if (!a || !b || !out) return RAD_E_INVAL;
-    auto stamp = [](RadEvent ev, Clock::time_point* t) {
-        auto* e = (MEvent*)ev;
-        std::lock_guard<std::mutex> lk(e->m);
-        if (e->recorded == 0) return false;
-        *t = e->stamp;
-        return true;
-    };
+    double ga = 0.0, gb = 0.0;
+    bool have_a = false, have_b = false;
     Clock::time_point ta, tb;
-    if (!stamp(a, &ta) || !stamp(b, &tb)) return RAD_E_STATE;
-    *out = std::chrono::duration<float, std::milli>(tb - ta).count();
+    const int ra = event_stamp((MEvent*)a, &ga, &have_a, &ta);
+    if (ra < 0) return ra;
+    const int rb = event_stamp((MEvent*)b, &gb, &have_b, &tb);
+    if (rb < 0) return rb;
+    if (have_a && have_b) *out = (float)((gb - ga) * 1000.0);   /* GPU completion times, in ms */
+    else *out = std::chrono::duration<float, std::milli>(tb - ta).count();
     return RAD_OK;
 }
 
-void m_host_wrote(void) {}
+void m_host_wrote(void) {}   /* shared storage is coherent; Ctx::host_join orders the reads/writes */
 
 /* ------------------------------------------------------------------ transfers */
 
-/* A command queue is shared per stream; the caller holds s->m. Returns false on a command
- * error, leaving the bytes in the shared storage only at CPU fallback's mercy. */
-bool blit_copy(MStream* s, id<MTLBuffer> src, NSUInteger so, id<MTLBuffer> dst,
-               NSUInteger dof, NSUInteger n) {
-    bool ok = false;
-    @autoreleasepool {
-        id<MTLCommandBuffer> cb = [s->q commandBuffer];
-        if (!cb) return false;
-        id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
-        if (!enc) return false;
-        [enc copyFromBuffer:src sourceOffset:so toBuffer:dst destinationOffset:dof size:n];
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        ok = [cb status] != MTLCommandBufferStatusError;
-    }
-    return ok;
-}
-
-bool blit_fill(MStream* s, id<MTLBuffer> buf, NSUInteger off, NSUInteger n, uint8_t value) {
-    bool ok = false;
-    @autoreleasepool {
-        id<MTLCommandBuffer> cb = [s->q commandBuffer];
-        if (!cb) return false;
-        id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
-        if (!enc) return false;
-        [enc fillBuffer:buf range:NSMakeRange(off, n) value:value];
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        ok = [cb status] != MTLCommandBufferStatusError;
-    }
-    return ok;
-}
+/* Blits share the stream's open command buffer: encoding them as encoders in the same command
+ * buffer orders them against the pending dispatches. A copy whose bytes are not in registered
+ * buffers (or not 4-byte aligned) stays on the CPU and first waits the stream down, so no GPU work
+ * is still reading or writing the memory it touches. */
 
 int m_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream st) {
     RAD_TRY(check_stream(st, "rad_memcpy_async"));
@@ -443,12 +575,22 @@ int m_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream st) {
     NSUInteger so = 0, dof = 0;
     const bool sspan = span_of(src, bytes, &sb, &so);
     const bool dspan = span_of(dst, bytes, &db, &dof);
-    const bool both = sspan && dspan;
-    if (both && sb != db && (((uintptr_t)so | (uintptr_t)dof | (uintptr_t)bytes) & 3) == 0) {
-        if (blit_copy(s, sb, so, db, dof, (NSUInteger)bytes)) return RAD_OK;
+    if (sspan && dspan && sb != db && (((uintptr_t)so | (uintptr_t)dof | (uintptr_t)bytes) & 3) == 0) {
+        bool ok = false;
+        @autoreleasepool {
+            id<MTLBlitCommandEncoder> enc = blit_begin_locked(s);
+            if (enc) {
+                [enc copyFromBuffer:sb sourceOffset:so toBuffer:db destinationOffset:dof
+                               size:(NSUInteger)bytes];
+                [enc endEncoding];
+                ok = true;
+            }
+        }
+        if (ok) return RAD_OK;
         device_set_error("rad_memcpy_async: Metal blit copy failed");
         return RAD_E_DEVICE;
     }
+    if (sspan || dspan) RAD_TRY(sync_locked(s));
     /* Shared storage is coherent host memory: a copy elsewhere in unified memory is plain.
      * A GPU address (a weight table pointer) names the same bytes as its buffer's contents. */
     const void* sp = sspan ? (const char*)[sb contents] + so : src;
@@ -470,8 +612,36 @@ int m_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spitch
     }
     auto* s = (MStream*)st;
     std::lock_guard<std::mutex> lk(s->m);
+    id<MTLBuffer> sb = nil, db = nil;
+    NSUInteger so = 0, dof = 0;
+    const int64_t se = (height - 1) * spitch + width;
+    const int64_t de = (height - 1) * dpitch + width;
+    const bool sspan = span_of(src, se, &sb, &so);
+    const bool dspan = span_of(dst, de, &db, &dof);
+    if (sspan && dspan &&
+        (((uintptr_t)so | (uintptr_t)dof | (uintptr_t)width | (uintptr_t)spitch |
+          (uintptr_t)dpitch) & 3) == 0) {
+        bool ok = false;
+        @autoreleasepool {
+            id<MTLBlitCommandEncoder> enc = blit_begin_locked(s);
+            if (enc) {
+                for (int64_t r = 0; r < height; ++r)
+                    [enc copyFromBuffer:sb sourceOffset:so + (NSUInteger)(r * spitch)
+                               toBuffer:db destinationOffset:dof + (NSUInteger)(r * dpitch)
+                                   size:(NSUInteger)width];
+                [enc endEncoding];
+                ok = true;
+            }
+        }
+        if (ok) return RAD_OK;
+        device_set_error("rad_memcpy_2d_async: Metal blit copy failed");
+        return RAD_E_DEVICE;
+    }
+    if (sspan || dspan) RAD_TRY(sync_locked(s));
+    const char* sp = sspan ? (const char*)[sb contents] + so : (const char*)src;
+    char*       dp = dspan ? (char*)[db contents] + dof : (char*)dst;
     for (int64_t r = 0; r < height; ++r)
-        std::memcpy((uint8_t*)dst + r * dpitch, (const uint8_t*)src + r * spitch, (size_t)width);
+        std::memcpy(dp + r * dpitch, sp + r * spitch, (size_t)width);
     return RAD_OK;
 }
 
@@ -487,12 +657,24 @@ int m_memset_async(void* dst, int value, int64_t bytes, RadStream st) {
     std::lock_guard<std::mutex> lk(s->m);
     id<MTLBuffer> db = nil;
     NSUInteger off = 0;
-    if (span_of(dst, bytes, &db, &off) && (((uintptr_t)off | (uintptr_t)bytes) & 3) == 0) {
-        if (blit_fill(s, db, off, (NSUInteger)bytes, v)) return RAD_OK;
+    const bool span = span_of(dst, bytes, &db, &off);
+    if (span && (((uintptr_t)off | (uintptr_t)bytes) & 3) == 0) {
+        bool ok = false;
+        @autoreleasepool {
+            id<MTLBlitCommandEncoder> enc = blit_begin_locked(s);
+            if (enc) {
+                [enc fillBuffer:db range:NSMakeRange(off, (NSUInteger)bytes) value:v];
+                [enc endEncoding];
+                ok = true;
+            }
+        }
+        if (ok) return RAD_OK;
         device_set_error("rad_memset_async: Metal blit fill failed");
         return RAD_E_DEVICE;
     }
-    std::memset(dst, v, (size_t)bytes);
+    if (span) RAD_TRY(sync_locked(s));
+    void* dp = span ? (char*)[db contents] + off : dst;
+    std::memset(dp, v, (size_t)bytes);
     return RAD_OK;
 }
 
@@ -512,10 +694,45 @@ int m_memcpy_ranges_async(void* dst, const void* src, int64_t prefix, const RadC
     }
     auto* s = (MStream*)st;
     std::lock_guard<std::mutex> lk(s->m);
-    std::memcpy(dst, src, (size_t)prefix);
+    int64_t extent = prefix;
+    bool aligned = true;
+    for (int i = 0; i < n; ++i) {
+        if (ranges[i].src + ranges[i].bytes > extent) extent = ranges[i].src + ranges[i].bytes;
+        if (ranges[i].dst + ranges[i].bytes > extent) extent = ranges[i].dst + ranges[i].bytes;
+        aligned = aligned && (((uintptr_t)ranges[i].src | (uintptr_t)ranges[i].dst |
+                               (uintptr_t)ranges[i].bytes) & 3) == 0;
+    }
+    id<MTLBuffer> sb = nil, db = nil;
+    NSUInteger so = 0, dof = 0;
+    const bool sspan = extent > 0 && span_of(src, extent, &sb, &so);
+    const bool dspan = extent > 0 && span_of(dst, extent, &db, &dof);
+    if (sspan && dspan && aligned &&
+        (((uintptr_t)so | (uintptr_t)dof | (uintptr_t)prefix) & 3) == 0) {
+        bool ok = false;
+        @autoreleasepool {
+            id<MTLBlitCommandEncoder> enc = blit_begin_locked(s);
+            if (enc) {
+                if (prefix > 0)
+                    [enc copyFromBuffer:sb sourceOffset:so toBuffer:db destinationOffset:dof
+                                   size:(NSUInteger)prefix];
+                for (int i = 0; i < n; ++i)
+                    [enc copyFromBuffer:sb sourceOffset:so + (NSUInteger)ranges[i].src
+                               toBuffer:db destinationOffset:dof + (NSUInteger)ranges[i].dst
+                                   size:(NSUInteger)ranges[i].bytes];
+                [enc endEncoding];
+                ok = true;
+            }
+        }
+        if (ok) return RAD_OK;
+        device_set_error("rad_memcpy_ranges_async: Metal blit copy failed");
+        return RAD_E_DEVICE;
+    }
+    if (sspan || dspan) RAD_TRY(sync_locked(s));
+    const char* sp = sspan ? (const char*)[sb contents] + so : (const char*)src;
+    char*       dp = dspan ? (char*)[db contents] + dof : (char*)dst;
+    if (prefix > 0) std::memcpy(dp, sp, (size_t)prefix);
     for (int i = 0; i < n; ++i)
-        std::memcpy((uint8_t*)dst + ranges[i].dst, (const uint8_t*)src + ranges[i].src,
-                    (size_t)ranges[i].bytes);
+        std::memcpy(dp + ranges[i].dst, sp + ranges[i].src, (size_t)ranges[i].bytes);
     return RAD_OK;
 }
 
@@ -600,21 +817,34 @@ int m_vmem_protect(void* addr, int64_t bytes) {
 
 /* ------------------------------------------------------------------ gates */
 
-struct MGate {};
+struct MGate { RadStream s; };
 
 int m_stream_gate(RadStream st, void** out) {
     RAD_TRY(check_stream(st, "rad_stream_gate"));
     if (!out) return RAD_E_INVAL;
-    // shortcut: streams are synchronous, so a gate is a no-op handle; upgrade when submissions queue asynchronously
-    auto* g = new (std::nothrow) MGate();
+    auto* s = (MStream*)st;
+    auto* g = new (std::nothrow) MGate{st};
     if (!g) { device_set_error("rad_stream_gate: out of memory"); return RAD_E_NOMEM; }
+    std::lock_guard<std::mutex> lk(s->m);
+    close_cb_locked(s);   /* work ahead of the gate runs as usual */
+    ++s->gates;
     *out = g;
     return RAD_OK;
 }
 
 int m_gate_open(void* p) {
     if (!p) return RAD_E_INVAL;
-    delete (MGate*)p;
+    auto* g = (MGate*)p;
+    auto* s = (MStream*)g->s;
+    {
+        std::lock_guard<std::mutex> lk(s->m);
+        if (s->gates > 0) --s->gates;
+        if (s->gates == 0) {
+            for (id<MTLCommandBuffer> cb : s->held) { [cb commit]; s->pending.push_back(cb); }
+            s->held.clear();
+        }
+    }
+    delete g;
     return RAD_OK;
 }
 
@@ -689,6 +919,64 @@ extern "C" int rad_metal_span(const void* p, int64_t bytes, void** buffer, int64
     if (buffer) *buffer = (__bridge void*)buf;
     if (offset) *offset = (int64_t)off;
     return 1;
+}
+
+extern "C" void* rad_metal_encoder(RadStream stream) {
+    if (!stream) return nullptr;
+    auto* s = (rad::MStream*)stream;
+    std::lock_guard<std::mutex> lk(s->m);
+    if (!rad::open_cb_locked(s)) return nullptr;
+    if (!s->enc) {
+        @autoreleasepool { s->enc = [[s->cb computeCommandEncoder] retain]; }
+        if (!s->enc) {
+            rad::device_set_error("rad_metal_encoder: no compute encoder");
+            return nullptr;
+        }
+    }
+    return (__bridge void*)s->enc;
+}
+
+extern "C" int rad_metal_flush(RadStream stream) {
+    if (!stream) return RAD_E_INVAL;
+    auto* s = (rad::MStream*)stream;
+    std::lock_guard<std::mutex> lk(s->m);
+    rad::close_cb_locked(s);
+    return RAD_OK;
+}
+
+extern "C" int rad_metal_dispatch(RadStream stream, void* pipeline, void* const* buffers,
+                                  const int64_t* offsets, int n_buffers, const void* args,
+                                  size_t args_size, uint32_t grid_x, uint32_t grid_y,
+                                  uint32_t threadgroup, int threadgroups) {
+    if (!stream || !pipeline || n_buffers < 0 || (n_buffers > 0 && (!buffers || !offsets)) ||
+        (args_size > 0 && !args)) {
+        rad::device_set_error("rad_metal_dispatch: invalid argument");
+        return RAD_E_INVAL;
+    }
+    auto* s = (rad::MStream*)stream;
+    std::lock_guard<std::mutex> lk(s->m);
+    if (!rad::open_cb_locked(s)) return RAD_E_DEVICE;
+    if (!s->enc) {
+        @autoreleasepool { s->enc = [[s->cb computeCommandEncoder] retain]; }
+        if (!s->enc) {
+            rad::device_set_error("rad_metal_dispatch: no compute encoder");
+            return RAD_E_DEVICE;
+        }
+    }
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> enc = s->enc;
+        id<MTLComputePipelineState> pipe = (__bridge id<MTLComputePipelineState>)pipeline;
+        [enc setComputePipelineState:pipe];
+        for (int i = 0; i < n_buffers; ++i)
+            [enc setBuffer:(__bridge id<MTLBuffer>)buffers[i] offset:(NSUInteger)offsets[i]
+                    atIndex:(NSUInteger)i];
+        if (args_size) [enc setBytes:args length:args_size atIndex:(NSUInteger)n_buffers];
+        MTLSize g = MTLSizeMake((NSUInteger)grid_x, (NSUInteger)grid_y, 1);
+        MTLSize t = MTLSizeMake((NSUInteger)threadgroup, 1, 1);
+        if (threadgroups) [enc dispatchThreadgroups:g threadsPerThreadgroup:t];
+        else [enc dispatchThreads:g threadsPerThreadgroup:t];
+    }
+    return RAD_OK;
 }
 
 #endif  /* RAD_WITH_METAL */

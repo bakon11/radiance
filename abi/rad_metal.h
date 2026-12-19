@@ -20,6 +20,17 @@ void* rad_metal_device(void);
 void* rad_metal_queue(RadStream stream);
 /* The MTLBuffer and byte offset covering [p, p + bytes) in a device allocation; 1 when found. */
 int   rad_metal_span(const void* p, int64_t bytes, void** buffer, int64_t* offset);
+/* The stream's open compute encoder (id<MTLComputeCommandEncoder>); the backend opens a command
+ * buffer and encoder on first use and commits it at sync and event points. NULL on failure. */
+void* rad_metal_encoder(RadStream stream);
+/* End any open compute encoder and commit the stream's command buffer; it stays in flight. */
+int   rad_metal_flush(RadStream stream);
+/* Append one kernel dispatch to the stream's open encoder: `n_buffers` MTLBuffers at `offsets`,
+ * the argument struct at slot n_buffers. `threadgroups` selects dispatchThreadgroups over
+ * dispatchThreads. RAD_OK or an error. */
+int   rad_metal_dispatch(RadStream stream, void* pipeline, void* const* buffers,
+                         const int64_t* offsets, int n_buffers, const void* args, size_t args_size,
+                         uint32_t grid_x, uint32_t grid_y, uint32_t threadgroup, int threadgroups);
 
 #ifdef __cplusplus
 }
