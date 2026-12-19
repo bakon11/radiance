@@ -211,13 +211,34 @@ void m_free(void* p, int kind) {
     [buf release];
 }
 
-/* Host and device views are the same pointer: unified memory, one address space. */
+/* Host and device views are the same pointer: unified memory, one address space. An interior
+ * pointer into a registered buffer (a pool reservation, an offset in the arena) is a valid
+ * host/device address; span_of finds the covering buffer when a kernel binds it. */
 void* m_host_ptr(void* p) {
     if (!p) return nullptr;
+    const uintptr_t a = (uintptr_t)p;
     std::lock_guard<std::mutex> lk(g_alloc_mu);
-    return g_allocs.find((uintptr_t)p) != g_allocs.end() ? p : nullptr;
+    auto it = g_allocs.upper_bound(a);
+    if (it == g_allocs.begin()) return nullptr;
+    --it;
+    if (a < it->first) return nullptr;
+    return ((uint64_t)(a - it->first) < (uint64_t)it->second.bytes) ? p : nullptr;
 }
 void* m_device_ptr(void* p) { return m_host_ptr(p); }
+
+/* GPU address of a pointer inside a registered buffer: a weight table stored in device memory
+ * carries addresses the shader dereferences, and MTLBuffer.gpuAddress differs from contents on
+ * Apple Silicon. Pointers outside every buffer (mapped files) are left unchanged. */
+void* m_stored_ptr(void* p) {
+    if (!p) return nullptr;
+    const uintptr_t a = (uintptr_t)p;
+    std::lock_guard<std::mutex> lk(g_alloc_mu);
+    auto it = g_allocs.upper_bound(a);
+    if (it == g_allocs.begin()) return p;
+    --it;
+    if (a < it->first || (uint64_t)(a - it->first) >= (uint64_t)it->second.bytes) return p;
+    return (void*)(uintptr_t)(it->second.buf.gpuAddress + (uint64_t)(a - it->first));
+}
 
 /* The registered buffer and byte offset covering [p, p + bytes), if any. */
 bool span_of(const void* p, int64_t bytes, id<MTLBuffer>* out_buf, NSUInteger* out_off) {
@@ -227,15 +248,27 @@ bool span_of(const void* p, int64_t bytes, id<MTLBuffer>* out_buf, NSUInteger* o
     if (n > UINTPTR_MAX - a) return false;
     std::lock_guard<std::mutex> lk(g_alloc_mu);
     auto it = g_allocs.upper_bound(a);
-    if (it == g_allocs.begin()) return false;
-    --it;
-    if (a < it->first) return false;
-    const uintptr_t start = it->first;
-    const uint64_t have = (uint64_t)it->second.bytes;
-    if ((uint64_t)(a - start) + n > have) return false;
-    *out_buf = it->second.buf;
-    *out_off = (NSUInteger)(a - start);
-    return true;
+    if (it != g_allocs.begin()) {
+        --it;
+        if (a >= it->first) {
+            const uintptr_t start = it->first;
+            const uint64_t have = (uint64_t)it->second.bytes;
+            if ((uint64_t)(a - start) + n <= have) {
+                *out_buf = it->second.buf;
+                *out_off = (NSUInteger)(a - start);
+                return true;
+            }
+        }
+    }
+    for (const auto& e : g_allocs) {
+        const uint64_t g = (uint64_t)e.second.buf.gpuAddress;
+        if (g && (uint64_t)a >= g && (uint64_t)a - g + n <= (uint64_t)e.second.bytes) {
+            *out_buf = e.second.buf;
+            *out_off = (NSUInteger)((uint64_t)a - g);
+            return true;
+        }
+    }
+    return false;
 }
 
 /* ------------------------------------------------------------------ streams and events */
@@ -408,14 +441,19 @@ int m_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream st) {
     std::lock_guard<std::mutex> lk(s->m);
     id<MTLBuffer> sb = nil, db = nil;
     NSUInteger so = 0, dof = 0;
-    const bool both = span_of(src, bytes, &sb, &so) && span_of(dst, bytes, &db, &dof);
+    const bool sspan = span_of(src, bytes, &sb, &so);
+    const bool dspan = span_of(dst, bytes, &db, &dof);
+    const bool both = sspan && dspan;
     if (both && sb != db && (((uintptr_t)so | (uintptr_t)dof | (uintptr_t)bytes) & 3) == 0) {
         if (blit_copy(s, sb, so, db, dof, (NSUInteger)bytes)) return RAD_OK;
         device_set_error("rad_memcpy_async: Metal blit copy failed");
         return RAD_E_DEVICE;
     }
-    /* Shared storage is coherent host memory: a copy elsewhere in unified memory is plain. */
-    std::memcpy(dst, src, (size_t)bytes);
+    /* Shared storage is coherent host memory: a copy elsewhere in unified memory is plain.
+     * A GPU address (a weight table pointer) names the same bytes as its buffer's contents. */
+    const void* sp = sspan ? (const char*)[sb contents] + so : src;
+    void*       dp = dspan ? (char*)[db contents] + dof : dst;
+    std::memcpy(dp, sp, (size_t)bytes);
     return RAD_OK;
 }
 
@@ -494,7 +532,10 @@ int m_memcpy_list_async(const RadCopySeg* segs, int n, unsigned, RadStream st) {
 
 /* ------------------------------------------------------------------ elastic memory (mmap) */
 
-int64_t m_vmem_granularity(void) { return kVmemGranule; }
+/* Ordinary shared-storage MTLBuffers already are the device allocations on unified memory; a
+ * separate mmap reserve would leave the engine's pointers outside every Metal buffer, where
+ * kernels could not bind them. Report granularity 0 so VMem::supported() is false. */
+int64_t m_vmem_granularity(void) { return 0; }
 
 void* m_vmem_reserve(int64_t bytes, int64_t align) {
     if (bytes <= 0) return nullptr;
@@ -626,6 +667,7 @@ const DeviceBackend g_metal = {
     .gate_open        = m_gate_open,
     .gate_room        = m_gate_room,
     .vmem_commit_units = m_vmem_commit_units,
+    .stored_ptr       = m_stored_ptr,
 };
 
 }  /* namespace */

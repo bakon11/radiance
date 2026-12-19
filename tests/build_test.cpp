@@ -740,10 +740,12 @@ TEST(a_device_hole_is_decided_per_instance) {
     CHECK_EQ((int)p.device_holes(false).size(), 1);
     CHECK_EQ(p.device_holes(false)[0]->index, 1);
     CHECK_EQ((int)p.device_holes(true).size(), 0);    /* the host backend runs both on the host */
+    CHECK_EQ((int)p.device_holes(false, true).size(), 0);  /* unified memory: the host kernel reads the arena */
 
     p.misses.push_back(miss(2, RAD_DOMAIN_HOST));     /* no host kernel for the weighted one */
     CHECK_EQ((int)p.device_holes(true).size(), 1);
     CHECK_EQ(p.device_holes(true)[0]->index, 2);
+    CHECK_EQ((int)p.device_holes(false, true).size(), 1);  /* still no host kernel for it */
 
     Program q;
     q.ops.resize(2);
@@ -754,6 +756,7 @@ TEST(a_device_hole_is_decided_per_instance) {
     q.misses.push_back(miss(1, RAD_DOMAIN_DEVICE));
     CHECK_EQ((int)q.device_holes(false).size(), 1);
     CHECK_EQ((int)q.device_holes(true).size(), 0);    /* the host backend's arena is host memory */
+    CHECK_EQ((int)q.device_holes(false, true).size(), 0);  /* unified memory: the host kernel reads it */
 }
 
 /* ================================================================== init, after the whole graph */

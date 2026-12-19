@@ -139,6 +139,11 @@ static inline const DeviceBackend* dev() {
 }
 
 bool        device_is_host()      { return std::strcmp(dev()->name, "host") == 0; }
+bool        device_unified() {
+    if (device_is_host()) return false;
+    RadDeviceProps p{};
+    return rad_dev_props(0, &p) >= 0 && p.unified != 0;
+}
 const char* device_backend_name() { return dev()->name; }
 
 }  /* namespace rad */
@@ -913,6 +918,7 @@ int  rad_stream_sync(RadStream s) {
 namespace rad {
 
 bool    tape_supported()       { return dev()->tape_begin != nullptr; }
+void*   dev_stored_ptr(void* p) { const auto f = dev()->stored_ptr; return (p && f) ? f(p) : p; }
 int     dev_vram_used(int device, int64_t* out) {
     return dev()->vram_used ? dev()->vram_used(device, out) : RAD_E_UNSUPPORTED;
 }

@@ -9,8 +9,9 @@ int step_advance(const AdvanceArgs& a, RadStream s) {
     if (a.n_seq <= 0) return RAD_OK;
     /* Host backend streams are queues run by worker threads (device/host.cpp), and device memory
      * is host memory. Drain the stream first so the rows run where the kernel would in stream
-     * order; otherwise they can read a sampled token or staged row whose copy is still queued. */
-    if (device_is_host()) {
+     * order; otherwise they can read a sampled token or staged row whose copy is still queued.
+     * Unified memory (Metal) has no HIP advance kernel and the same host-addressable arrays. */
+    if (device_is_host() || device_unified()) {
         RAD_TRY(rad_stream_sync(s));
         for (int i = 0; i < a.n_seq; ++i) adv_row(a, i);
         return RAD_OK;
@@ -25,7 +26,7 @@ int step_advance(const AdvanceArgs& a, RadStream s) {
 
 int step_compact(const AdvanceArgs& a, RadStream s) {
     if (a.n_seq <= 0 || a.n_pool <= 0) return RAD_OK;
-    if (device_is_host()) {
+    if (device_is_host() || device_unified()) {
         RAD_TRY(rad_stream_sync(s));
         const int items = adv_compact_items(a);
         for (int i = 0; i < a.n_seq; ++i)

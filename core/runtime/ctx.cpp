@@ -442,10 +442,12 @@ int Ctx::bind_ops() {
          * runs its host kernel, everything else the device. An op with no weights stays on the
          * device; the planner overrides through set_op_domain.
          *
-         * On the host backend (CPU-only), an op with no device kernel in any band runs its host
-         * kernel (libavx or libref). Device rows there come from tests registering fakes. */
+         * On the host backend (CPU-only) or unified memory, an op with no device kernel in any band
+         * runs its host kernel (libavx or libref). Device rows there come from tests registering
+         * fakes; unified memory keeps them when they exist. */
+        const bool host_on_device = device_is_host() || device_unified();
         int dom = RAD_DOMAIN_DEVICE;
-        if (device_is_host()) {
+        if (host_on_device) {
             bool any_device = false;
             for (int b = 0; b < p.n_bands && !any_device; ++b)
                 any_device = issue_table_[(size_t)p.plan_off + (size_t)b * RAD_N_DOMAINS +
@@ -453,7 +455,7 @@ int Ctx::bind_ops() {
             if (!any_device) dom = RAD_DOMAIN_HOST;
         }
         if (dom == RAD_DOMAIN_DEVICE && !oi.weights.empty() &&
-            (device_is_host() || !oi.device_bufs)) {
+            (host_on_device || !oi.device_bufs)) {
             bool all_host = true;
             for (rad_weight w : oi.weights) {
                 const WeightInfo* wi = P.weight(w);

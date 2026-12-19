@@ -231,6 +231,9 @@ typedef void* RadTape;
  * no VRAM tier), the selector (only RAD_DOMAIN_HOST can run) and tests that skip device-only
  * assertions. */
 bool        device_is_host();
+/* 1 when the device's allocations are host-addressable shared memory (Metal, integrated GPU).
+ * Host kernels may then read and write device-arena buffers and weights directly. */
+bool        device_unified();
 const char* device_backend_name();      /* "host" or "aql" */
 
 /* ------------------------------------------------------------------ two contract notes
@@ -452,6 +455,10 @@ struct DeviceBackend {
     /* ---- rad_event_dma_complete; null wherever event_dma is. Last, so a backend that fills this
      * table by position leaves it null. */
     int     (*event_dma_complete)(RadEvent e, RadStream s);
+    /* ---- the address a kernel reads when this host pointer is stored in a device buffer (a
+     * weight table). Metal's MTLBuffer contents are host addresses while its GPU address differs;
+     * null on a backend where the two coincide. */
+    void* (*stored_ptr)(void* p);
 };
 
 
@@ -475,6 +482,10 @@ int     dev_peer_access(int self, int peer);
 
 /* The current backend's DeviceBackend::vram_used. */
 int     dev_vram_used(int device, int64_t* out);
+
+/* The address a device kernel reads for host pointer `p` stored in a device buffer (a weight
+ * table): the backend's stored_ptr, or `p` where host and device addresses coincide. */
+void*   dev_stored_ptr(void* p);
 
 /* The current backend's DeviceBackend::code_mark and code_runs. Without them the mark is 0 and
  * every plugin runs (1). */

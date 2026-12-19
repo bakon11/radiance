@@ -584,8 +584,9 @@ public:
      * for an op with weights and no buffer in the card's arena, because the planner moves an op
      * to the host by placing its weights there and a host kernel cannot read VRAM; attention over
      * a VRAM cache and an image filter's convolution over its arena are the cases that matter.
-     * Shared by the engine's startup refusal and the tools that count holes. */
-    std::vector<const Miss*> device_holes(bool host_backend) const;
+     * Shared by the engine's startup refusal and the tools that count holes. host_on_device is
+     * true on unified memory (device_unified()), where a host kernel can read the device arena. */
+    std::vector<const Miss*> device_holes(bool host_backend, bool host_on_device = false) const;
 
     /* One per kernel instantiation that rad-tune would benchmark (spec §15). `info` is the
      * kernel's row, so the tuner can read the RadTunable axes, their legal values and the validity

@@ -550,12 +550,12 @@ private:
         rad_weight first = 0;
         int64_t    n     = 0;
         void**     host  = nullptr;
-        void*      dev   = nullptr;
+        void*      dev   = nullptr;   /* pointer array for the device: stored_ptr views */
         bool       carved = false;    /* host and dev lie in wtab_host_ and wtab_dev_ */
         /* Entries' dtype, rank, shape and stride are checked against entry 0 once, at the first
          * issue; they are declaration facts and cannot change. */
         bool       checked = false;
-        std::vector<void*>   cur;     /* what the device array holds, entry for entry */
+        std::vector<void*>   cur;     /* host pointer of each entry's current weight */
         std::vector<int32_t> pend;    /* entries a residency change named since the last issue */
         bool                 full = false;   /* every entry: the templates were rebound */
     };
@@ -601,9 +601,12 @@ private:
         WtabPatch patch;
         size_t    slot[kWtabPatch] = {};
         int64_t   ent[kWtabPatch] = {};
+        void*     hval[kWtabPatch] = {};   /* host pointer for each patch.val (device view) */
         void commit(std::vector<WeightTable>& wtabs) {
-            for (uint32_t i = 0; i < patch.n; ++i)
-                wtabs[slot[i]].cur[(size_t)ent[i]] = patch.val[i];
+            for (uint32_t i = 0; i < patch.n; ++i) {
+                wtabs[slot[i]].cur[(size_t)ent[i]] = hval[i];
+                wtabs[slot[i]].host[(size_t)ent[i]] = hval[i];
+            }
             patch.n = 0;
         }
         void rollback(std::vector<WeightTable>& wtabs) {

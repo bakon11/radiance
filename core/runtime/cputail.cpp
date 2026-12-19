@@ -887,12 +887,14 @@ int Ctx::ct_refresh_live(WeightTable& t) {
     auto one = [&](int64_t e) -> int {
         if (e < 0 || e >= t.n) return RAD_OK;
         void* p = resolve_weight((rad_weight)(t.first + e));   /* null: not staged yet */
+        void* dp = dev_stored_ptr(p);
         for (uint32_t i = 0; i < b.patch.n; ++i)
-            if (b.slot[i] == slot && b.ent[i] == e) { b.patch.val[i] = p; return RAD_OK; }
+            if (b.slot[i] == slot && b.ent[i] == e) { b.patch.val[i] = dp; b.hval[i] = p; return RAD_OK; }
         if (t.cur[(size_t)e] == p) return RAD_OK;
         const uint32_t k = b.patch.n;
         b.patch.dst[k] = static_cast<void**>(t.dev) + e;
-        b.patch.val[k] = p;
+        b.patch.val[k] = dp;
+        b.hval[k] = p;
         b.slot[k] = slot;
         b.ent[k] = e;
         if (++b.patch.n == (uint32_t)kWtabPatch) RAD_TRY(wtab_dispatch(b));

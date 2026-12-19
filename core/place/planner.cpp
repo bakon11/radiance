@@ -172,13 +172,14 @@ int plan_check_weights_pool(const Plan& p, int64_t pool_bytes) {
  * Declare rejects only ops with no kernel in either domain, so a host-only op (e.g.
  * `embed_lookup_q` with no device kernel loaded) does reach the planner. */
 static void resolve_sites(const Program& prog, std::vector<uint8_t>* host_ok,
-                          std::vector<uint8_t>* device_ok, bool host_backend) {
+                          std::vector<uint8_t>* device_ok, bool host_backend, bool host_on_device) {
     host_ok->assign(prog.weights.size(), 1u);
     device_ok->assign(prog.weights.size(), 1u);
     for (const OpInfo& o : prog.ops) {
         /* A RAD_DOMAIN_HOST kernel runs on the CPU, which cannot dereference RAD_DOMAIN_DEVICE
-         * arena pointers on a discrete card (!host_backend). */
-        bool host = !o.bands.empty() && (host_backend || !o.device_bufs);
+         * arena pointers on a discrete card (!host_backend). On unified memory the addresses are
+         * shared, so a host kernel may read the device arena. */
+        bool host = !o.bands.empty() && (host_backend || host_on_device || !o.device_bufs);
         bool dev  = !o.bands.empty();
         for (const Band& b : o.bands) {
             if (!b.dom[RAD_DOMAIN_HOST]) host = false;
@@ -187,9 +188,9 @@ static void resolve_sites(const Program& prog, std::vector<uint8_t>* host_ok,
         for (rad_weight w : o.weights) {
             if (w == RAD_NULL_HANDLE || w >= host_ok->size()) continue;
             if (!host) (*host_ok)[w] = 0u;
-            /* No device kernel leaves host as the only option. Declare rejects a band with neither
-             * kernel, so `!dev` here implies `host`. */
-            if (!dev) (*device_ok)[w] = 0u;
+            /* No device kernel leaves host as the only option. On unified memory the host kernel
+             * can read a card allocation, so the weight may still be placed in a pool. */
+            if (!dev && !host_on_device) (*device_ok)[w] = 0u;
         }
     }
     for (size_t w = 1; w < prog.weights.size(); ++w) {
@@ -204,12 +205,12 @@ static void resolve_sites(const Program& prog, std::vector<uint8_t>* host_ok,
  * before a Planner exists. Keep in step with those two; resolve_sites is shared. */
 void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement embedding,
                       TablePlacement ngram, bool host_backend, bool container,
-                      bool file_relayout) {
+                      bool file_relayout, bool host_on_device) {
     if (!out) return;
     *out = WeightFootprint{};
 
     std::vector<uint8_t> host_ok, device_ok;
-    resolve_sites(prog, &host_ok, &device_ok, host_backend);
+    resolve_sites(prog, &host_ok, &device_ok, host_backend, host_on_device);
 
     /* build_units: a model-level weight is its own unit, everything else groups by the declared
      * (layer, expert). */
@@ -1307,7 +1308,7 @@ int Planner::plan(Plan* out) {
         return RAD_E_INVAL;
     }
 
-    resolve_sites(prog, &host_ok_, &device_ok_, in_.host_backend);
+    resolve_sites(prog, &host_ok_, &device_ok_, in_.host_backend, in_.host_on_device);
     build_units(prog, out);
     /* Before build_classes and assign: mapped units get no class and no budget. */
     const int mrc = pin_mapped(prog, out);

@@ -405,7 +405,18 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
             t.host[e] = t.cur[(size_t)e];
         }
         walked = t.n;
-        const int rc = rad_memcpy_async(t.dev, t.host, t.n * (int64_t)sizeof(void*), cur_stream());
+        int rc = RAD_OK;
+        if (device_unified()) {
+            /* Metal stores GPU addresses in the table; a temp array is safe there because the
+             * backend's copy is synchronous. Other backends upload the stable host array, which
+             * their asynchronous copies may read after this function returns. */
+            std::vector<void*> dv((size_t)t.n);
+            for (int64_t e = 0; e < t.n; ++e) dv[(size_t)e] = dev_stored_ptr(t.host[e]);
+            rc = rad_memcpy_async(t.dev, dv.data(), t.n * (int64_t)sizeof(void*), cur_stream());
+            if (rc == RAD_OK) rc = rad_stream_sync(cur_stream());
+        } else {
+            rc = rad_memcpy_async(t.dev, t.host, t.n * (int64_t)sizeof(void*), cur_stream());
+        }
         if (rc < 0)
             return abort_step_msg(h, rc,
                                   fmt("operand %d: the weight table could not be uploaded", operand));
@@ -423,12 +434,14 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
             void* p = nullptr;
             RAD_TRY(resolve(e, &p));
             ++walked;
+            void* dp = dev_stored_ptr(p);
             for (uint32_t i = 0; i < b.patch.n; ++i)
-                if (b.slot[i] == slot && b.ent[i] == e) { b.patch.val[i] = p; return RAD_OK; }
+                if (b.slot[i] == slot && b.ent[i] == e) { b.patch.val[i] = dp; b.hval[i] = p; return RAD_OK; }
             if (t.cur[(size_t)e] == p) return RAD_OK;
             const uint32_t k = b.patch.n;
             b.patch.dst[k] = static_cast<void**>(t.dev) + e;
-            b.patch.val[k] = p;
+            b.patch.val[k] = dp;
+            b.hval[k] = p;
             b.slot[k] = slot;
             b.ent[k] = e;
             if (++b.patch.n == (uint32_t)kWtabPatch) {
@@ -516,7 +529,8 @@ int Ctx::weight_table_tensor(rad_op h, int operand, const WeightTable& t, const 
     out->rank      = e0.rank + 1;
     out->shape[0]  = t.n;
     out->stride[0] = 0;
-    out->data      = t.dev;
+    out->data      = (int)op_domain_[h].load(std::memory_order_relaxed) == RAD_DOMAIN_HOST
+                     ? (void*)t.host : t.dev;
     return RAD_OK;
 }
 
@@ -599,7 +613,7 @@ int Ctx::issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     /* The adapter ops run in the gemm's domain and read the pools, which are device buffers: on a
      * card that is the device domain, and on the host backend every domain is host memory. */
     const int dom = (int)op_domain_[h].load(std::memory_order_relaxed);
-    if (dom != RAD_DOMAIN_DEVICE && !device_is_host())
+    if (dom != RAD_DOMAIN_DEVICE && !device_is_host() && !device_unified())
         return abort_step_msg(h, RAD_E_UNSUPPORTED,
                               "a LoRA-targeted gemm was placed on the host, and the adapter pools "
                               "are on the card");

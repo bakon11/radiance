@@ -102,12 +102,12 @@ struct MissReport {
     }
 };
 
-static MissReport miss_report(const Program& p, bool host_backend) {
+static MissReport miss_report(const Program& p, bool host_backend, bool host_on_device) {
     MissReport r;
     std::vector<std::string>              host_ops;    /* in first-seen order */
     std::map<std::string, std::string>    host_spans;  /* op -> "M <= 64, M in (64, 512]" */
 
-    const std::vector<const Program::Miss*> holes = p.device_holes(host_backend);
+    const std::vector<const Program::Miss*> holes = p.device_holes(host_backend, host_on_device);
     std::set<std::pair<int32_t, std::string>> no_host;   /* (instance, band) with no host kernel */
     for (const Program::Miss& m : p.misses)
         if (m.domain == RAD_DOMAIN_HOST) no_host.emplace(m.index, m.span);
@@ -549,7 +549,7 @@ bool Engine::ngram_gather_to_host() {
     for (auto& r : ranks_) {
         WeightFootprint f;
         weight_footprint(r->program, &f, TablePlacement::Vram, TablePlacement::Disk,
-                         device_is_host(), file_ != nullptr);
+                         device_is_host(), file_ != nullptr, true, device_unified());
         if (!f.ngram_host) return false;
     }
     for (auto& r : ranks_)
@@ -2041,7 +2041,7 @@ int Engine::declare() {
      * case); a rank that differs gets its own report. */
     {
         std::vector<MissReport> rep;
-        for (auto& r : ranks_) rep.push_back(miss_report(r->program, device_is_host()));
+        for (auto& r : ranks_) rep.push_back(miss_report(r->program, device_is_host(), device_unified()));
         bool same = true;
         for (size_t i = 1; i < rep.size(); ++i) if (!(rep[i] == rep[0])) same = false;
 
@@ -2386,7 +2386,7 @@ int Engine::plan() {
              * under TP. */
             WeightFootprint wf;
             weight_footprint(r->program, &wf, TablePlacement::Vram, TablePlacement::Disk,
-                             device_is_host(), file_ != nullptr);
+                             device_is_host(), file_ != nullptr, true, device_unified());
             /* The expert prefetch's stream, ring and buffers, when it can run: experts in a pinned
              * pool, one rank, not --deterministic, and a spare DMA engine (asked before the free
              * reading below, so its queue is already counted there). */
@@ -3029,6 +3029,7 @@ int Engine::plan() {
         in.container = file_ != nullptr;
         in.file_relayout = file_ != nullptr;
         in.host_backend = device_is_host();
+        in.host_on_device = device_unified();
         Planner planner(in);
         s = planner.plan(&r->plan);
         if (cfg_.debug_placement || s < 0)
@@ -4005,7 +4006,7 @@ int Engine::dump() {
     if (cfg_.debug_selection) fputs(reg_->selection_table().c_str(), stdout);
     /* The exit code reports device holes by declare()'s rule (Program::device_holes). */
     for (auto& r : ranks_)
-        if (!r->program.device_holes(device_is_host()).empty()) return RAD_E_NOKERNEL;
+        if (!r->program.device_holes(device_is_host(), device_unified()).empty()) return RAD_E_NOKERNEL;
     return RAD_OK;
 }
 

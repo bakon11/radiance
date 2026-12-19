@@ -300,6 +300,9 @@ struct PlannerInput {
     /* No card is visible and the device backend is host memory (device_is_host()), so a host
      * kernel can read the weights pool as well as the mapping. See mapped_unit(). */
     bool                  host_backend = false;
+    /* Unified memory (device_unified()): host kernels may read device-arena buffers, so a
+     * host-only band need not be a hole. Distinct from host_backend: device rows still exist. */
+    bool                  host_on_device = false;
     /* The file tier relayouts a weight on every read when its kernel has a relayout
      * (weight_file_relaid), so such a unit may go there too, not only one stored as it is read.
      * The engine's mover does; a caller whose mover has no relayout leaves it false. */
@@ -414,7 +417,7 @@ struct WeightFootprint {
  * them so the budget and the planner count alike. */
 void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement embedding,
                       TablePlacement ngram, bool host_backend, bool container,
-                      bool file_relayout = true);
+                      bool file_relayout = true, bool host_on_device = false);
 
 /* The bytes --vision-tower-placement ram moves off one rank's card. With the embedding in RAM,
  * pin_embedding pins the towers' lookup tables first and pin_towers skips them, so they count

@@ -205,8 +205,14 @@ struct DsMxMoeA {
     const long kc = cls ? a->kk1 : a->kk0;
     const device uchar* wp = cls ? w1 : w0;
     const device uchar* sp = cls ? s1 : s0;
-    const device uchar* wr = wp + (e / 2) * a->wstep[cls] + wn * a->wrow[cls];
-    const device uchar* sr = sp + (e / 2) * a->sstep[cls] + wn * a->srow[cls];
+    /* A weight-table operand carries an array of per-expert pointers (stride 0 on the expert
+     * axis), so a zero step marks it and its pointer is loaded instead of added to a base. */
+    const device uchar* wr = a->wstep[cls] == 0
+        ? (const device uchar*)(ulong)((device const ulong*)wp)[e / 2] + wn * a->wrow[cls]
+        : wp + (e / 2) * a->wstep[cls] + wn * a->wrow[cls];
+    const device uchar* sr = a->sstep[cls] == 0
+        ? (const device uchar*)(ulong)((device const ulong*)sp)[e / 2] + wn * a->srow[cls]
+        : sp + (e / 2) * a->sstep[cls] + wn * a->srow[cls];
     const device uchar* arp = aq + ar * a->ar;
     const device float* asp = as + ar * a->asr;
     float acc = 0.0f;

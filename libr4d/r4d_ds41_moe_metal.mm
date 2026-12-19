@@ -304,13 +304,12 @@ extern "C" int r4d_rad_moe_gather(const RadArgs* a, RadStream s) {
 extern "C" int r4d_rad_moe_gather_inv(const RadArgs* a, RadStream s) {
     return moe_gather_m(a, s, true);
 }
+/* Sized from the frozen geometry's params, which is all the builder hands a scratch hook: a
+ * RadArgs with params and no tensors. */
 extern "C" int64_t r4d_rad_moe_gather_scratch(const RadArgs* a) {
-    const RadTensor* Y = r4d_opt(a, 5);
-    const int64_t n = r4d_geti_or(a, "n", 0), top = r4d_geti_or(a, "top_k", 0);
-    if (!Y || n <= 0 || top <= 0) return 0;
-    int64_t M = 0;
-    if (r4d_rows_pitch(Y, n, &M) < 0 || M <= 0) return 0;
-    return (int64_t)M * top * (int64_t)sizeof(int32_t);
+    const int64_t M = r4d_geti_or(a, "M", 0), top = r4d_geti_or(a, "top_k", 0);
+    if (M <= 0 || top <= 0) return 0;
+    return M * top * (int64_t)sizeof(int32_t);
 }
 
 /* ---- moe_gemm_mxfp4a8 ---- */
@@ -321,6 +320,8 @@ static int table_of(const RadTensor* t, uint32_t dtype, int bits, int64_t expert
     if (!t || !t->data || t->rank != 3 || t->dtype != dtype || t->shape[0] < experts ||
         t->shape[1] != nn || t->shape[2] != kk || t->stride[2] != 1 || t->stride[1] < kk ||
         ((int64_t)t->stride[1] * bits) % 8) return RAD_E_SHAPE;
+    /* stride 0 on the expert axis is a weight table (an array of per-expert pointers): the
+     * shader reads the entry's pointer, so there is no base-plus-step stride. */
     if (t->stride[0] != 0 && (t->stride[0] < nn * t->stride[1] ||
                               ((int64_t)t->stride[0] * bits) % 8)) return RAD_E_STRIDE;
     *step = (int64_t)t->stride[0] * bits / 8;
@@ -358,7 +359,6 @@ extern "C" int r4d_rad_moe_mxfp4(const RadArgs* a, RadStream s) {
         if (sdt != RAD_U8 && sdt != RAD_E8M0) return RAD_E_DTYPE;
         rc = table_of(sc[q], sdt, 8, neq, nn[q], kk[q] / 32, &args.sstep[q], &args.srow[q]);
         if (rc != RAD_OK) return rc;
-        if (args.wstep[q] == 0 || args.sstep[q] == 0) return RAD_E_UNSUPPORTED;
     }
     const int64_t N = nn[0] > nn[1] ? nn[0] : nn[1], K = kk[0] > kk[1] ? kk[0] : kk[1];
     if (aq->dtype != RAD_F8E4M3 || as->dtype != RAD_F32 || y->dtype != RAD_BF16 ||
@@ -382,12 +382,23 @@ extern "C" int r4d_rad_moe_mxfp4(const RadArgs* a, RadStream s) {
     args.kk0 = (int32_t)kk[0]; args.kk1 = (int32_t)kk[1];
     void* bufs[9] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     int64_t offs[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    /* A weight-table operand is an array of neq pointers (8 bytes each); a dense table spans
+     * tbytes_extent_m. The shader tells them apart by the zero step. */
+    auto slice_table = [&](const RadTensor* t, int64_t step, int64_t neq, void** b, int64_t* o,
+                           const char* who) -> bool {
+        if (!t || !t->data) {
+            std::fprintf(stderr, "[libr4d metal moe] %s: missing operand\n", who);
+            return false;
+        }
+        const int64_t bytes = step == 0 ? neq * (int64_t)sizeof(void*) : tbytes_extent_m(t);
+        return mspan(t->data, bytes, b, o, who) != 0;
+    };
     if (!mslice_t(aq, &bufs[0], &offs[0], "moe_mxfp4 a") ||
         !mslice_t(as, &bufs[1], &offs[1], "moe_mxfp4 as") ||
-        !mslice_t(r4d_opt(a, 2), &bufs[2], &offs[2], "moe_mxfp4 w0") ||
-        !mslice_t(r4d_opt(a, 3), &bufs[3], &offs[3], "moe_mxfp4 s0") ||
-        !mslice_t(r4d_opt(a, 6), &bufs[4], &offs[4], "moe_mxfp4 w1") ||
-        !mslice_t(r4d_opt(a, 7), &bufs[5], &offs[5], "moe_mxfp4 s1") ||
+        !slice_table(w[0], args.wstep[0], (ne + 1) / 2, &bufs[2], &offs[2], "moe_mxfp4 w0") ||
+        !slice_table(sc[0], args.sstep[0], (ne + 1) / 2, &bufs[3], &offs[3], "moe_mxfp4 s0") ||
+        !slice_table(w[1], args.wstep[1], ne / 2, &bufs[4], &offs[4], "moe_mxfp4 w1") ||
+        !slice_table(sc[1], args.sstep[1], ne / 2, &bufs[5], &offs[5], "moe_mxfp4 s1") ||
         !mslice_t(sorted, &bufs[6], &offs[6], "moe_mxfp4 sorted") ||
         !mslice_t(off, &bufs[7], &offs[7], "moe_mxfp4 off") ||
         !mslice_t(y, &bufs[8], &offs[8], "moe_mxfp4 y")) return RAD_E_STRIDE;

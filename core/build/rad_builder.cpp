@@ -44,7 +44,8 @@ std::string Program::Miss::line() const {
                why.c_str());
 }
 
-std::vector<const Program::Miss*> Program::device_holes(bool host_backend) const {
+std::vector<const Program::Miss*> Program::device_holes(bool host_backend,
+                                                         bool host_on_device) const {
     /* Per instance, like bands: two declarations of one op can differ in geometry and in whether
      * they carry a weight, which decides whether the planner can move the op to the host. */
     std::set<std::pair<int32_t, std::string>> no_host;
@@ -60,7 +61,7 @@ std::vector<const Program::Miss*> Program::device_holes(bool host_backend) const
         const OpInfo* o = m.index > 0 && (size_t)m.index < ops.size() ? &ops[(size_t)m.index]
                                                                        : nullptr;
         const bool movable = !o || (!o->weights.empty() && !o->device_bufs);
-        if (host_kernel && (host_backend || movable)) continue;
+        if (host_kernel && (host_backend || host_on_device || movable)) continue;
         out.push_back(&m);
     }
     return out;
@@ -3101,7 +3102,7 @@ int Builder::finish() {
         /* Reported whole at the end (spec §1 step 4); the engine decides what is fatal. Split by
          * domain, since the tools read only this line. A device miss a host kernel stands in for
          * is not a hole (Program::device_holes; engine_bringup.cpp's miss_report). */
-        const size_t dev = prog_.device_holes(device_is_host()).size();
+        const size_t dev = prog_.device_holes(device_is_host(), device_unified()).size();
         /* Host-only misses are not a warning (see engine_bringup.cpp). */
         RAD_LOG_AT(dev ? Log::Warn : Log::Debug,
                    "declare: %zu device band(s) and %zu host band(s) resolved to nothing; "
