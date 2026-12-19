@@ -54,6 +54,8 @@ Sections: **Decisions** (chosen, with the reason), **Dead ends** (tried, failed,
 - 2026-12-18 · harbor-ai · 68-image-marker-literal-text · a 1214 image marker in caller text is literal, not a picture: hide it as `<|rad_img_literal_sn|>` (22 B, JSON-stable, permute XX on collision) before flatten/template so the official Jinja `IMG in ...` raise is not fired, restore after `v41_to_media_markers`; real image blocks still emit the marker and become `<__media__>`. Do not strip the template's raise_exception. Gate `009339528e91b398` passed.
 - 2026-12-19 · ai · 68-image-marker-literal-text · gate ec28fe0db25769ad · passed
 
+- 2026-12-19 · harbor-abl · 71-iq2-decode-valu · base `night/68` is the v2.9-lineage daily tree: `gg_wm_kernel` instantiates IQ2_XXS at MT=3 only and `Wq<IQ2_XXS>` is the old grid+sign-mask-table/XOR variant, while slices 65–67/70 measured the separate v2.10.1 branch (`night/62`). `Wq<IQ2_XXS>::pre` with `__builtin_amdgcn_ubfe` + `tab + (size_t)(16*idx)` compiles to `v_bfe_u32` + `v_lshl_add_u32`, cutting 8 VALU/step (4→2 per table address); hoisting `gg_h2f`/inf-fold into `load` as `d*0.25` and `scale()` as `fma(d, s, 0.5 d)` is bit-identical because f16 d × 4-bit s is exact in f32. Result: live MT3 loop 832→644 VALU / 96 WMMA = 8.67→6.71, forced-MT4 same Wq 1001→822 / 128 = 7.82→6.42 (slice 65 upstream MT4 7.48), same table/LDS/barriers/WMMA. Cold 22k TP4 A/B: off median 5751.103 ms vs on 5762.934 ms = −0.21%, decode 161.71 vs 161.73 tok/s flat → PARK; focused device test 232,728 checks OK; gate `99e10283366bdade` passed.
+
 ## Dead ends
 
 
