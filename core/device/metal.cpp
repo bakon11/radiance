@@ -634,4 +634,19 @@ const DeviceBackend* metal_backend(void) { return &g_metal; }
 
 }  /* namespace rad */
 
+extern "C" void* rad_metal_device(void) { return (__bridge void*)rad::metal_dev(); }
+
+extern "C" void* rad_metal_queue(RadStream stream) {
+    return stream ? (__bridge void*)((rad::MStream*)stream)->q : nullptr;
+}
+
+extern "C" int rad_metal_span(const void* p, int64_t bytes, void** buffer, int64_t* offset) {
+    id<MTLBuffer> buf = nil;
+    NSUInteger off = 0;
+    if (!rad::span_of(p, bytes, &buf, &off)) return 0;
+    if (buffer) *buffer = (__bridge void*)buf;
+    if (offset) *offset = (int64_t)off;
+    return 1;
+}
+
 #endif  /* RAD_WITH_METAL */

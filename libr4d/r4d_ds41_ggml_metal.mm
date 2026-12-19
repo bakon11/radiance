@@ -1,0 +1,343 @@
+/* r4d_ds41_ggml_metal.mm -- Metal launch path of the ggml GEMMs, logits and embedding rows.
+ *
+ * The kernels are MSL (r4d_ds41_ggml.metal, embedded below at configure time) behind the same
+ * row ABI the HIP rows use: RadArgs* and RadStream. Each thread owns one output element (dense and
+ * MoE) or one 8-value dequantised group (embed), with f32 products and sum, and every weight value
+ * dequantised by llama.cpp's formula for the type (Gg<T> mirrors the HIP template field for field).
+ */
+#include "r4d_plugin.h"
+#include "rad_metal.h"
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include "r4d_ds41_ggml_metal_src.inc"
+
+#include <cstdint>
+#include <cstring>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+
+namespace {
+
+struct GgTypeM { const char* name; int t, qk, bb; };
+const GgTypeM kGgTypesM[] = {
+    { "q8_0", 0, 32, 34 },    { "q5_K", 1, 256, 176 },   { "q6_K", 2, 256, 210 },
+    { "iq4_nl", 3, 32, 18 },  { "iq2_xxs", 4, 256, 66 }, { "iq1_s", 5, 256, 50 },
+    { "iq3_xxs", 6, 256, 98 },
+};
+const GgTypeM* gg_type_m(const char* s) {
+    if (!s) return nullptr;
+    for (const GgTypeM& t : kGgTypesM)
+        if (!std::strcmp(t.name, s)) return &t;
+    return nullptr;
+}
+
+bool gg_inner1(const RadTensor* t) { return t->rank < 2 || t->shape[t->rank - 1] == 1 || t->stride[t->rank - 1] == 1; }
+
+struct GgMatArgsM { long x_ld; long w_ld; long y_ld; long M; long N; long K; long type; };
+struct GgMoeArgsM { long x_ld; long w_ld; long w_es; long y_ld; long M; long N; long K;
+                    long ne; long top_k; long a_sorted; long AR; long type; long table; };
+struct GgEmbedArgsM { long w_ld; long x_ld; long E; long V; long M; long voff; long type; long mult_bits; };
+
+static id<MTLLibrary> g_lib = nil;
+static id<MTLComputePipelineState> g_pipe_dense_bf16 = nil;
+static id<MTLComputePipelineState> g_pipe_dense_f32 = nil;
+static id<MTLComputePipelineState> g_pipe_moe = nil;
+static id<MTLComputePipelineState> g_pipe_embed = nil;
+static std::once_flag g_init_once;
+static bool g_init_ok = false;
+
+static void mlog_err(NSError* e) {
+    if (!e) return;
+    std::fprintf(stderr, "[libr4d metal] %s\n", e.localizedDescription.UTF8String);
+}
+
+static id<MTLComputePipelineState> make_pipe(id<MTLDevice> dev, NSString* name) {
+    id<MTLFunction> fn = [g_lib newFunctionWithName:name];
+    if (!fn) {
+        std::fprintf(stderr, "[libr4d metal] missing kernel %s\n", name.UTF8String);
+        return nil;
+    }
+    NSError* err = nil;
+    id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:fn error:&err];
+    if (!p) mlog_err(err);
+    return p;
+}
+
+static void metal_init() {
+    std::call_once(g_init_once, [] {
+        @autoreleasepool {
+            id<MTLDevice> dev = (__bridge id<MTLDevice>)rad_metal_device();
+            if (!dev) {
+                std::fprintf(stderr, "[libr4d metal] no Metal device\n");
+                return;
+            }
+            NSString* src = [NSString stringWithUTF8String:kGgMslSource];
+            NSError* err = nil;
+            g_lib = [dev newLibraryWithSource:src options:nil error:&err];
+            if (!g_lib) { mlog_err(err); return; }
+            g_pipe_dense_bf16 = make_pipe(dev, @"gg_dense_bf16");
+            g_pipe_dense_f32  = make_pipe(dev, @"gg_dense_f32");
+            g_pipe_moe        = make_pipe(dev, @"gg_moe_bf16");
+            g_pipe_embed      = make_pipe(dev, @"gg_embed_bf16");
+            g_init_ok = g_pipe_dense_bf16 && g_pipe_dense_f32 && g_pipe_moe && g_pipe_embed;
+        }
+    });
+}
+
+static id<MTLComputePipelineState> metal_pipe(int which) {
+    if (!g_init_ok && which >= 0) metal_init();
+    if (!g_init_ok) return nil;
+    switch (which) {
+        case 0: return g_pipe_dense_bf16;
+        case 1: return g_pipe_dense_f32;
+        case 2: return g_pipe_moe;
+        default: return g_pipe_embed;
+    }
+}
+
+static int metal_slice(const void* p, int64_t bytes, void** buf, int64_t* off, const char* who) {
+    void* b = nullptr;
+    int64_t o = 0;
+    if (!p || !rad_metal_span(p, bytes, &b, &o) || !b) {
+        std::fprintf(stderr, "[libr4d metal] %s: operand %p (%lld bytes) is not in a Metal buffer\n",
+                     who, p, (long long)bytes);
+        return RAD_E_STRIDE;
+    }
+    *buf = b;
+    *off = o;
+    return RAD_OK;
+}
+
+static int metal_launch(const char* who, id<MTLComputePipelineState> pipe, RadStream s,
+                        void** bufs, const int64_t* offs, int nb, const void* args, size_t args_sz,
+                        int gx, int gy) {
+    if (!pipe) {
+        std::fprintf(stderr, "[libr4d metal] %s: Metal pipelines unavailable\n", who);
+        return RAD_E_DEVICE;
+    }
+    void* qh = rad_metal_queue(s);
+    if (!s || !qh) {
+        std::fprintf(stderr, "[libr4d metal] %s: no stream command queue\n", who);
+        return RAD_E_INVAL;
+    }
+    int rc = RAD_OK;
+    @autoreleasepool {
+        id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)qh;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = cb ? [cb computeCommandEncoder] : nil;
+        if (!cb || !enc) {
+            std::fprintf(stderr, "[libr4d metal] %s: command buffer/encoder unavailable\n", who);
+            rc = RAD_E_DEVICE;
+        } else {
+            [enc setComputePipelineState:pipe];
+            for (int i = 0; i < nb; ++i)
+                [enc setBuffer:(__bridge id<MTLBuffer>)bufs[i] offset:(NSUInteger)offs[i] atIndex:(NSUInteger)i];
+            [enc setBytes:args length:args_sz atIndex:(NSUInteger)nb];
+            [enc dispatchThreads:MTLSizeMake((NSUInteger)gx, (NSUInteger)gy, 1)
+    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if ([cb status] == MTLCommandBufferStatusError) {
+                mlog_err([cb error]);
+                rc = RAD_E_DEVICE;
+            }
+        }
+    }
+    return rc;
+}
+
+/* The weight operand: native blocks (u8, [N,K] declared or [N, row bytes]) or the float logical
+ * form [N, K]. Sets the kernel type and row stride in bytes, as the HIP rows do. */
+int gg_weight2_m(const RadTensor* w, const GgTypeM* gt, long long N, long long K, int* ty, long long* ld) {
+    if (!w || !w->data || w->rank != 2 || w->shape[0] != N) return RAD_E_SHAPE;
+    const long long rb = K / gt->qk * gt->bb;
+    if (w->dtype == RAD_U8) {
+        if (w->shape[1] != rb && w->shape[1] != K) return RAD_E_SHAPE;
+        *ty = gt->t;
+        *ld = rb;
+        return RAD_OK;
+    }
+    if (w->dtype == RAD_F32) {
+        if (w->shape[1] != K || !gg_inner1(w)) return RAD_E_SHAPE;
+        *ty = 7;
+        *ld = (long long)w->stride[0] * 4;
+        return RAD_OK;
+    }
+    return RAD_E_DTYPE;
+}
+
+int gg_gemm_m(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool logits) {
+    if (!a || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor *x = r4d_opt(a, 0), *w = r4d_opt(a, 1), *y = r4d_opt(a, 2);
+    if (!x || !w || !y || !x->data || !w->data || !y->data) return RAD_E_INVAL;
+    const GgTypeM* gt = gg_type_m(r4d_gets(a, "type"));
+    if (!gt) return RAD_E_DTYPE;
+    const long long N = r4d_geti_or(a, nN, 0), K = r4d_geti_or(a, nK, 0);
+    if (N <= 0 || K <= 0 || K % gt->qk || N > 0x7fffffffLL || K > 0x7fffffffLL) return RAD_E_SHAPE;
+    if (x->rank != 2 || x->dtype != RAD_BF16 || x->shape[1] != K || !gg_inner1(x)) return RAD_E_SHAPE;
+    const long long M = x->shape[0], Mb = r4d_geti_or(a, "M", 0);
+    if (M <= 0 || M > 0x7fffffffLL || (Mb > 0 && M > Mb)) return RAD_E_SHAPE;
+    if (y->rank != 2 || y->dtype != (logits ? (uint32_t)RAD_F32 : (uint32_t)RAD_BF16) ||
+        y->shape[1] != N || y->shape[0] < M || !gg_inner1(y))
+        return RAD_E_SHAPE;
+    int ty = 0;
+    long long w_ld = 0;
+    const int rc = gg_weight2_m(w, gt, N, K, &ty, &w_ld);
+    if (rc != RAD_OK) return rc;
+    const long long x_ld = M > 1 ? x->stride[0] : K, y_ld = M > 1 ? y->stride[0] : N;
+
+    void* bufs[3] = {nullptr, nullptr, nullptr};
+    int64_t offs[3] = {0, 0, 0};
+    const long long wrb = ty == 7 ? K * 4 : K / gt->qk * gt->bb;
+    const long long xbytes = ((M - 1) * x_ld + K) * 2;
+    const long long wbytes = (N - 1) * w_ld + wrb;
+    const long long ybytes = ((M - 1) * y_ld + N) * (logits ? 4 : 2);
+    if (metal_slice(x->data, xbytes, &bufs[0], &offs[0], "gemm_nt_ggml x") != RAD_OK ||
+        metal_slice(w->data, wbytes, &bufs[1], &offs[1], "gemm_nt_ggml w") != RAD_OK ||
+        metal_slice(y->data, ybytes, &bufs[2], &offs[2], "gemm_nt_ggml y") != RAD_OK)
+        return RAD_E_STRIDE;
+    GgMatArgsM ma{(long)x_ld, (long)w_ld, (long)y_ld, (long)M, (long)N, (long)K, (long)ty};
+    return metal_launch("gemm_nt_ggml", metal_pipe(logits ? 1 : 0), s, bufs, offs, 3, &ma,
+                        sizeof ma, (int)N, (int)M);
+}
+
+int gg_moe_m(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 5) return RAD_E_INVAL;
+    const RadTensor *A_ = r4d_opt(a, 0), *W = r4d_opt(a, 1), *so = r4d_opt(a, 2), *of = r4d_opt(a, 3),
+                    *Y = r4d_opt(a, 4);
+    if (!A_ || !W || !so || !of || !Y || !A_->data || !W->data || !so->data || !of->data || !Y->data)
+        return RAD_E_INVAL;
+    const GgTypeM* gt = gg_type_m(r4d_gets(a, "type"));
+    if (!gt) return RAD_E_DTYPE;
+    const long long N = r4d_geti_or(a, "N", 0), K = r4d_geti_or(a, "K", 0);
+    const long long ne = r4d_geti_or(a, "n_expert", 0), top_k = r4d_geti_or(a, "top_k", 0);
+    const char* ord = r4d_gets(a, "a_order");
+    const bool a_sorted = ord && !std::strcmp(ord, "sorted");
+    if (ord && !a_sorted && std::strcmp(ord, "token")) return RAD_E_UNSUPPORTED;
+    if (N <= 0 || K <= 0 || K % gt->qk || ne <= 0 || ne > 1024 || top_k <= 0 ||
+        N > 0x7fffffffLL || K > 0x7fffffffLL)
+        return RAD_E_SHAPE;
+    if (A_->rank != 2 || A_->dtype != RAD_BF16 || A_->shape[1] != K || !gg_inner1(A_)) return RAD_E_SHAPE;
+    if (Y->rank != 2 || Y->dtype != RAD_BF16 || Y->shape[1] != N || !gg_inner1(Y)) return RAD_E_SHAPE;
+    const long long T = Y->shape[0], AR = A_->shape[0];
+    if (T <= 0 || AR <= 0 || T > 0x7fffffffLL || AR > 0x7fffffffLL) return RAD_E_SHAPE;
+    if ((so->dtype != RAD_I32 && so->dtype != RAD_U32) ||
+        (of->dtype != RAD_I32 && of->dtype != RAD_U32) || !r4d_contig(so) || !r4d_contig(of))
+        return RAD_E_DTYPE;
+    if (r4d_numel(so) < T || r4d_numel(of) < ne + 1) return RAD_E_SHAPE;
+    if (W->rank != 3 || W->shape[0] < ne || W->shape[1] != N) return RAD_E_SHAPE;
+    const long long rb = K / gt->qk * gt->bb;
+    int ty = 0;
+    long long w_ld = 0, w_es = 0;
+    const bool table = W->stride[0] == 0;
+    if (W->dtype == RAD_U8) {
+        if (W->shape[2] != rb && W->shape[2] != K) return RAD_E_SHAPE;
+        ty = gt->t;
+        w_ld = rb;
+        w_es = N * rb;
+    } else if (W->dtype == RAD_F32) {
+        if (W->shape[2] != K || W->stride[2] != 1) return RAD_E_SHAPE;
+        ty = 7;
+        w_ld = (long long)W->stride[1] * 4;
+        w_es = (long long)W->stride[0] * 4;
+    } else {
+        return RAD_E_DTYPE;
+    }
+    const long long x_ld = AR > 1 ? A_->stride[0] : K, y_ld = T > 1 ? Y->stride[0] : N;
+
+    void* bufs[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    int64_t offs[6] = {0, 0, 0, 0, 0, 0};
+    const long long wrb = ty == 7 ? K * 4 : rb;
+    const long long xbytes = ((AR - 1) * x_ld + K) * 2;
+    const long long ybytes = ((T - 1) * y_ld + N) * 2;
+    if (metal_slice(A_->data, xbytes, &bufs[0], &offs[0], "moe_gemm_ggml a") != RAD_OK ||
+        metal_slice(so->data, T * 4, &bufs[3], &offs[3], "moe_gemm_ggml sorted") != RAD_OK ||
+        metal_slice(of->data, (ne + 1) * 4, &bufs[4], &offs[4], "moe_gemm_ggml off") != RAD_OK ||
+        metal_slice(Y->data, ybytes, &bufs[5], &offs[5], "moe_gemm_ggml y") != RAD_OK)
+        return RAD_E_STRIDE;
+    if (table) {
+        if (metal_slice(W->data, ne * 8, &bufs[1], &offs[1], "moe_gemm_ggml wtab") != RAD_OK)
+            return RAD_E_STRIDE;
+        bufs[2] = bufs[1]; offs[2] = offs[1];
+    } else {
+        const long long wbytes = (ne - 1) * w_es + (N - 1) * w_ld + wrb;
+        if (metal_slice(W->data, wbytes, &bufs[1], &offs[1], "moe_gemm_ggml w") != RAD_OK)
+            return RAD_E_STRIDE;
+        bufs[2] = bufs[1]; offs[2] = offs[1];
+    }
+    GgMoeArgsM ma{(long)x_ld, (long)w_ld, (long)w_es, (long)y_ld, (long)T, (long)N, (long)K,
+                  (long)ne, (long)top_k, (long)(a_sorted ? 1 : 0), (long)AR, (long)ty, (long)(table ? 1 : 0)};
+    return metal_launch("moe_gemm_ggml", metal_pipe(2), s, bufs, offs, 6, &ma,
+                        sizeof ma, (int)N, (int)T);
+}
+
+int gg_embed_m(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor *tok = r4d_opt(a, 0), *w = r4d_opt(a, 1), *x = r4d_opt(a, 2);
+    if (!tok || !w || !x || !tok->data || !w->data || !x->data) return RAD_E_INVAL;
+    const GgTypeM* gt = gg_type_m(r4d_gets(a, "type"));
+    if (!gt) return RAD_E_DTYPE;
+    const long long E = r4d_geti_or(a, "n_embd", 0), V = r4d_geti_or(a, "n_vocab", 0);
+    const long long voff = r4d_geti_or(a, "vocab_offset", 0);
+    if (E <= 0 || V <= 0 || voff < 0 || E % gt->qk || E > 0x7fffffffLL || V > 0x7fffffffLL)
+        return RAD_E_SHAPE;
+    if (tok->dtype != RAD_I32 || !r4d_contig(tok)) return RAD_E_DTYPE;
+    if (x->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (!w->data || w->rank != 2 || w->shape[0] < V) return RAD_E_SHAPE;
+    const long long rb = E / gt->qk * gt->bb;
+    int ty = 0;
+    long long w_ld = 0;
+    if (w->dtype == RAD_U8) {
+        if (w->shape[1] != rb && w->shape[1] != E) return RAD_E_SHAPE;
+        ty = gt->t;
+        w_ld = rb;
+    } else if (w->dtype == RAD_F32) {
+        if (w->shape[1] != E || !gg_inner1(w)) return RAD_E_SHAPE;
+        ty = 7;
+        w_ld = (long long)w->stride[0] * 4;
+    } else {
+        return RAD_E_DTYPE;
+    }
+    long long M = 0;
+    const long long x_ld = r4d_rows_pitch(x, E, &M);
+    if (x_ld < 0) return RAD_E_STRIDE;
+    if (M <= 0 || M > 0x7fffffffLL || r4d_numel(tok) < M) return RAD_E_SHAPE;
+    const float mult = (float)r4d_getf(a, "mult", 1.0);
+    uint32_t mult_bits = 0;
+    std::memcpy(&mult_bits, &mult, 4);
+    const long long wrb = ty == 7 ? E * 4 : rb;
+    const long long wbytes = (V - 1) * w_ld + wrb;
+    const long long xbytes = ((M - 1) * x_ld + E) * 2;
+    void* bufs[3] = {nullptr, nullptr, nullptr};
+    int64_t offs[3] = {0, 0, 0};
+    if (metal_slice(tok->data, M * 4, &bufs[0], &offs[0], "embed_lookup_ggml tok") != RAD_OK ||
+        metal_slice(w->data, wbytes, &bufs[1], &offs[1], "embed_lookup_ggml w") != RAD_OK ||
+        metal_slice(x->data, xbytes, &bufs[2], &offs[2], "embed_lookup_ggml x") != RAD_OK)
+        return RAD_E_STRIDE;
+    GgEmbedArgsM ma{(long)w_ld, (long)x_ld, (long)E, (long)V, (long)M, (long)voff, (long)ty,
+                    (long)mult_bits};
+    return metal_launch("embed_lookup_ggml", metal_pipe(3), s, bufs, offs, 3, &ma,
+                        sizeof ma, (int)(E / 8), (int)M);
+}
+
+}  // namespace
+
+extern "C" int r4d_rad_gemm_nt_ggml_gemv(const RadArgs* a, RadStream s) {
+    return gg_gemm_m(a, s, "N", "K", false);
+}
+extern "C" int r4d_rad_gemm_nt_ggml_tiled(const RadArgs* a, RadStream s) {
+    return gg_gemm_m(a, s, "N", "K", false);
+}
+extern "C" int r4d_rad_logits_gemm_ggml_gemv(const RadArgs* a, RadStream s) {
+    return gg_gemm_m(a, s, "n_vocab", "n_embd", true);
+}
+extern "C" int r4d_rad_logits_gemm_ggml_tiled(const RadArgs* a, RadStream s) {
+    return gg_gemm_m(a, s, "n_vocab", "n_embd", true);
+}
+extern "C" int r4d_rad_moe_gemm_ggml_gemv(const RadArgs* a, RadStream s) { return gg_moe_m(a, s); }
+extern "C" int r4d_rad_moe_gemm_ggml_tiled(const RadArgs* a, RadStream s) { return gg_moe_m(a, s); }
+extern "C" int r4d_rad_embed_lookup_ggml(const RadArgs* a, RadStream s) { return gg_embed_m(a, s); }

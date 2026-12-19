@@ -17,6 +17,43 @@ if(NOT COMMAND rad_add_plugin)
   rad_plugin_defaults()
 endif()
 
+# A Metal-only build on Apple (RAD_WITH_METAL, no HIP): the DS41 ggml rows of slice 73, their
+# layout/shape hooks and the Metal kernels (r4d_ds41_ggml.metal). The HIP build below is unchanged.
+if(NOT RAD_HIP_FOUND)
+  if(NOT APPLE OR NOT RAD_WITH_METAL)
+    return()
+  endif()
+  set(R4D_GGML_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../libquant)
+  find_file(R4D_GGML_PLANES lq_ggml_planes.cpp PATHS ${R4D_GGML_DIR} NO_DEFAULT_PATH)
+  if(NOT R4D_GGML_PLANES)
+    message(FATAL_ERROR "libr4d metal build needs ${R4D_GGML_DIR}/lq_ggml_planes.cpp")
+  endif()
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_ggml.metal)
+  file(READ ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_ggml.metal R4D_METAL_SOURCE)
+  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/r4d_ds41_ggml_metal_src.inc
+"static const char* const kGgMslSource = R\"RADMSL(
+${R4D_METAL_SOURCE}
+)RADMSL\";
+")
+  set(R4D_METAL_SRC
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_ggml_metal_rows.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_ggml_layout.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_shapes.cpp
+    ${R4D_GGML_DIR}/lq_ggml_planes.cpp
+    ${R4D_GGML_DIR}/lq_ggml_dequant.cpp
+    ${R4D_GGML_DIR}/lq_ggml_tables.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_ggml_metal.mm)
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_ggml_metal.mm PROPERTIES LANGUAGE OBJCXX)
+  rad_add_plugin(libr4d kernels
+    SOURCES  ${R4D_METAL_SRC}
+    LIBS     "-framework Metal" "-framework Foundation"
+    INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon ${R4D_GGML_DIR})
+  target_include_directories(libr4d PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+  target_compile_definitions(libr4d PRIVATE R4D_HAVE_GGML=1 RAD_WITH_METAL=1)
+  target_compile_options(libr4d PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+  return()
+endif()
+
 rad_plugin_gpu_targets(R4D_GPU_TARGETS "^gfx12")
 if(NOT R4D_GPU_TARGETS)
   message(STATUS

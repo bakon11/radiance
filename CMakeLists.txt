@@ -390,7 +390,7 @@ add_subdirectory(libquant)
 if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libgeneric/CMakeLists.txt)
   add_subdirectory(libgeneric)
 endif()
-if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libr4d/CMakeLists.txt)
+if((RAD_HIP_FOUND OR (APPLE AND RAD_WITH_METAL)) AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libr4d/CMakeLists.txt)
   add_subdirectory(libr4d)
 endif()
 # libr3d: the RDNA3 kernel library, same shape as libr4d and same guard -- device code needs a HIP
