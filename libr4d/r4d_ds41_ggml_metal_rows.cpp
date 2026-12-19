@@ -1,7 +1,7 @@
-/* r4d_ds41_ggml_metal_rows.cpp -- the Metal build's row table: the DS41 ggml rows (slice 73) and
- * the attention, sparse-walk and elem rows (slice 74) declared against libr4d's row ABI. Only
- * the rows the Metal build serves are in kKernels; the launchers live in
- * r4d_ds41_ggml_metal.mm and r4d_ds41_attn_metal.mm. */
+/* r4d_ds41_ggml_metal_rows.cpp -- the Metal build's row table: the DS41 ggml rows (slice 73),
+ * the attention, sparse-walk and elem rows (slice 74), and the MoE/quant rows (slice 75)
+ * declared against libr4d's row ABI.  Only the rows the Metal build serves are in kKernels; the
+ * launchers live in r4d_ds41_ggml_metal.mm, r4d_ds41_attn_metal.mm and r4d_ds41_moe_metal.mm. */
 #include "r4d_plugin.h"
 #include "rad_op_schemas.h"
 #include "rad_abi_layout.h"
@@ -11,27 +11,85 @@
 #include "r4d_ds41_ggml.inc"
 #include "r4d_ds41_sparse.inc"
 #include "r4d_ds41_walk.inc"
-#define R4D_DS41_ELEM_SLICE74 1
 #include "r4d_ds41_elem.inc"
-#undef R4D_DS41_ELEM_SLICE74
 #undef R4D_DS41_SPECS
+
+/* Slice 75 MoE/quant rows: the constraints libr4d's table states for these rows, restated here
+ * because this Metal-only translation unit does not compile r4d_rows.cpp. */
+static const RadConstraint cMetalMoeScatter[] = {
+    C_GE("M", 1), C_GE("n_expert", 1), C_LE("n_expert", 512), C_GE("top_k", 1),
+};
+static const RadConstraint cMetalMoeMx[] = {
+    C_GE("M", 1), C_LE("M", 32767), C_GE("N", 1), C_DIV("K", 128), C_GE("n_expert", 2),
+    C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32), C_EQ("group", 128),
+    C_IN("dtype", "mxfp4a8"),
+};
+static const RadConstraint cMetalMoeGather[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("top_k", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalQuantFp8[] = {
+    C_DIV("n", 4), C_EQ("group", 128), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalQuantFp8G32[] = {
+    C_DIV("n", 32), C_EQ("group", 32), C_IN("dtype", "bf16"),
+};
 
 static const RadKernelInfo kKernels[] = {
 #define R4D_DS41_ROWS
 #include "r4d_ds41_ggml.inc"
 #include "r4d_ds41_sparse.inc"
 #include "r4d_ds41_walk.inc"
-#define R4D_DS41_ELEM_SLICE74 1
 #include "r4d_ds41_elem.inc"
-#undef R4D_DS41_ELEM_SLICE74
 #undef R4D_DS41_ROWS
+    ROW_DEV_NOTUNE("moe_scatter_i32", "moe_scatter", "moe",
+        "a stable counting sort of the routing slots by expert, with the offsets and the histogram",
+        "n_expert <= 512; the Metal path is a serial stable offset pass (decode T)",
+        "i32 throughout",
+        R4D_PRIO_ONLY, cMetalMoeScatter, r4d_rad_moe_scatter, r4d_rad_moe_scatter_scratch, nullptr,
+        nullptr, r4d_shape_moe_scatter),
+    ROW_DEV_NOTUNE("moe_scatter_inv_i32", "moe_scatter_inv", "moe",
+        "moe_scatter's stable counting sort, also writing every slot's row in the sort",
+        "n_expert <= 512; as moe_scatter on Metal",
+        "i32 throughout",
+        R4D_PRIO_ONLY, cMetalMoeScatter, r4d_rad_moe_scatter_inv, r4d_rad_moe_scatter_scratch,
+        nullptr, nullptr, r4d_shape_moe_scatter_inv),
+    ROW_DEV_NOTUNE("moe_gather_bf16", "moe_gather", "moe",
+        "the weighted scatter back to token order, summing a token's slots in ascending slot order",
+        "any M and n; the inverse permutation is built in scratch rather than searched",
+        "bf16 in and out",
+        R4D_PRIO_ONLY, cMetalMoeGather, r4d_rad_moe_gather, r4d_rad_moe_gather_scratch, nullptr,
+        nullptr, r4d_shape_moe_gather),
+    ROW_DEV_NOTUNE("moe_gather_inv_bf16", "moe_gather_inv", "moe",
+        "moe_gather over the slot table moe_scatter_inv wrote: no prepass and no scan of the sort",
+        "any M and n; the given inverse table is read directly",
+        "bf16 in and out, f32 or bf16 routing weights",
+        R4D_PRIO_ONLY, cMetalMoeGather, r4d_rad_moe_gather_inv, nullptr, nullptr, nullptr,
+        r4d_shape_moe_gather_inv),
+    ROW_DEV_NOTUNE("moe_gemm_mxfp4a8", "moe_gemm_q", "moe",
+        "canonical MXFP4 experts decoded into exact fused f32 products, scales folded per 32 values",
+        "K multiple 128, parity tables, token and sorted order, parts and narrower odd experts, a_group 128 or 32",
+        "E2M1 and E8M0 weights, E4M3 activations and f32 scales, bf16 output",
+        R4D_PRIO_ONLY, cMetalMoeMx, r4d_rad_moe_mxfp4, nullptr, r4d_rad_layout_moe_mxfp4, nullptr,
+        r4d_shape_moe_mxfp4),
+    ROW_DEV_NOTUNE("quant_act_fp8", "quant_act_fp8", "quant",
+        "per-(row, 128-column) symmetric E4M3 quantisation of a bf16 activation",
+        "n a multiple of 4, group 128; a ragged last group is written zero-padded",
+        "bf16 in, E4M3 out in plain row-major order with an f32 scale per (row, 128 columns)",
+        R4D_PRIO_ONLY, cMetalQuantFp8, r4d_rad_quant_act_fp8, nullptr, nullptr, nullptr,
+        r4d_shape_quant_act_fp8),
+    ROW_DEV_NOTUNE("quant_act_fp8_g32", "quant_act_fp8", "quant",
+        "per-(row, 32-column) symmetric E4M3 quantisation (mxfp8) of a bf16 activation",
+        "n a multiple of 32, group 32; supports ue8m0=1 for power-of-two ceil E8M0 scaling",
+        "bf16 in, E4M3 out in plain row-major order with an f32 scale per (row, 32 columns)",
+        R4D_PRIO_ONLY, cMetalQuantFp8G32, r4d_rad_quant_act_fp8, nullptr, nullptr, nullptr,
+        r4d_shape_quant_act_fp8),
 };
 
 static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "libr4d",
     "0.5.0",
-    "the RDNA4 kernel library's Metal DS41 rows: ggml GEMMs, attention, sparse walk and elem",
+    "the RDNA4 kernel library's Metal DS41 rows: ggml GEMMs, attention, sparse walk, elem, MoE and quant",
     "metal",
 };
 

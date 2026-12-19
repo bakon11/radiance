@@ -30,7 +30,8 @@ if(NOT RAD_HIP_FOUND)
   endif()
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_ggml.metal
-    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_attn.metal)
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_attn.metal
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_moe.metal)
   file(READ ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_ggml.metal R4D_METAL_SOURCE)
   file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/r4d_ds41_ggml_metal_src.inc
 "static const char* const kGgMslSource = R\"RADMSL(
@@ -43,6 +44,12 @@ ${R4D_METAL_SOURCE}
 ${R4D_ATTN_SOURCE}
 )RADMSL\";
 ")
+  file(READ ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_moe.metal R4D_MOE_SOURCE)
+  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/r4d_ds41_moe_metal_src.inc
+"static const char* const kMoeMslSource = R\"RADMSL(
+${R4D_MOE_SOURCE}
+)RADMSL\";
+")
   set(R4D_METAL_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_ggml_metal_rows.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_ggml_layout.cpp
@@ -52,9 +59,11 @@ ${R4D_ATTN_SOURCE}
     ${R4D_GGML_DIR}/lq_ggml_dequant.cpp
     ${R4D_GGML_DIR}/lq_ggml_tables.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_ggml_metal.mm
-    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_attn_metal.mm)
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_attn_metal.mm
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_moe_metal.mm)
   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_ggml_metal.mm
                               ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_attn_metal.mm
+                              ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_moe_metal.mm
                               PROPERTIES LANGUAGE OBJCXX)
   rad_add_plugin(libr4d kernels
     SOURCES  ${R4D_METAL_SRC}

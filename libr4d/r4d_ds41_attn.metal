@@ -823,3 +823,357 @@ struct DsWalkA {
     }
     (void)kplane;
 }
+
+
+/* ---- slice 75 elem (token_map / stream_gate / quant_roundtrip / entry_store / router /
+ * embed_lookup_planes / vit_rope2d / pack3x3 / span_rows) on Metal. Scalar forms follow the
+ * HIP rows' f32 order and rounding; bf16 only at stores. */
+static inline float ds_f16(u32 h) {
+    const u32 s = (h & 0x8000u) << 16;
+    const u32 e = (h >> 10) & 0x1fu;
+    u32 m = h & 0x3ffu, u;
+    if (e == 0u) {
+        if (m == 0u) {
+            u = s;
+        } else {
+            int sh = 0;
+            while (!(m & 0x400u)) { m <<= 1; ++sh; }
+            m &= 0x3ffu;
+            u = s | ((u32)(113 - sh) << 23) | (m << 13);
+        }
+    } else if (e == 0x1fu) {
+        u = s | 0x7f800000u | (m << 13);
+    } else {
+        u = s | ((e - 15u + 127u) << 23) | (m << 13);
+    }
+    return as_type<float>(u);
+}
+static inline float ds_ld_any(u32 dt, const device uchar* p, long i) {
+    switch (dt) {
+        case 1u: return as_type<float>(((const device u32*)p)[i]);
+        case 2u: return ds_f16(((const device ushort*)p)[i]);
+        case 3u: return ds_bf(((const device ushort*)p)[i]);
+        case 4u: return ds_e4m3(p[i]);
+        case 8u: return (float)((const device char*)p)[i];
+        case 9u: return (float)p[i];
+        case 21u: return ds_e8m0(p[i]);
+        default: return 0.0f;
+    }
+}
+static inline void ds_st_dt(u32 dt, device uchar* p, long i, float v) {
+    switch (dt) {
+        case 1u: ((device u32*)p)[i] = as_type<u32>(v); break;
+        case 3u: ((device ushort*)p)[i] = ds_bf16(v); break;
+        default: break;
+    }
+}
+static inline u64 ds_rank_key75(float rank, int e) {
+    u32 u = as_type<u32>(rank);
+    if (u == 0x80000000u) u = 0;
+    const u32 m = u & 0x7fffffffu;
+    const bool valid = !(m > 0x7f800000u || u == 0xff800000u);
+    const u32 k = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    return valid ? ((((u64)k) << 32) | (u32)~(u32)e) : 0ull;
+}
+
+struct DsTokA { long is, ts, ys, M, nv; };
+[[kernel]] void ds_token_map(device const int* ids [[buffer(0)]], device const int* tab [[buffer(1)]],
+                             device int* y [[buffer(2)]], constant DsTokA* a [[buffer(3)]],
+                             uint gid [[thread_position_in_grid]]) {
+    const long m = (long)gid;
+    if (m >= a->M) return;
+    const long id = ids[m * a->is];
+    y[m * a->ys] = (id < 0 || id >= a->nv) ? -1 : tab[id * a->ts];
+}
+
+struct DsGateA { long hp, kp, vp, wst, op, mp; int n, hc, rows, has_mask; float eps, ge; };
+[[kernel]] void ds_stream_gate_add(device const ushort* h [[buffer(0)]], device const ushort* k [[buffer(1)]],
+                                   device const ushort* v [[buffer(2)]], device const float* w [[buffer(3)]],
+                                   device ushort* out [[buffer(4)]], device const int* mask [[buffer(5)]],
+                                   constant DsGateA* a [[buffer(6)]], uint gid [[thread_position_in_grid]]) {
+    const int s = (int)(gid % (uint)a->hc), r = (int)(gid / (uint)a->hc);
+    if (r >= a->rows) return;
+    const long base = (long)s * a->n;
+    const long ro = (long)r * a->op + base;
+    if (a->has_mask && mask[(long)r * a->mp] != 0) {
+        const long rh = (long)r * a->hp + base;
+        for (int i = 0; i < a->n; ++i) out[ro + i] = h[rh + i];
+        return;
+    }
+    const long rh = (long)r * a->hp + base, rk = (long)r * a->kp + base, rv = (long)r * a->vp;
+    const float* ws = w + (long)s * a->n * a->wst;
+    float sh = 0.0f, sk = 0.0f, dot = 0.0f;
+    for (int i = 0; i < a->n; ++i) {
+        const float hv = ds_bf(h[rh + i]), kv = ds_bf(k[rk + i]);
+        sh += hv * hv;
+        sk += kv * kv;
+        dot += hv * ws[(long)i * a->wst] * kv;
+    }
+    const float rstd = (1.0f / sqrt(sh / (float)a->n + a->eps)) * (1.0f / sqrt(sk / (float)a->n + a->eps));
+    float c = dot * rstd * (1.0f / sqrt((float)a->n));
+    const float mag = sqrt(ds_maxf(fabs(c), a->ge));
+    const float t = copysign(mag, c);
+    const float gate = 1.0f / (1.0f + precise::exp(-t));
+    for (int i = 0; i < a->n; ++i) out[ro + i] = ds_bf16(ds_bf(h[rh + i]) + gate * ds_bf(v[rv + i]));
+}
+
+struct DsQrtA { long xp, rows; int n, block, fmt, sc; };
+[[kernel]] void ds_quant_roundtrip(device ushort* x [[buffer(0)]], constant DsQrtA* a [[buffer(1)]],
+                                   uint gid [[thread_position_in_grid]]) {
+    const int nb = a->n / a->block;
+    const long row = (long)(gid / (uint)nb);
+    const int blk = (int)(gid % (uint)nb);
+    if (row >= a->rows) return;
+    ushort* r = x + row * a->xp;
+    const int c0 = blk * a->block;
+    float amax = 0.0f;
+    for (int i = 0; i < a->block; ++i) {
+        const float v = ds_bf(r[c0 + i]);
+        amax = ds_maxf(amax, fabs(v));
+    }
+    const float sc = ds_block_scale(amax, a->fmt, a->sc);
+    for (int i = 0; i < a->block; ++i) {
+        const float v = ds_bf(r[c0 + i]);
+        r[c0 + i] = ds_bf16(ds_roundtrip(v, sc, a->fmt));
+    }
+}
+
+struct DsEntA { long xp, pgs, blocks, W; int n, f, ne, block_size; };
+[[kernel]] void ds_entry_store_bf16(device const ushort* x [[buffer(0)]], device const int* page [[buffer(1)]],
+                                    device ushort* cache [[buffer(2)]], constant DsEntA* a [[buffer(3)]],
+                                    uint gid [[thread_position_in_grid]]) {
+    const long w = (long)gid / a->n, i = (long)gid % a->n;
+    if (w >= a->W) return;
+    const long pg = page[w * a->pgs];
+    if (pg < 0 || pg >= a->blocks) return;
+    cache[pg * a->n + i] = ds_bf16(ds_bf(x[w * a->xp + i]));
+}
+static inline u32 ds_kvf_to_e4m3(float f) {
+    const u32 u = as_type<u32>(f);
+    const u32 s = (u >> 24) & 0x80u;
+    const u32 a = u & 0x7fffffffu;
+    if (a > 0x7f800000u) return s | 0x7fu;
+    if (a >= 0x43e00000u) return s | 0x7eu;
+    const int e = (int)(a >> 23) - 127;
+    u32 m = a & 0x7fffffu;
+    if (e < -10) return s;
+    if (e < -6) {
+        const int sh = -6 - e + 20;
+        m |= 0x800000u;
+        const u32 lo = m & ((1u << sh) - 1u), hf = 1u << (sh - 1);
+        u32 q = m >> sh;
+        if (lo > hf || (lo == hf && (q & 1u))) ++q;
+        return s | q;
+    }
+    u32 q = m >> 20;
+    const u32 lo = m & 0xfffffu;
+    int ee = e + 7;
+    if (lo > 0x80000u || (lo == 0x80000u && (q & 1u))) ++q;
+    if (q == 0x8u) { q = 0; ++ee; }
+    if (ee > 15 || (ee == 15 && q >= 7u)) return s | 0x7eu;
+    return s | ((u32)ee << 3) | q;
+}
+static inline int ds_kvf_codes(thread const float* x, int nb, float sc, thread uchar* codes) {
+    int exact = 1;
+    for (int i = 0; i < nb; ++i) {
+        const u32 c = ds_kvf_to_e4m3(x[i] / sc);
+        codes[i] = (uchar)c;
+        if (as_type<u32>(ds_e4m3(c) * sc) != as_type<u32>(x[i])) exact = 0;
+    }
+    return exact;
+}
+static inline uchar ds_kvf_pack_block(int f, thread const float* x, thread uchar* codes) {
+    const int nb = f == 1 ? 16 : 32;
+    float am = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const float a = x[i] < 0.0f ? -x[i] : x[i];
+        if (a > am) am = a;
+    }
+    if (!(am > 0.0f)) {
+        for (int i = 0; i < nb; ++i) codes[i] = (uchar)((as_type<u32>(x[i]) >> 24) & 0x80u);
+        return 0;
+    }
+    if (f == 1) {
+        for (int c = 0; c < 7; ++c) {
+            const float cand = c == 0 ? 6.0f : c == 1 ? 4.0f : c == 2 ? 3.0f : c == 3 ? 2.0f
+                             : c == 4 ? 1.5f : c == 5 ? 1.0f : 0.5f;
+            const float sc = am / cand;
+            const u32 sb = ds_kvf_to_e4m3(sc);
+            if (sb == 0 || as_type<u32>(ds_e4m3(sb)) != as_type<u32>(sc)) continue;
+            if (ds_kvf_codes(x, nb, sc, codes)) return (uchar)sb;
+        }
+        const float sc = (am > 6.0f * 0.001953125f ? am : 6.0f * 0.001953125f) / 6.0f;
+        const u32 sb = ds_kvf_to_e4m3(sc);
+        (void)ds_kvf_codes(x, nb, ds_e4m3(sb), codes);
+        return (uchar)sb;
+    }
+    int e = (int)((as_type<u32>(am) >> 23) & 0xffu) - 127 - 8;
+    if (e < -126) e = -126;
+    if (am > 448.0f * as_type<float>((u32)(e + 127) << 23)) ++e;
+    (void)ds_kvf_codes(x, nb, as_type<float>((u32)(e + 127) << 23), codes);
+    return (uchar)(e + 127);
+}
+[[kernel]] void ds_entry_store_fp8(device const ushort* x [[buffer(0)]], device const int* page [[buffer(1)]],
+                                   device uchar* cache [[buffer(2)]], constant DsEntA* a [[buffer(3)]],
+                                   uint gid [[thread_position_in_grid]]) {
+    const int nb = a->f == 1 ? 16 : 32, nblk = a->n / nb;
+    const int blk = (int)(gid % (uint)nblk);
+    const long w = (long)(gid / (uint)nblk);
+    if (w >= a->W) return;
+    const long pg = page[w * a->pgs];
+    if (pg < 0 || pg >= a->blocks) return;
+    float v[32];
+    const device ushort* xr = x + w * a->xp + (long)blk * nb;
+    for (int i = 0; i < nb; ++i) v[i] = ds_bf(xr[i]);
+    uchar c[32];
+    device uchar* e = cache + pg * a->ne;
+    e[a->n + blk] = ds_kvf_pack_block(a->f, v, c);
+    for (int i = 0; i < nb; ++i) e[(long)blk * nb + i] = c[i];
+    if (blk == nblk - 1)
+        for (long i = a->n + nblk; i < a->ne; ++i) e[i] = 0;
+}
+
+struct DsRtrA { long lp, bp, bpv, mp, ip, wp, m; int ne, k, score, norm, has_vl, has_mask; float factor; };
+[[kernel]] void ds_router_scored(device const float* logits [[buffer(0)]], device const float* bias [[buffer(1)]],
+                                 device const float* bias_vl [[buffer(2)]], device const int* mask [[buffer(3)]],
+                                 device int* ids [[buffer(4)]], device float* weights [[buffer(5)]],
+                                 constant DsRtrA* a [[buffer(6)]], uint gid [[thread_position_in_grid]]) {
+    const long r = (long)gid;
+    if (r >= a->m) return;
+    const int ne = a->ne, k = a->k;
+    const float* bsel = (a->has_vl && a->has_mask && mask[r * a->mp] != 0) ? bias_vl : bias;
+    const long bst = (a->has_vl && a->has_mask && mask[r * a->mp] != 0) ? a->bpv : a->bp;
+    float p[512];
+    for (int e = 0; e < ne; ++e) {
+        const float x = logits[r * a->lp + e];
+        if (a->score == 2) {
+            p[e] = x;
+        } else if (a->score == 0) {
+            p[e] = 1.0f / (1.0f + precise::exp(-x));
+        } else {
+            const float sx = precise::exp(x);
+            const float lp = precise::log(1.0f + sx);
+            p[e] = sqrt(x > 20.0f ? x : lp);
+        }
+    }
+    if (a->score == 2) {
+        float mx = -1e38f;
+        for (int e = 0; e < ne; ++e) mx = ds_maxf(mx, p[e]);
+        float den = 0.0f;
+        for (int e = 0; e < ne; ++e) {
+            p[e] = precise::exp(p[e] - mx);
+            den += p[e];
+        }
+        for (int e = 0; e < ne; ++e) p[e] = p[e] / den;
+    }
+    u64 below = ~0ull;
+    int chosen_e[64];
+    float chosen_w[64];
+    for (int j = 0; j < k; ++j) {
+        u64 best = 0;
+        for (int e = 0; e < ne; ++e) {
+            const u64 key = ds_rank_key75(p[e] + bsel[(long)e * bst], e);
+            const u64 c = key < below ? key : 0ull;
+            if (c > best) best = c;
+        }
+        const int e = best ? (int)(~(u32)(best & 0xffffffffull)) : 0;
+        chosen_e[j] = e;
+        chosen_w[j] = p[e];
+        below = best;
+    }
+    float total = 0.0f;
+    for (int j = 0; j < k; ++j) total += chosen_w[j];
+    const float mult = a->norm ? a->factor / (total + 1e-20f) : a->factor;
+    for (int j = 0; j < k; ++j) {
+        ids[r * a->ip + j] = chosen_e[j];
+        weights[r * a->wp + j] = chosen_w[j] * mult;
+    }
+}
+
+struct DsVitA { long xp, ca, cb; int D, H, dt; float theta; };
+[[kernel]] void ds41_vit_rope2d(device uchar* x [[buffer(0)]], device const int* crd [[buffer(1)]],
+                                constant DsVitA* a [[buffer(2)]], uint p [[threadgroup_position_in_grid]],
+                                uint tid [[thread_position_in_threadgroup]]) {
+    const int D = a->D, H = a->H, rot = D / 2, quad = D / 4;
+    const int row = crd[0 * a->ca + (long)p * a->cb];
+    const int col = crd[1 * a->ca + (long)p * a->cb];
+    const u32 dt = (u32)a->dt;
+    for (int h = 0; h < 2 * H; ++h) {
+        for (int i = (int)tid; i < rot; i += 64) {
+            const int axis = i / quad, j = i % quad;
+            const float pos = (float)(axis ? col : row);
+            const float inv = 1.0f / precise::pow(a->theta, (float)(2 * j) / (float)rot);
+            const float ang = pos * inv;
+            const float c = precise::cos(ang), s = precise::sin(ang);
+            const long u = (long)p * a->xp + (long)(h * D + i), v = u + rot;
+            const float va = ds_ld_any(dt, x, u), vb = ds_ld_any(dt, x, v);
+            ds_st_dt(dt, x, u, va * c - vb * s);
+            ds_st_dt(dt, x, v, vb * c + va * s);
+        }
+    }
+}
+
+struct DsPackA { long xp, ca, cb, yp, M, N, rows; int K, dt; };
+[[kernel]] void ds41_pack3x3(device const uchar* x [[buffer(0)]], device const int* crd [[buffer(1)]],
+                             device uchar* y [[buffer(2)]], constant DsPackA* a [[buffer(3)]],
+                             uint r [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {
+    long p = 0, rr = 0, h = 0, w = 0, seg = 0;
+    int oy = 0, ox = 0;
+    while (p < a->M) {
+        const long hh = crd[2 * a->ca + p * a->cb], ww = crd[3 * a->ca + p * a->cb];
+        if (hh <= 0 || ww <= 0) break;
+        const long oh = (hh + a->K - 1) / a->K, ow = (ww + a->K - 1) / a->K;
+        if ((long)r < rr + oh * ow) {
+            seg = p; h = hh; w = ww;
+            oy = (int)(((long)r - rr) / ow);
+            ox = (int)(((long)r - rr) % ow);
+            break;
+        }
+        rr += oh * ow;
+        p += hh * ww;
+    }
+    const long nb = (long)a->K * a->K * a->N;
+    for (long j = (long)tid; j < nb; j += 256) {
+        const long cell = j % ((long)a->K * a->K), jj = j / ((long)a->K * a->K);
+        const long yy = (long)oy * a->K + cell / a->K, xx = (long)ox * a->K + cell % a->K;
+        float v = 0.0f;
+        if (yy < h && xx < w) v = ds_ld_any((u32)a->dt, x, (seg + yy * w + xx) * a->xp + jj);
+        ds_st_dt((u32)a->dt, y, (long)r * a->yp + j, v);
+    }
+}
+
+struct DsSpanA { long n, pitch; };
+[[kernel]] void ds41_span_rows(device const ushort* s [[buffer(0)]], device const ushort* nl [[buffer(1)]],
+                               device const ushort* e [[buffer(2)]], device ushort* y [[buffer(3)]],
+                               constant DsSpanA* a [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+    const long i = (long)gid;
+    if (i >= a->n) return;
+    y[i] = s[i];
+    y[2 * a->pitch + i] = nl[i];
+    y[3 * a->pitch + i] = e[i];
+}
+
+struct DsEmbA { long ts, rb, sp, ss, xp, V, voff, M; u32 cdt, sdt, tdt; int E, G, has_tab; float mult; };
+[[kernel]] void ds_embed_lookup_planes(device const int* tok [[buffer(0)]], device const uchar* codes [[buffer(1)]],
+                                       device const uchar* scale [[buffer(2)]], device const uchar* table [[buffer(3)]],
+                                       device ushort* x [[buffer(4)]], constant DsEmbA* a [[buffer(5)]],
+                                       uint gid [[thread_position_in_grid]]) {
+    const int i = (int)(gid % (uint)a->E);
+    const long m = (long)(gid / (uint)a->E);
+    if (i >= a->E || m >= a->M) return;
+    const long id = (long)tok[m * a->ts] - a->voff;
+    float val = 0.0f;
+    if (id >= 0 && id < a->V) {
+        const device uchar* row = codes + id * a->rb;
+        int code;
+        if (a->cdt == 8u) code = (int)((const device char*)row)[i];
+        else if (a->cdt == 9u) code = (int)row[i];
+        else {
+            const int u = (int)((row[i >> 1] >> ((i & 1) * 4)) & 15);
+            code = a->cdt == 16u ? (u ^ 8) - 8 : u;
+        }
+        const float v = a->has_tab ? ds_ld_any(a->tdt, table, code) : (float)code;
+        val = v * ds_ld_any(a->sdt, scale, id * a->sp + (long)(i / a->G) * a->ss) * a->mult;
+    }
+    x[m * a->xp + i] = ds_bf16(val);
+}
