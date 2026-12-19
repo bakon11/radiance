@@ -52,6 +52,7 @@ Sections: **Decisions** (chosen, with the reason), **Dead ends** (tried, failed,
 - 2026-12-16 · harbor-abl · 47-ced-hardening · gate 73d7968c965616f0 · passed
 - 2026-12-16 · harbor-abl · 47-ced-hardening · gate ba376d683b881a78 · passed
 - 2026-12-18 · harbor-ai · 68-image-marker-literal-text · a 1214 image marker in caller text is literal, not a picture: hide it as `<|rad_img_literal_sn|>` (22 B, JSON-stable, permute XX on collision) before flatten/template so the official Jinja `IMG in ...` raise is not fired, restore after `v41_to_media_markers`; real image blocks still emit the marker and become `<__media__>`. Do not strip the template's raise_exception. Gate `009339528e91b398` passed.
+- 2026-12-19 · ai · 68-image-marker-literal-text · gate ec28fe0db25769ad · passed
 
 ## Dead ends
 
