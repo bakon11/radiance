@@ -58,6 +58,7 @@ Sections: **Decisions** (chosen, with the reason), **Dead ends** (tried, failed,
 - 2026-12-19 · harbor-abl · 71-iq2-decode-valu · gate e91344ecace112a2 · passed
 - 2026-12-19 · harbor-abl · 73-moe-iq2-iu8 · 1214 MoE IQ2_XXS prefill on the signed int8 WMMA (`gg_wm_i8_kernel`): same slot-mapped pipelined MoE loop (MT=3, BM=48, 256 threads, LDS 18,688 B, VGPR 217/SGPR 44/spill 0) with `Wqi8`'s int8 grid/sign LDS table (2 LDS + 4 VALU a B fragment), int8 activation slabs + one f32 scale per 32 values (`gg_iq2_i8_quant_kernel`, run once per MoE call), two `v_wmma_i32_16x16x16_iu8` per native IQ2 sub-block accumulated exactly in int32 and one combined activation x weight scale fold (named tolerance `kI8QuantTol = 0.5*1.001*Σ|w|*scale + 4*eps32*K*l1 + 0.008*max`). `RADIANCE_MOE_IQ2_I8=1` only; unset byte-identical to night/71 (22k max_tokens=8 content/usage sha `6174808d…`). Device test `DEVICE_TEST_RC=0` (28,720+71,800 checks, worst 0.064/0.129 of bound). Quality gate before speed: KLD vs stock ref on fixed 24-doc corpus (63,094 pos) mean 0.012722 median 0.000985 p99 0.13914 top-1 96.342% PPL x0.9979; HE on 159/164 vs off 156/164; GSM on 196/200 vs off 198/200. Cold 22k TP4 A/B: off median 5726.238 ms vs on 5748.985 ms = -0.40%, decode 161.92 vs 161.82 tok/s flat → PARK (KEEP needed >=5%); daily `ds41-1214-marker-literal-20261218` restored, watchdog active.
 - 2026-12-19 · harbor-abl · 73-moe-iq2-iu8 · gate 11c3461411f77eb1 · passed
+- 2026-12-19 · harbor-abl · 73-moe-iq2-iu8 · gate 194144a2c11eb110 · passed
 
 ## Dead ends
 
