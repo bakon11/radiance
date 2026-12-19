@@ -543,95 +543,129 @@ struct DsCollapseA {
     x[r * a->xp + i] = ds_bf16(v);
 }
 
-/* ===================================================== mhc_mix (one wave a row, chunks in order) */
+/* ===================================================== mhc_mix (256 threads a row, HC template) */
 struct DsMixA {
     long hp, fp, sst, bst, prp, prs, pop, pos, cp, cs, rows;
     int width, hc, iters;
     float eps, heps;
 };
+/* The TensorFold hc.metal shape: every thread chains its own columns t, t+256, .. upward, each
+ * simdgroup folds its partials, and the eight partials add in order on thread 0. HC is a template
+ * so the acc/tot/cmat arrays are registers, not thread-local spills (the slice-74 generic form
+ * spent 7.5 ms a call on 5120x4 at rows 1). */
+template <int HC>
+static inline void ds_mix_body(device const ushort* h, device const float* fn,
+                               device const float* scale, device const float* base,
+                               device float* pre, device float* post, device float* comb,
+                               DsMixA a, long row, uint tid, uint lane, threadgroup float* part) {
+    constexpr int MIX = HC * (HC + 2), NN = HC * HC, Q = MIX + 1;
+    float acc[MIX + 1];
+#pragma unroll
+    for (int j = 0; j < Q; ++j) acc[j] = 0.0f;
+    for (long i = (long)tid; i < (long)a.width; i += 256) {
+        const float v = ds_bf(h[row * a.hp + i]);
+#pragma unroll
+        for (int j = 0; j < MIX; ++j) {
+            const float w = fn[(long)j * a.fp + i];
+            acc[j] = acc[j] + v * w;
+        }
+        acc[MIX] = acc[MIX] + v * v;
+    }
+    const uint sg = tid >> 5;
+#pragma unroll
+    for (int j = 0; j < Q; ++j) {
+        const float s = ds_wave_sum(acc[j]);
+        if (lane == 0) part[sg * Q + j] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid != 0) return;
+    float tot[Q];
+#pragma unroll
+    for (int j = 0; j < Q; ++j) {
+        float s = part[j];
+        for (uint u = 1; u < 8; ++u) s = s + part[u * Q + j];
+        tot[j] = s;
+    }
+    const float inv = 1.0f / sqrt(tot[MIX] / (float)a.width + a.eps);
+    float cf[Q];
+#pragma unroll
+    for (int j = 0; j < Q; ++j) cf[j] = tot[j] * inv;
+    const float s0 = scale[0], s1 = scale[a.sst], s2 = scale[2 * a.sst];
+    for (int jl = 0; jl < HC; ++jl) {
+        const float bpre = base[(long)jl * a.bst];
+        const float zpre = -(cf[jl] * s0 + bpre);
+        const float bpost = base[(long)(HC + jl) * a.bst];
+        const float zz = cf[HC + jl] * s1 + bpost;
+        pre[row * a.prp + (long)jl * a.prs] = 1.0f / (1.0f + precise::exp(zpre)) + a.heps;
+        post[row * a.pop + (long)jl * a.pos] = 2.0f / (1.0f + precise::exp(-zz));
+    }
+    float cmat[NN];
+#pragma unroll
+    for (int e = 0; e < NN; ++e) {
+        const float bc = base[(long)(2 * HC + e) * a.bst];
+        cmat[e] = cf[2 * HC + e] * s2 + bc;
+    }
+#pragma unroll
+    for (int r = 0; r < HC; ++r) {
+        float mxr = -INFINITY;
+#pragma unroll
+        for (int k = 0; k < HC; ++k) {
+            const float v = cmat[r * HC + k];
+            if (mxr < v) mxr = v;
+        }
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < HC; ++k) {
+            cmat[r * HC + k] = precise::exp(cmat[r * HC + k] - mxr);
+            sum = sum + cmat[r * HC + k];
+        }
+#pragma unroll
+        for (int k = 0; k < HC; ++k) cmat[r * HC + k] = cmat[r * HC + k] / sum + a.heps;
+    }
+    for (int it = 0; it < a.iters; ++it) {
+        if (it) {
+#pragma unroll
+            for (int r = 0; r < HC; ++r) {
+                float s = 0.0f;
+#pragma unroll
+                for (int k = 0; k < HC; ++k) s = s + cmat[r * HC + k];
+                const float den = s + a.heps;
+#pragma unroll
+                for (int k = 0; k < HC; ++k) cmat[r * HC + k] = cmat[r * HC + k] / den;
+            }
+        }
+#pragma unroll
+        for (int col = 0; col < HC; ++col) {
+            float s = 0.0f;
+#pragma unroll
+            for (int j = 0; j < HC; ++j) s = s + cmat[j * HC + col];
+            const float den = s + a.heps;
+#pragma unroll
+            for (int j = 0; j < HC; ++j) cmat[j * HC + col] = cmat[j * HC + col] / den;
+        }
+    }
+#pragma unroll
+    for (int e = 0; e < NN; ++e) comb[row * a.cp + (long)e * a.cs] = cmat[e];
+}
 [[kernel]] void ds_mhc_mix(device const ushort* h [[buffer(0)]], device const float* fn [[buffer(1)]],
                            device const float* scale [[buffer(2)]], device const float* base [[buffer(3)]],
                            device float* pre [[buffer(4)]], device float* post [[buffer(5)]],
                            device float* comb [[buffer(6)]], constant DsMixA* a [[buffer(7)]],
                            uint rowg [[threadgroup_position_in_grid]],
-                           uint lane [[thread_index_in_threadgroup]]) {
+                           uint tid [[thread_index_in_threadgroup]]) {
     const long row = (long)rowg;
     if (row >= a->rows) return;
-    const int hc = a->hc, MIX = hc * (hc + 2), NN = hc * hc, width = a->width;
-    float tot[81];
-    float acc[81];
-    for (int j = 0; j <= MIX; ++j) tot[j] = 0.0f;
-    const long chunks = ((long)width + 1023) / 1024;
-    for (long c = 0; c < chunks; ++c) {
-        for (int j = 0; j <= MIX; ++j) acc[j] = 0.0f;
-        for (int tq = 0; tq < 32; ++tq) {
-            const long col = c * 1024 + (long)tq * 32 + (long)lane;
-            const bool in = col < width;
-            const float v = in ? ds_bf(h[row * a->hp + col]) : 0.0f;
-            for (int j = 0; j < MIX; ++j) {
-                const float wv = in ? fn[(long)j * a->fp + col] : 0.0f;
-                const float prod = v * wv;
-                acc[j] = acc[j] + prod;
-            }
-            const float vp = v * v;
-            acc[MIX] = acc[MIX] + vp;
-        }
-        for (int j = 0; j <= MIX; ++j) tot[j] = tot[j] + ds_wave_sum(acc[j]);
+    const uint lane = tid & 31u;
+    threadgroup float part[8 * 81];
+    switch (a->hc) {
+        case 2: ds_mix_body<2>(h, fn, scale, base, pre, post, comb, *a, row, tid, lane, part); break;
+        case 3: ds_mix_body<3>(h, fn, scale, base, pre, post, comb, *a, row, tid, lane, part); break;
+        case 4: ds_mix_body<4>(h, fn, scale, base, pre, post, comb, *a, row, tid, lane, part); break;
+        case 5: ds_mix_body<5>(h, fn, scale, base, pre, post, comb, *a, row, tid, lane, part); break;
+        case 6: ds_mix_body<6>(h, fn, scale, base, pre, post, comb, *a, row, tid, lane, part); break;
+        case 7: ds_mix_body<7>(h, fn, scale, base, pre, post, comb, *a, row, tid, lane, part); break;
+        default: ds_mix_body<8>(h, fn, scale, base, pre, post, comb, *a, row, tid, lane, part); break;
     }
-    const float inv = 1.0f / sqrt(tot[MIX] / (float)width + a->eps);
-    float cf[81];
-    for (int j = 0; j <= MIX; ++j) cf[j] = tot[j] * inv;
-    const float s0 = scale[0], s1 = scale[a->sst], s2 = scale[2 * a->sst];
-    if (lane < (uint)hc) {
-        const int jl = (int)lane;
-        const float bpre = base[(long)jl * a->bst];
-        const float zpre = -(cf[jl] * s0 + bpre);
-        const float bpost = base[(long)(hc + jl) * a->bst];
-        const float zz = cf[hc + jl] * s1 + bpost;
-        pre[row * a->prp + (long)jl * a->prs] = 1.0f / (1.0f + precise::exp(zpre)) + a->heps;
-        post[row * a->pop + (long)jl * a->pos] = 2.0f / (1.0f + precise::exp(-zz));
-    }
-    float cmat[64];
-    for (int e = 0; e < NN; ++e) {
-        const float bc = base[(long)(2 * hc + e) * a->bst];
-        cmat[e] = cf[2 * hc + e] * s2 + bc;
-    }
-    for (int r = 0; r < hc; ++r) {
-        float mxr = -INFINITY;
-        for (int k = 0; k < hc; ++k) {
-            const float v = cmat[r * hc + k];
-            if (mxr < v) mxr = v;
-        }
-        float exv[8];
-        for (int k = 0; k < hc; ++k) exv[k] = precise::exp(cmat[r * hc + k] - mxr);
-        float sum = 0.0f;
-        for (int k = 0; k < hc; ++k) sum = sum + exv[k];
-        for (int k = 0; k < hc; ++k) cmat[r * hc + k] = exv[k] / sum + a->heps;
-    }
-    for (int it = 0; it < a->iters; ++it) {
-        if (it) {
-            float rsum[8];
-            for (int r = 0; r < hc; ++r) {
-                float s = 0.0f;
-                for (int k = 0; k < hc; ++k) s = s + cmat[r * hc + k];
-                rsum[r] = s;
-            }
-            for (int r = 0; r < hc; ++r)
-                for (int k = 0; k < hc; ++k)
-                    cmat[r * hc + k] = cmat[r * hc + k] / (rsum[r] + a->heps);
-        }
-        float csum[8];
-        for (int col = 0; col < hc; ++col) {
-            float s = 0.0f;
-            for (int j = 0; j < hc; ++j) s = s + cmat[j * hc + col];
-            csum[col] = s;
-        }
-        for (int j = 0; j < hc; ++j)
-            for (int col = 0; col < hc; ++col)
-                cmat[j * hc + col] = cmat[j * hc + col] / (csum[col] + a->heps);
-    }
-    for (int e = (int)lane; e < NN; e += 32)
-        comb[row * a->cp + (long)e * a->cs] = cmat[e];
 }
 
 /* ===================================================== internal rmsnorm row (f32_to_bf16 no quieting) */
