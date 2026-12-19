@@ -1,6 +1,6 @@
 # 70 — Mac host-only build (Apple clang, arm64)
 
-**Status:** ready
+**Status:** done
 **Size:** S
 **Base:** mac/metal
 
@@ -42,3 +42,12 @@ plugin link (`-undefined dynamic_lookup`) are already fixed on `mac/metal`.
 - `core/util/rowpool.cpp`
 - `core/server/documents.cpp`
 - `MEMORY.md`
+
+## Done (2026-12-19)
+
+- Gate `radiance-mac` PASS, digest `96f3b5fc58658020` (build-host 177/177 tests, build-mac full
+  `make -j8`, smoke-mac `radiance-on-mac-ok`).
+- Scope grew beyond the four files: every Linux/x86-only name in `core/`, `tools/` and `tests/`
+  that Apple clang/arm64 rejected was guarded (`stallwatch`, `host` mremap, `directio`, `radfile`,
+  `table_copy`/`table_share`, `caps_cache`/`engine`, `engine_load`, `kld`, `rad_graph`,
+  `rowprefetch`, `json.h`, test/tool helpers, Mach-O link flags). See the commit diff.

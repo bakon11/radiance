@@ -54,6 +54,8 @@ Sections: **Decisions** (chosen, with the reason), **Dead ends** (tried, failed,
 
 - 2026-12-18 · mac/metal · boot · branch mac/metal cut from base/daily-574b1750 (daily pin) in worktree ~/llms/research/radiance-mac; goal, slices 70-76 and gate recipe radiance-mac live; TensorFold stays sole Mac inference on :8000 until slice 76 shows a passing comparison.
 
+- 2026-12-18 · mac/metal · 70-mac-host-build · gate 96f3b5fc58658020 · passed: host-only build now compiles and links on Apple silicon (arm64, Apple clang 27.3) — core, tools and tests all build; Linux host-only gate stays 177/177. Guard pattern: `__APPLE__`/`__linux__`/`__x86_64__` per site; `rad_thread_name`, `RAD_ENVIRON`, `rad_mincore_word` (mincore word type differs), `st_mtim`→`st_mtimespec`, no `mremap` (byte-swap fallback), no `posix_fadvise`/`fdatasync` (fsync) / `mlock2` (mlock + warn), `fstatfs` tmpfs warn Linux-only, `SIGUSR1`+`pthread_kill` for stallwatch, Mach-O `-Wl,-dead_strip`/`-U` weak plugin refs/no `--gc-sections`/`--as-needed`. `rad_internal.h` declares `_NSGetEnviron` itself because SDK crt_externs.h clashes on re-include.
+
 ## Dead ends
 
 
