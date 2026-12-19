@@ -26,6 +26,19 @@ option(RAD_TSAN        "Build host code with ThreadSanitizer"             OFF)
 # OFF, pairing is disabled on LLVM 24. See rad_hip_repeatable in cmake/RadAddPlugin.cmake.
 option(RAD_HIP_VOPD_REPEATABLE "The HIP compiler's VOPD pairing is repeatable (the image's LLVM 24 is)" OFF)
 
+# Metal backend (Apple only): off by default so a plain Apple build and select_backend() remain
+# the host-only path they were; the Mac gate turns it on with -DRAD_WITH_METAL=ON.
+if(APPLE)
+  option(RAD_WITH_METAL "Build the Metal device backend (Apple)" OFF)
+  if(RAD_WITH_METAL)
+    set(CMAKE_OBJCXX_STANDARD 20)
+    set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+    enable_language(OBJCXX)
+  endif()
+else()
+  set(RAD_WITH_METAL OFF)
+endif()
+
 # ---------------------------------------------------------------- HIP detection
 # RAD_GPU_TARGETS lists the offload architectures device kernels are compiled for. Which cards the
 # engine serves is decided by the installed kernel plugins, not here (spec §18). Unset means

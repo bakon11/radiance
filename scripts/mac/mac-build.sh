@@ -13,5 +13,5 @@ rsync -a --delete -e "ssh -i $KEY -o BatchMode=yes" \
 "${SSH[@]}" "set -e
   export PATH=\"\$HOME/ai/tools/cmake/CMake.app/Contents/bin:\$PATH\"
   cd ~/$SRC
-  [ -f build/CMakeCache.txt ] || cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DRAD_WITH_HIP=OFF -DRAD_WITH_FFMPEG=OFF
+  cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DRAD_WITH_HIP=OFF -DRAD_WITH_FFMPEG=OFF -DRAD_WITH_METAL=ON
   make -C build -j8 -k"

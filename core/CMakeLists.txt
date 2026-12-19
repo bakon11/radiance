@@ -35,8 +35,21 @@ list(APPEND RAD_CORE_SRC ${CMAKE_SOURCE_DIR}/libquant/lq_ggml_planes.cpp
 list(REMOVE_ITEM RAD_CORE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/util/simd.cpp
                               ${CMAKE_CURRENT_SOURCE_DIR}/util/simd_kernels.cpp
                               ${CMAKE_CURRENT_SOURCE_DIR}/util/json.cpp)
+# metal.cpp is Objective-C++ on Apple; a build without Metal does not compile it at all.
+if(APPLE AND RAD_WITH_METAL)
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/device/metal.cpp PROPERTIES LANGUAGE OBJCXX)
+  set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/device/dispatch.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/device/metal.cpp
+    PROPERTIES COMPILE_DEFINITIONS "RAD_WITH_METAL=1")
+else()
+  list(FILTER RAD_CORE_SRC EXCLUDE REGEX "device/metal[.]cpp$")
+endif()
 add_library(rad_core STATIC ${RAD_CORE_SRC})
 target_link_libraries(rad_core PUBLIC rad_abi ${CMAKE_DL_LIBS} Threads::Threads)
+if(APPLE AND RAD_WITH_METAL)
+  target_link_libraries(rad_core PUBLIC "-framework Metal" "-framework Foundation")
+endif()
 
 add_library(rad_simd STATIC ${CMAKE_CURRENT_SOURCE_DIR}/util/simd.cpp)
 target_include_directories(rad_simd PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}

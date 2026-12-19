@@ -10,6 +10,9 @@
 #include "aql.h"
 #include "directio.h"
 #include "../rad_internal.h"
+#if defined(RAD_WITH_METAL) && RAD_WITH_METAL
+#include "metal.h"
+#endif
 
 #include <algorithm>
 #include <cstdarg>
@@ -103,6 +106,18 @@ static const DeviceBackend* select_backend() {
         warn_cwsr_off();
         return b;
     }
+#endif
+#if defined(RAD_WITH_METAL) && RAD_WITH_METAL
+    {
+        const DeviceBackend* m = metal_backend();
+        if (m && m->count() > 0) {
+            RAD_INFO("device: Metal backend, %d device(s) [%s]", m->count(),
+                     device_inventory(m).c_str());
+            return m;
+        }
+    }
+#endif
+#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
     RAD_INFO("device: built with HIP but no device is visible -- using the host backend");
     g_host_beside_hip = *host_backend();
     g_host_beside_hip.code_mark = aql_code_registered;

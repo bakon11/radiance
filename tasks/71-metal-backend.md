@@ -1,6 +1,6 @@
 # 71 — Metal DeviceBackend and select_backend() probe
 
-**Status:** ready
+**Status:** done
 **Size:** M
 **Base:** mac/metal
 
@@ -32,3 +32,14 @@ the interface is ROCm-shaped (see `core/device/host.cpp` g_host for the null-tap
 - `core/device/metal.h`
 - `core/device/dispatch.cpp`
 - `CMakeLists.txt`
+
+## Done (2026-12-18)
+
+- Gate `radiance-mac` PASS, digest `26a473d44b3aa277` (build-host 177/177 tests, build-mac
+  `make -j8`, smoke-mac `radiance-on-mac-ok`).
+- Mac probe `rad-device` printed `backend=metal devices=1 device="Apple M5 Ultra" arch=metal
+  unified=1 ... vram_bytes=549755813888` (= `hw.memsize`) and `round-trip=ok`.
+- Also added: `core/device/metal.cpp` compiled as Objective-C++ only on APPLE with the APPLE-only
+  `RAD_WITH_METAL` option (default OFF); `scripts/mac/mac-build.sh` passes `-DRAD_WITH_METAL=ON`
+  so the Mac gate builds Metal while plain host-only builds and `select_backend()` stay unchanged;
+  `tools/rad_device.cpp` (`rad-device`) is the probe/smoke (also builds on Linux as host check).
