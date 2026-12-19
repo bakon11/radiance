@@ -104,7 +104,9 @@ f32 `v * inv` rounding), plus `4 * eps32 * K * l1` (f32 accumulation) and
   error 0.064 / 0.129 of the `kI8QuantTol` bound and 0.187 / 0.346 of the quantised bound;
   the existing bf16/arm cases also pass (534,296 checks over 2 cases, 5.10 s).
 - **Harbor gate** (`radiance-1214-hip`, configure + build, `bun workflow/src/verify.ts`):
-  recorded after the final tree; see the gate line in the commit/close-out.
+  **passed**, record digest `11c3461411f77eb1`
+  (`2026-12-19T11-22-51-125Z-radiance-1214-hip-11c3461411f77eb1.json`), configure 671 ms,
+  build 570 ms, both exit 0.
 - **Quality gate (before any speed number):**
   - **KLD / top-1**: fixed 24-document corpus (first 24 lines of
     `llm_benchmarks/results/kld/corpus.jsonl`, sha256
