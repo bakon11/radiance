@@ -115,6 +115,7 @@ static const RadConstraint cDs41PostCollapseNorm[] = {
 
 /* ---------------------------------- DeepSeek-V4.1's elem ops (r4d_ds41_elem.hip) -------------
  * R4D_PRIO_ONLY throughout: nothing else in this plugin implements them. */
+#if !defined(R4D_DS41_ELEM_SLICE74)
 { "token_map_i32", "token_map", "embed",
   "ids through an id table, -1 outside [0, n_vocab)", "any M; one thread an id",
   "i32 ids, table and mapped", RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41TokenMap), NOTUNE,
@@ -126,11 +127,13 @@ static const RadConstraint cDs41PostCollapseNorm[] = {
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41StreamGate), NOTUNE,
   nullptr, nullptr, r4d_rad_stream_gate_add, nullptr, nullptr, nullptr,
   r4d_shape_stream_gate_add },
+#endif
 { "ds41_rope_rows_bf16", "ds41_rope_rows", "attn",
   "rotary from a rope_table plane over columns [off, off+rot) of each head, in place",
   "any M, heads and head_dim, gptj or neox, inverse 0/1; one thread a pair",
   "bf16 x, f32 cos_sin, i32 positions", RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41RopeRows),
   NOTUNE, nullptr, nullptr, r4d_rad_ds41_rope_rows, nullptr, nullptr, nullptr, r4d_shape_rope_rows },
+#if !defined(R4D_DS41_ELEM_SLICE74)
 { "quant_roundtrip_fp8_bf16", "quant_roundtrip", "quant",
   "block-scaled E4M3 quantise-dequantise in place, ue8m0 or f32 scale",
   "any M, n a multiple of block; a lane group a block up to 32 (powers of two), else a thread",
@@ -143,6 +146,7 @@ static const RadConstraint cDs41PostCollapseNorm[] = {
   "bf16 x, f32 arithmetic", RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41QuantFp4), NOTUNE,
   nullptr, nullptr, r4d_rad_quant_roundtrip, nullptr, nullptr, nullptr,
   r4d_shape_quant_roundtrip },
+#endif
 { "mhc_mix_bf16", "mhc_mix", "norm",
   "mHC RMS-scaled projection, gates and Sinkhorn mixing, pre gates out",
   "any M and n, hc 2..8, iterations 1..256; 1024-column chunk partials in scratch, then a wave a "
@@ -159,6 +163,7 @@ static const RadConstraint cDs41PostCollapseNorm[] = {
   "any M and n, ratio 1..64; one thread a (entry, channel)", "f32 stage, bf16 out, i32 page",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41SoftmaxPool), NOTUNE,
   nullptr, nullptr, r4d_rad_softmax_pool, nullptr, nullptr, nullptr, r4d_shape_softmax_pool },
+#if !defined(R4D_DS41_ELEM_SLICE74)
 { "entry_store_bf16", "entry_store", "attn", "one entry a block into a paged cache",
   "any M, n and block_size; one thread an element (format e4m3_*: a block of an entry, packed by "
   "rad_kv_fp8.h, libref's bytes)", "bf16 x, bf16 or E4M3 cache, i32 page",
@@ -202,6 +207,7 @@ static const RadConstraint cDs41PostCollapseNorm[] = {
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41EmbedPlanes), NOTUNE,
   nullptr, nullptr, r4d_rad_embed_lookup_planes, nullptr, nullptr, nullptr,
   r4d_shape_embed_lookup_planes },
+#endif
 /* The fused chains: one launch for two or three of the rows above (and rmsnorm_bf16), the same
  * bytes (`replaces`, r4d_fuse.cpp). */
 { "rmsnorm_rope_roundtrip_fp8_bf16", "rmsnorm_rope_roundtrip", "norm",

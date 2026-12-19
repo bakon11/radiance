@@ -1,0 +1,825 @@
+#pragma clang fp contract(off)
+#include <metal_stdlib>
+#include <metal_simdgroup>
+using namespace metal;
+
+typedef ushort u16;
+typedef uint u32;
+typedef ulong u64;
+
+/* DS41 rows B (slice 74) on Metal: attention / sparse walk / MHC / RoPE / KV.
+ * Scalar forms follow the HIP decode band: f32 sums in the rows' order, bf16 only at stores,
+ * -ffp-contract(off). Gating must equal the libref host rows. */
+
+static inline u16 ds_bf16_bits_nan(float f) {
+    const u32 u = as_type<u32>(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (u16)((u >> 16) | 0x0040u);
+    return (u16)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+static inline u16 ds_bf16(float f) {
+    const u32 u = as_type<u32>(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (u16)((u >> 16) | 0x0040u);
+    return (u16)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+static inline u16 f2bf_nq(float f) {
+    const u32 u = as_type<u32>(f);
+    return (u16)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+static inline float ds_bf(u16 h) { return as_type<float>((u32)h << 16); }
+static inline float ds_bf_lo(u32 w) { return as_type<float>(w << 16); }
+static inline float ds_bf_hi(u32 w) { return as_type<float>(w & 0xffff0000u); }
+static inline float ds_maxf(float a, float b) { return (a < b) ? b : a; }
+static inline u32 ds_bf16_bits(float f) {
+    const u32 u = as_type<u32>(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return ((u >> 16) | 0x0040u) & 0xffffu;
+    return ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16) & 0xffffu;
+}
+static inline float ds_round_bf16(float f) { return as_type<float>(ds_bf16_bits(f) << 16); }
+static inline float ds_e4m3(u32 b) {
+    const u32 s = (b >> 7) << 31;
+    const u32 e = (b >> 3) & 0xfu;
+    u32 m = b & 0x7u, u;
+    if (e == 0u) {
+        if (m == 0u) {
+            u = s;
+        } else {
+            int sh = 0;
+            while (!(m & 0x8u)) { m <<= 1; ++sh; }
+            m &= 0x7u;
+            u = s | ((u32)(127 - 6 - sh) << 23) | (m << 20);
+        }
+    } else if (e == 0xfu && m == 0x7u) {
+        u = s | 0x7fc00000u;
+    } else {
+        u = s | ((e - 7u + 127u) << 23) | (m << 20);
+    }
+    return as_type<float>(u);
+}
+static inline u32 ds_to_e4m3(float f) {
+    const u32 u = as_type<u32>(f);
+    const u32 s = (u >> 24) & 0x80u;
+    const u32 a = u & 0x7fffffffu;
+    if (a > 0x7f800000u) return s | 0x7fu;
+    if (a >= 0x43e00000u) return s | 0x7eu;
+    const int e = (int)(a >> 23) - 127;
+    u32 m = a & 0x7fffffu;
+    if (e < -10) return s;
+    if (e < -6) {
+        const int sh = -6 - e + 20;
+        m |= 0x800000u;
+        const u32 lo = m & ((1u << sh) - 1u), hf = 1u << (sh - 1);
+        u32 q = m >> sh;
+        if (lo > hf || (lo == hf && (q & 1u))) ++q;
+        return s | q;
+    }
+    u32 q = m >> 20;
+    const u32 lo = m & 0xfffffu;
+    int ee = e + 7;
+    if (lo > 0x80000u || (lo == 0x80000u && (q & 1u))) ++q;
+    if (q == 0x8u) { q = 0; ++ee; }
+    if (ee > 15 || (ee == 15 && q >= 7u)) return s | 0x7eu;
+    return s | ((u32)ee << 3) | q;
+}
+static inline float ds_e8m0(u32 e) {
+    if (e == 0xffu) return as_type<float>(0x7fc00000u);
+    return as_type<float>(e ? e << 23 : 0x00400000u);
+}
+static inline float ds_ue8m0(u32 e) { return as_type<float>((e & 0xffu) << 23); }
+static inline int ds_ceil_log2(float v) {
+    const u32 u = as_type<u32>(v);
+    return (int)((u >> 23) & 0xffu) - 127 + ((u & 0x7fffffu) ? 1 : 0);
+}
+static inline float ds_pow2(int e) { return as_type<float>((u32)(e + 127) << 23); }
+static inline float ds_block_scale(float amax, int fmt, int sc) {
+    if (fmt == 0) {
+        amax = ds_maxf(amax, 1e-4f);
+        const float inv = 1.0f / 448.0f;
+        return sc == 0 ? ds_pow2(ds_ceil_log2(amax * inv)) : amax * inv;
+    }
+    if (sc == 1) {
+        amax = ds_maxf(amax, 6.0f * 0x1p-9f);
+        return ds_e4m3(ds_to_e4m3(amax / 6.0f));
+    }
+    amax = ds_maxf(amax, 6.0f * 0x1p-126f);
+    const float inv = 1.0f / 6.0f;
+    return sc == 0 ? ds_pow2(ds_ceil_log2(amax * inv)) : amax * inv;
+}
+static inline float ds_e2m1_rt(float v) {
+    if (v != v) return 0.0f;
+    const bool neg = (as_type<u32>(v) >> 31) != 0;
+    const float a = fabs(v);
+    const float mag[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
+    float bm = 0.0f;
+    for (int c = 1; c < 8; ++c) {
+        const float d = fabs(mag[c] - a), db = fabs(bm - a);
+        if (d < db || (d == db && (c & 1) == 0)) bm = mag[c];
+    }
+    return neg ? -bm : bm;
+}
+static inline float ds_clamp(float v, float lo, float hi) { return v < lo ? lo : (hi < v ? hi : v); }
+static inline float ds_roundtrip(float v, float scale, int fmt) {
+    if (fmt == 0) return ds_e4m3(ds_to_e4m3(ds_clamp(v / scale, -448.0f, 448.0f))) * scale;
+    return ds_e2m1_rt(ds_clamp(v / scale, -6.0f, 6.0f)) * scale;
+}
+static inline u32 ds_key(float v) {
+    const u32 u = as_type<u32>(v + 0.0f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+static inline int ds_seq_of_row(device const int* cu, long cs, int S, long row) {
+    int lo = 0, hi = S;
+    while (hi - lo > 1) {
+        const int mid = (lo + hi) / 2;
+        if ((long)cu[(long)mid * cs] <= row) lo = mid;
+        else hi = mid;
+    }
+    return lo;
+}
+static inline float ds_wave_sum(float v) {
+    v = v + simd_shuffle_xor(v, (ushort)16);
+    v = v + simd_shuffle_xor(v, (ushort)8);
+    v = v + simd_shuffle_xor(v, (ushort)4);
+    v = v + simd_shuffle_xor(v, (ushort)2);
+    v = v + simd_shuffle_xor(v, (ushort)1);
+    return v;
+}
+static inline float ds_xor_max(u32 a) {
+    if (a >= 32) a = (a < simd_shuffle_xor(a, 16)) ? simd_shuffle_xor(a, 16) : a;
+    if (a >= 16) a = (a < simd_shuffle_xor(a, 8)) ? simd_shuffle_xor(a, 8) : a;
+    if (a >= 8) a = (a < simd_shuffle_xor(a, 4)) ? simd_shuffle_xor(a, 4) : a;
+    if (a >= 4) a = (a < simd_shuffle_xor(a, 2)) ? simd_shuffle_xor(a, 2) : a;
+    if (a >= 2) a = (a < simd_shuffle_xor(a, 1)) ? simd_shuffle_xor(a, 1) : a;
+    return a;
+}
+static inline float ds_xor_maxf(u32 a, float v) {
+    if (a >= 32) { float o = simd_shuffle_xor(v, (ushort)16); if (v < o) v = o; }
+    if (a >= 16) { float o = simd_shuffle_xor(v, (ushort)8); if (v < o) v = o; }
+    if (a >= 8) { float o = simd_shuffle_xor(v, (ushort)4); if (v < o) v = o; }
+    if (a >= 4) { float o = simd_shuffle_xor(v, (ushort)2); if (v < o) v = o; }
+    if (a >= 2) { float o = simd_shuffle_xor(v, (ushort)1); if (v < o) v = o; }
+    return v;
+}
+
+/* ===================================================== index_score (128-wide keys, decode band) */
+struct DsScoreA {
+    long qr, wr, wc, btr, btc, ps, cs, sr, scs, nblk, cbs, row0;
+    int nbt, S, M, Mv, C, H, ratio, slot, kf8;
+    float wscale;
+};
+[[kernel]] void ds_index_score(device const ushort* q [[buffer(0)]], device const ushort* w [[buffer(1)]],
+                               device const ushort* kc [[buffer(2)]], device const int* bt [[buffer(3)]],
+                               device const int* pos [[buffer(4)]], device const int* cu [[buffer(5)]],
+                               device float* sc [[buffer(6)]], constant DsScoreA* a [[buffer(7)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+    const long m = (long)gid.y, j = (long)gid.x;
+    if (m >= a->M || j >= a->C) return;
+    device float* srow = sc + m * a->sr;
+    const long reach = (m < a->Mv) ? (((long)pos[m * a->ps] + 1) / a->ratio) : 0;
+    if (j >= reach) { srow[j * a->scs] = -INFINITY; return; }
+    const long mr = a->row0 + m;
+    const int s = ds_seq_of_row(cu, a->cs, a->S, mr);
+    const long col = (j * a->ratio) / a->cbs;
+    device const ushort* kp = nullptr;
+    if (col < a->nbt) {
+        const long blk = bt[(long)s * a->btr + col * a->btc];
+        if (blk >= 0 && blk < a->nblk) {
+            const long off = (blk * a->cbs + (j * a->ratio) % a->cbs) * (long)a->slot;
+            kp = a->kf8 ? (const device ushort*)((const device uchar*)kc + off) : kc + off;
+        }
+    }
+    float acc = 0.0f;
+    if (kp) {
+        float k[128];
+        if (a->kf8) {
+            const device uchar* b = (const device uchar*)kp;
+            const u32 s4 = ((const device u32*)(b + 128))[0];
+            for (int c = 0; c < 8; ++c) {
+                const uint4 v = ((const device uint4*)(b + c * 16))[0];
+                const float scv = ds_ue8m0(s4 >> (8 * (c >> 1)));
+                const u32 cw[4] = { v.x, v.y, v.z, v.w };
+                for (int e = 0; e < 4; ++e) {
+                    const float2 lo = float2(ds_e4m3(cw[e] & 0xffu), ds_e4m3((cw[e] >> 8) & 0xffu));
+                    const float2 hi = float2(ds_e4m3((cw[e] >> 16) & 0xffu), ds_e4m3((cw[e] >> 24) & 0xffu));
+                    k[c * 16 + e * 4 + 0] = lo.x * scv; k[c * 16 + e * 4 + 1] = lo.y * scv;
+                    k[c * 16 + e * 4 + 2] = hi.x * scv; k[c * 16 + e * 4 + 3] = hi.y * scv;
+                }
+            }
+        } else {
+            for (int c = 0; c < 16; ++c) {
+                const uint4 v = ((const device uint4*)(kp + c * 8))[0];
+                k[c * 8 + 0] = ds_bf_lo(v.x); k[c * 8 + 1] = ds_bf_hi(v.x);
+                k[c * 8 + 2] = ds_bf_lo(v.y); k[c * 8 + 3] = ds_bf_hi(v.y);
+                k[c * 8 + 4] = ds_bf_lo(v.z); k[c * 8 + 5] = ds_bf_hi(v.z);
+                k[c * 8 + 6] = ds_bf_lo(v.w); k[c * 8 + 7] = ds_bf_hi(v.w);
+            }
+        }
+        const device u32* qrow = (const device u32*)(q + m * a->qr);
+        const device ushort* wrow = w + m * a->wr;
+        for (int h = 0; h < a->H; ++h) {
+            const device u32* qh = qrow + (long)h * 64;
+            float d = 0.0f;
+            for (int i = 0; i < 64; ++i) {
+                const u32 qw = qh[i];
+                d = fma(ds_bf_lo(qw), k[2 * i], d);
+                d = fma(ds_bf_hi(qw), k[2 * i + 1], d);
+            }
+            const float dot = ds_round_bf16(d);
+            const float wh = ds_round_bf16(ds_bf(wrow[(long)h * a->wc]) * a->wscale);
+            const float c = ds_round_bf16((dot < 0.0f ? 0.0f : dot) * wh);
+            acc = acc + c;
+        }
+        srow[j * a->scs] = ds_round_bf16(acc);
+    } else {
+        srow[j * a->scs] = -INFINITY;
+    }
+}
+
+/* ===================================================== index_candidates (one thread a row) */
+struct DsCandA {
+    long sr, scs, ps, kr, kcs;
+    int M, C, block, KB, ratio;
+};
+[[kernel]] void ds_index_candidates(device const float* sc [[buffer(0)]], device const int* pos [[buffer(1)]],
+                                    device int* keep [[buffer(2)]], constant DsCandA* a [[buffer(3)]],
+                                    uint row [[threadgroup_position_in_grid]],
+                                    uint t [[thread_position_in_threadgroup]]) {
+    if (t != 0 || row >= (uint)a->M) return;
+    const long m = (long)row;
+    const long C = a->C, block = a->block;
+    const long nb = (C + block - 1) / block;
+    const long nw = (nb + 31) / 32;
+    device int* krow = keep + m * a->kr;
+    for (long w = 0; w < nw; ++w) krow[w * a->kcs] = 0;
+    const long reach = ((long)pos[m * a->ps] + 1) / a->ratio;
+    const long pin = (reach >= 1 && (reach - 1) / block < nb) ? (reach - 1) / block : -1;
+    device const float* srow = sc + m * a->sr;
+    for (int r = 0; r < a->KB; ++r) {
+        u32 top = 0;
+        long topb = -1;
+        for (long b = 0; b < nb; ++b) {
+            const u32 word = (u32)krow[(b >> 5) * a->kcs];
+            if ((word >> (b & 31)) & 1u) continue;
+            float bs = -INFINITY;
+            const long j0 = b * block;
+            const long j1 = j0 + block < C ? j0 + block : C;
+            for (long j = j0; j < j1; ++j) {
+                const float v = srow[j * a->scs];
+                if (bs < v) bs = v;
+            }
+            if (b == pin) bs = INFINITY;
+            const u32 k = (bs > -INFINITY) ? ds_key(bs) : 0u;
+            if (k > top) { top = k; topb = b; }
+        }
+        if (top == 0 || topb < 0) break;
+        krow[(topb >> 5) * a->kcs] =
+            (int)((u32)krow[(topb >> 5) * a->kcs] | (1u << (topb & 31)));
+    }
+}
+
+/* ===================================================== index_topk (one thread a row) */
+struct DsTopkA {
+    long sr, scs, kr, kcs, ps, selr, selc;
+    int M, C, K, ratio, block, bshift, has_keep;
+};
+[[kernel]] void ds_index_topk(device const float* sc [[buffer(0)]], device const int* keep [[buffer(1)]],
+                              device const int* pos [[buffer(2)]], device int* sel [[buffer(3)]],
+                              constant DsTopkA* a [[buffer(4)]],
+                              uint row [[threadgroup_position_in_grid]],
+                              uint t [[thread_position_in_threadgroup]]) {
+    if (t != 0 || row >= (uint)a->M) return;
+    const long m = (long)row;
+    long reach = (((long)pos[m * a->ps] + 1) / a->ratio);
+    if (reach > a->C) reach = a->C;
+    if (reach < 0) reach = 0;
+    const long C = reach;
+    const long K = a->K;
+    device const float* srow = sc + m * a->sr;
+    device const int* krow = a->has_keep ? (keep + m * a->kr) : nullptr;
+    device int* srowsel = sel + m * a->selr;
+    /* threadgroup bitset over positions; 1024 words = 32768 positions */
+    threadgroup u32 taken[1024];
+    const long NW = ((long)a->C + 31) / 32;
+    for (long w = 0; w < NW && w < 1024; ++w) taken[w] = 0;
+    if (C <= 32768 && a->C <= 32768) {
+        for (long r = 0; r < K; ++r) {
+            u32 top = 0;
+            long topj = -1;
+            for (long j = 0; j < C; ++j) {
+                if ((taken[j >> 5] >> (j & 31)) & 1u) continue;
+                if (a->has_keep) {
+                    const u32 b = a->bshift >= 0 ? ((u32)j >> a->bshift) : ((u32)j / (u32)a->block);
+                    if (!(((u32)krow[((long)(b >> 5)) * a->kcs] >> (b & 31)) & 1u)) continue;
+                }
+                const float v = srow[j * a->scs];
+                if (!(v > -INFINITY)) continue;
+                const u32 k = ds_key(v);
+                if (k > top) { top = k; topj = j; }
+            }
+            if (top == 0 || topj < 0) break;
+            taken[topj >> 5] |= (1u << (topj & 31));
+        }
+        long rank = 0;
+        for (long j = 0; j < C; ++j)
+            if ((taken[j >> 5] >> (j & 31)) & 1u) srowsel[rank++ * a->selc] = (int)j;
+        for (long r = rank; r < K; ++r) srowsel[r * a->selc] = -1;
+    } else {
+        long rank = 0;
+        for (long r = 0; r < K; ++r) {
+            u32 top = 0;
+            long topj = -1;
+            for (long j = 0; j < C; ++j) {
+                bool was = false;
+                for (long q = 0; q < rank; ++q)
+                    if (srowsel[q * a->selc] == (int)j) { was = true; break; }
+                if (was) continue;
+                if (a->has_keep) {
+                    const u32 b = a->bshift >= 0 ? ((u32)j >> a->bshift) : ((u32)j / (u32)a->block);
+                    if (!(((u32)krow[((long)(b >> 5)) * a->kcs] >> (b & 31)) & 1u)) continue;
+                }
+                const float v = srow[j * a->scs];
+                if (!(v > -INFINITY)) continue;
+                const u32 k = ds_key(v);
+                if (k > top) { top = k; topj = j; }
+            }
+            if (top == 0 || topj < 0) break;
+            srowsel[rank++ * a->selc] = (int)topj;
+        }
+        for (long rr = rank; rr < K; ++rr) srowsel[rr * a->selc] = -1;
+    }
+}
+
+/* ===================================================== attn_sparse_sink (512 threads a (row, head)) */
+struct DsAttnA {
+    long qr, outr, wbtr, wbtc, nwblk, cbtr, cbtc, ncblk, selr, selc, wus, ps, cs, sks;
+    int nwbt, bs, ncbt, cbs, ratio, S, M, H, win, nk, cslot, lf8, comp;
+    float scale;
+};
+[[kernel]] void ds_attn_sparse_sink(device const ushort* q [[buffer(0)]], device const ushort* wc [[buffer(1)]],
+                                    device const int* wbt [[buffer(2)]], device const int* wused [[buffer(3)]],
+                                    device const ushort* cc [[buffer(4)]], device const int* cbt [[buffer(5)]],
+                                    device const int* sel [[buffer(6)]], device const int* pos [[buffer(7)]],
+                                    device const int* cu [[buffer(8)]], device const float* sink [[buffer(9)]],
+                                    device ushort* out [[buffer(10)]], constant DsAttnA* a [[buffer(11)]],
+                                    uint grp [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_position_in_threadgroup]]) {
+    const uint m = grp / (uint)a->H, hh = grp % (uint)a->H;
+    if (m >= (uint)a->M || hh >= (uint)a->H) return;
+    const long lm = (long)m;
+    const int s = ds_seq_of_row(cu, a->cs, a->S, lm);
+    const long p = pos[lm * a->ps];
+    long lr = (long)cu[(long)(s + 1) * a->cs] - 1;
+    lr = lr < 0 ? 0 : (lr >= a->M ? a->M - 1 : lr);
+    const long first = pos[lr * a->ps] + 1 - (long)wused[(long)s * a->wus];
+    const int nk = a->nk, win = a->win;
+    threadgroup float sp[3072];
+    threadgroup u32 koff[3072];
+    threadgroup float red[512];
+    threadgroup float smx_s, sden_s;
+    const device uchar* cc8 = (const device uchar*)cc;
+    const device ushort* cc16 = (const device ushort*)cc;
+    /* offsets per key */
+    for (int k = (int)tid; k < nk; k += 512) {
+        u32 off = 0xffffffffu;
+        if (k < win) {
+            const long j = p - win + 1 + k;
+            const long r = j - first;
+            if (j >= 0 && r >= 0 && r / a->bs < a->nwbt) {
+                const long blk = wbt[(long)s * a->wbtr + (r / a->bs) * a->wbtc];
+                if (blk >= 0 && blk < a->nwblk) off = (u32)((blk * a->bs + r % a->bs) * 512L);
+            }
+        } else if (a->comp) {
+            const long c = sel[lm * a->selr + (long)(k - win) * a->selc];
+            if (c >= 0) {
+                const long col = (c * a->ratio) / a->cbs;
+                if (col < a->ncbt) {
+                    const long blk = cbt[(long)s * a->cbtr + col * a->cbtc];
+                    if (blk >= 0 && blk < a->ncblk)
+                        off = (u32)((blk * a->cbs + (c * a->ratio) % a->cbs) * (long)a->cslot);
+                }
+            }
+        }
+        koff[k] = off;
+        float score = -INFINITY;
+        if (off != 0xffffffffu) {
+            const device ushort* qrow = q + lm * a->qr + (long)hh * 512L;
+            float d = 0.0f;
+            if (k < win) {
+                const device ushort* kp = wc + off;
+#pragma unroll 1
+                for (int d0 = 0; d0 < 512; ++d0) d = fma(ds_bf(qrow[d0]), ds_bf(kp[d0]), d);
+            } else if (a->lf8) {
+#pragma unroll 1
+                for (int d0 = 0; d0 < 512; ++d0) {
+                    const float kv = ds_e4m3(cc8[off + d0]) * ds_e4m3(cc8[off + 512 + (d0 >> 4)]);
+                    d = fma(ds_bf(qrow[d0]), kv, d);
+                }
+            } else {
+                const device ushort* kp = cc16 + off;
+#pragma unroll 1
+                for (int d0 = 0; d0 < 512; ++d0) d = fma(ds_bf(qrow[d0]), ds_bf(kp[d0]), d);
+            }
+            score = d * a->scale;
+        }
+        sp[k] = score;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    /* max over scores, floored at -1e30 (a NaN never wins) */
+    float mx = -1e30f;
+    for (int k = (int)tid; k < nk; k += 512) {
+        const float v = sp[k];
+        if (mx < v) mx = v;
+    }
+    red[tid] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint st = 256; st > 0; st >>= 1) {
+        if (tid < st) {
+            if (red[tid] < red[tid + st]) red[tid] = red[tid + st];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) smx_s = red[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mxa = smx_s;
+    for (int k = (int)tid; k < nk; k += 512)
+        sp[k] = (koff[k] != 0xffffffffu) ? precise::exp(sp[k] - mxa) : 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float sum = 0.0f;
+        for (int k = 0; k < nk; ++k) sum = sum + sp[k];
+        sum = sum + precise::exp(sink[(long)hh * a->sks] - mxa);
+        sden_s = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float den = sden_s;
+    float acc = 0.0f;
+    for (int k = 0; k < nk; ++k) {
+        const float pk = sp[k];
+        const u32 off = koff[k];
+        if (pk != 0.0f && off != 0xffffffffu) {
+            float kv;
+            if (k < win) kv = ds_bf(wc[off + tid]);
+            else if (a->lf8) kv = ds_e4m3(cc8[off + tid]) * ds_e4m3(cc8[off + 512 + (tid >> 4)]);
+            else kv = ds_bf(cc16[off + tid]);
+            const float prod = pk * kv;
+            acc = acc + prod;
+        }
+    }
+    out[lm * a->outr + (long)hh * 512L + tid] = ds_bf16(acc / den);
+}
+
+/* ===================================================== rope_rows */
+struct DsRopeA {
+    long xp, cp, cst, ps, M, tab_rows;
+    int hd, hrot, off, pairs, gptj;
+    float sign;
+};
+[[kernel]] void ds_rope_rows(device ushort* x [[buffer(0)]], device const float* cs [[buffer(1)]],
+                             device const int* pos [[buffer(2)]], constant DsRopeA* a [[buffer(3)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+    const int q = (int)gid.x;
+    const long m = (long)gid.y;
+    if (q >= a->pairs || m >= a->M) return;
+    const int hh = q / a->hrot, i = q - hh * a->hrot;
+    const long ia = (long)hh * a->hd + a->off + (a->gptj ? 2 * i : i);
+    const long ib = a->gptj ? ia + 1 : ia + a->hrot;
+    const long p = pos[m * a->ps];
+    if (p < 0 || p >= a->tab_rows) return;
+    const float c = cs[p * a->cp + (long)i * a->cst];
+    const float sn = a->sign * cs[p * a->cp + (long)(a->hrot + i) * a->cst];
+    device ushort* row = x + m * a->xp;
+    const float va = ds_bf(row[ia]), vb = ds_bf(row[ib]);
+    row[ia] = ds_bf16(va * c - vb * sn);
+    row[ib] = ds_bf16(va * sn + vb * c);
+}
+
+/* ===================================================== softmax_pool */
+struct DsPoolA {
+    long sp, op, pgs;
+    int n, ratio, W, has_page;
+};
+[[kernel]] void ds_softmax_pool(device const float* st [[buffer(0)]], device ushort* out [[buffer(1)]],
+                                device const int* page [[buffer(2)]], constant DsPoolA* a [[buffer(3)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+    const int c = (int)gid.x;
+    const long w = (long)gid.y;
+    if (c >= a->n || w >= a->W) return;
+    if (a->has_page && page[w * a->pgs] < 0) return;
+    const device float* b = st + w * a->ratio * a->sp;
+    float mx = -INFINITY;
+    for (int i = 0; i < a->ratio; ++i) {
+        const float v = b[(long)i * a->sp + a->n + c];
+        if (mx < v) mx = v;
+    }
+    float den = 0.0f;
+    for (int i = 0; i < a->ratio; ++i)
+        den = den + precise::exp(b[(long)i * a->sp + a->n + c] - mx);
+    float acc = 0.0f;
+    for (int i = 0; i < a->ratio; ++i) {
+        const float e = precise::exp(b[(long)i * a->sp + a->n + c] - mx);
+        const float q = e / den;
+        const float prod = q * b[(long)i * a->sp + c];
+        acc = acc + prod;
+    }
+    out[w * a->op + c] = ds_bf16(acc);
+}
+
+/* ===================================================== mhc_collapse */
+struct DsCollapseA {
+    long hp, pp, ps, xp, rows;
+    int n, hc;
+};
+[[kernel]] void ds_mhc_collapse(device const ushort* h [[buffer(0)]], device const float* pre [[buffer(1)]],
+                                device ushort* x [[buffer(2)]], constant DsCollapseA* a [[buffer(3)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+    const int i = (int)gid.x;
+    const long r = (long)gid.y;
+    if (i >= a->n || r >= a->rows) return;
+    float v = 0.0f;
+    for (int j = 0; j < a->hc; ++j) {
+        const float pj = pre[r * a->pp + (long)j * a->ps];
+        const float hj = ds_bf(h[r * a->hp + (long)j * a->n + i]);
+        const float prod = pj * hj;
+        v = v + prod;
+    }
+    x[r * a->xp + i] = ds_bf16(v);
+}
+
+/* ===================================================== mhc_mix (one wave a row, chunks in order) */
+struct DsMixA {
+    long hp, fp, sst, bst, prp, prs, pop, pos, cp, cs, rows;
+    int width, hc, iters;
+    float eps, heps;
+};
+[[kernel]] void ds_mhc_mix(device const ushort* h [[buffer(0)]], device const float* fn [[buffer(1)]],
+                           device const float* scale [[buffer(2)]], device const float* base [[buffer(3)]],
+                           device float* pre [[buffer(4)]], device float* post [[buffer(5)]],
+                           device float* comb [[buffer(6)]], constant DsMixA* a [[buffer(7)]],
+                           uint rowg [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_threadgroup]]) {
+    const long row = (long)rowg;
+    if (row >= a->rows) return;
+    const int hc = a->hc, MIX = hc * (hc + 2), NN = hc * hc, width = a->width;
+    float tot[81];
+    float acc[81];
+    for (int j = 0; j <= MIX; ++j) tot[j] = 0.0f;
+    const long chunks = ((long)width + 1023) / 1024;
+    for (long c = 0; c < chunks; ++c) {
+        for (int j = 0; j <= MIX; ++j) acc[j] = 0.0f;
+        for (int tq = 0; tq < 32; ++tq) {
+            const long col = c * 1024 + (long)tq * 32 + (long)lane;
+            const bool in = col < width;
+            const float v = in ? ds_bf(h[row * a->hp + col]) : 0.0f;
+            for (int j = 0; j < MIX; ++j) {
+                const float wv = in ? fn[(long)j * a->fp + col] : 0.0f;
+                const float prod = v * wv;
+                acc[j] = acc[j] + prod;
+            }
+            const float vp = v * v;
+            acc[MIX] = acc[MIX] + vp;
+        }
+        for (int j = 0; j <= MIX; ++j) tot[j] = tot[j] + ds_wave_sum(acc[j]);
+    }
+    const float inv = 1.0f / sqrt(tot[MIX] / (float)width + a->eps);
+    float cf[81];
+    for (int j = 0; j <= MIX; ++j) cf[j] = tot[j] * inv;
+    const float s0 = scale[0], s1 = scale[a->sst], s2 = scale[2 * a->sst];
+    if (lane < (uint)hc) {
+        const int jl = (int)lane;
+        const float bpre = base[(long)jl * a->bst];
+        const float zpre = -(cf[jl] * s0 + bpre);
+        const float bpost = base[(long)(hc + jl) * a->bst];
+        const float zz = cf[hc + jl] * s1 + bpost;
+        pre[row * a->prp + (long)jl * a->prs] = 1.0f / (1.0f + precise::exp(zpre)) + a->heps;
+        post[row * a->pop + (long)jl * a->pos] = 2.0f / (1.0f + precise::exp(-zz));
+    }
+    float cmat[64];
+    for (int e = 0; e < NN; ++e) {
+        const float bc = base[(long)(2 * hc + e) * a->bst];
+        cmat[e] = cf[2 * hc + e] * s2 + bc;
+    }
+    for (int r = 0; r < hc; ++r) {
+        float mxr = -INFINITY;
+        for (int k = 0; k < hc; ++k) {
+            const float v = cmat[r * hc + k];
+            if (mxr < v) mxr = v;
+        }
+        float exv[8];
+        for (int k = 0; k < hc; ++k) exv[k] = precise::exp(cmat[r * hc + k] - mxr);
+        float sum = 0.0f;
+        for (int k = 0; k < hc; ++k) sum = sum + exv[k];
+        for (int k = 0; k < hc; ++k) cmat[r * hc + k] = exv[k] / sum + a->heps;
+    }
+    for (int it = 0; it < a->iters; ++it) {
+        if (it) {
+            float rsum[8];
+            for (int r = 0; r < hc; ++r) {
+                float s = 0.0f;
+                for (int k = 0; k < hc; ++k) s = s + cmat[r * hc + k];
+                rsum[r] = s;
+            }
+            for (int r = 0; r < hc; ++r)
+                for (int k = 0; k < hc; ++k)
+                    cmat[r * hc + k] = cmat[r * hc + k] / (rsum[r] + a->heps);
+        }
+        float csum[8];
+        for (int col = 0; col < hc; ++col) {
+            float s = 0.0f;
+            for (int j = 0; j < hc; ++j) s = s + cmat[j * hc + col];
+            csum[col] = s;
+        }
+        for (int j = 0; j < hc; ++j)
+            for (int col = 0; col < hc; ++col)
+                cmat[j * hc + col] = cmat[j * hc + col] / (csum[col] + a->heps);
+    }
+    for (int e = (int)lane; e < NN; e += 32)
+        comb[row * a->cp + (long)e * a->cs] = cmat[e];
+}
+
+/* ===================================================== internal rmsnorm row (f32_to_bf16 no quieting) */
+struct DsNormA {
+    long x_ld, y_ld, n, M;
+    int wf32;
+    float eps, wadd, mult;
+};
+[[kernel]] void ds_rmsnorm_row(device const ushort* x [[buffer(0)]], device const void* w [[buffer(1)]],
+                               device ushort* y [[buffer(2)]], constant DsNormA* a [[buffer(3)]],
+                               uint rowg [[threadgroup_position_in_grid]],
+                               uint tid [[thread_position_in_threadgroup]]) {
+    const long m = (long)rowg;
+    if (m >= a->M) return;
+    const long n = a->n;
+    float ss = 0.0f;
+    for (long i = (long)tid; i < n; i += 256) {
+        const float v = ds_bf(x[m * a->x_ld + i]);
+        ss = ss + v * v;
+    }
+    threadgroup float wsum[8];
+    const float wv = ds_wave_sum(ss);
+    if ((tid & 31u) == 0) wsum[tid >> 5] = wv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (int q = 0; q < 8; ++q) total = total + wsum[q];
+    const float rstd = 1.0f / sqrt(total / (float)n + a->eps);
+    const device float* wf = (const device float*)w;
+    const device ushort* wb = (const device ushort*)w;
+    for (long i = (long)tid; i < n; i += 256) {
+        const float v = ds_bf(x[m * a->x_ld + i]);
+        const float g = a->wf32 ? wf[i] : ds_bf(wb[i]);
+        const float o = v * rstd * (g + a->wadd) * a->mult;
+        y[m * a->y_ld + i] = f2bf_nq(o);
+    }
+}
+
+/* ===================================================== internal quant roundtrip row */
+struct DsQuantA {
+    long xp, rows, n, block;
+    int fmt, sc;
+};
+[[kernel]] void ds_quant_row(device ushort* x [[buffer(0)]], constant DsQuantA* a [[buffer(1)]],
+                             uint rowg [[threadgroup_position_in_grid]],
+                             uint tid [[thread_position_in_threadgroup]]) {
+    const long r = (long)rowg;
+    if (r >= a->rows) return;
+    const long n = a->n, block = a->block;
+    const bool group = (block == 1 || block == 2 || block == 4 || block == 8 || block == 16 || block == 32);
+    if (group) {
+        for (long base = 0; base < n; base += 256) {
+            const long col = base + (long)tid;
+            const bool in = col < n;
+            const float v = in ? ds_bf(x[r * a->xp + col]) : 0.0f;
+            float af = fabs(v);
+            af = (af == af) ? af : 0.0f;
+            float amax = ds_xor_maxf((u32)block, af);
+            if (in) x[r * a->xp + col] = ds_bf16(ds_roundtrip(v, ds_block_scale(amax, a->fmt, a->sc), a->fmt));
+        }
+    } else {
+        for (long b = (long)tid; b < n / block; b += 256) {
+            device ushort* p = x + r * a->xp + b * block;
+            float amax = 0.0f;
+            for (long i = 0; i < block; ++i) {
+                const float af = fabs(ds_bf(p[i]));
+                if (amax < af) amax = af;
+            }
+            const float scv = ds_block_scale(amax, a->fmt, a->sc);
+            for (long i = 0; i < block; ++i) p[i] = ds_bf16(ds_roundtrip(ds_bf(p[i]), scv, a->fmt));
+        }
+    }
+}
+
+/* ===================================================== internal mhc_post row -> out */
+struct DsPostA {
+    long xp, hp, ptp, cbp, op, rows;
+    int n, hc;
+};
+[[kernel]] void ds_mhc_post(device const ushort* xi [[buffer(0)]], device const ushort* h [[buffer(1)]],
+                            device const float* post [[buffer(2)]], device const float* comb [[buffer(3)]],
+                            device ushort* out [[buffer(4)]], constant DsPostA* a [[buffer(5)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    const long col = (long)gid.x;
+    const long m = (long)gid.y;
+    const long total = (long)a->hc * a->n;
+    if (col >= total || m >= a->rows) return;
+    const long k = col / a->n;
+    const long i = col - k * a->n;
+    float u = 0.0f;
+    for (int j = 0; j < a->hc; ++j) {
+        const float cb = comb[m * a->cbp + (long)j * a->hc + k];
+        const float hval = ds_bf(h[m * a->hp + (long)j * a->n + i]);
+        const float prod = cb * hval;
+        u = u + prod;
+    }
+    const float pk = post[m * a->ptp + k];
+    const float xv = ds_bf(xi[m * a->xp + i]);
+    u = u + pk * xv;
+    out[m * a->op + k * a->n + i] = f2bf_nq(u);
+}
+
+/* ===================================================== dspark_walk_step (one block a sequence) */
+static inline u64 walk_key(float score, int gid) {
+    u32 b = as_type<u32>(score);
+    if ((b & 0x7fffffffu) > 0x7f800000u) return 0ull;
+    if ((b << 1) == 0u) b = 0u;
+    const u32 ord = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+    return ((u64)ord << 32) | (u64)(~(u32)gid);
+}
+static inline int walk_token(u64 k) { return k ? (int)(~(u32)(k & 0xffffffffull)) : 0; }
+static inline float walk_ld(const device uchar* p, int dt, int idx) {
+    return dt == 1 ? ((const device float*)p)[idx] : ds_bf(((const device ushort*)p)[idx]);
+}
+struct DsWalkA {
+    long lpitch, astride, ppitch, kpitch, tpitch;
+    int S, step, steps, R, V, N, voff, succ_voff, world, has_mm;
+    int mm_r_dt, mm_t_dt;
+};
+[[kernel]] void ds_walk_step(device const float* logits [[buffer(0)]], device const int* anchor [[buffer(1)]],
+                             device const uchar* prev [[buffer(2)]], device const ushort* pred [[buffer(3)]],
+                             device const ushort* succ [[buffer(4)]], device uchar* keys [[buffer(5)]],
+                             device int* tokens [[buffer(6)]], device const uchar* mmr [[buffer(7)]],
+                             device const uchar* mmt [[buffer(8)]], constant DsWalkA* a [[buffer(9)]],
+                             uint srow [[threadgroup_position_in_grid]],
+                             uint tid [[thread_position_in_threadgroup]]) {
+    const int s = (int)srow;
+    if (s >= a->S) return;
+    int p;
+    if (a->step == 0) {
+        p = anchor[(long)s * a->astride];
+    } else {
+        const device u64* pv = (const device u64*)prev;
+        u64 k = 0ull;
+        for (int w = 0; w < a->world; ++w) {
+            const u64 v = pv[(long)s * a->ppitch + 2 * w];
+            if (k < v) k = v;
+        }
+        p = walk_token(k);
+        if (tid == 0) tokens[(long)s * a->tpitch + a->step - 1] = p;
+    }
+    if (a->step == a->steps) return;
+    float mr0 = 0, mr1 = 0, mr2 = 0, mr3 = 0, mt0 = 0, mt1 = 0, mt2 = 0, mt3 = 0;
+    if (a->has_mm) {
+        mr0 = walk_ld(mmr, a->mm_r_dt, 0); mr1 = walk_ld(mmr, a->mm_r_dt, 1);
+        mr2 = walk_ld(mmr, a->mm_r_dt, 2); mr3 = walk_ld(mmr, a->mm_r_dt, 3);
+        mt0 = walk_ld(mmt, a->mm_t_dt, 0); mt1 = walk_ld(mmt, a->mm_t_dt, 1);
+        mt2 = walk_ld(mmt, a->mm_t_dt, 2); mt3 = walk_ld(mmt, a->mm_t_dt, 3);
+    }
+    u64 best = 0ull;
+    const device u64* kplane = (const device u64*)keys;
+    for (int j = (int)tid; j < a->N; j += 128) {
+        float acc = 0.0f;
+        const device ushort* wrow = succ + (long)(a->succ_voff + (long)j) * a->R;
+        const device ushort* urow = (p >= 0 && p < a->V) ? (pred + (long)p * a->R) : nullptr;
+        for (int r = 0; r < a->R; ++r) {
+            const float wv = ds_bf(wrow[r]);
+            const float uv = urow ? ds_bf(urow[r]) : 0.0f;
+            acc = fma(uv, wv, acc);
+        }
+        float v = logits[(long)((long)s * a->steps + a->step) * a->lpitch + j] + acc;
+        if (a->has_mm) {
+            const float d0 = ds_maxf(0.0f, mr0 - v);
+            const float d1 = ds_maxf(0.0f, v - mr1);
+            const float d2 = ds_maxf(0.0f, mr2 - v);
+            const float d3 = ds_maxf(0.0f, v - mr3);
+            const float p2 = (mt2 * d2) * d2;
+            const float p3 = (mt3 * d3) * d3;
+            v = v + (mt0 * d0);
+            v = v + (mt1 * d1);
+            v = v + p2;
+            v = v + p3;
+        }
+        const u64 k = walk_key(v, a->voff + j);
+        if (best < k) best = k;
+    }
+    threadgroup u64 sb[128];
+    sb[tid] = best;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint st = 64; st > 0; st >>= 1) {
+        if (tid < st) {
+            if (sb[tid] < sb[tid + st]) sb[tid] = sb[tid + st];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0 && sb[0] != 0ull) {
+        device u64* kp = (device u64*)keys;
+        const u64 old = kp[(long)s * a->kpitch];
+        if (old < sb[0]) kp[(long)s * a->kpitch] = sb[0];
+    }
+    (void)kplane;
+}
