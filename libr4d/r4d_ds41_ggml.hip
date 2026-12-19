@@ -2684,7 +2684,10 @@ template <> struct Wq<GG_IQ2_XXS> : WqBase {
     __device__ static __forceinline__ int xoff(int J, int h) { return 16 * J + 8 * h; }
     __device__ static __forceinline__ void load(const uint8_t* row, int s, int, uint32_t* r) {
         const uint8_t* b = row + (long long)(s >> 1) * 66 + 32 * (s & 1);
-        r[0] = gg_u16(row + (long long)(s >> 1) * 66);
+        /* d * 0.25 once a slab (the scale's constant): the per-sub-block factor is exact in f32,
+         * and h2f / the inf->NaN fold are done here once for the slab's four scale calls. */
+        const float d = gg_wm_fin(gg_h2f(gg_u16(row + (long long)(s >> 1) * 66)));
+        r[0] = __float_as_uint(d * 0.25f);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const gg_u32x2 q = *(gg_gu64a2)(const void*)(b + 2 + 8 * i);
@@ -2693,17 +2696,19 @@ template <> struct Wq<GG_IQ2_XXS> : WqBase {
         }
     }
     __device__ static __forceinline__ float scale(const uint32_t* r, int q, int) {
-        return gg_wm_fin(gg_h2f(r[0])) * (0.5f + (float)(r[2 + 2 * q] >> 28)) * 0.25f;   /* exact; inf d -> NaN either way */
+        const float d = __uint_as_float(r[0]);
+        /* d (0.5 + s) = fma(d, s, 0.5 d); both terms are exact (f16 d x 4-bit s), so bit-identical. */
+        return __builtin_fmaf(d, (float)(r[2 + 2 * q] >> 28), 0.5f * d);
     }
     struct Pf { r4d_u32x4 sel, sm; };
     template <int J>
     __device__ static __forceinline__ void pre(const uint32_t* r, int h, const uint8_t* tab, Pf& f) {
         constexpr int SB = J >> 1;
         const int G = 2 * (J & 1) + h;
-        const uint32_t gi = (r[1 + 2 * SB] >> (8 * G)) & 0xffu;
-        const uint32_t sx = (r[2 + 2 * SB] >> (7 * G)) & 127u;
-        f.sel = *(const r4d_u32x4*)(const void*)(tab + 16 * gi);
-        f.sm = *(const r4d_u32x4*)(const void*)(tab + 4096 + 16 * sx);
+        const uint32_t gi = __builtin_amdgcn_ubfe(r[1 + 2 * SB], 8 * G, 8);
+        const uint32_t sx = __builtin_amdgcn_ubfe(r[2 + 2 * SB], 7 * G, 7);
+        f.sel = *(const r4d_u32x4*)(const void*)(tab + (size_t)(16 * gi));
+        f.sm = *(const r4d_u32x4*)(const void*)(tab + 4096 + (size_t)(16 * sx));
     }
     template <int J>
     __device__ static __forceinline__ r4d_u32x4 bfrag(const uint32_t*, int, const Pf& f, int) {
