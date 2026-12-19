@@ -427,6 +427,9 @@ endif()
 # Not optional: host-placed ops need a kernel other than the oracle (rad_gate_reference_kernels
 # refuses libref), and a table too large for the card, such as the n-gram embedding's gather, runs
 # on the host every step. Also builds standalone without ROCm (`cmake -S libavx -B build-avx`).
+# On a host that is not x86-64 (the Mac) no libavx exists, so the host driver row table is the
+# reference library: tools/rad_kbench.cpp keeps libref under test (--no-ref) when no non-reference
+# host row library is loaded.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   add_subdirectory(libavx)
 endif()

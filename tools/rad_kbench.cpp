@@ -1144,8 +1144,13 @@ int Replay::load() {
     ref_name_ = resolve_reference(*reg_, o_.ref_arg);
     if (ref_name_.empty()) return 1;
 
+    /* A non-HIP, non-x86 host has no production host library (libavx is x86-64 only), so the
+     * reference library is the host driver under test -- its row table is the coverage ratchet. */
+    bool host_driver = false;
+    for (const KernelRow& r : reg_->rows())
+        if (!r.reference && r.info && r.info->domain == RAD_DOMAIN_HOST) host_driver = true;
     for (const Plugin& p : reg_->plugins())
-        if (p.kind == RAD_PLUGIN_KERNEL && !(o_.no_ref && p.name == ref_name_))
+        if (p.kind == RAD_PLUGIN_KERNEL && !(o_.no_ref && host_driver && p.name == ref_name_))
             libs_.push_back(p.name);
     if (libs_.empty() && o_.rerecord_path.empty() && o_.record_rows_path.empty()) {
         RAD_ERR("no kernel library under test loaded from %s/kernels%s", o_.home.c_str(),
@@ -2296,7 +2301,8 @@ void usage() {
         "                     reference implementation)\n"
         "      --no-ref       replay: leave the reference out of the libraries under test. Its\n"
         "                     answers are what the fixture holds; replaying it is its own check\n"
-        "                     (the kbench_ref test), at tolerance zero.\n"
+        "                     (the kbench_ref test), at tolerance zero. With no non-reference host\n"
+        "                     row library loaded (non-x86 hosts) it is the host driver under test.\n"
         "      --strict       replay: a stale fixture fails the run -- a case whose operand count\n"
         "                     or schema moved, which the reference no longer serves, or which it\n"
         "                     now describes differently from its recording\n"
