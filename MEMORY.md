@@ -63,6 +63,7 @@ Sections: **Decisions** (chosen, with the reason), **Dead ends** (tried, failed,
 - 2026-12-20 · harbor-abl · 85-fold-hyperloom-ports · gate c710db975e0b1553 · passed
 - 2026-12-20 · harbor-abl · 86-upstream-2110-merge · Merge tag v2.11.0 (127f1647; imports 2.10.0/2.10.1 on the v2.9-lineage daily) at merge commit b8e6fcff (parents e04b0115, 127f1647), 727 files +146,877/-12,238; eight conflict files resolved keeping both sides: rad_block_moe_q.h (our gq w_bf16=act_bf16() + upstream relu2_round/act_limit/active_rows), deepseek41.cpp (allow_mxfp4+shared_iqr_pair, upstream iparts sizing + CED shape gate, cn_f + d.ffn_q), r4d_ds41_ggml.hip (ubfe + upstream sq one-table IQ2_XXS pre; i8-MoE branch with its own MT=3 grid + mt-aware stock launch), r4d_ggml_wmma.hip (upstream if(sa)+LS branch, kGwSa=false holdoff on SA emit), both appended test suites in arch_test/checkpoint_test/deepseek41_test/r4d_ggml_wmma_device_test. step_ced mirrored v2.10's Engram e_cols/e_gath and k_gemm rows; v2.11's distributed-candidate split (sel_part/i_join) stays only in stock step(), the CED path still scores every run into m.sel directly. Gate `a7b11cfa84972ebc` passed; ctest ref/arch/deepseek41/chatparse 16/16 passed incl 1214 image-marker; no GPU opened, daily unchanged.
 - 2026-12-20 · harbor-abl · 86-upstream-2110-merge · gate a7b11cfa84972ebc · passed
+- 2026-12-20 · harbor-abl · 86-upstream-2110-merge · gate f208a25268fb44a6 · passed
 
 ## Dead ends
 
