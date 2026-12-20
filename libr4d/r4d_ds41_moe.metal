@@ -247,3 +247,60 @@ struct DsQActA { long M, K, xld, qld, sld; int grp, ue8m0, nkb; };
         q[row * a->qld + c] = (uchar)ds_to_e4m3(vc);
     }
 }
+
+/* ---------------- row_topk (f32, exact reference selection order; slice 83) */
+struct DsTopkA { long ld; int M, N, R, off, has_pairs; };
+[[kernel]] void ds_rowtopk_f32(device const float* X [[buffer(0)]],
+                               device float* OV [[buffer(1)]],
+                               device int* OI [[buffer(2)]],
+                               device float* OP [[buffer(3)]],
+                               constant DsTopkA* a [[buffer(4)]],
+                               uint row [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+    if ((long)row >= (long)a->M) return;
+    const long m = (long)row;
+    const int N = a->N, R = a->R;
+    const device float* x = X + m * a->ld;
+    threadgroup float cv[256];
+    threadgroup int ci[256];
+    threadgroup float pv;
+    threadgroup int pi;
+    if (tid == 0) { pv = INFINITY; pi = -1; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int r = 0; r < R; ++r) {
+        const float pvv = pv;
+        const int pii = pi;
+        float bv = 0.0f;
+        int bi = -1;
+        for (int i = (int)tid; i < N; i += 256) {
+            const float v = x[i];
+            if (isnan(v)) continue;
+            if (v > pvv) continue;
+            if (v == pvv && i <= pii) continue;
+            if (bi < 0 || v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+        }
+        cv[tid] = bv; ci[tid] = bi;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            float rv = 0.0f;
+            int ri = -1;
+            for (int t = 0; t < 256; ++t) {
+                const int ti = ci[t];
+                if (ti < 0) continue;
+                const float tv = cv[t];
+                if (ri < 0 || tv > rv || (tv == rv && ti < ri)) { rv = tv; ri = ti; }
+            }
+            const long o = m * R + r;
+            int id = -1;
+            float ov = -INFINITY;
+            if (ri >= 0) { id = ri + a->off; ov = rv; pv = rv; pi = ri; }
+            OV[o] = ov;
+            OI[o] = id;
+            if (a->has_pairs) {
+                OP[2 * o] = as_type<float>(id);
+                OP[2 * o + 1] = ov;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}

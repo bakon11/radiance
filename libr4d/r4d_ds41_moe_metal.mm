@@ -28,11 +28,12 @@ struct DsMxMoeA {
     int32_t ne, top, parts, sorted_a, nn0, nn1, kk0, kk1;
 };
 struct DsQActA { int64_t M, K, xld, qld, sld; int32_t grp, ue8m0, nkb; };
+struct DsTopkA { int64_t ld; int32_t M, N, R, off, has_pairs; };
 
-enum { P_SCAT, P_GCLR, P_GSCAT, P_GATH, P_MX, P_QACT, P_COUNT };
+enum { P_SCAT, P_GCLR, P_GSCAT, P_GATH, P_MX, P_QACT, P_TOPK, P_COUNT };
 static const char* const kPipeNames[P_COUNT] = {
     "ds_moe_scatter", "ds_gather_inv_clear", "ds_gather_inv_scatter", "ds_moe_gather",
-    "ds_moe_gemm_mxfp4", "ds_quant_act_fp8",
+    "ds_moe_gemm_mxfp4", "ds_quant_act_fp8", "ds_rowtopk_f32",
 };
 
 static id<MTLLibrary> g_lib = nil;
@@ -435,4 +436,44 @@ extern "C" int r4d_rad_quant_act_fp8(const RadArgs* a, RadStream s) {
     if (total < 1 || total > UINT32_MAX) return RAD_E_SHAPE;
     return mrun(P_QACT, "quant_act_fp8", s, bufs, offs, 3, &args, sizeof args,
                 (uint32_t)total, 1, 64);
+}
+
+/* ---- row_topk f32 (slice 83): exact per-row top-R, descending, ties to the lower column.
+ * The reference's selection is replayed in parallel: every thread scans its strided columns for the
+ * best candidate under the previous pick, then thread 0 reduces the 256 candidates with the lower-id
+ * tie rule; values are copied bitwise from the row, so any result is the reference's. */
+extern "C" int r4d_rad_rowtopk_f32(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor *x = r4d_opt(a, 0), *idx = r4d_opt(a, 1), *val = r4d_opt(a, 2);
+    if (!x || !idx || !val || !x->data || !idx->data || !val->data) return RAD_E_INVAL;
+    if (x->dtype != RAD_F32 || idx->dtype != RAD_I32 || val->dtype != RAD_F32) return RAD_E_DTYPE;
+    const RadTensor* pairs = r4d_opt(a, 3);
+    if (pairs && !pairs->data) pairs = nullptr;
+    if (pairs && pairs->dtype != RAD_F32) return RAD_E_DTYPE;
+    if (pairs && !rad_tensor_is_contiguous(pairs)) return RAD_E_STRIDE;
+    const int64_t N = r4d_geti_or(a, "N", x->rank >= 1 ? x->shape[x->rank - 1] : 0);
+    const int64_t R = r4d_geti_or(a, "R", 0);
+    if (N < 1 || N > 0x7fffffffLL || R < 1 || R > 32) return RAD_E_SHAPE;
+    int64_t M = 0;
+    const int64_t ld = r4d_rows_pitch(x, N, &M);
+    if (ld < 0 || M < 1 || M > 65535) return RAD_E_SHAPE;
+    if (!rad_tensor_is_contiguous(idx) || !rad_tensor_is_contiguous(val)) return RAD_E_STRIDE;
+    if (rad_tensor_numel(idx) < M * R || rad_tensor_numel(val) < M * R) return RAD_E_SHAPE;
+    if (pairs && rad_tensor_numel(pairs) < M * R * 2) return RAD_E_SHAPE;
+    void* bufs[4] = {nullptr, nullptr, nullptr, nullptr};
+    int64_t offs[4] = {0, 0, 0, 0};
+    if (!mslice_t(x, &bufs[0], &offs[0], "row_topk x") ||
+        !mslice_t(val, &bufs[1], &offs[1], "row_topk val") ||
+        !mslice_t(idx, &bufs[2], &offs[2], "row_topk idx")) return RAD_E_STRIDE;
+    if (pairs) {
+        if (!mslice_t(pairs, &bufs[3], &offs[3], "row_topk pairs")) return RAD_E_STRIDE;
+    } else {
+        bufs[3] = bufs[0]; offs[3] = offs[0];
+    }
+    DsTopkA args{};
+    args.ld = ld; args.M = (int32_t)M; args.N = (int32_t)N; args.R = (int32_t)R;
+    args.off = (int32_t)r4d_geti_or(a, "vocab_off", 0);
+    args.has_pairs = pairs ? 1 : 0;
+    return mrun(P_TOPK, "row_topk", s, bufs, offs, 4, &args, sizeof args,
+                (uint32_t)M * 256u, 1, 256);
 }

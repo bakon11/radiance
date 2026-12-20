@@ -44,6 +44,15 @@ static const RadConstraint cMetalRmsnorm[] = {
     C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cMetalSwiglu[] = { C_IN("dtype", "bf16") };
+/* Slice 83 DSpark proposal row: f32 top-R, exact per-row selection as libref. */
+static const RadConstraint cMetalRowTopkF32[] = {
+    C_GE("N", 1), C_GE("M", 1), C_LE("M", 65535), C_GE("R", 1), C_LE("R", 32),
+    C_IN("dtype", "f32"),
+};
+static const RadConstraint cMetalMhcPlain[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("n", 1), C_LE("n", 16384),
+    C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
+};
 
 static const RadKernelInfo kKernels[] = {
 #define R4D_DS41_ROWS
@@ -118,6 +127,18 @@ static const RadKernelInfo kKernels[] = {
         "bf16 in and out, fp32 arithmetic",
         R4D_PRIO_ONLY, cMetalSwiglu, r4d_rad_swiglu_clamped, nullptr, nullptr, nullptr,
         r4d_shape_silu_mul),
+    ROW_DEV_NOTUNE("rowtopk_f32", "row_topk", "select",
+        "exact per-row top-R of an f32 matrix, descending, ties to the lower column",
+        "M <= 65535, N <= 2^31-1, R <= 32; one threadgroup a row, selection replayed in scalar order",
+        "f32 in, f32 values + i32 columns out, optional f32 pairs",
+        R4D_PRIO_ONLY, cMetalRowTopkF32, r4d_rad_rowtopk_f32, nullptr, nullptr, nullptr,
+        r4d_shape_row_topk),
+    ROW_DEV_NOTUNE("mhc_post_bf16", "mhc_post", "norm",
+        "manifold residual source-to-destination update, the comb mix then the post-scaled branch",
+        "M <= 65535, n <= 16384, hc 2..8; one thread an output, pitched rows honoured",
+        "bf16 x/h/out, f32 post/comb, f32 accumulation, bf16 round-to-nearest-even",
+        R4D_PRIO_ONLY, cMetalMhcPlain, r4d_rad_mhc_post_bf16, nullptr, nullptr, nullptr,
+        r4d_shape_mhc_post),
 };
 
 static const RadPluginInfo kInfo = {

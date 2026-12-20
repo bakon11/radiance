@@ -991,6 +991,7 @@ int r4d_shape_ar_hc_write          (const RadParam*, int, int operand, RadOpdDes
 int r4d_shape_ar_gather_hc_write   (const RadParam*, int, int operand, RadOpdDesc*);
 
 int r4d_shape_gemm_nt        (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_row_topk       (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_router_topk    (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_router_topk_scatter(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_router_gemm_topk_scatter(const RadParam*, int, int, RadOpdDesc*);
@@ -1059,6 +1060,9 @@ int r4d_rad_attn_dense_ref_h128(const RadArgs*, RadStream);
 int r4d_rad_gemm_nt_bf16(const RadArgs*, RadStream);
 int r4d_rad_gemm_nt_f32_bf16(const RadArgs*, RadStream);
 int r4d_rad_rmsnorm_bf16(const RadArgs*, RadStream);
+/* Slice 83: the DSpark proposal's top-R (r4d_ds41_moe_metal.mm on Apple). */
+int r4d_rad_rowtopk_f32(const RadArgs*, RadStream);
+int r4d_rad_mhc_post_bf16(const RadArgs*, RadStream);
 
 /* DeepSeek-V4.1's ops and the GEMMs over llama.cpp's native blocks: launches (r4d_ds41_<group>.hip)
  * and shapes (r4d_ds41_<group>_shapes.inc). */

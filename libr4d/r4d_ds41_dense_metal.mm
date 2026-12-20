@@ -20,10 +20,11 @@ namespace {
 
 struct DsDenseGemmA { int64_t x_ld, w_ld, y_ld, M, N, K, ng; int32_t yf32; };
 struct DsDenseNormA { int64_t x_ld, y_ld, n, M; int32_t wmode; float eps, wadd, mult; };
+struct DsMhcPostA { int64_t M, n, hc, xp, hp, pp, cp, op; };
 
-enum { P_GEMM_BF16, P_GEMM_F32, P_NORM, P_COUNT };
+enum { P_GEMM_BF16, P_GEMM_F32, P_NORM, P_MHC, P_COUNT };
 static const char* const kPipeNames[P_COUNT] = {
-    "ds_gemm_nt_bf16", "ds_gemm_nt_f32", "ds_rmsnorm_bf16",
+    "ds_gemm_nt_bf16", "ds_gemm_nt_f32", "ds_rmsnorm_bf16", "ds_mhc_post_bf16",
 };
 
 static id<MTLLibrary> g_lib = nil;
@@ -199,4 +200,47 @@ extern "C" int r4d_rad_gemm_nt_f32_bf16(const RadArgs* a, RadStream s) {
 }
 extern "C" int r4d_rad_rmsnorm_bf16(const RadArgs* a, RadStream s) {
     return dense_rmsnorm_m(a, s);
+}
+
+/* mhc_post (slice 83): out = bf16(comb * h + post * x) in the reference's accumulation order. */
+extern "C" int r4d_rad_mhc_post_bf16(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 5) return RAD_E_INVAL;
+    const RadTensor *x = r4d_opt(a, 0), *h = r4d_opt(a, 1), *post = r4d_opt(a, 2),
+                    *comb = r4d_opt(a, 3), *out = r4d_opt(a, 4);
+    if (!x || !h || !post || !comb || !out ||
+        !x->data || !h->data || !post->data || !comb->data || !out->data) return RAD_E_INVAL;
+    const int64_t n = r4d_geti_or(a, "n", 0), hc = r4d_geti_or(a, "hc", 0);
+    if (n < 1 || n > 16384 || hc < 2 || hc > 8) return RAD_E_SHAPE;
+    if (x->dtype != RAD_BF16 || h->dtype != RAD_BF16 || out->dtype != RAD_BF16 ||
+        post->dtype != RAD_F32 || comb->dtype != RAD_F32) return RAD_E_DTYPE;
+    if (x->rank != 2 || h->rank != 2 || post->rank != 2 || comb->rank != 2 || out->rank != 2)
+        return RAD_E_SHAPE;
+    const int64_t M = x->shape[0];
+    if (M < 1 || M > 65535 || out->data == h->data) return RAD_E_SHAPE;
+    if (x->shape[1] != n || h->shape[0] != M || h->shape[1] != hc * n ||
+        post->shape[0] != M || post->shape[1] != hc ||
+        comb->shape[0] != M || comb->shape[1] != hc * hc ||
+        out->shape[0] != M || out->shape[1] != hc * n) return RAD_E_SHAPE;
+    int64_t Mm = 0, Mh = 0, Mp = 0, Mc = 0, Mo = 0;
+    const int64_t xp = r4d_rows_pitch(x, n, &Mm);
+    const int64_t hp = r4d_rows_pitch(h, hc * n, &Mh);
+    const int64_t pp = r4d_rows_pitch(post, hc, &Mp);
+    const int64_t cp = r4d_rows_pitch(comb, hc * hc, &Mc);
+    const int64_t op = r4d_rows_pitch(out, hc * n, &Mo);
+    if (xp < 0 || hp < 0 || pp < 0 || cp < 0 || op < 0) return RAD_E_STRIDE;
+    if (Mm != M || Mh != M || Mp != M || Mc != M || Mo != M) return RAD_E_SHAPE;
+    const int64_t total = M * hc * n;
+    if (total < 1 || ((total + 255) / 256) > (int64_t)UINT32_MAX) return RAD_E_SHAPE;
+    void* bufs[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    int64_t offs[5] = {0, 0, 0, 0, 0};
+    if (!mslice_t(x, &bufs[0], &offs[0], "mhc_post x") ||
+        !mslice_t(h, &bufs[1], &offs[1], "mhc_post h") ||
+        !mslice_t(post, &bufs[2], &offs[2], "mhc_post post") ||
+        !mslice_t(comb, &bufs[3], &offs[3], "mhc_post comb") ||
+        !mslice_t(out, &bufs[4], &offs[4], "mhc_post out")) return RAD_E_STRIDE;
+    DsMhcPostA args{};
+    args.M = M; args.n = n; args.hc = hc;
+    args.xp = xp; args.hp = hp; args.pp = pp; args.cp = cp; args.op = op;
+    return mrun(P_MHC, "mhc_post", s, bufs, offs, 5, &args, sizeof args,
+                (uint32_t)((total + 255) / 256), 1, 256);
 }

@@ -108,3 +108,31 @@ kernel void ds_rmsnorm_bf16(device const ushort* x [[buffer(0)]],
         y[m * a->y_ld + i] = ds77_bf16(o);
     }
 }
+
+/* mhc_post (slice 83): out[r, k] = bf16(sum_j comb[j,k] * h[r,j] + post[k] * x[r]),
+ * f32 in the reference's j-then-post order, one thread an output. */
+struct DsMhcPost {
+    long M, n, hc, xp, hp, pp, cp, op;
+};
+kernel void ds_mhc_post_bf16(device const ushort* x [[buffer(0)]],
+                              device const ushort* h [[buffer(1)]],
+                              device const float* post [[buffer(2)]],
+                              device const float* comb [[buffer(3)]],
+                              device ushort* out [[buffer(4)]],
+                              constant DsMhcPost* a [[buffer(5)]],
+                              uint grp [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]]) {
+    const long hc = a->hc;
+    const long total = a->M * hc * a->n;
+    const long q = (long)grp * 256 + (long)tid;
+    if (q >= total) return;
+    const long r = q / (hc * a->n);
+    const long rem = q - r * (hc * a->n);
+    const long k = rem / a->n;
+    const long i = rem - k * a->n;
+    float v = 0.0f;
+    for (long j = 0; j < hc; ++j)
+        v += comb[r * a->cp + j * hc + k] * ds77_bf(h[r * a->hp + j * a->n + i]);
+    v += post[r * a->pp + k] * ds77_bf(x[r * a->xp + i]);
+    out[r * a->op + k * a->n + i] = ds77_bf16(v);
+}
