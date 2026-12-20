@@ -1,7 +1,8 @@
 # 79 — Port the Hyperloom FP8 sparse-sink attn_sparse_sink candidate
 
 **Status:** complete — single-kernel Hyperloom candidate applied, `radiance-1214-hip` gate
-passed, host tests passed. No GPU opened; daily unchanged.
+passed, host tests passed. Post-gate e2e on spare `:8011`: quality passes, cold-prefill
+gain +1.48% median → **PARK** (below the 5% KEEP bar); daily unchanged.
 **Branch:** `night/79-sparse-sink-port`; **Base:** `night/73-moe-iq2-iu8`
 (`2bb5fefa`). **Date:** 2026-12-19.
 
@@ -145,3 +146,44 @@ host tests ran, with no device/harness run. At exit, `:8010` reports
 `DeepSeek-V4.1-Flash` `state: resident` (container
 `ds41-1214-iq2xxs-iq3xxs36-39-atomic-uncensored.rad`, TP4) and
 `serve-watchdog.timer` is `active`.
+
+## E2E measurement on spare `:8011` (post-gate, 12-19 19:14–19:17 CST-6)
+
+Run after the review accepted the branch: candidate worktree `night/79-e2e`
+(HEAD `eadcf9a9`, configure/build rc 0) versus base worktree
+`night/71-iq2-decode-valu` (same default-path identity as `night/73`).
+Base bin `03970297d45e988ab17d3bdfd3317e0625b11289c527ab6efcd72bdde7bcce7b`,
+lib `457e759d5f47903c6df07aa90827fd43c99947d5d3b1379740889007e1bf4d68`;
+candidate bin `a27c729d3613708ba37ea1b47ef391d74263912d45fbd5b3ae2c889dd17b1b4f`,
+lib `7d87aec0291c69766aeccc9de1f5016b851bda6ceb27a11bf9b1f9f7394854ec`.
+Request `20f0f159a0d228a9617cbb785bc290407869551ee2033d8a99ead304db0b782e`;
+config `f72daed6275b38be366c9b9321a3fc605163ced559b678eff50b923ca8a784a9`
+(`arm-unprofiled.yaml`, same both arms). Every arm booted alone on `:8011` via
+`window-down.sh` / `restore-daily.sh`; the daily was restored after each arm.
+
+**Quality gate first** (candidate vs stock reference, same config both sides):
+
+- KLD (`kld-record` + `kld-score`, `--vram-kv 260 MiB` side): mean `0.010498`,
+  top-1 agreement `96.394%`, PPL ratio `0.99792` (reference PPL `2.9664`). Pass.
+  (Slice 73 candidate read mean `0.012722`, top-1 `96.342%`, ratio `0.99785`.)
+- HumanEval @164: base `156/164` (95.1%), candidate `158/164` (96.3%).
+- GSM8K @200: base `198/200` (99.0%), candidate `196/200` (98.0%).
+
+**Cold prefill A/B** (22,022-token prompt, `cache=0`, 3 alternating boots per arm):
+
+| rep | base `prompt_ms` | candidate `prompt_ms` |
+|---|---:|---:|
+| 1 | 5873.3 | 5628.5 |
+| 2 | 5717.3 | 5702.6 |
+| 3 | 5788.5 | 5723.6 |
+| **median** | **5788.5** | **5702.6** (+1.48%) |
+| **mean** | **5793.0** | **5684.9** (+1.90%) |
+
+Decode probe (48 tokens): base `384.14 ms` → candidate `382.56 ms` (flat).
+Greedy top token differed by arm (`The` 3/3 base, `I` 3/3 candidate) — the intended
+RNE bf16 P-tile rounding change, covered by the quality gate.
+
+**Verdict: PARK.** Quality passes, decode flat, but cold-prefill median gain of
+1.48% is below the slice-73 KEEP bar (≥5% median improvement). The kernel-level
+KEEP remains (+18.7% on the 4608-token WM shape). Daily `:8010` restored with
+`DeepSeek-V4.1-Flash` resident and `serve-watchdog.timer` active.
