@@ -588,6 +588,42 @@ static inline float gg_dot_type(int type, const device uchar* wr, const device u
     }
 }
 
+/* Decode band (M=1, bf16 out): one threadgroup of 32 lanes a row. The lanes decode the row's
+ * units in parallel and write every 8-value group sum to threadgroup memory in the scalar
+ * kernel's (block, unit, group) order; lane 0 adds them in that order, so the result is the
+ * scalar gg_dense kernel's bit for bit, not a reordered sum. */
+template <int T>
+static inline void gg_ord_lane(const device uchar* wr, const device ushort* xr, int K, int lane,
+                               threadgroup float* gb) {
+    using Q = Gg<T>;
+    const int uk = K / Q::QK * Q::UPB;
+    for (int U = lane; U < uk; U += 32) {
+        const int b = U / Q::UPB, u = U - b * Q::UPB;
+        uint raw[Q::NR];
+        Q::load(wr + (long)b * Q::BB, u, raw);
+        const int kb = b * Q::QK;
+        gb[U * 4 + 0] = gg_dot_group<T, 0>(xr, kb, u, raw);
+        gb[U * 4 + 1] = gg_dot_group<T, 1>(xr, kb, u, raw);
+        gb[U * 4 + 2] = gg_dot_group<T, 2>(xr, kb, u, raw);
+        gb[U * 4 + 3] = gg_dot_group<T, 3>(xr, kb, u, raw);
+    }
+}
+
+static inline void gg_ord_type(int type, const device uchar* wr, const device ushort* xr,
+                               int K, int lane, threadgroup float* gb) {
+    switch (type) {
+        case 0: gg_ord_lane<0>(wr, xr, K, lane, gb); break;
+        case 1: gg_ord_lane<1>(wr, xr, K, lane, gb); break;
+        case 2: gg_ord_lane<2>(wr, xr, K, lane, gb); break;
+        case 3: gg_ord_lane<3>(wr, xr, K, lane, gb); break;
+        case 4: gg_ord_lane<4>(wr, xr, K, lane, gb); break;
+        case 5: gg_ord_lane<5>(wr, xr, K, lane, gb); break;
+        case 6: gg_ord_lane<6>(wr, xr, K, lane, gb); break;
+        case 7: gg_ord_lane<7>(wr, xr, K, lane, gb); break;
+        default: break;
+    }
+}
+
 /* Embed: one thread decodes one 8-value group; groups cover the row exactly once. */
 template <int T, int G>
 static inline int gg_embed_read(const device uchar* wr, int b, int u, float* wv) {
@@ -721,4 +757,23 @@ kernel void gg_embed_bf16(device const int* tok [[buffer(0)]],
     }
     const float mult = as_type<float>((uint)a->mult_bits);
     gg_embed_dispatch((int)a->type, w + (long)id * a->w_ld, xr, (int)gidx, mult);
+}
+
+/* M = 1, bf16 out, K <= 8192 (the buffer holds K/8 = 1024 group sums): exact-order decode. */
+kernel void gg_mv_bf16(device const ushort* x [[buffer(0)]],
+                       device const uchar* w [[buffer(1)]],
+                       device ushort* y [[buffer(2)]],
+                       constant GgMatArgs* a [[buffer(3)]],
+                       uint row [[threadgroup_position_in_grid]],
+                       uint tid [[thread_position_in_threadgroup]]) {
+    threadgroup float gb[1024];
+    if (row >= (uint)a->N) return;
+    gg_ord_type((int)a->type, w + (long)row * a->w_ld, x, (int)a->K, (int)tid, gb);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        const int ng = (int)a->K / 8;
+        float acc = 0.0f;
+        for (int i = 0; i < ng; ++i) acc += gb[i];
+        y[row] = gg_bf16(acc);
+    }
 }
