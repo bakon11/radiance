@@ -35,6 +35,31 @@ static inline u32 ds_bf16_bits(float f) {
     return ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16) & 0xffffu;
 }
 static inline float ds_round_bf16(float f) { return as_type<float>(ds_bf16_bits(f) << 16); }
+/* Eight bf16 products in dim order (the scalar row's fma order, vector loads only). */
+static inline float ds_fma8_bf(float d, uint4 q, uint4 k) {
+    d = fma(ds_bf_lo(q.x), ds_bf_lo(k.x), d);
+    d = fma(ds_bf_hi(q.x), ds_bf_hi(k.x), d);
+    d = fma(ds_bf_lo(q.y), ds_bf_lo(k.y), d);
+    d = fma(ds_bf_hi(q.y), ds_bf_hi(k.y), d);
+    d = fma(ds_bf_lo(q.z), ds_bf_lo(k.z), d);
+    d = fma(ds_bf_hi(q.z), ds_bf_hi(k.z), d);
+    d = fma(ds_bf_lo(q.w), ds_bf_lo(k.w), d);
+    d = fma(ds_bf_hi(q.w), ds_bf_hi(k.w), d);
+    return d;
+}
+/* Eight E4M3 products with one scale, in dim order, through the kernel's 256-entry table. */
+static inline float ds_fma8_e4(float d, uint4 q, uint2 cw, float sc,
+                               threadgroup const float* e4) {
+    d = fma(ds_bf_lo(q.x), e4[cw.x & 255u] * sc, d);
+    d = fma(ds_bf_hi(q.x), e4[(cw.x >> 8) & 255u] * sc, d);
+    d = fma(ds_bf_lo(q.y), e4[(cw.x >> 16) & 255u] * sc, d);
+    d = fma(ds_bf_hi(q.y), e4[(cw.x >> 24) & 255u] * sc, d);
+    d = fma(ds_bf_lo(q.z), e4[cw.y & 255u] * sc, d);
+    d = fma(ds_bf_hi(q.z), e4[(cw.y >> 8) & 255u] * sc, d);
+    d = fma(ds_bf_lo(q.w), e4[(cw.y >> 16) & 255u] * sc, d);
+    d = fma(ds_bf_hi(q.w), e4[(cw.y >> 24) & 255u] * sc, d);
+    return d;
+}
 static inline float ds_e4m3(u32 b) {
     const u32 s = (b >> 7) << 31;
     const u32 e = (b >> 3) & 0xfu;
@@ -374,8 +399,14 @@ struct DsAttnA {
     threadgroup u32 koff[3072];
     threadgroup float red[512];
     threadgroup float smx_s, sden_s;
+    threadgroup uint4 qv[64];
+    threadgroup float e4[256];
+    threadgroup ushort* qs = (threadgroup ushort*)qv;
+    qs[tid] = q[lm * a->qr + (long)hh * 512L + tid];
+    if (tid < 256) e4[tid] = ds_e4m3(tid);
     const device uchar* cc8 = (const device uchar*)cc;
     const device ushort* cc16 = (const device ushort*)cc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     /* offsets per key */
     for (int k = (int)tid; k < nk; k += 512) {
         u32 off = 0xffffffffu;
@@ -400,22 +431,34 @@ struct DsAttnA {
         koff[k] = off;
         float score = -INFINITY;
         if (off != 0xffffffffu) {
-            const device ushort* qrow = q + lm * a->qr + (long)hh * 512L;
             float d = 0.0f;
             if (k < win) {
-                const device ushort* kp = wc + off;
+                const device uint4* kp = (const device uint4*)(wc + off);
 #pragma unroll 1
-                for (int d0 = 0; d0 < 512; ++d0) d = fma(ds_bf(qrow[d0]), ds_bf(kp[d0]), d);
+                for (int d0 = 0; d0 < 512; d0 += 8)
+                    d = ds_fma8_bf(d, qv[d0 >> 3], kp[d0 >> 3]);
             } else if (a->lf8) {
+                if ((a->cslot & 15) == 0) {
+                    const device uint4* kp = (const device uint4*)(cc8 + off);
 #pragma unroll 1
-                for (int d0 = 0; d0 < 512; ++d0) {
-                    const float kv = ds_e4m3(cc8[off + d0]) * ds_e4m3(cc8[off + 512 + (d0 >> 4)]);
-                    d = fma(ds_bf(qrow[d0]), kv, d);
+                    for (int g = 0; g < 32; ++g) {
+                        const float ksc = e4[cc8[off + 512 + g]];
+                        const uint4 cv = kp[g];
+                        d = ds_fma8_e4(d, qv[2 * g], uint2{cv.x, cv.y}, ksc, e4);
+                        d = ds_fma8_e4(d, qv[2 * g + 1], uint2{cv.z, cv.w}, ksc, e4);
+                    }
+                } else {
+#pragma unroll 1
+                    for (int d0 = 0; d0 < 512; ++d0) {
+                        const float kv = e4[cc8[off + d0]] * e4[cc8[off + 512 + (d0 >> 4)]];
+                        d = fma(ds_bf(qs[d0]), kv, d);
+                    }
                 }
             } else {
-                const device ushort* kp = cc16 + off;
+                const device uint4* kp = (const device uint4*)(cc16 + off);
 #pragma unroll 1
-                for (int d0 = 0; d0 < 512; ++d0) d = fma(ds_bf(qrow[d0]), ds_bf(kp[d0]), d);
+                for (int d0 = 0; d0 < 512; d0 += 8)
+                    d = ds_fma8_bf(d, qv[d0 >> 3], kp[d0 >> 3]);
             }
             score = d * a->scale;
         }
@@ -457,7 +500,7 @@ struct DsAttnA {
         if (pk != 0.0f && off != 0xffffffffu) {
             float kv;
             if (k < win) kv = ds_bf(wc[off + tid]);
-            else if (a->lf8) kv = ds_e4m3(cc8[off + tid]) * ds_e4m3(cc8[off + 512 + (tid >> 4)]);
+            else if (a->lf8) kv = e4[cc8[off + tid]] * e4[cc8[off + 512 + (tid >> 4)]];
             else kv = ds_bf(cc16[off + tid]);
             const float prod = pk * kv;
             acc = acc + prod;
@@ -1071,14 +1114,21 @@ struct DsRtrA { long lp, bp, bpv, mp, ip, wp, m; int ne, k, score, norm, has_vl,
 [[kernel]] void ds_router_scored(device const float* logits [[buffer(0)]], device const float* bias [[buffer(1)]],
                                  device const float* bias_vl [[buffer(2)]], device const int* mask [[buffer(3)]],
                                  device int* ids [[buffer(4)]], device float* weights [[buffer(5)]],
-                                 constant DsRtrA* a [[buffer(6)]], uint gid [[thread_position_in_grid]]) {
-    const long r = (long)gid;
+                                 constant DsRtrA* a [[buffer(6)]],
+                                 uint row [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_position_in_threadgroup]]) {
+    const long r = (long)row;
     if (r >= a->m) return;
     const int ne = a->ne, k = a->k;
-    const float* bsel = (a->has_vl && a->has_mask && mask[r * a->mp] != 0) ? bias_vl : bias;
-    const long bst = (a->has_vl && a->has_mask && mask[r * a->mp] != 0) ? a->bpv : a->bp;
-    float p[512];
-    for (int e = 0; e < ne; ++e) {
+    const bool swap = a->has_vl && a->has_mask && mask[r * a->mp] != 0;
+    const device float* bsel = swap ? bias_vl : bias;
+    const long bst = swap ? a->bpv : a->bp;
+    threadgroup float p[512];
+    threadgroup float mx_s, den_s;
+    threadgroup u64 lane_best[32], best_s;
+    threadgroup int chosen_e[32];
+    threadgroup float chosen_w[32];
+    for (int e = (int)lane; e < ne; e += 32) {
         const float x = logits[r * a->lp + e];
         if (a->score == 2) {
             p[e] = x;
@@ -1090,37 +1140,73 @@ struct DsRtrA { long lp, bp, bpv, mp, ip, wp, m; int ne, k, score, norm, has_vl,
             p[e] = sqrt(x > 20.0f ? x : lp);
         }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (a->score == 2) {
         float mx = -1e38f;
-        for (int e = 0; e < ne; ++e) mx = ds_maxf(mx, p[e]);
-        float den = 0.0f;
-        for (int e = 0; e < ne; ++e) {
-            p[e] = precise::exp(p[e] - mx);
-            den += p[e];
+        for (int e = (int)lane; e < ne; e += 32) mx = ds_maxf(mx, p[e]);
+        for (ushort st = 16; st > 0; st >>= 1) mx = ds_maxf(mx, simd_shuffle_xor(mx, st));
+        if (lane == 0) mx_s = mx;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float mxa = mx_s;
+        for (int e = (int)lane; e < ne; e += 32) p[e] = precise::exp(p[e] - mxa);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0) {
+            float den = 0.0f;
+            for (int e = 0; e < ne; ++e) den += p[e];
+            den_s = den;
         }
-        for (int e = 0; e < ne; ++e) p[e] = p[e] / den;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float den = den_s;
+        for (int e = (int)lane; e < ne; e += 32) p[e] = p[e] / den;
     }
     u64 below = ~0ull;
-    int chosen_e[64];
-    float chosen_w[64];
     for (int j = 0; j < k; ++j) {
         u64 best = 0;
-        for (int e = 0; e < ne; ++e) {
+        for (int e = (int)lane; e < ne; e += 32) {
             const u64 key = ds_rank_key75(p[e] + bsel[(long)e * bst], e);
             const u64 c = key < below ? key : 0ull;
             if (c > best) best = c;
         }
-        const int e = best ? (int)(~(u32)(best & 0xffffffffull)) : 0;
-        chosen_e[j] = e;
-        chosen_w[j] = p[e];
-        below = best;
+        lane_best[lane] = best;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0) {
+            u64 b = 0;
+            for (int l = 0; l < 32; ++l) if (lane_best[l] > b) b = lane_best[l];
+            best_s = b;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const u64 b = best_s;
+        const int e = b ? (int)(~(u32)(b & 0xffffffffull)) : 0;
+        if (lane == 0) {
+            chosen_e[j] = e;
+            chosen_w[j] = p[e];
+        }
+        below = b;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    float total = 0.0f;
-    for (int j = 0; j < k; ++j) total += chosen_w[j];
-    const float mult = a->norm ? a->factor / (total + 1e-20f) : a->factor;
-    for (int j = 0; j < k; ++j) {
-        ids[r * a->ip + j] = chosen_e[j];
-        weights[r * a->wp + j] = chosen_w[j] * mult;
+    if (lane == 0) {
+        float total = 0.0f;
+        for (int j = 0; j < k; ++j) total += chosen_w[j];
+        const float mult = a->norm ? a->factor / (total + 1e-20f) : a->factor;
+        for (int j = 0; j < k; ++j) {
+            ids[r * a->ip + j] = chosen_e[j];
+            weights[r * a->wp + j] = chosen_w[j] * mult;
+        }
+    }
+}
+
+struct DsSwiA { long gp, yp; int n; float limit; };
+[[kernel]] void ds_swiglu_clamped(device const ushort* gu [[buffer(0)]], device ushort* y [[buffer(1)]],
+                                  constant DsSwiA* a [[buffer(2)]],
+                                  uint row [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_position_in_threadgroup]]) {
+    const long r = (long)row;
+    for (long i = (long)tid; i < a->n; i += 256) {
+        const float raw = ds_bf(gu[r * a->gp + i]);
+        const float g = raw < a->limit ? raw : a->limit;
+        const float u = ds_clamp(ds_bf(gu[r * a->gp + a->n + i]), -a->limit, a->limit);
+        const float o = (g / (1.0f + precise::exp(-g))) * u;
+        y[r * a->yp + i] = ds_bf16(o);
     }
 }
 

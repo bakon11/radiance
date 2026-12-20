@@ -43,6 +43,7 @@ static const RadConstraint cMetalGemmNtF32[] = {
 static const RadConstraint cMetalRmsnorm[] = {
     C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cMetalSwiglu[] = { C_IN("dtype", "bf16") };
 
 static const RadKernelInfo kKernels[] = {
 #define R4D_DS41_ROWS
@@ -111,6 +112,12 @@ static const RadKernelInfo kKernels[] = {
         "bf16 x / y, f32 or bf16 gain, fp32 reduction",
         R4D_PRIO_ONLY, cMetalRmsnorm, r4d_rad_rmsnorm_bf16, nullptr, nullptr, nullptr,
         r4d_shape_rmsnorm),
+    ROW_DEV_NOTUNE("swiglu_clamped_bf16", "swiglu_clamped", "elem",
+        "asymmetrically clipped SwiGLU, one threadgroup a row",
+        "positive finite limit; pitched rows",
+        "bf16 in and out, fp32 arithmetic",
+        R4D_PRIO_ONLY, cMetalSwiglu, r4d_rad_swiglu_clamped, nullptr, nullptr, nullptr,
+        r4d_shape_silu_mul),
 };
 
 static const RadPluginInfo kInfo = {

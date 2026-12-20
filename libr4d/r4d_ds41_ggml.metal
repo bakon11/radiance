@@ -327,11 +327,13 @@ struct GgMoeArgs { long x_ld; long w_ld; long w_es; long y_ld; long M; long N; l
                    long ne; long top_k; long a_sorted; long AR; long type; long table; };
 struct GgEmbedArgs { long w_ld; long x_ld; long E; long V; long M; long voff; long type; long mult_bits; };
 
+/* Block and field offsets are 2-byte aligned: read 16 bits at a time, not bytes. */
 static inline uint gg_ld16(const device uchar* p) {
-    return (uint)p[0] | ((uint)p[1] << 8);
+    return (uint)*(const device ushort*)p;
 }
 static inline uint gg_ld32(const device uchar* p) {
-    return (uint)p[0] | ((uint)p[1] << 8) | ((uint)p[2] << 16) | ((uint)p[3] << 24);
+    const device ushort* q = (const device ushort*)p;
+    return (uint)q[0] | ((uint)q[1] << 16);
 }
 static inline uint gg_byte(uint w, int i) { return (w >> (8 * i)) & 0xffu; }
 static inline int gg_sbyte(uint w, int i) {

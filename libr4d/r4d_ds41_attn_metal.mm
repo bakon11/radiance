@@ -71,6 +71,7 @@ struct PostA {
     int64_t xp, hp, ptp, cbp, op, rows;
     int32_t n, hc;
 };
+struct DsSwiA { long gp, yp; int n; float limit; };
 struct WalkA {
     int64_t lpitch, astride, ppitch, kpitch, tpitch;
     int32_t S, step, steps, R, V, N, voff, succ_voff, world, has_mm;
@@ -80,13 +81,14 @@ struct WalkA {
 /* ---------------------------------------------------------------- Metal pipelines */
 enum { P_SCORE, P_CAND, P_TOPK, P_ATTN, P_ROPE, P_POOL, P_COLLAPSE, P_MIX, P_NORM, P_QUANT,
        P_POST, P_WALK, P_TOKMAP, P_GATE, P_QRT, P_ENTB, P_ENTF, P_RTR, P_VIT, P_PACK, P_SPAN,
-       P_EMB, P_COUNT };
+       P_EMB, P_SWIGLU, P_COUNT };
 static const char* const kPipeNames[P_COUNT] = {
     "ds_index_score", "ds_index_candidates", "ds_index_topk", "ds_attn_sparse_sink",
     "ds_rope_rows", "ds_softmax_pool", "ds_mhc_collapse", "ds_mhc_mix", "ds_rmsnorm_row",
     "ds_quant_row", "ds_mhc_post", "ds_walk_step", "ds_token_map", "ds_stream_gate_add",
     "ds_quant_roundtrip", "ds_entry_store_bf16", "ds_entry_store_fp8", "ds_router_scored",
     "ds41_vit_rope2d", "ds41_pack3x3", "ds41_span_rows", "ds_embed_lookup_planes",
+    "ds_swiglu_clamped",
 };
 
 static id<MTLLibrary> g_lib = nil;
@@ -1193,7 +1195,7 @@ int router_scored_m75(const RadArgs* a, RadStream s, bool vl) {
     args.has_vl = vl ? 1 : 0; args.has_mask = vl ? 1 : 0; args.factor = factor;
     if (lg->shape[0] > UINT32_MAX) return RAD_E_SHAPE;
     return mrun(P_RTR, vl ? "router_scored_topk_vl" : "router_scored_topk", s, bufs, offs, 6,
-                &args, sizeof args, false, (uint32_t)lg->shape[0], 1, 64);
+                &args, sizeof args, true, (uint32_t)lg->shape[0], 1, 32);
 }
 
 int vit_rope2d_m75(const RadArgs* a, RadStream s) {
@@ -1329,6 +1331,29 @@ int embed_planes_m75(const RadArgs* a, RadStream s) {
                 (uint32_t)total, 1, 64);
 }
 
+int swiglu_m75(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 2 || !a->t) return RAD_E_INVAL;
+    const RadTensor *gu = r4d_opt(a, 0), *y = r4d_opt(a, 1);
+    if (!gu || !y || !gu->data || !y->data) return RAD_E_INVAL;
+    if (gu->dtype != RAD_BF16 || y->dtype != RAD_BF16) return RAD_E_DTYPE;
+    const long long n = r4d_geti_or(a, "n", 0);
+    const float limit = (float)r4d_getf(a, "limit", 0);
+    if (n < 1 || n > INT_MAX / 2 || !std::isfinite(limit) || limit <= 0 || gu->rank != 2 ||
+        y->rank != 2 || gu->shape[0] < 1 || gu->shape[0] > INT_MAX ||
+        y->shape[0] != gu->shape[0] || gu->shape[1] != 2 * n || y->shape[1] != n ||
+        gu->stride[1] != 1 || y->stride[1] != 1 || gu->stride[0] < 2 * n || y->stride[0] < n)
+        return RAD_E_SHAPE;
+    void* bufs[3] = {nullptr, nullptr, nullptr};
+    int64_t offs[3] = {0, 0, 0};
+    if (!mslice_t(gu, &bufs[0], &offs[0], "swiglu_clamped gu") ||
+        !mslice_t(y, &bufs[1], &offs[1], "swiglu_clamped y"))
+        return RAD_E_STRIDE;
+    DsSwiA args{};
+    args.gp = gu->stride[0]; args.yp = y->stride[0]; args.n = (int32_t)n; args.limit = limit;
+    return mrun(P_SWIGLU, "swiglu_clamped", s, bufs, offs, 2, &args, sizeof args, true,
+                (uint32_t)y->shape[0], 1, 256);
+}
+
 }  // namespace
 
 extern "C" int r4d_rad_token_map(const RadArgs* a, RadStream s) { return token_map_m75(a, s); }
@@ -1341,3 +1366,4 @@ extern "C" int r4d_rad_ds41_vit_rope2d(const RadArgs* a, RadStream s) { return v
 extern "C" int r4d_rad_ds41_pack3x3(const RadArgs* a, RadStream s) { return pack3x3_m75(a, s); }
 extern "C" int r4d_rad_ds41_span_rows(const RadArgs* a, RadStream s) { return span_rows_m75(a, s); }
 extern "C" int r4d_rad_embed_lookup_planes(const RadArgs* a, RadStream s) { return embed_planes_m75(a, s); }
+extern "C" int r4d_rad_swiglu_clamped(const RadArgs* a, RadStream s) { return swiglu_m75(a, s); }
