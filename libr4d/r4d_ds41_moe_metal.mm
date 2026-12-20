@@ -477,3 +477,6 @@ extern "C" int r4d_rad_rowtopk_f32(const RadArgs* a, RadStream s) {
     return mrun(P_TOPK, "row_topk", s, bufs, offs, 4, &args, sizeof args,
                 (uint32_t)M * 256u, 1, 256);
 }
+
+/* Slice 87: compile the MoE MSL library at plugin open (load) rather than on the first prefill. */
+extern "C" void r4d_ds41_metal_warm_moe(void) { if (rad_metal_device()) metal_init(); }

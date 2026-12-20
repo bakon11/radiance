@@ -3988,6 +3988,9 @@ int Engine::start() {
             RAD_INFO("card %d settled at %s free, against %s",
                      r->device, humanb(got).c_str(), asked.c_str());
     }
+    /* First GPU use of a multi-GiB shared MTLBuffer pays its driver mapping setup on the host, not
+     * in the kernel; the first prefill would otherwise pay the weights pool's ~1.5 s (slice 87). */
+    rad_dev_prefault_all();
     seal_base_weights();
     /* Bringup done: everything this engine loads is loaded. From here the stuck-exit watchdog
      * treats a device that advances nothing as a hang; before here it treats it as a slow load

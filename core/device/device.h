@@ -536,6 +536,9 @@ constexpr int kTapeOverlapRun = 6;
  * and the number of allocations since process start. It does not see a
  * kernel plugin that calls hipMalloc directly; see the ledger in dispatch.cpp. */
 void rad_dev_alloc_totals(int kind, int64_t* bytes, int64_t* count);
+/* Best-effort first GPU touch of every large device allocation after load (Metal: the driver's
+ * first-use setup of a multi-GiB shared buffer is paid on the host at first bind; no-op elsewhere). */
+void rad_dev_prefault_all(void);
 
 /* `fn` is called after every device-memory free (RAD_MEM_DEVICE) with the range freed: a kernel
  * library's rad_plugin_freed (abi/rad_abi.h), registered by the plugin loader. Registrations are

@@ -908,6 +908,45 @@ const DeviceBackend* metal_backend(void) { return &g_metal; }
 
 extern "C" void* rad_metal_device(void) { return (__bridge void*)rad::metal_dev(); }
 
+/* One 4-byte blit per large buffer after load: the first command that binds a shared MTLBuffer
+ * pays the driver's setup for the whole buffer on the host, not in the kernel (slice 87 probes:
+ * 32 GiB 331 ms, 64 GiB 695 ms, 128 GiB 1.24 s; GPU event time 0.02 ms). */
+extern "C" void rad_metal_prefault_all(void) {
+    @autoreleasepool {
+        id<MTLDevice> d = rad::metal_dev();
+        if (!d) return;
+        std::vector<id<MTLBuffer>> bufs;
+        {
+            std::lock_guard<std::mutex> lk(rad::g_alloc_mu);
+            for (const auto& e : rad::g_allocs)
+                if (e.second.bytes >= (16ll << 20)) bufs.push_back(e.second.buf);
+        }
+        if (bufs.empty()) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        id<MTLCommandQueue> q = [d newCommandQueue];
+        id<MTLBuffer> tmp = [d newBufferWithLength:(NSUInteger)rad::kAlign
+                                          options:MTLResourceStorageModeShared];
+        if (!q || !tmp) { [tmp release]; [q release]; return; }
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        for (id<MTLBuffer> b : bufs)
+            [bl copyFromBuffer:b sourceOffset:0 toBuffer:tmp destinationOffset:0 size:4];
+        [bl endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0).count();
+        if ([cb status] != MTLCommandBufferStatusCompleted) {
+            NSError* e = [cb error];
+            RAD_WARN("metal prefault: %s", e ? [[e localizedDescription] UTF8String] : "failed");
+        }
+        RAD_INFO("metal prefault: %zu buffer(s) >= 16 MiB first-touched in %.1f ms",
+                 bufs.size(), ms);
+        [tmp release];
+        [q release];
+    }
+}
+
 extern "C" void* rad_metal_queue(RadStream stream) {
     return stream ? (__bridge void*)((rad::MStream*)stream)->q : nullptr;
 }

@@ -1397,3 +1397,6 @@ extern "C" int r4d_rad_ds41_pack3x3(const RadArgs* a, RadStream s) { return pack
 extern "C" int r4d_rad_ds41_span_rows(const RadArgs* a, RadStream s) { return span_rows_m75(a, s); }
 extern "C" int r4d_rad_embed_lookup_planes(const RadArgs* a, RadStream s) { return embed_planes_m75(a, s); }
 extern "C" int r4d_rad_swiglu_clamped(const RadArgs* a, RadStream s) { return swiglu_m75(a, s); }
+
+/* Slice 87: compile the attention MSL library at plugin open (load) rather than on the first prefill. */
+extern "C" void r4d_ds41_metal_warm_attn(void) { if (rad_metal_device()) metal_init(); }

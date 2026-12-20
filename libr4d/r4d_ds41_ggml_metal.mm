@@ -386,3 +386,6 @@ extern "C" int r4d_rad_logits_gemm_ggml_tiled(const RadArgs* a, RadStream s) {
 extern "C" int r4d_rad_moe_gemm_ggml_gemv(const RadArgs* a, RadStream s) { return gg_moe_m(a, s); }
 extern "C" int r4d_rad_moe_gemm_ggml_tiled(const RadArgs* a, RadStream s) { return gg_moe_m(a, s); }
 extern "C" int r4d_rad_embed_lookup_ggml(const RadArgs* a, RadStream s) { return gg_embed_m(a, s); }
+
+/* Slice 87: compile the ggml MSL library at plugin open (load) rather than on the first prefill. */
+extern "C" void r4d_ds41_metal_warm_ggml(void) { if (rad_metal_device()) metal_init(); }

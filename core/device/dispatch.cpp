@@ -12,6 +12,7 @@
 #include "../rad_internal.h"
 #if defined(RAD_WITH_METAL) && RAD_WITH_METAL
 #include "metal.h"
+#include "rad_metal.h"
 #endif
 
 #include <algorithm>
@@ -299,6 +300,12 @@ void rad_dev_alloc_totals(int kind, int64_t* bytes, int64_t* count) {
     }
     if (bytes) *bytes = g_ledger[kind].bytes.load(std::memory_order_relaxed);
     if (count) *count = g_ledger[kind].count.load(std::memory_order_relaxed);
+}
+
+void rad_dev_prefault_all(void) {
+#if defined(RAD_WITH_METAL) && RAD_WITH_METAL
+    if (dev() == metal_backend()) rad_metal_prefault_all();
+#endif
 }
 
 int64_t rad_dev_live_events(void) { return g_live_events.load(std::memory_order_relaxed); }

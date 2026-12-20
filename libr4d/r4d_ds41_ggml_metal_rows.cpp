@@ -171,7 +171,21 @@ static const RadPluginInfo kInfo = {
 extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
 RAD_PLUGIN_ABI_LAYOUT_EXPORT
 extern "C" const RadPluginInfo* rad_plugin_info(void) { return &kInfo; }
-extern "C" int rad_plugin_open(void) { return RAD_OK; }
+extern "C" void r4d_ds41_metal_warm_ggml(void);
+extern "C" void r4d_ds41_metal_warm_attn(void);
+extern "C" void r4d_ds41_metal_warm_dense(void);
+extern "C" void r4d_ds41_metal_warm_moe(void);
+
+/* The four MSL libraries are compiled from source on first use. Do it here, at plugin open, so the
+ * first prefill is not the one paying it (slice 87: 0.6 s of library setup was charged to the
+ * first request's embed_lookup_ggml and token_map). */
+extern "C" int rad_plugin_open(void) {
+    r4d_ds41_metal_warm_ggml();
+    r4d_ds41_metal_warm_attn();
+    r4d_ds41_metal_warm_dense();
+    r4d_ds41_metal_warm_moe();
+    return RAD_OK;
+}
 
 extern "C" int rad_kernel_count(void) { return NELEM(kKernels); }
 extern "C" const RadKernelInfo* rad_kernel_at(int i) {

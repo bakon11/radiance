@@ -25,6 +25,11 @@ int   rad_metal_span(const void* p, int64_t bytes, void** buffer, int64_t* offse
 void* rad_metal_encoder(RadStream stream);
 /* End any open compute encoder and commit the stream's command buffer; it stays in flight. */
 int   rad_metal_flush(RadStream stream);
+/* First-GPU-use a 4-byte read of every registered MTLBuffer of at least 16 MiB. A shared
+ * MTLBuffer's first use in a process pays its driver mapping setup on the host (measured
+ * ~10 ms/GiB; 128 GiB = 1.24 s), before any kernel runs. Called once after load so the first
+ * prefill does not pay the weights pool's share. */
+void  rad_metal_prefault_all(void);
 /* Append one kernel dispatch to the stream's open encoder: `n_buffers` MTLBuffers at `offsets`,
  * the argument struct at slot n_buffers. `threadgroups` selects dispatchThreadgroups over
  * dispatchThreads. RAD_OK or an error. */

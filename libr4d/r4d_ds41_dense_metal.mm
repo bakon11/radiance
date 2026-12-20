@@ -344,3 +344,6 @@ extern "C" int r4d_rad_sample_argmax_f32(const RadArgs* a, RadStream s) {
     return mrun(P_ARGMAX, "sample_argmax", s, bufs, offs, 2, &args, sizeof args,
                 (uint32_t)M, 1, 256);
 }
+
+/* Slice 87: compile the dense MSL library at plugin open (load) rather than on the first prefill. */
+extern "C" void r4d_ds41_metal_warm_dense(void) { if (rad_metal_device()) metal_init(); }
