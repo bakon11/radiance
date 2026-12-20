@@ -1432,7 +1432,94 @@ static inline void gg_mv_rows(const device ushort* x, const device uchar* w, dev
     }
 }
 
-/* Embed: one thread decodes one 8-value group; groups cover the row exactly once. */
+/* M = 2..6 verify batch (bf16 out): the same exact-order band as gg_mv_rows, one weight unit
+ * decoded once for all M x rows. A threadgroup of NGW/4 threads owns one output row n; each
+ * thread decodes one weight unit and stores its 8-value group sums for every x row m; M threads
+ * then add a row's sums in the scalar (block, unit, group) order. Spreading one row across many
+ * warps amortises the M-row shared sums so occupancy stays high. */
+#define GG_MV_MAXM 6
+template <int T>
+static inline void gg_ord_lane_m(const device uchar* wr, const device ushort* x, int x_ld, int K,
+                                 int tid, int nt, int M, threadgroup float* gr, int uk, int ngw) {
+    using Q = Gg<T>;
+    for (int U = tid; U < uk; U += nt) {
+        const int b = U / Q::UPB, u = U - b * Q::UPB;
+        uint raw[Q::NR];
+        Q::load(wr + (long)b * Q::BB, u, raw);
+        const int kb = b * Q::QK;
+        float wv[32];
+        Q::template dec<0>(raw, u, wv);
+        Q::template dec<1>(raw, u, wv + 8);
+        Q::template dec<2>(raw, u, wv + 16);
+        Q::template dec<3>(raw, u, wv + 24);
+        for (int m = 0; m < M; ++m) {
+            const device ushort* xm = x + (long)m * x_ld;
+            threadgroup float* gm = gr + m * ngw;
+#pragma unroll
+            for (int G = 0; G < 4; ++G) {
+                const int base = kb + Q::goff(u, G);
+                float sv = 0.0f;
+#pragma unroll
+                for (int t = 0; t < 8; ++t) sv += wv[8 * G + t] * gg_bf2f(xm[base + t]);
+                gm[((G * uk + U) ^ m)] = sv;
+            }
+        }
+    }
+}
+
+static inline void gg_ord_type_m(int type, const device uchar* wr, const device ushort* x,
+                                 int x_ld, int K, int tid, int nt, int M, threadgroup float* gr,
+                                 int uk, int ngw) {
+    switch (type) {
+        case 0: gg_ord_lane_m<0>(wr, x, x_ld, K, tid, nt, M, gr, uk, ngw); break;
+        case 1: gg_ord_lane_m<1>(wr, x, x_ld, K, tid, nt, M, gr, uk, ngw); break;
+        case 2: gg_ord_lane_m<2>(wr, x, x_ld, K, tid, nt, M, gr, uk, ngw); break;
+        case 3: gg_ord_lane_m<3>(wr, x, x_ld, K, tid, nt, M, gr, uk, ngw); break;
+        case 4: gg_ord_lane_m<4>(wr, x, x_ld, K, tid, nt, M, gr, uk, ngw); break;
+        case 5: gg_ord_lane_m<5>(wr, x, x_ld, K, tid, nt, M, gr, uk, ngw); break;
+        case 6: gg_ord_lane_m<6>(wr, x, x_ld, K, tid, nt, M, gr, uk, ngw); break;
+        case 7: gg_ord_lane_m<7>(wr, x, x_ld, K, tid, nt, M, gr, uk, ngw); break;
+        default: break;
+    }
+}
+
+template <int NGW>
+static inline void gg_mv_rows_m(const device ushort* x, const device uchar* w, device ushort* y,
+                                constant GgMatArgs* a, threadgroup float* gb, uint n,
+                                uint tid, uint nt) {
+    const int uk = ((int)a->K / 8) >> 2;
+    const int M = (int)a->M;
+    if (n < (uint)a->N)
+        gg_ord_type_m((int)a->type, w + (long)n * a->w_ld, x, (int)a->x_ld, (int)a->K,
+                      (int)tid, (int)nt, M, gb, uk, NGW);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < (uint)M) {
+        const int m = (int)tid;
+        const int swz = m;
+        float acc = 0.0f;
+        for (int U = 0; U < uk; ++U) {
+            acc += gb[m * NGW + ((0 * uk + U) ^ swz)];
+            acc += gb[m * NGW + ((1 * uk + U) ^ swz)];
+            acc += gb[m * NGW + ((2 * uk + U) ^ swz)];
+            acc += gb[m * NGW + ((3 * uk + U) ^ swz)];
+        }
+        y[m * a->y_ld + n] = gg_bf16(acc);
+    }
+}
+
+/* M = 2..6 verify batch, bf16 out, K <= 8192: one threadgroup per output row n; shared sums are
+ * M*NGW floats (<= 24 KiB), and NGW/4 threads put one weight unit on each lane. */
+#define GG_MVB_KERNEL(NAME, NGW)                                                              \
+kernel void NAME(device const ushort* x [[buffer(0)]],                                       \
+                 device const uchar* w [[buffer(1)]],                                        \
+                 device ushort* y [[buffer(2)]],                                             \
+                 constant GgMatArgs* a [[buffer(3)]],                                        \
+                 uint n [[threadgroup_position_in_grid]],                                    \
+                 uint tid [[thread_position_in_threadgroup]]) {                              \
+    threadgroup float gb[GG_MV_MAXM * (NGW)];                                                \
+    gg_mv_rows_m<NGW>(x, w, y, a, gb, n, tid, (NGW) / 4);                                    \
+}
+
 template <int T, int G>
 static inline int gg_embed_read(const device uchar* wr, int b, int u, float* wv) {
     using Q = Gg<T>;
@@ -1521,6 +1608,58 @@ kernel void gg_dense_f32(device const ushort* x [[buffer(0)]],
     y[(long)gid.y * a->y_ld + gid.x] = v;
 }
 
+/* Expert-batched MoE dot (iq2_xxs / iq3_xxs, slice 84): one weight-row decode per C activation
+ * rows of the same expert; each row still sums its group sums in the scalar (block, unit, group)
+ * order, so every row is bit for bit the single-row kernel. */
+template <int T, int C, int G>
+static inline void gg_dotN_group(const device ushort* x, int x_ld, int kb, int u,
+                                 const int* toks, const uint* raw, float* acc) {
+    using Q = Gg<T>;
+    float wv[8];
+    Q::template dec<G>(raw, u, wv);
+    const int base = kb + Q::goff(u, G);
+#pragma unroll
+    for (int j = 0; j < C; ++j) {
+        const device ushort* xj = x + (long)toks[j] * x_ld;
+        float s = 0.0f;
+#pragma unroll
+        for (int t = 0; t < 8; ++t) s += wv[t] * gg_bf2f(xj[base + t]);
+        acc[j] += s;
+    }
+}
+
+template <int T, int C>
+static inline void gg_dotN(const device uchar* wr, const device ushort* x, int x_ld, int K,
+                           const int* toks, float* out) {
+    using Q = Gg<T>;
+    float acc[C];
+#pragma unroll
+    for (int j = 0; j < C; ++j) acc[j] = 0.0f;
+    const int nb = K / Q::QK;
+    for (int b = 0; b < nb; ++b) {
+        const device uchar* blk = wr + b * Q::BB;
+        const int kb = b * Q::QK;
+        for (int u = 0; u < Q::UPB; ++u) {
+            uint raw[Q::NR];
+            Q::load(blk, u, raw);
+            gg_dotN_group<T, C, 0>(x, x_ld, kb, u, toks, raw, acc);
+            gg_dotN_group<T, C, 1>(x, x_ld, kb, u, toks, raw, acc);
+            gg_dotN_group<T, C, 2>(x, x_ld, kb, u, toks, raw, acc);
+            gg_dotN_group<T, C, 3>(x, x_ld, kb, u, toks, raw, acc);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < C; ++j) out[j] = acc[j];
+}
+
+template <int C>
+static inline void gg_dotN_type(int type, const device uchar* wr, const device ushort* x,
+                                int x_ld, int K, const int* toks, float* out) {
+    if (type == 4) gg_dotN<4, C>(wr, x, x_ld, K, toks, out);
+    else if (type == 6) gg_dotN<6, C>(wr, x, x_ld, K, toks, out);
+    else { for (int j = 0; j < C; ++j) out[j] = 0.0f; }
+}
+
 kernel void gg_moe_bf16(device const ushort* x [[buffer(0)]],
                         device const uchar* w [[buffer(1)]],
                         device const ulong* wtab [[buffer(2)]],
@@ -1545,7 +1684,30 @@ kernel void gg_moe_bf16(device const ushort* x [[buffer(0)]],
     if (tok >= a->AR) { yrow[n] = 0; return; }
     const device uchar* ew = a->table ? (const device uchar*)(ulong)wtab[lo]
                                       : w + lo * a->w_es;
-    const float v = gg_dot_type((int)a->type, ew + n * a->w_ld,
+    const int ty = (int)a->type;
+    const long start = off[lo], cnt = off[lo + 1] - start;
+    if ((ty == 4 || ty == 6) && cnt >= 2 && cnt <= 6) {
+        if (i != start) return;
+        int toks[6];
+        for (int j = 0; j < (int)cnt; ++j) {
+            const long fj = sorted[start + j];
+            const long tj = a->a_sorted ? start + j : fj / a->top_k;
+            toks[j] = (int)tj;
+        }
+        float out[6];
+        const device uchar* wrowp = ew + n * a->w_ld;
+        switch ((int)cnt) {
+            case 2: gg_dotN_type<2>(ty, wrowp, x, (int)a->x_ld, (int)a->K, toks, out); break;
+            case 3: gg_dotN_type<3>(ty, wrowp, x, (int)a->x_ld, (int)a->K, toks, out); break;
+            case 4: gg_dotN_type<4>(ty, wrowp, x, (int)a->x_ld, (int)a->K, toks, out); break;
+            case 5: gg_dotN_type<5>(ty, wrowp, x, (int)a->x_ld, (int)a->K, toks, out); break;
+            default: gg_dotN_type<6>(ty, wrowp, x, (int)a->x_ld, (int)a->K, toks, out); break;
+        }
+        for (int j = 0; j < (int)cnt; ++j)
+            y[(start + j) * a->y_ld + n] = gg_bf16(out[j]);
+        return;
+    }
+    const float v = gg_dot_type(ty, ew + n * a->w_ld,
                                 x + tok * a->x_ld, (int)a->K);
     yrow[n] = gg_bf16(v);
 }
@@ -1585,3 +1747,8 @@ GG_MV_KERNEL(gg_mv16_512_bf16, 16, 512)
 GG_MV_KERNEL(gg_mv12_640_bf16, 12, 640)
 GG_MV_KERNEL(gg_mv10_768_bf16, 10, 768)
 GG_MV_KERNEL(gg_mv8_1024_bf16, 8, 1024)
+GG_MVB_KERNEL(gg_mvb_256_bf16, 256)
+GG_MVB_KERNEL(gg_mvb_512_bf16, 512)
+GG_MVB_KERNEL(gg_mvb_640_bf16, 640)
+GG_MVB_KERNEL(gg_mvb_768_bf16, 768)
+GG_MVB_KERNEL(gg_mvb_1024_bf16, 1024)
