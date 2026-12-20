@@ -45,6 +45,11 @@ struct RopeA {
     int32_t hd, hrot, off, pairs, gptj;
     float sign;
 };
+struct RopeRtA {
+    int64_t xp, cp, cst, ps, rows, tab_rows, gy;
+    int32_t hd, hrot, off, n, block, fmt, sc;
+    float sign;
+};
 struct PoolA {
     int64_t sp, op, pgs;
     int32_t n, ratio, W, has_page;
@@ -71,6 +76,11 @@ struct PostA {
     int64_t xp, hp, ptp, cbp, op, rows;
     int32_t n, hc;
 };
+struct PostNormA {
+    int64_t xp, hp, ptp, cbp, op, pp, pst, x_ld, y_ld, rows;
+    int32_t n, hc, wf32;
+    float eps, wadd, mult;
+};
 struct DsSwiA { long gp, yp; int n; float limit; };
 struct WalkA {
     int64_t lpitch, astride, ppitch, kpitch, tpitch;
@@ -79,16 +89,17 @@ struct WalkA {
 };
 
 /* ---------------------------------------------------------------- Metal pipelines */
-enum { P_SCORE, P_CAND, P_TOPK, P_ATTN, P_ATTN_S, P_ROPE, P_POOL, P_COLLAPSE, P_MIX, P_NORM,
-       P_QUANT, P_POST, P_WALK, P_TOKMAP, P_GATE, P_QRT, P_ENTB, P_ENTF, P_RTR, P_VIT, P_PACK,
-       P_SPAN, P_EMB, P_SWIGLU, P_COUNT };
+enum { P_SCORE, P_CAND, P_TOPK, P_ATTN, P_ATTN_S, P_ROPE, P_ROPE_RT, P_POOL, P_COLLAPSE, P_MIX,
+       P_NORM, P_QUANT, P_POST, P_POSTN, P_WALK, P_TOKMAP, P_GATE, P_QRT, P_ENTB, P_ENTF, P_RTR,
+       P_VIT, P_PACK, P_SPAN, P_EMB, P_SWIGLU, P_COUNT };
 static const char* const kPipeNames[P_COUNT] = {
     "ds_index_score", "ds_index_candidates", "ds_index_topk", "ds_attn_sparse_sink",
-    "ds_attn_sparse_sink_768", "ds_rope_rows", "ds_softmax_pool", "ds_mhc_collapse",
-    "ds_mhc_mix", "ds_rmsnorm_row", "ds_quant_row", "ds_mhc_post", "ds_walk_step",
-    "ds_token_map", "ds_stream_gate_add", "ds_quant_roundtrip", "ds_entry_store_bf16",
-    "ds_entry_store_fp8", "ds_router_scored", "ds41_vit_rope2d", "ds41_pack3x3",
-    "ds41_span_rows", "ds_embed_lookup_planes", "ds_swiglu_clamped",
+    "ds_attn_sparse_sink_768", "ds_rope_rows", "ds_rope_rows_roundtrip", "ds_softmax_pool",
+    "ds_mhc_collapse", "ds_mhc_mix", "ds_rmsnorm_row", "ds_quant_row", "ds_mhc_post",
+    "ds_mhc_post_collapse_norm", "ds_walk_step", "ds_token_map", "ds_stream_gate_add",
+    "ds_quant_roundtrip", "ds_entry_store_bf16", "ds_entry_store_fp8", "ds_router_scored",
+    "ds41_vit_rope2d", "ds41_pack3x3", "ds41_span_rows", "ds_embed_lookup_planes",
+    "ds_swiglu_clamped",
 };
 
 static id<MTLLibrary> g_lib = nil;
@@ -753,6 +764,25 @@ int rope_rows_rt_m(const RadArgs* a, RadStream s) {
     if (!fz_quant_fmt(a, &fmt, &sc)) return RAD_E_UNSUPPORTED;
     if (block < 1 || n % block) return RAD_E_SHAPE;
     const int64_t xp = x->stride[0];
+    const bool lanes = r.gptj && !(r.hd & 1) && !(r.off & 1) &&
+                       (block == 1 || block == 2 || block == 4 || block == 8 || block == 16 ||
+                        block == 32);
+    if (lanes) {
+        void* bufs[3] = {nullptr, nullptr, nullptr};
+        int64_t offs[3] = {0, 0, 0};
+        if (!mslice_t(x, &bufs[0], &offs[0], "rope_rows_rt") ||
+            !mslice_t(cs, &bufs[1], &offs[1], "rope_rows_rt") ||
+            !mslice_t(pos, &bufs[2], &offs[2], "rope_rows_rt"))
+            return RAD_E_STRIDE;
+        RopeRtA args{};
+        args.xp = xp; args.cp = r.cp; args.cst = r.cst; args.ps = r.ps;
+        args.rows = M; args.tab_rows = r.tab_rows;
+        args.gy = M < 65535 ? M : 65535;
+        args.hd = r.hd; args.hrot = r.half; args.off = r.off; args.n = (int)n;
+        args.block = (int)block; args.fmt = fmt; args.sc = sc; args.sign = r.sign;
+        return mrun(P_ROPE_RT, "rope_rows_rt", s, bufs, offs, 3, &args, sizeof args, true,
+                    (uint32_t)((n + 255) / 256), (uint32_t)args.gy, 256);
+    }
     rc = rope_launch(x, cs, pos, xp, r.cp, r.cst, r.ps, M, r.tab_rows, r.hd, r.half,
                      r.off, r.pairs, r.gptj, r.sign, s, "rope_rows_rt rope");
     if (rc != RAD_OK) return rc;
@@ -820,28 +850,27 @@ int mhc_post_collapse_norm_m(const RadArgs* a, RadStream s) {
     if (My < rows) return RAD_E_SHAPE;
     const float eps = (float)r4d_getf(a, "eps", 1e-6), wadd = (float)r4d_getf(a, "wadd", 0.0);
     const float mult = (float)r4d_getf(a, "mult", 1.0);
-    void* bufs[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
-    int64_t offs[6] = {0, 0, 0, 0, 0, 0};
+    void* bufs[9] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    int64_t offs[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
     if (!mslice_t(xi, &bufs[0], &offs[0], "mhc_post_collapse_rmsnorm xi") ||
         !mslice_t(h, &bufs[1], &offs[1], "mhc_post_collapse_rmsnorm h") ||
         !mslice_t(po, &bufs[2], &offs[2], "mhc_post_collapse_rmsnorm post") ||
         !mslice_t(cb, &bufs[3], &offs[3], "mhc_post_collapse_rmsnorm comb") ||
-        !mslice_t(o, &bufs[4], &offs[4], "mhc_post_collapse_rmsnorm out"))
+        !mslice_t(o, &bufs[4], &offs[4], "mhc_post_collapse_rmsnorm out") ||
+        !mslice_t(pre, &bufs[5], &offs[5], "mhc_post_collapse_rmsnorm pre") ||
+        !mslice_t(x, &bufs[6], &offs[6], "mhc_post_collapse_rmsnorm x") ||
+        !mslice_t(w, &bufs[7], &offs[7], "mhc_post_collapse_rmsnorm w") ||
+        !mslice_t(y, &bufs[8], &offs[8], "mhc_post_collapse_rmsnorm y"))
         return RAD_E_STRIDE;
-    PostA pa{};
+    PostNormA pa{};
     pa.xp = xi->stride[0]; pa.hp = h->stride[0]; pa.ptp = po->stride[0];
-    pa.cbp = cb->stride[0]; pa.op = o->stride[0]; pa.rows = rows;
-    pa.n = (int)n; pa.hc = (int)hc;
-    const uint32_t cols = (uint32_t)(hc * n);
-    if (cols > UINT32_MAX) return RAD_E_SHAPE;
-    int rc = mrun(P_POST, "mhc_post_collapse_rmsnorm post", s, bufs, offs, 5, &pa,
-                  sizeof pa, false, cols, (uint32_t)rows, 32);
-    if (rc != RAD_OK) return rc;
-    rc = collapse_launch(o, pre, x, o->stride[0], pre->stride[0], pre->stride[1],
-                         x->stride[0], rows, (int)n, (int)hc, s, "mhc_post_collapse_rmsnorm collapse");
-    if (rc != RAD_OK) return rc;
-    return norm_launch(x, w, y, x->stride[0], y_ld, n, rows, w->dtype == RAD_F32, eps,
-                       wadd, mult, s, "mhc_post_collapse_rmsnorm norm");
+    pa.cbp = cb->stride[0]; pa.op = o->stride[0];
+    pa.pp = pre->stride[0]; pa.pst = pre->stride[1]; pa.x_ld = x->stride[0];
+    pa.y_ld = y_ld; pa.rows = rows;
+    pa.n = (int)n; pa.hc = (int)hc; pa.wf32 = w->dtype == RAD_F32 ? 1 : 0;
+    pa.eps = eps; pa.wadd = wadd; pa.mult = mult;
+    return mrun(P_POSTN, "mhc_post_collapse_rmsnorm", s, bufs, offs, 9, &pa, sizeof pa,
+                true, (uint32_t)rows, 1, 256);
 }
 
 /* ---------------------------------------------------------------- dspark_walk_step */

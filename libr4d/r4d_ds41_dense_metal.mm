@@ -28,13 +28,14 @@ struct DsArgmaxA { int64_t ld, n, tp, M; };
 enum {
     P_GB = 0, P_GB1 = 1, P_GB2 = 2, P_GB3 = 3, P_GB4 = 4, P_GB5 = 5, P_GB6 = 6,
     P_GF = 7, P_GF1 = 8, P_GF2 = 9, P_GF3 = 10, P_GF4 = 11, P_GF5 = 12, P_GF6 = 13,
-    P_NORM, P_MHC, P_CAST, P_ARGMAX, P_COUNT
+    P_FT1, P_FT2, P_FT3, P_FT4, P_NORM, P_MHC, P_CAST, P_ARGMAX, P_COUNT
 };
 static const char* const kPipeNames[P_COUNT] = {
     "ds_gemm_nt_bf16_m1", "ds_gemm_nt_bf16_m2", "ds_gemm_nt_bf16_m3", "ds_gemm_nt_bf16_m4",
     "ds_gemm_nt_bf16_m5", "ds_gemm_nt_bf16_m6", "ds_gemm_nt_bf16_m8",
     "ds_gemm_nt_f32_m1", "ds_gemm_nt_f32_m2", "ds_gemm_nt_f32_m3", "ds_gemm_nt_f32_m4",
     "ds_gemm_nt_f32_m5", "ds_gemm_nt_f32_m6", "ds_gemm_nt_f32_m8",
+    "ds_gemm_nt_f32_t1", "ds_gemm_nt_f32_t2", "ds_gemm_nt_f32_t3", "ds_gemm_nt_f32_t4",
     "ds_rmsnorm_bf16", "ds_mhc_post_bf16", "ds_cast_bf16", "ds_sample_argmax_f32",
 };
 
@@ -163,9 +164,39 @@ int dense_gemm_m(const RadArgs* a, RadStream s, bool f32_op) {
      * (the weight row read once per tile instead of once per activation row). */
     const int bucket = M == 1 ? 0 : M == 2 ? 1 : M == 3 ? 2 : M == 4 ? 3 : M == 5 ? 4 :
                        M == 6 ? 5 : 6;
-    const long long gy = bucket < 6 ? 1 : (M + 7) / 8;
+    long long gy = bucket < 6 ? 1 : (M + 7) / 8;
+    int which = (wmode ? P_GF : P_GB) + bucket;
+    if (f32_op) {
+        /* Enough threadgroups for the card (768 = ~10 groups/core at 80 cores, 4 warps each); at
+         * small N the exact MT=M bucket leaves ~100 groups, so split rows over fewer-row tiles
+         * instead. The per-warp k order is the same scalar order either way. */
+        const long long ng0 = (N + 3) / 4;
+        int mt = 0;
+        {
+            static const int cand_m8[5] = { 8, 4, 3, 2, 1 };
+            const int c6[5] = { M >= 6 ? 6 : 0, 4, 3, 2, 1 };
+            const int c5[5] = { M >= 5 ? 5 : 0, 4, 3, 2, 1 };
+            const int c4[5] = { M >= 4 ? 4 : 0, 3, 2, 1, 1 };
+            const int c3[5] = { M >= 3 ? 3 : 0, 2, 1, 1, 1 };
+            const int c2[5] = { M >= 2 ? 2 : 0, 1, 1, 1, 1 };
+            const int* cand = M > 6 ? cand_m8 : M == 6 ? c6 : M == 5 ? c5 : M == 4 ? c4 :
+                              M == 3 ? c3 : M == 2 ? c2 : nullptr;
+            mt = 1;
+            if (cand) {
+                for (int q = 0; q < 5; ++q) {
+                    if (cand[q] < 1 || cand[q] == cand[0] && q > 0) continue;
+                    const long long mtq = cand[q];
+                    if (ng0 * ((M + mtq - 1) / mtq) >= 768) { mt = (int)mtq; break; }
+                }
+            }
+        }
+        gy = (M + mt - 1) / mt;
+        if (mt > 6) mt = 8;
+        if (mt == 8) which = P_GF6;
+        else if (mt == M && M <= 6) which = P_GF + bucket;
+        else which = mt == 1 ? P_FT1 : mt == 2 ? P_FT2 : mt == 3 ? P_FT3 : P_FT4;
+    }
     if (gy > UINT32_MAX) return RAD_E_SHAPE;
-    const int which = (wmode ? P_GF : P_GB) + bucket;
     return mrun(which, who, s, bufs, offs, 3, &args, sizeof args,
                 (uint32_t)ng, (uint32_t)gy, 128);
 }

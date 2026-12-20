@@ -3403,6 +3403,17 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
             so.accepted[i] = acc;
             so.token[i]    = out[acc];
             so.eos[i]      = vocab_ && vocab_->is_eog(so.token[i]) ? 1 : 0;
+            /* Trace-only: the head's drafts against the tokens the target drew at the same
+             * verified positions, so a rejected slot reads as near-miss or garbage. Off at the
+             * default log level. */
+            if ((int)::rad::Log::Trace <= (int)::rad::log_level()) {
+                std::string dl, tl;
+                for (int32_t j = 0; j < e.n_spec; ++j) dl += " " + std::to_string(e.draft[j]);
+                for (int32_t j = 0; j <= e.n_spec; ++j)
+                    tl += " " + std::to_string(so.rows[(size_t)so.first_row[i] + (size_t)j]);
+                RAD_TRACE("verify req %llu: n_spec %d accepted %d | draft %s | target %s",
+                          (unsigned long long)e.req->id, e.n_spec, acc, dl.c_str(), tl.c_str());
+            }
             if (tree) {
                 if (so.path.empty()) so.path.assign(plan.e.size() * RAD_SCHED_MAX_SPEC, 0);
                 for (int32_t t = 0; t < acc; ++t) so.path[i * RAD_SCHED_MAX_SPEC + t] = path[t];

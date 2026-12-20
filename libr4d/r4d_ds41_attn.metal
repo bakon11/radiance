@@ -580,6 +580,44 @@ struct DsRopeA {
     row[ib] = ds_bf16(va * sn + vb * c);
 }
 
+/* rope_rows then quant_roundtrip in one pass, in place: quant_group_kernel's shape (a thread a
+ * column, rows over grid.y); a rotated column takes its gptj partner (the other lane of its
+ * even/odd pair, the same simdgroup) by a shuffle, forms its half of rope_rows' pair and rounds it
+ * as rope_rows stores it, then folds the stored value into the block amax. */ 
+struct DsRopeRtA {
+    long xp, cp, cst, ps, rows, tab_rows, gy;
+    int hd, hrot, off, n, block, fmt, sc;
+    float sign;
+};
+[[kernel]] void ds_rope_rows_roundtrip(device ushort* x [[buffer(0)]], device const float* cs [[buffer(1)]],
+                                       device const int* pos [[buffer(2)]], constant DsRopeRtA* a [[buffer(3)]],
+                                       uint2 grp [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]]) {
+    const int col = (int)(grp.x * 256u + tid);
+    const bool in = col < a->n;
+    const int hh = col / a->hd, d = col - hh * a->hd - a->off;
+    const bool rot = in && d >= 0 && d < 2 * a->hrot;
+    const int i = d >> 1;
+    const bool is_a = (d & 1) == 0;
+    for (long m = (long)grp.y; m < a->rows; m += a->gy) {
+        device ushort* row = x + m * a->xp;
+        const uint32_t h = in ? (uint32_t)row[col] : 0u;
+        const uint32_t hp = (uint32_t)simd_shuffle_xor(h, (ushort)1);
+        float v = ds_bf((u16)h);
+        const long p = pos[m * a->ps];
+        if (rot && p >= 0 && p < a->tab_rows) {
+            const float c = cs[p * a->cp + (long)i * a->cst];
+            const float sn = a->sign * cs[p * a->cp + (long)(a->hrot + i) * a->cst];
+            const float va = is_a ? v : ds_bf((u16)hp), vb = is_a ? ds_bf((u16)hp) : v;
+            v = ds_bf(is_a ? ds_bf16(va * c - vb * sn) : ds_bf16(va * sn + vb * c));
+        }
+        float af = fabs(v);
+        af = (af == af) ? af : 0.0f;
+        const float amax = ds_xor_maxf((u32)a->block, af);
+        if (in) row[col] = ds_bf16(ds_roundtrip(v, ds_block_scale(amax, a->fmt, a->sc), a->fmt));
+    }
+}
+
 /* ===================================================== softmax_pool */
 struct DsPoolA {
     long sp, op, pgs;
@@ -854,6 +892,104 @@ struct DsPostA {
     const float xv = ds_bf(xi[m * a->xp + i]);
     u = u + pk * xv;
     out[m * a->op + k * a->n + i] = f2bf_nq(u);
+}
+
+/* ===================================================== internal mhc_post -> collapse -> rmsnorm */
+struct DsPostNormA {
+    long xp, hp, ptp, cbp, op, pp, pst, x_ld, y_ld, rows;
+    int n, hc, wf32;
+    float eps, wadd, mult;
+};
+/* One threadgroup a row: a thread forms every output stream k for its columns (the post order),
+ * stores it, collapses the stored values (pre * out over k), stores x and folds the stored bf16
+ * into the sum of squares in the norm's own partition order; the second pass reads x back. */
+template <int HC>
+static inline void ds_post_collapse_norm_body(device const ushort* xi, device const ushort* h,
+                                              device const float* post, device const float* comb,
+                                              device ushort* out, device const float* pre,
+                                              device ushort* x, device const void* w, device ushort* y,
+                                              constant DsPostNormA* a, long m, uint tid,
+                                              threadgroup float* wsum) {
+    const long n = a->n;
+    const device float* wf = (const device float*)w;
+    const device ushort* wb = (const device ushort*)w;
+    float pj[HC], pk[HC], cb[HC][HC];
+#pragma unroll
+    for (int k = 0; k < HC; ++k) {
+        pj[k] = pre[m * a->pp + (long)k * a->pst];
+        pk[k] = post[m * a->ptp + (long)k];
+#pragma unroll
+        for (int j = 0; j < HC; ++j) cb[j][k] = comb[m * a->cbp + (long)j * HC + k];
+    }
+    const device ushort* xir = xi + m * a->xp;
+    const device ushort* hr = h + m * a->hp;
+    device ushort* orow = out + m * a->op;
+    device ushort* xr = x + (long)m * a->x_ld;
+    float ss = 0.0f;
+    for (long i = (long)tid; i < n; i += 256) {
+        ushort hv[HC];
+#pragma unroll
+        for (int j = 0; j < HC; ++j) hv[j] = hr[(long)j * n + i];
+        const float xv = ds_bf(xir[i]);
+        float v = 0.0f;
+#pragma unroll
+        for (int k = 0; k < HC; ++k) {
+            float u = 0.0f;
+#pragma unroll
+            for (int j = 0; j < HC; ++j) {
+                const float prod = cb[j][k] * ds_bf(hv[j]);
+                u = u + prod;
+            }
+            u = u + pk[k] * xv;
+            const ushort o = f2bf_nq(u);
+            orow[(long)k * n + i] = o;
+            const float od = ds_bf(o);
+            const float prod = pj[k] * od;
+            v = v + prod;
+        }
+        const ushort b = ds_bf16(v);
+        xr[i] = b;
+        const float bv = ds_bf(b);
+        ss = ss + bv * bv;
+    }
+    const float wv = ds_wave_sum(ss);
+    if ((tid & 31u) == 0) wsum[tid >> 5] = wv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (int q = 0; q < 8; ++q) total = total + wsum[q];
+    const float rstd = 1.0f / sqrt(total / (float)n + a->eps);
+    device ushort* yr = y + (long)m * a->y_ld;
+    for (long i = (long)tid; i < n; i += 256) {
+        const float v2 = ds_bf(xr[i]);
+        const float g = a->wf32 ? wf[i] : ds_bf(wb[i]);
+        const float o2 = v2 * rstd * (g + a->wadd) * a->mult;
+        yr[i] = f2bf_nq(o2);
+    }
+}
+[[kernel]] void ds_mhc_post_collapse_norm(device const ushort* xi [[buffer(0)]],
+                                          device const ushort* h [[buffer(1)]],
+                                          device const float* post [[buffer(2)]],
+                                          device const float* comb [[buffer(3)]],
+                                          device ushort* out [[buffer(4)]],
+                                          device const float* pre [[buffer(5)]],
+                                          device ushort* x [[buffer(6)]],
+                                          device const void* w [[buffer(7)]],
+                                          device ushort* y [[buffer(8)]],
+                                          constant DsPostNormA* a [[buffer(9)]],
+                                          uint rowg [[threadgroup_position_in_grid]],
+                                          uint tid [[thread_index_in_threadgroup]]) {
+    const long m = (long)rowg;
+    if (m >= a->rows) return;
+    threadgroup float wsum[8];
+    switch (a->hc) {
+        case 2: ds_post_collapse_norm_body<2>(xi, h, post, comb, out, pre, x, w, y, a, m, tid, wsum); break;
+        case 3: ds_post_collapse_norm_body<3>(xi, h, post, comb, out, pre, x, w, y, a, m, tid, wsum); break;
+        case 4: ds_post_collapse_norm_body<4>(xi, h, post, comb, out, pre, x, w, y, a, m, tid, wsum); break;
+        case 5: ds_post_collapse_norm_body<5>(xi, h, post, comb, out, pre, x, w, y, a, m, tid, wsum); break;
+        case 6: ds_post_collapse_norm_body<6>(xi, h, post, comb, out, pre, x, w, y, a, m, tid, wsum); break;
+        case 7: ds_post_collapse_norm_body<7>(xi, h, post, comb, out, pre, x, w, y, a, m, tid, wsum); break;
+        default: ds_post_collapse_norm_body<8>(xi, h, post, comb, out, pre, x, w, y, a, m, tid, wsum); break;
+    }
 }
 
 /* ===================================================== dspark_walk_step (one block a sequence) */

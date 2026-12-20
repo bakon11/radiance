@@ -122,6 +122,11 @@ DS_GEMM_KERNEL(ds_gemm_nt_f32_m4, 4, false, float)
 DS_GEMM_KERNEL(ds_gemm_nt_f32_m5, 5, false, float)
 DS_GEMM_KERNEL(ds_gemm_nt_f32_m6, 6, false, float)
 DS_GEMM_KERNEL(ds_gemm_nt_f32_m8, 8, true, float)
+/* Guarded row tiles for small-N f32 shapes where the exact buckets hold too few threadgroups. */
+DS_GEMM_KERNEL(ds_gemm_nt_f32_t1, 1, true, float)
+DS_GEMM_KERNEL(ds_gemm_nt_f32_t2, 2, true, float)
+DS_GEMM_KERNEL(ds_gemm_nt_f32_t3, 3, true, float)
+DS_GEMM_KERNEL(ds_gemm_nt_f32_t4, 4, true, float)
 
 /* rmsnorm: y = x * rsqrt(mean(x^2) + eps) * (w + wadd) * mult, bf16 x / y. */
 kernel void ds_rmsnorm_bf16(device const ushort* x [[buffer(0)]],
