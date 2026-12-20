@@ -48,6 +48,8 @@ static id<MTLComputePipelineState> g_pipe_moe = nil;
 static id<MTLComputePipelineState> g_pipe_embed = nil;
 static id<MTLComputePipelineState> g_pipe_mv[5] = {nil, nil, nil, nil, nil};
 static id<MTLComputePipelineState> g_pipe_mvb[5] = {nil, nil, nil, nil, nil};
+static id<MTLComputePipelineState> g_pipe_mv_f32[5] = {nil, nil, nil, nil, nil};
+static id<MTLComputePipelineState> g_pipe_mvb_f32[5] = {nil, nil, nil, nil, nil};
 static std::once_flag g_init_once;
 static bool g_init_ok = false;
 
@@ -94,9 +96,22 @@ static void metal_init() {
             g_pipe_mvb[2]     = make_pipe(dev, @"gg_mvb_640_bf16");
             g_pipe_mvb[3]     = make_pipe(dev, @"gg_mvb_768_bf16");
             g_pipe_mvb[4]     = make_pipe(dev, @"gg_mvb_1024_bf16");
+            g_pipe_mv_f32[0]  = make_pipe(dev, @"gg_mv32_256_f32");
+            g_pipe_mv_f32[1]  = make_pipe(dev, @"gg_mv16_512_f32");
+            g_pipe_mv_f32[2]  = make_pipe(dev, @"gg_mv12_640_f32");
+            g_pipe_mv_f32[3]  = make_pipe(dev, @"gg_mv10_768_f32");
+            g_pipe_mv_f32[4]  = make_pipe(dev, @"gg_mv8_1024_f32");
+            g_pipe_mvb_f32[0] = make_pipe(dev, @"gg_mvb_256_f32");
+            g_pipe_mvb_f32[1] = make_pipe(dev, @"gg_mvb_512_f32");
+            g_pipe_mvb_f32[2] = make_pipe(dev, @"gg_mvb_640_f32");
+            g_pipe_mvb_f32[3] = make_pipe(dev, @"gg_mvb_768_f32");
+            g_pipe_mvb_f32[4] = make_pipe(dev, @"gg_mvb_1024_f32");
             g_init_ok = g_pipe_dense_bf16 && g_pipe_dense_f32 && g_pipe_moe && g_pipe_embed &&
                         g_pipe_mv[0] && g_pipe_mv[1] && g_pipe_mv[2] && g_pipe_mv[3] && g_pipe_mv[4] &&
-                        g_pipe_mvb[0] && g_pipe_mvb[1] && g_pipe_mvb[2] && g_pipe_mvb[3] && g_pipe_mvb[4];
+                        g_pipe_mvb[0] && g_pipe_mvb[1] && g_pipe_mvb[2] && g_pipe_mvb[3] && g_pipe_mvb[4] &&
+                        g_pipe_mv_f32[0] && g_pipe_mv_f32[1] && g_pipe_mv_f32[2] && g_pipe_mv_f32[3] &&
+                        g_pipe_mv_f32[4] && g_pipe_mvb_f32[0] && g_pipe_mvb_f32[1] && g_pipe_mvb_f32[2] &&
+                        g_pipe_mvb_f32[3] && g_pipe_mvb_f32[4];
         }
     });
 }
@@ -119,6 +134,16 @@ static id<MTLComputePipelineState> metal_pipe(int which) {
         case 11: return g_pipe_mvb[2];
         case 12: return g_pipe_mvb[3];
         case 13: return g_pipe_mvb[4];
+        case 14: return g_pipe_mv_f32[0];
+        case 15: return g_pipe_mv_f32[1];
+        case 16: return g_pipe_mv_f32[2];
+        case 17: return g_pipe_mv_f32[3];
+        case 18: return g_pipe_mv_f32[4];
+        case 19: return g_pipe_mvb_f32[0];
+        case 20: return g_pipe_mvb_f32[1];
+        case 21: return g_pipe_mvb_f32[2];
+        case 22: return g_pipe_mvb_f32[3];
+        case 23: return g_pipe_mvb_f32[4];
         default: return nil;
     }
 }
@@ -201,24 +226,25 @@ int gg_gemm_m(const RadArgs* a, RadStream s, const char* nN, const char* nK, boo
         metal_slice(y->data, ybytes, &bufs[2], &offs[2], "gemm_nt_ggml y") != RAD_OK)
         return RAD_E_STRIDE;
     GgMatArgsM ma{(long)x_ld, (long)w_ld, (long)y_ld, (long)M, (long)N, (long)K, (long)ty};
-    /* M = 1 bf16 gemv: exact-order multi-row threadgroup kernel (see gg_mv_rows): R rows share
-     * one threadgroup, one 32-lane warp a row, sized to the 32 KiB threadgroup-memory pool. */
-    if (!logits && M == 1 && K <= 8192) {
+    /* M = 1: exact-order multi-row threadgroup kernel (see gg_mv_rows): R rows share one
+     * threadgroup, one 32-lane warp a row, sized to the 32 KiB threadgroup-memory pool. Logits
+     * write f32 (pipes +10), gemm_nt_ggml bf16. */
+    if (M == 1 && K <= 8192) {
         const long long ng = K / 8;  /* group sums a row: uk * 4 */
         const int which = ng <= 256 ? 4 : ng <= 512 ? 5 : ng <= 640 ? 6 : ng <= 768 ? 7 : 8;
         const long long R = which == 4 ? 32 : which == 5 ? 16 : which == 6 ? 12 : which == 7 ? 10 : 8;
-        return metal_launch("gemm_nt_ggml", metal_pipe(which), s, bufs, offs, 3, &ma,
-                            sizeof ma, (int)((N + R - 1) / R), 1, true, (int)(R * 32));
+        return metal_launch("gemm_nt_ggml", metal_pipe(which + (logits ? 10 : 0)), s, bufs, offs, 3,
+                            &ma, sizeof ma, (int)((N + R - 1) / R), 1, true, (int)(R * 32));
     }
-    /* M = 2..6 verify batch: one threadgroup per output row n over NGW/4 threads (one weight
-     * unit per lane), exact scalar group order preserved (gg_mvb*). */
-    if (!logits && M >= 2 && M <= 6 && K <= 8192) {
+    /* M = 2..6 batch: one threadgroup per output row n over NGW/4 threads (one weight unit per
+     * lane), exact scalar group order preserved (gg_mvb*). */
+    if (M >= 2 && M <= 6 && K <= 8192) {
         const long long ng = K / 8;
         const int which = ng <= 256 ? 9 : ng <= 512 ? 10 : ng <= 640 ? 11 : ng <= 768 ? 12 : 13;
         const long long T = which == 9 ? 64 : which == 10 ? 128 : which == 11 ? 160 :
                             which == 12 ? 192 : 256;
-        return metal_launch("gemm_nt_ggml", metal_pipe(which), s, bufs, offs, 3, &ma,
-                            sizeof ma, (int)N, 1, true, (int)T);
+        return metal_launch("gemm_nt_ggml", metal_pipe(which + (logits ? 10 : 0)), s, bufs, offs, 3,
+                            &ma, sizeof ma, (int)N, 1, true, (int)T);
     }
     return metal_launch("gemm_nt_ggml", metal_pipe(logits ? 1 : 0), s, bufs, offs, 3, &ma,
                         sizeof ma, (int)N, (int)M);

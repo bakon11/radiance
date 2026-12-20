@@ -79,16 +79,16 @@ struct WalkA {
 };
 
 /* ---------------------------------------------------------------- Metal pipelines */
-enum { P_SCORE, P_CAND, P_TOPK, P_ATTN, P_ROPE, P_POOL, P_COLLAPSE, P_MIX, P_NORM, P_QUANT,
-       P_POST, P_WALK, P_TOKMAP, P_GATE, P_QRT, P_ENTB, P_ENTF, P_RTR, P_VIT, P_PACK, P_SPAN,
-       P_EMB, P_SWIGLU, P_COUNT };
+enum { P_SCORE, P_CAND, P_TOPK, P_ATTN, P_ATTN_S, P_ROPE, P_POOL, P_COLLAPSE, P_MIX, P_NORM,
+       P_QUANT, P_POST, P_WALK, P_TOKMAP, P_GATE, P_QRT, P_ENTB, P_ENTF, P_RTR, P_VIT, P_PACK,
+       P_SPAN, P_EMB, P_SWIGLU, P_COUNT };
 static const char* const kPipeNames[P_COUNT] = {
     "ds_index_score", "ds_index_candidates", "ds_index_topk", "ds_attn_sparse_sink",
-    "ds_rope_rows", "ds_softmax_pool", "ds_mhc_collapse", "ds_mhc_mix", "ds_rmsnorm_row",
-    "ds_quant_row", "ds_mhc_post", "ds_walk_step", "ds_token_map", "ds_stream_gate_add",
-    "ds_quant_roundtrip", "ds_entry_store_bf16", "ds_entry_store_fp8", "ds_router_scored",
-    "ds41_vit_rope2d", "ds41_pack3x3", "ds41_span_rows", "ds_embed_lookup_planes",
-    "ds_swiglu_clamped",
+    "ds_attn_sparse_sink_768", "ds_rope_rows", "ds_softmax_pool", "ds_mhc_collapse",
+    "ds_mhc_mix", "ds_rmsnorm_row", "ds_quant_row", "ds_mhc_post", "ds_walk_step",
+    "ds_token_map", "ds_stream_gate_add", "ds_quant_roundtrip", "ds_entry_store_bf16",
+    "ds_entry_store_fp8", "ds_router_scored", "ds41_vit_rope2d", "ds41_pack3x3",
+    "ds41_span_rows", "ds_embed_lookup_planes", "ds_swiglu_clamped",
 };
 
 static id<MTLLibrary> g_lib = nil;
@@ -455,8 +455,9 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
     args.lf8 = lf8 ? 1 : 0; args.comp = comp ? 1 : 0; args.scale = scale;
     const uint64_t groups = (uint64_t)q->shape[0] * (uint64_t)H;
     if (groups > UINT32_MAX) return RAD_E_SHAPE;
-    return mrun(P_ATTN, "attn_sparse_sink", s, bufs, offs, 11, &args, sizeof args, true,
-                (uint32_t)groups, 1, 512);
+    const bool small = args.nk <= 768;
+    return mrun(small ? P_ATTN_S : P_ATTN, "attn_sparse_sink", s, bufs, offs, 11, &args,
+                sizeof args, true, (uint32_t)groups, 1, small ? 640 : 512);
 }
 
 /* ---------------------------------------------------------------- rope_rows */
@@ -1077,8 +1078,8 @@ int stream_gate_m75(const RadArgs* a, RadStream s) {
     args.has_mask = has_mask ? 1 : 0; args.eps = eps; args.ge = ge;
     const int64_t total = hc * rows;
     if (total < 1 || total > UINT32_MAX) return RAD_E_SHAPE;
-    return mrun(P_GATE, "stream_gate_add", s, bufs, offs, 6, &args, sizeof args, false,
-                (uint32_t)total, 1, 64);
+    return mrun(P_GATE, "stream_gate_add", s, bufs, offs, 6, &args, sizeof args, true,
+                (uint32_t)total, 1, 256);
 }
 
 int quant_roundtrip_m75(const RadArgs* a, RadStream s) {

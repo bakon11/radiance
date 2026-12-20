@@ -1,7 +1,8 @@
 /* r4d_ds41_dense_metal.mm -- Metal launch path of the DS41 dense rows (slice 77): the plain
- * bf16 gemm_nt (q_b/wo_b), gemm_nt_f32 (compressor) and rmsnorm_bf16 ops. The MSL is
- * r4d_ds41_dense.metal, embedded at configure time; each shim validates as its generic/HIP row
- * does and launches one pipeline per row. */
+ * bf16 gemm_nt (q_b/wo_b), gemm_nt_f32 (compressor), rmsnorm_bf16, mhc_post_bf16, the bf16->bf16
+ * staging cast and sample_argmax (slice 85). The MSL is r4d_ds41_dense.metal, embedded at
+ * configure time; each shim validates as its generic/HIP row does and launches one pipeline per
+ * row. */
 #include "r4d_plugin.h"
 #include "rad_metal.h"
 
@@ -21,10 +22,20 @@ namespace {
 struct DsDenseGemmA { int64_t x_ld, w_ld, y_ld, M, N, K, ng; int32_t yf32; };
 struct DsDenseNormA { int64_t x_ld, y_ld, n, M; int32_t wmode; float eps, wadd, mult; };
 struct DsMhcPostA { int64_t M, n, hc, xp, hp, pp, cp, op; };
+struct DsCastA { int64_t xp, yp, n, M; };
+struct DsArgmaxA { int64_t ld, n, tp, M; };
 
-enum { P_GEMM_BF16, P_GEMM_F32, P_NORM, P_MHC, P_COUNT };
+enum {
+    P_GB = 0, P_GB1 = 1, P_GB2 = 2, P_GB3 = 3, P_GB4 = 4, P_GB5 = 5, P_GB6 = 6,
+    P_GF = 7, P_GF1 = 8, P_GF2 = 9, P_GF3 = 10, P_GF4 = 11, P_GF5 = 12, P_GF6 = 13,
+    P_NORM, P_MHC, P_CAST, P_ARGMAX, P_COUNT
+};
 static const char* const kPipeNames[P_COUNT] = {
-    "ds_gemm_nt_bf16", "ds_gemm_nt_f32", "ds_rmsnorm_bf16", "ds_mhc_post_bf16",
+    "ds_gemm_nt_bf16_m1", "ds_gemm_nt_bf16_m2", "ds_gemm_nt_bf16_m3", "ds_gemm_nt_bf16_m4",
+    "ds_gemm_nt_bf16_m5", "ds_gemm_nt_bf16_m6", "ds_gemm_nt_bf16_m8",
+    "ds_gemm_nt_f32_m1", "ds_gemm_nt_f32_m2", "ds_gemm_nt_f32_m3", "ds_gemm_nt_f32_m4",
+    "ds_gemm_nt_f32_m5", "ds_gemm_nt_f32_m6", "ds_gemm_nt_f32_m8",
+    "ds_rmsnorm_bf16", "ds_mhc_post_bf16", "ds_cast_bf16", "ds_sample_argmax_f32",
 };
 
 static id<MTLLibrary> g_lib = nil;
@@ -144,12 +155,19 @@ int dense_gemm_m(const RadArgs* a, RadStream s, bool f32_op) {
         !mslice_t(y, &bufs[2], &offs[2], who))
         return RAD_E_STRIDE;
     const long long ng = (N + 3) / 4;
-    if (ng > UINT32_MAX || (long long)M > (long long)UINT32_MAX / ng) return RAD_E_SHAPE;
+    if (ng > UINT32_MAX || (long long)M > (long long)UINT32_MAX) return RAD_E_SHAPE;
     DsDenseGemmA args{};
     args.x_ld = x_ld; args.w_ld = w_ld; args.y_ld = y_ld;
     args.M = M; args.N = N; args.K = K; args.ng = ng; args.yf32 = yf32;
-    return mrun(wmode ? P_GEMM_F32 : P_GEMM_BF16, who, s, bufs, offs, 3, &args, sizeof args,
-                (uint32_t)(ng * M), 1, 128);
+    /* Row-tile bucket: M <= 6 gets its exact template, taller matrices tile 8 rows a threadgroup
+     * (the weight row read once per tile instead of once per activation row). */
+    const int bucket = M == 1 ? 0 : M == 2 ? 1 : M == 3 ? 2 : M == 4 ? 3 : M == 5 ? 4 :
+                       M == 6 ? 5 : 6;
+    const long long gy = bucket < 6 ? 1 : (M + 7) / 8;
+    if (gy > UINT32_MAX) return RAD_E_SHAPE;
+    const int which = (wmode ? P_GF : P_GB) + bucket;
+    return mrun(which, who, s, bufs, offs, 3, &args, sizeof args,
+                (uint32_t)ng, (uint32_t)gy, 128);
 }
 
 /* rmsnorm: y = x * rsqrt(mean(x^2) + eps) * (w + wadd) * mult, bf16 x / y. */
@@ -243,4 +261,55 @@ extern "C" int r4d_rad_mhc_post_bf16(const RadArgs* a, RadStream s) {
     args.xp = xp; args.hp = hp; args.pp = pp; args.cp = cp; args.op = op;
     return mrun(P_MHC, "mhc_post", s, bufs, offs, 5, &args, sizeof args,
                 (uint32_t)((total + 255) / 256), 1, 256);
+}
+
+/* cast bf16 -> bf16: same-dtype strided row copy (slice 85). */
+extern "C" int r4d_rad_cast_bf16(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 2) return RAD_E_INVAL;
+    const RadTensor *x = r4d_opt(a, 0), *y = r4d_opt(a, 1);
+    if (!x || !y || !x->data || !y->data) return RAD_E_INVAL;
+    if (x->dtype != RAD_BF16 || y->dtype != RAD_BF16) return RAD_E_DTYPE;
+    const long long n = r4d_geti_or(a, "n", y->rank >= 1 ? y->shape[y->rank - 1] : 0);
+    if (n < 1 || n > INT_MAX) return RAD_E_SHAPE;
+    long long M = 0, Mx = 0;
+    const long long y_ld = r4d_rows_pitch(y, n, &M);
+    const long long x_ld = r4d_rows_pitch(x, n, &Mx);
+    if (y_ld < 0 || x_ld < 0) return RAD_E_STRIDE;
+    if (M < 1 || Mx < M || x_ld < n || y_ld < n || M > UINT32_MAX || n > UINT32_MAX)
+        return RAD_E_SHAPE;
+    void* bufs[2] = {nullptr, nullptr};
+    int64_t offs[2] = {0, 0};
+    if (!mslice_t(x, &bufs[0], &offs[0], "cast x") ||
+        !mslice_t(y, &bufs[1], &offs[1], "cast y")) return RAD_E_STRIDE;
+    DsCastA args{};
+    args.xp = x_ld; args.yp = y_ld; args.n = n; args.M = M;
+    return mrun(P_CAST, "cast", s, bufs, offs, 2, &args, sizeof args,
+                (uint32_t)((n + 255) / 256), (uint32_t)M, 256);
+}
+
+/* sample_argmax (slice 85): greedy pick over f32 logits, ties to the lowest id. */
+extern "C" int r4d_rad_sample_argmax_f32(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor *lg = r4d_opt(a, 0), *tok = r4d_opt(a, 2);
+    if (!lg || !tok || !lg->data || !tok->data) return RAD_E_INVAL;
+    if (lg->dtype != RAD_F32 || tok->dtype != RAD_I32) return RAD_E_DTYPE;
+    const long long n_vocab = r4d_geti_or(a, "n_vocab", lg->rank >= 1 ? lg->shape[lg->rank - 1] : 0);
+    if (n_vocab < 1 || n_vocab > 0x7fffffffLL) return RAD_E_SHAPE;
+    /* rows come from the tensor, not the straight-line M param (the engine hands the band max) */
+    long long M = 0;
+    const long long ld = r4d_rows_pitch(lg, n_vocab, &M);
+    if (ld < 0) return RAD_E_STRIDE;
+    if (M < 1 || M > 65535 || ld < n_vocab) return RAD_E_SHAPE;
+    if (tok->rank < 1 || tok->rank > RAD_MAX_RANK || !r4d_contig(tok) ||
+        rad_tensor_numel(tok) < M)
+        return RAD_E_SHAPE;
+    const long long tp = tok->stride[0];
+    void* bufs[2] = {nullptr, nullptr};
+    int64_t offs[2] = {0, 0};
+    if (!mslice_t(lg, &bufs[0], &offs[0], "sample_argmax lg") ||
+        !mslice_t(tok, &bufs[1], &offs[1], "sample_argmax tok")) return RAD_E_STRIDE;
+    DsArgmaxA args{};
+    args.ld = ld; args.n = n_vocab; args.tp = tp; args.M = M;
+    return mrun(P_ARGMAX, "sample_argmax", s, bufs, offs, 2, &args, sizeof args,
+                (uint32_t)M, 1, 256);
 }

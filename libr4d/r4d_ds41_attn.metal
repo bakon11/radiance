@@ -378,14 +378,23 @@ struct DsAttnA {
     int nwbt, bs, ncbt, cbs, ratio, S, M, H, win, nk, cslot, lf8, comp;
     float scale;
 };
-[[kernel]] void ds_attn_sparse_sink(device const ushort* q [[buffer(0)]], device const ushort* wc [[buffer(1)]],
-                                    device const int* wbt [[buffer(2)]], device const int* wused [[buffer(3)]],
-                                    device const ushort* cc [[buffer(4)]], device const int* cbt [[buffer(5)]],
-                                    device const int* sel [[buffer(6)]], device const int* pos [[buffer(7)]],
-                                    device const int* cu [[buffer(8)]], device const float* sink [[buffer(9)]],
-                                    device ushort* out [[buffer(10)]], constant DsAttnA* a [[buffer(11)]],
-                                    uint grp [[threadgroup_position_in_grid]],
-                                    uint tid [[thread_position_in_threadgroup]]) {
+/* One threadgroup a (row, head): 512 threads, a query of 512 dims staged to shared memory. Two
+ * shared sizes: NKMAX 768 covers the DS41 window + topk (128 + 512) at ~8 KiB, which lets more
+ * than one threadgroup live on a core; NKMAX 3072 is the general bound. The max reduction uses
+ * the warp tree + 16 shared floats (one barrier instead of nine); the denominators and the output
+ * sum keep the scalar key order, so the arithmetic is the slice-81 kernel's. */
+template <int NKMAX, int NT>
+static inline void ds_attn_body(device const ushort* q, device const ushort* wc,
+                                device const int* wbt, device const int* wused,
+                                device const ushort* cc, device const int* cbt,
+                                device const int* sel, device const int* pos,
+                                device const int* cu, device const float* sink,
+                                device ushort* out, constant DsAttnA* a,
+                                uint grp, uint tid,
+                                threadgroup float* sp, threadgroup u32* koff,
+                                threadgroup float* red, threadgroup uint4* qv,
+                                threadgroup float* e4,
+                                threadgroup float* smx_p, threadgroup float* sden_p) {
     const uint m = grp / (uint)a->H, hh = grp % (uint)a->H;
     if (m >= (uint)a->M || hh >= (uint)a->H) return;
     const long lm = (long)m;
@@ -395,20 +404,14 @@ struct DsAttnA {
     lr = lr < 0 ? 0 : (lr >= a->M ? a->M - 1 : lr);
     const long first = pos[lr * a->ps] + 1 - (long)wused[(long)s * a->wus];
     const int nk = a->nk, win = a->win;
-    threadgroup float sp[3072];
-    threadgroup u32 koff[3072];
-    threadgroup float red[512];
-    threadgroup float smx_s, sden_s;
-    threadgroup uint4 qv[64];
-    threadgroup float e4[256];
     threadgroup ushort* qs = (threadgroup ushort*)qv;
-    qs[tid] = q[lm * a->qr + (long)hh * 512L + tid];
+    if (tid < 512) qs[tid] = q[lm * a->qr + (long)hh * 512L + tid];
     if (tid < 256) e4[tid] = ds_e4m3(tid);
     const device uchar* cc8 = (const device uchar*)cc;
     const device ushort* cc16 = (const device ushort*)cc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     /* offsets per key */
-    for (int k = (int)tid; k < nk; k += 512) {
+    for (int k = (int)tid; k < nk; k += NT) {
         u32 off = 0xffffffffu;
         if (k < win) {
             const long j = p - win + 1 + k;
@@ -467,47 +470,90 @@ struct DsAttnA {
     threadgroup_barrier(mem_flags::mem_threadgroup);
     /* max over scores, floored at -1e30 (a NaN never wins) */
     float mx = -1e30f;
-    for (int k = (int)tid; k < nk; k += 512) {
+    for (int k = (int)tid; k < nk; k += NT) {
         const float v = sp[k];
         if (mx < v) mx = v;
     }
-    red[tid] = mx;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint st = 256; st > 0; st >>= 1) {
-        if (tid < st) {
-            if (red[tid] < red[tid + st]) red[tid] = red[tid + st];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (ushort off = 16; off > 0; off >>= 1) {
+        const float o = simd_shuffle_xor(mx, off);
+        if (mx < o) mx = o;
     }
-    if (tid == 0) smx_s = red[0];
+    if ((tid & 31u) == 0) red[tid >> 5] = mx;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float mxa = smx_s;
-    for (int k = (int)tid; k < nk; k += 512)
+    if (tid == 0) {
+        float mm = red[0];
+        for (int w = 1; w < NT / 32; ++w)
+            if (mm < red[w]) mm = red[w];
+        *smx_p = mm;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mxa = *smx_p;
+    for (int k = (int)tid; k < nk; k += NT)
         sp[k] = (koff[k] != 0xffffffffu) ? precise::exp(sp[k] - mxa) : 0.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
         float sum = 0.0f;
         for (int k = 0; k < nk; ++k) sum = sum + sp[k];
         sum = sum + precise::exp(sink[(long)hh * a->sks] - mxa);
-        sden_s = sum;
+        *sden_p = sum;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float den = sden_s;
-    float acc = 0.0f;
-    for (int k = 0; k < nk; ++k) {
-        const float pk = sp[k];
-        const u32 off = koff[k];
-        if (pk != 0.0f && off != 0xffffffffu) {
-            float kv;
-            if (k < win) kv = ds_bf(wc[off + tid]);
-            else if (a->lf8) kv = e4[cc8[off + tid]] * e4[cc8[off + 512 + (tid >> 4)]];
-            else kv = ds_bf(cc16[off + tid]);
-            const float prod = pk * kv;
-            acc = acc + prod;
+    const float den = *sden_p;
+    if (tid < 512) {
+        float acc = 0.0f;
+        const int wn = nk < win ? nk : win;
+        for (int k = 0; k < wn; ++k) {
+            const float pk = sp[k];
+            const u32 off = koff[k];
+            if (pk != 0.0f && off != 0xffffffffu) {
+                const float prod = pk * ds_bf(wc[off + tid]);
+                acc = acc + prod;
+            }
         }
+        if (a->lf8) {
+            for (int k = wn; k < nk; ++k) {
+                const float pk = sp[k];
+                const u32 off = koff[k];
+                if (pk != 0.0f && off != 0xffffffffu) {
+                    const float kv = e4[cc8[off + tid]] * e4[cc8[off + 512 + (tid >> 4)]];
+                    const float prod = pk * kv;
+                    acc = acc + prod;
+                }
+            }
+        } else {
+            for (int k = wn; k < nk; ++k) {
+                const float pk = sp[k];
+                const u32 off = koff[k];
+                if (pk != 0.0f && off != 0xffffffffu) {
+                    const float prod = pk * ds_bf(cc16[off + tid]);
+                    acc = acc + prod;
+                }
+            }
+        }
+        out[lm * a->outr + (long)hh * 512L + tid] = ds_bf16(acc / den);
     }
-    out[lm * a->outr + (long)hh * 512L + tid] = ds_bf16(acc / den);
 }
+
+#define DS_ATTN_KERNEL(NAME, NKMAX, NT)                                                      \
+[[kernel]] void NAME(device const ushort* q [[buffer(0)]], device const ushort* wc [[buffer(1)]], \
+                     device const int* wbt [[buffer(2)]], device const int* wused [[buffer(3)]], \
+                     device const ushort* cc [[buffer(4)]], device const int* cbt [[buffer(5)]], \
+                     device const int* sel [[buffer(6)]], device const int* pos [[buffer(7)]],  \
+                     device const int* cu [[buffer(8)]], device const float* sink [[buffer(9)]], \
+                     device ushort* out [[buffer(10)]], constant DsAttnA* a [[buffer(11)]],     \
+                     uint grp [[threadgroup_position_in_grid]],                                 \
+                     uint tid [[thread_index_in_threadgroup]]) {                                \
+    threadgroup float sp[NKMAX];                                                                \
+    threadgroup u32 koff[NKMAX];                                                                \
+    threadgroup float red[NT / 32];                                                             \
+    threadgroup float smx_s, sden_s;                                                            \
+    threadgroup uint4 qv[64];                                                                   \
+    threadgroup float e4[256];                                                                  \
+    ds_attn_body<NKMAX, NT>(q, wc, wbt, wused, cc, cbt, sel, pos, cu, sink, out, a, grp, tid,   \
+                            sp, koff, red, qv, e4, &smx_s, &sden_s);                            \
+}
+DS_ATTN_KERNEL(ds_attn_sparse_sink, 3072, 512)
+DS_ATTN_KERNEL(ds_attn_sparse_sink_768, 768, 640)
 
 /* ===================================================== rope_rows */
 struct DsRopeA {
@@ -967,31 +1013,63 @@ struct DsGateA { long hp, kp, vp, wst, op, mp; int n, hc, rows, has_mask; float 
 [[kernel]] void ds_stream_gate_add(device const ushort* h [[buffer(0)]], device const ushort* k [[buffer(1)]],
                                    device const ushort* v [[buffer(2)]], device const float* w [[buffer(3)]],
                                    device ushort* out [[buffer(4)]], device const int* mask [[buffer(5)]],
-                                   constant DsGateA* a [[buffer(6)]], uint gid [[thread_position_in_grid]]) {
-    const int s = (int)(gid % (uint)a->hc), r = (int)(gid / (uint)a->hc);
+                                   constant DsGateA* a [[buffer(6)]],
+                                   uint grp [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sg;
+    const int s = (int)(grp % (uint)a->hc), r = (int)(grp / (uint)a->hc);
     if (r >= a->rows) return;
-    const long base = (long)s * a->n;
+    const int n = a->n;
+    const long base = (long)s * n;
     const long ro = (long)r * a->op + base;
     if (a->has_mask && mask[(long)r * a->mp] != 0) {
         const long rh = (long)r * a->hp + base;
-        for (int i = 0; i < a->n; ++i) out[ro + i] = h[rh + i];
+        for (int i = (int)tid; i < n; i += 256) out[ro + i] = h[rh + i];
         return;
     }
     const long rh = (long)r * a->hp + base, rk = (long)r * a->kp + base, rv = (long)r * a->vp;
     const float* ws = w + (long)s * a->n * a->wst;
-    float sh = 0.0f, sk = 0.0f, dot = 0.0f;
-    for (int i = 0; i < a->n; ++i) {
-        const float hv = ds_bf(h[rh + i]), kv = ds_bf(k[rk + i]);
-        sh += hv * hv;
-        sk += kv * kv;
-        dot += hv * ws[(long)i * a->wst] * kv;
+    if (tid == 0) {
+        float sh = 0.0f, sk = 0.0f, dot = 0.0f;
+        int i = 0;
+        for (; i + 7 < n; i += 8) {
+            const float h0 = ds_bf(h[rh + i + 0]), h1 = ds_bf(h[rh + i + 1]);
+            const float h2 = ds_bf(h[rh + i + 2]), h3 = ds_bf(h[rh + i + 3]);
+            const float h4 = ds_bf(h[rh + i + 4]), h5 = ds_bf(h[rh + i + 5]);
+            const float h6 = ds_bf(h[rh + i + 6]), h7 = ds_bf(h[rh + i + 7]);
+            const float k0 = ds_bf(k[rk + i + 0]), k1 = ds_bf(k[rk + i + 1]);
+            const float k2 = ds_bf(k[rk + i + 2]), k3 = ds_bf(k[rk + i + 3]);
+            const float k4 = ds_bf(k[rk + i + 4]), k5 = ds_bf(k[rk + i + 5]);
+            const float k6 = ds_bf(k[rk + i + 6]), k7 = ds_bf(k[rk + i + 7]);
+            const float w0 = ws[(long)(i + 0) * a->wst], w1 = ws[(long)(i + 1) * a->wst];
+            const float w2 = ws[(long)(i + 2) * a->wst], w3 = ws[(long)(i + 3) * a->wst];
+            const float w4 = ws[(long)(i + 4) * a->wst], w5 = ws[(long)(i + 5) * a->wst];
+            const float w6 = ws[(long)(i + 6) * a->wst], w7 = ws[(long)(i + 7) * a->wst];
+            sh += h0 * h0; sk += k0 * k0; dot += h0 * w0 * k0;
+            sh += h1 * h1; sk += k1 * k1; dot += h1 * w1 * k1;
+            sh += h2 * h2; sk += k2 * k2; dot += h2 * w2 * k2;
+            sh += h3 * h3; sk += k3 * k3; dot += h3 * w3 * k3;
+            sh += h4 * h4; sk += k4 * k4; dot += h4 * w4 * k4;
+            sh += h5 * h5; sk += k5 * k5; dot += h5 * w5 * k5;
+            sh += h6 * h6; sk += k6 * k6; dot += h6 * w6 * k6;
+            sh += h7 * h7; sk += k7 * k7; dot += h7 * w7 * k7;
+        }
+        for (; i < n; ++i) {
+            const float hv = ds_bf(h[rh + i]), kv = ds_bf(k[rk + i]);
+            sh += hv * hv;
+            sk += kv * kv;
+            dot += hv * ws[(long)i * a->wst] * kv;
+        }
+        const float rstd = (1.0f / sqrt(sh / (float)n + a->eps)) * (1.0f / sqrt(sk / (float)n + a->eps));
+        float c = dot * rstd * (1.0f / sqrt((float)n));
+        const float mag = sqrt(ds_maxf(fabs(c), a->ge));
+        const float t = copysign(mag, c);
+        sg = 1.0f / (1.0f + precise::exp(-t));
     }
-    const float rstd = (1.0f / sqrt(sh / (float)a->n + a->eps)) * (1.0f / sqrt(sk / (float)a->n + a->eps));
-    float c = dot * rstd * (1.0f / sqrt((float)a->n));
-    const float mag = sqrt(ds_maxf(fabs(c), a->ge));
-    const float t = copysign(mag, c);
-    const float gate = 1.0f / (1.0f + precise::exp(-t));
-    for (int i = 0; i < a->n; ++i) out[ro + i] = ds_bf16(ds_bf(h[rh + i]) + gate * ds_bf(v[rv + i]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float gate = sg;
+    for (int i = (int)tid; i < n; i += 256)
+        out[ro + i] = ds_bf16(ds_bf(h[rh + i]) + gate * ds_bf(v[rv + i]));
 }
 
 struct DsQrtA { long xp, rows; int n, block, fmt, sc; };

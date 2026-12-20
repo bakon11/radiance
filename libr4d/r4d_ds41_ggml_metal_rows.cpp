@@ -53,6 +53,13 @@ static const RadConstraint cMetalMhcPlain[] = {
     C_GE("M", 1), C_LE("M", 65535), C_GE("n", 1), C_LE("n", 16384),
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
 };
+/* Slice 85: the same-dtype bf16 staging copy and the greedy argmax. */
+static const RadConstraint cMetalCastBf16[] = {
+    C_IN("from", "bf16"), C_IN("to", "bf16"),
+};
+static const RadConstraint cMetalSampleArgmax[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("n_vocab", 1),
+};
 
 static const RadKernelInfo kKernels[] = {
 #define R4D_DS41_ROWS
@@ -139,6 +146,18 @@ static const RadKernelInfo kKernels[] = {
         "bf16 x/h/out, f32 post/comb, f32 accumulation, bf16 round-to-nearest-even",
         R4D_PRIO_ONLY, cMetalMhcPlain, r4d_rad_mhc_post_bf16, nullptr, nullptr, nullptr,
         r4d_shape_mhc_post),
+    ROW_DEV_NOTUNE("cast_bf16_bf16", "cast", "elem",
+        "y = x, bf16 to bf16: the same-dtype staging copy, a strided row copy",
+        "any M and n; row pitches read off the operands",
+        "bf16 in and out, the reference's ldt/stt round trip",
+        R4D_PRIO_ONLY, cMetalCastBf16, r4d_rad_cast_bf16, nullptr, nullptr, nullptr,
+        r4d_shape_cast),
+    ROW_DEV_NOTUNE("sample_argmax_f32", "sample_argmax", "sample",
+        "greedy argmax over a logits row, lowest id wins ties, NaN skipped",
+        "M <= 65535, any vocabulary; one threadgroup a row",
+        "f32 logits, RadSampleParams, i32 tokens out",
+        R4D_PRIO_ONLY, cMetalSampleArgmax, r4d_rad_sample_argmax_f32, nullptr, nullptr, nullptr,
+        r4d_shape_sample_argmax),
 };
 
 static const RadPluginInfo kInfo = {

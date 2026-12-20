@@ -4,9 +4,11 @@
 using namespace metal;
 
 /* DS41 dense rows (slice 77) on Metal: plain bf16 gemm_nt (attention q_b/wo_b),
- * gemm_nt_f32 (compressor) and rmsnorm_bf16. One simdgroup owns one output column (32 lanes
- * over K, f32 accumulate) and one threadgroup owns one norm row (256 threads, two passes); the
- * arithmetic is scalar-grade with the HIP/libref rounding, no tuning yet. */
+ * gemm_nt_f32 (compressor), rmsnorm_bf16, mhc_post_bf16, the bf16->bf16 staging copy and the
+ * sample_argmax row (slice 85). gemm_nt is one warp a column over k = lane, lane+32, ... (the
+ * original lane order, so every output is bit-identical to the previous per-(m,n) kernel); a
+ * threadgroup of four warps covers one row tile and up to 8 activation rows so the weight row is
+ * read once per tile instead of once per row. */
 
 typedef ushort u16;
 typedef uint u32;
@@ -17,6 +19,8 @@ static inline u16 ds77_bf16(float f) {
     return (u16)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
 static inline float ds77_bf(u16 h) { return as_type<float>((u32)h << 16); }
+static inline float ds77_wload(ushort h) { return ds77_bf(h); }
+static inline float ds77_wload(float f) { return f; }
 static inline float ds77_wave_sum(float v) {
     for (ushort m = 16; m > 0; m >>= 1) v += simd_shuffle_xor(v, m);
     return v;
@@ -31,49 +35,93 @@ struct DsDenseNorm {
     int wmode;                 /* 0 bf16 gain, 1 f32 gain, 2 absent gain */
     float eps, wadd, mult;
 };
+struct DsCastA { long xp, yp, n, M; };
+struct DsArgmaxA { long ld, n, tp, M; };
 
-/* gemm_nt: bf16 A / bf16 W / bf16 or f32 Y. */
-kernel void ds_gemm_nt_bf16(device const ushort* x [[buffer(0)]],
-                            device const ushort* w [[buffer(1)]],
-                            device void* y [[buffer(2)]],
-                            constant DsDenseGemm* a [[buffer(3)]],
-                            uint grp [[threadgroup_position_in_grid]],
-                            uint tid [[thread_index_in_threadgroup]]) {
-    const long g = (long)grp;
-    const long n = (g % a->ng) * 4 + (long)(tid >> 5);
-    const long m = g / a->ng;
-    if (m >= a->M || n >= a->N) return;
-    const device ushort* xr = x + m * a->x_ld;
-    const device ushort* wr = w + n * a->w_ld;
-    float acc = 0.0f;
-    for (long k = (long)(tid & 31u); k < a->K; k += 32)
-        acc = fma(ds77_bf(xr[k]), ds77_bf(wr[k]), acc);
-    const float s = ds77_wave_sum(acc);
-    if ((tid & 31u) == 0) {
-        if (a->yf32) ((device float*)y)[m * a->y_ld + n] = s;
-        else ((device ushort*)y)[m * a->y_ld + n] = ds77_bf16(s);
+/* gemm_nt: C[M,N] = A[M,K] @ W[N,K]^T. One warp a column (n), the lane sums k = lane + 32*t in
+ * ascending order and the wave tree adds the lanes, exactly as before; the MT row tile only
+ * changes how many rows share the weight load. */
+template <int MT, bool GUARD, typename WT>
+static inline void ds_gemm_nt_body(const device ushort* x, const device WT* w, device void* y,
+                                   constant DsDenseGemm* a, uint2 grp, uint tid) {
+    const long n = (long)grp.x * 4 + (long)(tid >> 5);
+    if (n >= a->N) return;
+    const long m0 = GUARD ? (long)grp.y * MT : 0;
+    const long cnt = GUARD ? (a->M - m0 < MT ? a->M - m0 : (long)MT) : (long)MT;
+    if (cnt <= 0) return;
+    const uint lane = tid & 31u;
+    const device WT* wr = w + n * a->w_ld;
+    const long K = a->K;
+    float acc[MT];
+#pragma unroll
+    for (int j = 0; j < MT; ++j) acc[j] = 0.0f;
+    long k = (long)lane;
+    for (; k + 96 < K; k += 128) {
+        const float w0 = ds77_wload(wr[k]);
+        const float w1 = ds77_wload(wr[k + 32]);
+        const float w2 = ds77_wload(wr[k + 64]);
+        const float w3 = ds77_wload(wr[k + 96]);
+#pragma unroll
+        for (int j = 0; j < MT; ++j) {
+            if (!GUARD || (long)j < cnt) {
+                const device ushort* xj = x + (m0 + j) * a->x_ld;
+                const float x0 = ds77_bf(xj[k]);
+                const float x1 = ds77_bf(xj[k + 32]);
+                const float x2 = ds77_bf(xj[k + 64]);
+                const float x3 = ds77_bf(xj[k + 96]);
+                acc[j] = fma(x0, w0, acc[j]);
+                acc[j] = fma(x1, w1, acc[j]);
+                acc[j] = fma(x2, w2, acc[j]);
+                acc[j] = fma(x3, w3, acc[j]);
+            }
+        }
+    }
+    for (; k < K; k += 32) {
+        const float w0 = ds77_wload(wr[k]);
+#pragma unroll
+        for (int j = 0; j < MT; ++j) {
+            if (!GUARD || (long)j < cnt) {
+                const device ushort* xj = x + (m0 + j) * a->x_ld;
+                acc[j] = fma(ds77_bf(xj[k]), w0, acc[j]);
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < MT; ++j) {
+        if (!GUARD || (long)j < cnt) {
+            const float s = ds77_wave_sum(acc[j]);
+            if (lane == 0) {
+                const long idx = (m0 + j) * a->y_ld + n;
+                if (a->yf32) ((device float*)y)[idx] = s;
+                else ((device ushort*)y)[idx] = ds77_bf16(s);
+            }
+        }
     }
 }
 
-/* gemm_nt_f32: bf16 A / f32 W / f32 Y (the same body, weight read as f32). */
-kernel void ds_gemm_nt_f32(device const ushort* x [[buffer(0)]],
-                           device const float* w [[buffer(1)]],
-                           device void* y [[buffer(2)]],
-                           constant DsDenseGemm* a [[buffer(3)]],
-                           uint grp [[threadgroup_position_in_grid]],
-                           uint tid [[thread_index_in_threadgroup]]) {
-    const long g = (long)grp;
-    const long n = (g % a->ng) * 4 + (long)(tid >> 5);
-    const long m = g / a->ng;
-    if (m >= a->M || n >= a->N) return;
-    const device ushort* xr = x + m * a->x_ld;
-    const device float* wr = w + n * a->w_ld;
-    float acc = 0.0f;
-    for (long k = (long)(tid & 31u); k < a->K; k += 32)
-        acc = fma(ds77_bf(xr[k]), wr[k], acc);
-    const float s = ds77_wave_sum(acc);
-    if ((tid & 31u) == 0) ((device float*)y)[m * a->y_ld + n] = s;
+#define DS_GEMM_KERNEL(NAME, MT, GUARD, WT)                                                   \
+kernel void NAME(device const ushort* x [[buffer(0)]],                                        \
+                 device const WT* w [[buffer(1)]],                                            \
+                 device void* y [[buffer(2)]],                                                \
+                 constant DsDenseGemm* a [[buffer(3)]],                                       \
+                 uint2 grp [[threadgroup_position_in_grid]],                                  \
+                 uint tid [[thread_index_in_threadgroup]]) {                                  \
+    ds_gemm_nt_body<MT, GUARD, WT>(x, w, y, a, grp, tid);                                     \
 }
+DS_GEMM_KERNEL(ds_gemm_nt_bf16_m1, 1, false, ushort)
+DS_GEMM_KERNEL(ds_gemm_nt_bf16_m2, 2, false, ushort)
+DS_GEMM_KERNEL(ds_gemm_nt_bf16_m3, 3, false, ushort)
+DS_GEMM_KERNEL(ds_gemm_nt_bf16_m4, 4, false, ushort)
+DS_GEMM_KERNEL(ds_gemm_nt_bf16_m5, 5, false, ushort)
+DS_GEMM_KERNEL(ds_gemm_nt_bf16_m6, 6, false, ushort)
+DS_GEMM_KERNEL(ds_gemm_nt_bf16_m8, 8, true, ushort)
+DS_GEMM_KERNEL(ds_gemm_nt_f32_m1, 1, false, float)
+DS_GEMM_KERNEL(ds_gemm_nt_f32_m2, 2, false, float)
+DS_GEMM_KERNEL(ds_gemm_nt_f32_m3, 3, false, float)
+DS_GEMM_KERNEL(ds_gemm_nt_f32_m4, 4, false, float)
+DS_GEMM_KERNEL(ds_gemm_nt_f32_m5, 5, false, float)
+DS_GEMM_KERNEL(ds_gemm_nt_f32_m6, 6, false, float)
+DS_GEMM_KERNEL(ds_gemm_nt_f32_m8, 8, true, float)
 
 /* rmsnorm: y = x * rsqrt(mean(x^2) + eps) * (w + wadd) * mult, bf16 x / y. */
 kernel void ds_rmsnorm_bf16(device const ushort* x [[buffer(0)]],
@@ -135,4 +183,52 @@ kernel void ds_mhc_post_bf16(device const ushort* x [[buffer(0)]],
         v += comb[r * a->cp + j * hc + k] * ds77_bf(h[r * a->hp + j * a->n + i]);
     v += post[r * a->pp + k] * ds77_bf(x[r * a->xp + i]);
     out[r * a->op + k * a->n + i] = ds77_bf16(v);
+}
+
+/* cast bf16 -> bf16: the same-dtype staging copy, same bits as libref's ldt/stt round trip. */
+kernel void ds_cast_bf16(device const ushort* x [[buffer(0)]],
+                         device ushort* y [[buffer(1)]],
+                         constant DsCastA* a [[buffer(2)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    const long m = (long)gid.y, i = (long)gid.x;
+    if (m >= a->M || i >= a->n) return;
+    y[m * a->yp + i] = ds77_bf16(ds77_bf(x[m * a->xp + i]));
+}
+
+/* sample_argmax: greedy pick, ties to the lowest id, NaN skipped; one threadgroup per row. */
+kernel void ds_sample_argmax_f32(device const float* lg [[buffer(0)]],
+                                 device int* tok [[buffer(1)]],
+                                 constant DsArgmaxA* a [[buffer(2)]],
+                                 uint row [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]]) {
+    const long m = (long)row;
+    if (m >= a->M) return;
+    const device float* r = lg + m * a->ld;
+    float best = -INFINITY;
+    int bi = -1;
+    for (long i = (long)tid; i < a->n; i += 256) {
+        const float v = r[i];
+        if (isnan(v)) continue;
+        if (bi < 0 || v > best) { best = v; bi = (int)i; }
+    }
+    for (ushort off = 16; off > 0; off >>= 1) {
+        const float ov = simd_shuffle_xor(best, off);
+        const int oi = simd_shuffle_xor(bi, off);
+        if (oi >= 0 && (bi < 0 || ov > best || (ov == best && oi < bi))) { best = ov; bi = oi; }
+    }
+    threadgroup float tb[8];
+    threadgroup int ti[8];
+    const uint warp = tid >> 5, lane = tid & 31u;
+    if (lane == 0) { tb[warp] = best; ti[warp] = bi; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float b = tb[0];
+        int id = ti[0];
+        for (uint w = 1; w < 8; ++w) {
+            const float ov = tb[w];
+            const int oi = ti[w];
+            if (oi >= 0 && (id < 0 || ov > b || (ov == b && oi < id))) { b = ov; id = oi; }
+        }
+        tok[m * a->tp] = id;
+    }
 }
