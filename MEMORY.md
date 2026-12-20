@@ -60,6 +60,7 @@ Sections: **Decisions** (chosen, with the reason), **Dead ends** (tried, failed,
 - 2026-12-19 · harbor-abl · 73-moe-iq2-iu8 · gate 11c3461411f77eb1 · passed
 - 2026-12-19 · harbor-abl · 73-moe-iq2-iu8 · gate 194144a2c11eb110 · passed
 - 2026-12-19 · harbor-abl · 79-sparse-sink-port · gate fdc26101efe6516a · passed
+- 2026-12-20 · harbor-abl · 85-fold-hyperloom-ports · gate c710db975e0b1553 · passed
 
 ## Dead ends
 
