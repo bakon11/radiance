@@ -139,7 +139,11 @@ Hello `4a134b7d15d09de3`):
 | 8/8/on | **24.24** clean tok/s | **16.85** clean tok/s | **18.49** clean tok/s | **18.61** clean tok/s | = spec-off (24.36 / 16.92 / 21.6 / 21.67); 9-row verify with 0 accepts is slightly slower than spec-off |
 | 8/8/off | same acceptance/text | same | same | same | TensorFold was busy (clean=0) for most non-8x reps; acceptance and hashes unaffected |
 
-`*` quiet 3-rep values. Prompt lookup (`spec-ngram` 3/4/6/8) only fired on `17x23` (4 proposals,
+`*` quiet 3-rep values. Most other spec-ngram reps ran while TensorFold had a request running
+(`clean=0`; TensorFold was busy for much of the sweep): their contended tok/s span 7.5–16.6
+(`29x37`), 7.7–11.3 (haiku), 8.5–12.3 (`17x23`), 8.2–12.7 (`Hello`) — acceptance and hashes are
+unaffected; the clean `8/8/on` row is the comparable speed for the ngram family. Prompt lookup
+(`spec-ngram` 3/4/6/8) only fired on `17x23` (4 proposals,
 held_drafts 9/16/24/32, 3 held hits) and gave **no net decoded-step gain on any of the four
 prompts**; on haiku it is indistinguishable from spec-off (tok/step 1.045, 22 steps). DSpark
 (`ngram 0`, nspec 5, hybrid on) dominates 29x37 (8.4x spec-off), 17x23 (2.75x) and Hello (0.99x),
