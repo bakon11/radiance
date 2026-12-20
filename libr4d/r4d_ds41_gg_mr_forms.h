@@ -11,8 +11,8 @@
  *   build/mrbench/mr-rot1.txt (660 MRPERF)
  *   build/mrbench/mr-rot2.txt (660 MRPERF)
  *   build/mrbench/mr-cold.txt (660 MRPERF)
- * 271 entries. */
-#define R4D_GG_MR_FORMS_N 271
+ * 274 entries. */
+#define R4D_GG_MR_FORMS_N 274
 static const MrTab kMrForms[] = {
     /* type   f32      N       K  M lo  M hi  H  R  MT cap WN */
     { GG_Q8_0, 0,   1024,   5120,   1,   1, 2, 1,   0, 0 },   /* q8_0 tp4_shexp_gate_up_r1 H2R1: M1 15.2us -4% */
@@ -113,7 +113,8 @@ static const MrTab kMrForms[] = {
     { GG_Q5_K, 0,   5120,   4096,  24,  24, 4, 2,   0, 0 },   /* q5_K tp2_attn_output_b H4R2: M24 294.6us -44% */
     { GG_Q5_K, 0,   5120,   4096,  32,  32, 2, 2,   0, 0 },   /* q5_K tp2_attn_output_b H2R2: M32 373.2us -44% */
     { GG_Q5_K, 0,   5120,   4096,  48,  48, 4, 2,   0, 0 },   /* q5_K tp2_attn_output_b mr-rule: M48 546.3us -42% */
-    { GG_Q5_K, 0,   8192,   1280,   1,   2, 2, 1,   0, 0 },   /* q5_K tp4_attn_q_b H2R1: M1 28.3us -18%, M2 36.9us -28% */
+    { GG_Q5_K, 0,   8192,   1280,   1,   1, 4, 1,   0, 8 },
+    { GG_Q5_K, 0,   8192,   1280,   2,   2, 2, 1,   0, 0 },   /* q5_K tp4_attn_q_b H2R1: M1 28.3us -18%, M2 36.9us -28% */
     { GG_Q5_K, 0,   8192,   1280,   3,   3, 4, 1,  12, 0 },   /* q5_K tp4_attn_q_b H4R1c12: M3 46.1us -39% */
     { GG_Q5_K, 0,   8192,   1280,   4,   4, 4, 1,   0, 0 },   /* q5_K tp4_attn_q_b H4R1: M4 49.8us -39% */
     { GG_Q5_K, 0,   8192,   1280,   5,  16, 4, 2,   0, 0 },   /* q5_K tp4_attn_q_b mr-rule: M5 56.3us -37%, M6 65.1us -45%, M7 64.2us -37%, M8 69.0us -41%, M9 116.3us -58%, M10 121.8us -60%, M11 135.5us -64%, M12 138.9us -64%, M13 144.8us -53%, M14 152.9us -55%, M15 147.1us -53%, M16 152.9us -55% */
@@ -150,6 +151,7 @@ static const MrTab kMrForms[] = {
     { GG_Q6_K, 0,   1024,   5120,  24,  24, 4, 1,   8, 0 },   /* q6_K tp4_shexp_gate_up_r1 H4R1c8: M24 144.9us -62% */
     { GG_Q6_K, 0,   1024,   5120,  32,  32, 2, 2,   0, 0 },   /* q6_K tp4_shexp_gate_up_r1 H2R2: M32 184.9us -67% */
     { GG_Q6_K, 0,   1024,   5120,  48,  48, 4, 2,   0, 8 },   /* q6_K tp4_shexp_gate_up_r1 H4R2w8: M48 262.7us -66% */
+    { GG_Q6_K, 0,   1280,   5120,   1,   1, 1, 1,   0, 8 },   /* q6_K attn_q_a H1R1 */
     { GG_Q6_K, 0,   1280,   5120,   2,   3, 2, 1,   0, 0 },   /* q6_K attn_q_a H2R1: M2 19.9us -10%, M3 23.3us -11% */
     { GG_Q6_K, 0,   1280,   5120,   4,   4, 2, 2,   0, 0 },   /* q6_K attn_q_a H2R2: M4 27.7us -18% */
     { GG_Q6_K, 0,   1280,   5120,   6,  12, 2, 1,   0, 0 },   /* q6_K attn_q_a H2R1: M6 36.2us -20%, M7 41.9us -23%, M8 48.2us -33%, M9 54.2us -20%, M10 59.3us -27%, M11 64.2us -32%, M12 93.1us -53% */
@@ -190,14 +192,15 @@ static const MrTab kMrForms[] = {
     { GG_Q6_K, 0,   5120,    512,  24,  24, 4, 2,   0, 0 },   /* q6_K tp4_shexp_down_r1 H4R2: M24 76.1us -64% */
     { GG_Q6_K, 0,   5120,    512,  32,  32, 2, 2,   0, 0 },   /* q6_K tp4_shexp_down_r1 H2R2: M32 92.9us -65% */
     { GG_Q6_K, 0,   5120,    512,  48,  48, 4, 1,  12, 0 },   /* q6_K tp4_shexp_down_r1 H4R1c12: M48 126.4us -57% */
-    { GG_Q6_K, 0,   5120,    768,   1,   2, 1, 1,   0, 0 },   /* q6_K tp4_shexp_down_r0 H1R1: M1 12.2us -8%, M2 15.1us -17% */
+    { GG_Q6_K, 0,   5120,    768,   1,   1, 4, 1,   0, 8 },
+    { GG_Q6_K, 0,   5120,    768,   2,   2, 1, 1,   0, 0 },   /* q6_K tp4_shexp_down_r0 H1R1: M1 12.2us -8%, M2 15.1us -17% */
     { GG_Q6_K, 0,   5120,    768,   3,   4, 4, 1,  12, 0 },   /* q6_K tp4_shexp_down_r0 H4R1c12: M3 17.4us -23%, M4 18.5us -21% */
     { GG_Q6_K, 0,   5120,    768,   5,   5, 4, 1,   0, 8 },   /* q6_K tp4_shexp_down_r0 H4R1w8: M5 19.1us -11% */
     { GG_Q6_K, 0,   5120,    768,   6,   8, 4, 1,  12, 0 },   /* q6_K tp4_shexp_down_r0 H4R1c12: M6 20.3us -16%, M7 22.0us -8%, M8 24.2us -16% */
     { GG_Q6_K, 0,   5120,    768,   9,   9, 4, 2,   0, 8 },   /* q6_K tp4_shexp_down_r0 H4R2w8: M9 31.1us -20% */
     { GG_Q6_K, 0,   5120,    768,  10,  10, 4, 2,   0, 0 },   /* q6_K tp4_shexp_down_r0 mr-rule: M10 32.3us -22% */
     { GG_Q6_K, 0,   5120,    768,  11,  11, 4, 2,   0, 8 },   /* q6_K tp4_shexp_down_r0 H4R2w8: M11 34.2us -26% */
-    { GG_Q6_K, 0,   5120,    768,  12,  16, 4, 2,   0, 0 },   /* q6_K tp4_shexp_down_r0 H4R2: M12 35.6us -29%, M13 37.4us -23%, M14 39.2us -27%, M15 40.4us -28%, M16 42.1us -31% */
+    { GG_Q6_K, 0,   5120,    768,  12,  16, 4, 2,   0, 4 },   /* q6_K tp4_shexp_down_r0 H4R2: M12 35.6us -29%, M13 37.4us -23%, M14 39.2us -27%, M15 40.4us -28%, M16 42.1us -31% */
     { GG_Q6_K, 0,   5120,    768,  20,  20, 4, 1,  12, 0 },   /* q6_K tp4_shexp_down_r0 H4R1c12: M20 78.8us -47% */
     { GG_Q6_K, 0,   5120,    768,  24,  24, 4, 1,   0, 0 },   /* q6_K tp4_shexp_down_r0 H4R1: M24 84.1us -50% */
     { GG_Q6_K, 0,   5120,    768,  32,  32, 4, 1,   0, 0 },   /* q6_K tp4_shexp_down_r0 H4R1: M32 100.6us -47% */
@@ -236,7 +239,7 @@ static const MrTab kMrForms[] = {
     { GG_Q6_K, 0,   5120,   4096,  24,  24, 4, 2,   0, 8 },   /* q6_K tp2_attn_output_b H4R2w8: M24 281.1us -44% */
     { GG_Q6_K, 0,   5120,   4096,  32,  32, 2, 2,   0, 0 },   /* q6_K tp2_attn_output_b H2R2: M32 354.6us -43% */
     { GG_Q6_K, 0,   5120,   4096,  48,  48, 4, 2,   0, 0 },   /* q6_K tp2_attn_output_b mr-rule: M48 510.5us -41% */
-    { GG_Q6_K, 0,   8192,   1280,   1,   1, 1, 1,   0, 0 },   /* q6_K tp4_attn_q_b H1R1: M1 30.2us -26% */
+    { GG_Q6_K, 0,   8192,   1280,   1,   1, 4, 1,   0, 8 },   /* q6_K tp4_attn_q_b H1R1: M1 30.2us -26% */
     { GG_Q6_K, 0,   8192,   1280,   2,   3, 2, 1,   0, 0 },   /* q6_K tp4_attn_q_b H2R1: M2 33.7us -25%, M3 37.2us -25% */
     { GG_Q6_K, 0,   8192,   1280,   4,  16, 4, 2,   0, 0 },   /* q6_K tp4_attn_q_b mr-rule: M4 42.1us -31%, M5 48.0us -27%, M6 56.1us -37%, M7 57.4us -33%, M8 62.3us -39%, M9 96.0us -51%, M10 97.8us -52%, M11 105.1us -55%, M12 112.7us -58%, M13 130.4us -51%, M14 115.7us -45%, M15 117.3us -46%, M16 139.0us -54% */
     { GG_Q6_K, 0,   8192,   1280,  20,  20, 4, 2,   0, 0 },   /* q6_K tp4_attn_q_b mr-rule: M20 206.7us -61% */
