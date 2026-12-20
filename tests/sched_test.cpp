@@ -188,10 +188,18 @@ struct Fixture {
 
             add_derived("seq_start", "seq_start_index", 257);
             add_derived("chunk_bounds", "state_chunk_bounds", 4097);
-            add_derived("conv_idx", "conv_state_index", 256);
         }
 
         cfg.max_tok = max_tok;
+        /* Exercise scheduler ordering with the historical arrival-order policy unless a case
+         * asks for Throughput; serving defaults to Throughput since the scheduler cleanup. */
+        cfg.sched_policy = Config::SchedPolicy::Latency;
+        /* Serving enables the prompt-lookup hybrid by default; scheduler cases start with the
+         * plain head and enable it explicitly where they test it. */
+        cfg.draft_hybrid = false;
+        /* Serving spans start at the prompt's first token; the scheduler cases below test the
+         * explicit boundary rules from their historical off baseline. */
+        cfg.prefill_span_first = false;
         cfg.max_seqs = 32;
         cfg.max_ctx = max_ctx;
         cfg.checkpoint_interval = 256;
@@ -1669,6 +1677,19 @@ TEST(exact_resume_grid_is_the_chunk_an_idle_prefill_cuts) {
     CHECK(!g.on_grid(512));
 }
 
+TEST(exact_resume_grid_starts_a_first_interval_span_at_zero) {
+    Fixture f;
+    exact_fixture(f, 2);                 /* interval 256, span 2 */
+    f.cfg.prefill_span_first = true;
+    REQUIRE_EQ(f.start(), RAD_OK);
+    const ChunkGeometry& g = f.sch.geometry();
+    CHECK_EQ(g.grid, 512);
+    CHECK_EQ(g.grid_origin, 0);
+    int64_t ck = -1;
+    CHECK_EQ(f.sch.plan_chunk(0, 2000, 512, &ck), 512);
+    CHECK_EQ(ck, 512);
+}
+
 /* An interval past the budget that is not a multiple of the budget's chunk would put the chunk
  * after every checkpoint off the cold run's grid: exact rounds it up, with a warning that names
  * both ways out; nearest keeps it. */
@@ -3064,7 +3085,7 @@ TEST(an_overdue_preempted_prefill_keeps_its_place_ahead_of_the_queue) {
     CHECK(b_first);
 }
 
-/* The same under --sched-policy throughput, where C is also the cheaper request: an overdue
+/* The same under throughput admission, where C is also the cheaper request: an overdue
  * preempted prefill is aged first, or C (and any victim forced off for B, its prompt just
  * published) would take the room back. The live loop: 54 forced preemptions in 3 minutes. */
 TEST(throughput_keeps_an_overdue_preempted_prefill_ahead_of_cheaper_requests) {
@@ -3252,6 +3273,7 @@ TEST(a_mixed_step_has_the_right_boundaries_and_slot_mapping) {
 
 TEST(derived_metadata_is_computed_once_per_step_into_the_arena) {
     Fixture f;
+    f.add_derived("conv_idx", "conv_state_index", 256);
     CHECK_OK(f.start());
 
     f.submit(100, 64);
@@ -6387,6 +6409,142 @@ TEST(the_hybrid_takes_a_long_lookup_match_over_the_heads_proposal) {
     CHECK_EQ(n.sch.set_draft_hybrid(1), 0);
 }
 
+/* A long lookup match that only appears after the step in flight commits: its last tokens are
+ * a prefix of the current draft plus the target's bonus token. A step issued ahead cannot know
+ * which proposal (the head's drafts or the lookup's whole window) the next plan will verify, and
+ * the verify width changes the step's logits; so ahead is held back until that commit. */
+TEST(the_hybrid_holds_ahead_when_the_step_in_flight_can_create_the_match) {
+    auto setup = [](Fixture& f) {
+        adaptive_fixture(f, 4);
+        f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        CHECK_OK(f.start());
+        CHECK_EQ(f.sch.set_draft_hybrid(1), 1);
+        CHECK_EQ(f.sch.set_draft_hybrid_match(8), 8);
+    };
+    auto add_prompt = [](Fixture& f) {
+        auto r = std::make_unique<Request>();
+        r->id = f.next_id++;
+        r->max_tokens = 64;
+        r->ignore_eos = true;
+        r->speculation_fixed = true;
+        /* "11..18" at the start; unique middle; ending "11,12" so committing token 13 leaves
+         * the last three tokens "11,12,13" (a 3-token match, not yet a long one). */
+        r->prompt = { 11, 12, 13, 14, 15, 16, 17, 18 };
+        for (int i = 0; i < 24; ++i) r->prompt.push_back(2000 + i);
+        r->prompt.push_back(11);
+        r->prompt.push_back(12);
+        const uint64_t id = r->id;
+        CHECK_OK(f.sch.add(std::move(r)));
+        return id;
+    };
+
+    {
+        Fixture f;
+        setup(f);
+        const uint64_t id = add_prompt(f);
+        f.step_req();                       /* prefill */
+        f.commit(13);                       /* history now ends 11,12,13 */
+        CHECK_OK(f.set_draft(id, { 14, 15, 16, 17 }));
+        REQUIRE(f.sch.step() != nullptr);  /* decode step, the head's four drafts */
+        const StepEntry& e = f.sch.plan().e.front();
+        CHECK(!e.is_prefill);
+        CHECK(!e.ngram);
+        CHECK_EQ(e.n_spec, 4);
+        CHECK_EQ(e.draft[0], 14);
+        /* Accepting all four drafts + bonus 18 makes history end 11..18, matching the start. */
+        CHECK(f.sch.step_next() == nullptr);
+
+        /* After the commit the lookup match is real, and the next step takes its window. */
+        CHECK_OK(f.commit(18, 0, [](const StepEntry&) { return 4; }));
+        REQUIRE(f.sch.step() != nullptr);
+        const StepEntry& n = f.sch.plan().e.front();
+        CHECK(n.ngram);
+        CHECK_EQ(n.draft[0], 2000);
+    }
+    {
+        /* A draft that cannot complete the earlier pattern leaves ahead free to issue. */
+        Fixture f;
+        setup(f);
+        const uint64_t id = add_prompt(f);
+        f.step_req();
+        f.commit(13);
+        CHECK_OK(f.set_draft(id, { 99, 98, 97, 96 }));
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK(f.sch.step_next() != nullptr);
+    }
+}
+
+/* With continuous batching, a full decode batch may still issue ahead while requests wait in
+ * the admission queue: no waiter can enter a full batch, so the next step is the next decode of
+ * the same sequences. A waiter that outranks a runner, or a runner this step can finish on its
+ * own limits, holds the step back until admission has run after the commit. */
+TEST(a_full_decode_batch_issues_ahead_with_waiters) {
+    Fixture f;
+    f.cfg.max_seqs = 2;
+    CHECK_OK(f.start());
+    auto add_req = [&](int max_tokens, int priority) {
+        auto r = f.request(8, max_tokens);
+        r->priority = priority;
+        r->speculation_fixed = true;
+        const uint64_t id = r->id;
+        CHECK_OK(f.sch.add(std::move(r)));
+        return id;
+    };
+    const uint64_t a = add_req(64, 0);
+    const uint64_t b = add_req(64, 0);
+    const uint64_t c = add_req(64, 0);
+    f.step_req();                       /* prefill both slots */
+    f.commit_plain(11);
+    REQUIRE(f.sch.find(a)->state == ReqState::Running);
+    REQUIRE(f.sch.find(b)->state == ReqState::Running);
+    REQUIRE(f.sch.find(c)->state == ReqState::Waiting);
+    REQUIRE(f.sch.step() != nullptr);   /* decode both slots, c waits */
+
+    /* A higher-priority waiter can preempt/reorder the next plan: hold ahead. */
+    f.sch.find(c)->priority = 1;
+    CHECK(f.sch.step_next() == nullptr);
+    f.sch.find(c)->priority = 0;
+    CHECK(f.sch.step_next() != nullptr);
+    f.commit_plain(12);
+    f.sch.promote_next();
+    f.commit_plain(13);
+
+    /* One runner two tokens from max_tokens can finish this step, freeing a slot for c. */
+    Fixture g;
+    g.cfg.max_seqs = 2;
+    CHECK_OK(g.start());
+    auto add_g = [&](int max_tokens) {
+        auto r = g.request(8, max_tokens);
+        r->speculation_fixed = true;
+        const uint64_t id = r->id;
+        CHECK_OK(g.sch.add(std::move(r)));
+        return id;
+    };
+    add_g(64);
+    const uint64_t ender = add_g(2);
+    add_g(64);
+    g.step_req();
+    g.commit_plain(11);                  /* each output size 1; ender's next token is its last */
+    REQUIRE(g.sch.step() != nullptr);
+    CHECK_EQ((int)g.sch.find(ender)->output.size(), 1);
+    CHECK(g.sch.step_next() == nullptr);
+}
+
+TEST(conv_state_index_keeps_ahead_off_until_the_commit_can_advance_it) {
+    Fixture f;
+    f.add_derived("conv_idx", "conv_state_index", 256);
+    f.cfg.max_seqs = 2;
+    CHECK_OK(f.start());
+    auto r = f.request(8, 64);
+    r->speculation_fixed = true;
+    const uint64_t id = r->id;
+    CHECK_OK(f.sch.add(std::move(r)));
+    f.step_req();
+    f.commit_plain(11);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK(f.sch.step_next() == nullptr);
+}
+
 /* --draft-depth0, --draft-probe, --draft-probe-backoff, --draft-hybrid and --draft-hybrid-match
  * reach the controller and the hybrid at load, each off (the plain adaptive window) by default. */
 TEST(depth_zero_and_the_hybrid_are_configured_at_load) {
@@ -7479,6 +7637,7 @@ TEST(each_conv_group_derives_against_its_own_window) {
     /* ---- an unnamed group is refused, not guessed at ----------------------------------------- */
     {
         Fixture f;                       /* declares `conv_idx` with no group -- fine at one */
+        f.add_derived("conv_idx", "conv_state_index", 256);
         two_groups(f);
         /* The refusal logs at Error by design; the line is expected here. */
         CHECK_EQ(f.start(), RAD_E_INVAL);
@@ -7486,6 +7645,7 @@ TEST(each_conv_group_derives_against_its_own_window) {
 
     /* ---- named, and each reads its own ------------------------------------------------------- */
     Fixture f;
+    f.add_derived("conv_idx", "conv_state_index", 256);
     two_groups(f);
     /* Group 2 is the width-4 conv build() declared; group 3 is the deep one just added. */
     for (BufferInfo& b : f.prog.buffers) if (b.name == "conv_idx") b.decl.kv = 2;
@@ -10065,7 +10225,7 @@ TEST(the_head_of_the_queue_blocks_admission_behind_it) {
     CHECK_EQ(f.sch.plan().e.size(), (size_t)1);
 }
 
-/* ================================================================== --sched-policy throughput */
+/* ================================================================== throughput admission */
 static void throughput_setup(Fixture& f, int64_t blocks = 4096, int64_t max_wait_ms = 600000) {
     f.build(blocks, /*states=*/64);
     f.cfg.sched_policy = Config::SchedPolicy::Throughput;

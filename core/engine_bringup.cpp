@@ -1865,11 +1865,10 @@ int Engine::declare() {
                        : "the model carries no vision tower");
     }
 
-    /* --prefill-interleave not given: auto:1, decode-only steps for as long as a chunk step took,
-     * so decoders keep about half their rate while prompts prefill (measured on Flash-Next: 8
-     * decoders beside a 64K prefill, 12 -> 41 tokens/s each). Not where the schedule must not
-     * follow timing (--deterministic) or nothing decodes beside a prefill (a generator's passes,
-     * KL mode's scoring); an explicit N or auto[:SHARE] is kept as given. */
+    /* --prefill-interleave not given: auto:0.25, decode-only steps for a quarter of a chunk
+     * step's time while prompts prefill beside decoding sequences. Not where the schedule must
+     * not follow timing (--deterministic) or nothing decodes beside a prefill (a generator's
+     * passes, KL mode's scoring); an explicit N or auto[:SHARE] is kept as given. */
     if (!cfg_.prefill_interleave_set) {
         RadArchProbe pb{};
         (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
@@ -1880,9 +1879,9 @@ int Engine::declare() {
                    "timing-independent schedule (--prefill-interleave N or auto overrides it)");
         } else {
             cfg_.prefill_interleave = -1;
-            cfg_.prefill_interleave_share = 1.0;
-            decide("--prefill-interleave", "auto:1", "decode-only steps for as long as a chunk "
-                   "step took while prompts prefill beside decoding sequences");
+            cfg_.prefill_interleave_share = 0.25;
+            decide("--prefill-interleave", "auto:0.25", "decode-only steps for a quarter of a "
+                   "chunk step's time while prompts prefill beside decoding sequences");
         }
     }
 
@@ -3130,6 +3129,14 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
 
     int64_t still = cfg_.prefix_cache_mib * ((int64_t)1 << 20) + late_step_host_bytes_;
     for (const auto& r : ranks_) still += arena_host_bytes(r->program);
+    {
+        /* KV-stream mirrors and a prefill end's handoff pool are pinned after this store; count
+         * them now so choosing auto checkpoint slots cannot reserve away their headroom. */
+        KVStreamHostUse stream_host;
+        for (const auto& r : ranks_) kvstream_host_add(&stream_host, r->kv);
+        still += stream_host.sum.host_bytes;
+        if (cfg_.handoff_pool_mib > 0) still += (int64_t)cfg_.handoff_pool_mib << 20;
+    }
     /* The fewest snapshots the store means to hold, in bytes: the count below which prefix reuse
      * is not worth the pinning. It is what the reserve below must not decide away, and it scales
      * with the model's own state -- any hybrid's linear layers, any KV encoding's mirror -- since

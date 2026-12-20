@@ -89,6 +89,10 @@ TEST(a_retired_flag_is_refused) {
     CHECK_EQ(parse({ "--kv-idle-to-host", "30" }, &c), RAD_E_INVAL);
     CHECK_EQ(parse({ "--kv-idle-to-disk", "1800" }, &c), RAD_E_INVAL);
     CHECK_EQ(parse({ "--kv-host-cache-mib", "4096" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--mixed-step-target-ms", "150" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--long-prefill-token-threshold", "1024" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--prefill-room-gate", "off" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--sched-policy", "throughput" }, &c), RAD_E_INVAL);
 }
 
 /* An empty key is no key: --api-key "" -- or --api-key "$UNSET_VAR" in a unit file whose variable
@@ -508,10 +512,10 @@ TEST(a_prefill_span_below_one_interval_is_refused) {
 TEST(the_span_pass_and_the_span_minimum_need_a_span) {
     LogGuard lg;
     Config d;
-    CHECK(!d.prefill_span_step);
+    CHECK(d.prefill_span_step);
     CHECK_EQ(d.prefill_span_min, -1);
     CHECK_EQ(parse({ "--prefill-span", "2" }, &d), RAD_OK);
-    CHECK(!d.prefill_span_step);
+    CHECK(d.prefill_span_step);
     CHECK_EQ(d.prefill_span_min, -1);
 
     Config c;
@@ -522,8 +526,9 @@ TEST(the_span_pass_and_the_span_minimum_need_a_span) {
     CHECK_EQ(parse({ "--prefill-span", "2", "--prefill-span-pass", "whole" }, &c), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--prefill-span-pass", "step" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--prefill-span", "1", "--prefill-span-pass", "step" }), RAD_E_INVAL);
-    /* piece without a span is the default said aloud. */
+    /* piece without a span is accepted as an explicit value. */
     CHECK_EQ(parse_fresh({ "--prefill-span-pass", "piece" }), RAD_OK);
+    CHECK_EQ(parse_fresh({ "--prefill-span", "2" }), RAD_OK);
 
     /* --prefill-tail-snapshot: on by default, off and on parse, nothing else does. */
     CHECK(d.prefill_tail_snapshot);
@@ -568,7 +573,7 @@ TEST(prefill_interleave_takes_a_step_count_up_to_64) {
     Config d;
     REQUIRE_EQ(parse({}, &d), RAD_OK);
     CHECK_EQ(d.prefill_interleave, 0);
-    CHECK(!d.prefill_interleave_set);   /* not given: bring-up serves auto:1 */
+    CHECK(!d.prefill_interleave_set);   /* not given: bring-up serves auto:0.25 */
     Config c;
     CHECK_EQ(parse({ "--prefill-interleave", "4" }, &c), RAD_OK);
     CHECK_EQ(c.prefill_interleave, 4);
@@ -591,35 +596,13 @@ TEST(prefill_interleave_takes_a_step_count_up_to_64) {
     CHECK_EQ(parse({ "--prefill-interleave", "auto:x" }, &c), RAD_E_INVAL);
 }
 
-TEST(mixed_step_target_is_an_opt_in_soft_millisecond_target) {
-    Config d;
-    REQUIRE_EQ(parse({}, &d), RAD_OK);
-    CHECK_EQ(d.mixed_step_target_ms, 0);
-    Config c;
-    CHECK_EQ(parse({ "--mixed-step-target-ms", "150" }, &c), RAD_OK);
-    CHECK_EQ(c.mixed_step_target_ms, 150);
-    CHECK_EQ(parse({ "--mixed-step-target-ms", "60001" }, &c), RAD_E_INVAL);
-    CHECK_EQ(parse({ "--mixed-step-target-ms", "-1" }, &c), RAD_E_INVAL);
-}
-
-/* --long-prefill-token-threshold is a token count; 0 (off) is the default. */
-TEST(long_prefill_token_threshold_takes_a_token_count) {
-    Config d;
-    REQUIRE_EQ(parse({}, &d), RAD_OK);
-    CHECK_EQ(d.long_prefill_token_threshold, 0);
-    Config c;
-    CHECK_EQ(parse({ "--long-prefill-token-threshold", "1024" }, &c), RAD_OK);
-    CHECK_EQ(c.long_prefill_token_threshold, 1024);
-    CHECK_EQ(parse({ "--long-prefill-token-threshold", "-1" }, &c), RAD_E_INVAL);
-}
-
 /* The draft-window extensions and the DSpark walk are off by default; the probe interval, its
  * back-off and the hybrid's match are bounded counts. */
 TEST(draft_depth0_hybrid_and_dspark_walk_take_their_ranges) {
     Config d;
     REQUIRE_EQ(parse({}, &d), RAD_OK);
     CHECK(!d.draft_depth0);
-    CHECK(!d.draft_hybrid);
+    CHECK(d.draft_hybrid);
     CHECK(!d.dspark_walk);
     CHECK_EQ(d.draft_probe, 16);
     CHECK_EQ(d.draft_probe_backoff, 0);
@@ -682,11 +665,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--tp-attn-split", { "rows" } }, { "--weight-prefetch", { "off" } },
         { "--p2p", { "off" } }, { "--max-num-batched-tokens", { "512" } },
         { "--busy-prefill-chunk", { "256" } }, { "--prefill-interleave", { "2" } },
-        { "--mixed-step-target-ms", { "150" } },
-        { "--long-prefill-token-threshold", { "1024" } },
-        { "--prefill-room-gate", { "off" } },
         { "--preempt-wait-ms", { "5000" } },
-        { "--sched-policy", { "throughput" } },
         { "--sched-max-wait-ms", { "120000" } },
         { "--max-num-seqs", { "4" } },
         { "--max-model-len", { "4096" } }, { "--rope-scaling", { "yarn:4" } },
@@ -1376,9 +1355,9 @@ TEST(the_draft_window_is_fixed_or_adaptive) {
     CHECK_EQ(std::string(draft_window_name(DraftWindow::Fixed)), std::string("fixed"));
 }
 
-/* --draft-depth is fixed unless asked for. adaptive switches the coupled drafting on (its rule reads
- * the draft's laws), excludes the fixed block verify and --draft-window adaptive, and takes its knobs
- * in range. */
+/* --draft-depth is fixed unless asked for. adaptive switches the coupled drafting and traversal
+ * verification on (its rule reads the draft's laws), excludes block verify and --draft-window
+ * adaptive, and takes its knobs in range. */
 TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
     Config c;
     CHECK_EQ(parse({}, &c), RAD_OK);
@@ -1397,6 +1376,7 @@ TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
              RAD_OK);
     CHECK(a.draft_depth_adaptive);
     CHECK(a.draft_coupling);
+    CHECK(a.draft_verify_traversal);
     CHECK_EQ(a.draft_depth_max, 6);
     CHECK_EQ(a.draft_depth_min, 2);
     CHECK_EQ(a.draft_depth_lag, 0);
@@ -1406,6 +1386,11 @@ TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
     CHECK_EQ(parse({ "--draft-depth", "fixed" }, &a), RAD_OK);
     CHECK(!a.draft_depth_adaptive);
     CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-verify", "traversal" }), RAD_OK);
+    {
+        Config tok;
+        CHECK_EQ(parse({ "--draft-depth", "adaptive", "--draft-verify", "token" }, &tok), RAD_OK);
+        CHECK(tok.draft_depth_adaptive && tok.draft_coupling && !tok.draft_verify_traversal);
+    }
     for (const char* bad : { "on", "auto", "" }) CHECK_EQ(parse_fresh({ "--draft-depth", bad }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth" }), RAD_E_INVAL);
     for (const char* bad : { "-0.1", "1.5", "x" }) CHECK_EQ(parse_fresh({ "--draft-depth-stop", bad }), RAD_E_INVAL);
@@ -1490,8 +1475,8 @@ TEST(the_draft_suffix_flags_default_off_and_parse) {
 }
 
 
-/* --draft-verify is token (alias rowwise) unless asked for; block and traversal parse. block
- * implies the coupled drafting and refuses coupling off; traversal needs the coupling and says so. */
+/* --draft-verify is token (alias rowwise) unless asked for; block and traversal parse and both
+ * imply the coupled drafting, refusing an explicit --draft-coupling off. */
 TEST(the_draft_verify_is_token_block_or_traversal) {
     Config d;
     CHECK_EQ(parse({}, &d), RAD_OK);
@@ -1503,9 +1488,10 @@ TEST(the_draft_verify_is_token_block_or_traversal) {
     CHECK(!c.draft_verify_traversal);
     CHECK(c.draft_coupling);
     Config t;
-    CHECK_EQ(parse({ "--draft-coupling", "on", "--draft-verify", "traversal" }, &t), RAD_OK);
+    CHECK_EQ(parse({ "--draft-verify", "traversal" }, &t), RAD_OK);
     CHECK(t.draft_verify_traversal);
     CHECK(!t.draft_verify_block);
+    CHECK(t.draft_coupling);
     CHECK_EQ(parse({ "--draft-verify", "rowwise" }, &t), RAD_OK);
     CHECK(!t.draft_verify_traversal);
     CHECK_EQ(parse({ "--draft-verify", "token" }, &t), RAD_OK);
@@ -1516,8 +1502,7 @@ TEST(the_draft_verify_is_token_block_or_traversal) {
     CHECK_EQ(parse({ "--draft-verify" }, &b), RAD_E_INVAL);
     Config off;
     CHECK_EQ(parse({ "--draft-verify", "block", "--draft-coupling", "off" }, &off), RAD_E_INVAL);
-    Config nocouple;
-    CHECK_EQ(parse({ "--draft-verify", "traversal" }, &nocouple), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--draft-verify", "traversal", "--draft-coupling", "off" }, &off), RAD_E_INVAL);
 }
 
 /* --draft-coupling is off unless asked for, and only off and on parse: a misspelt value must not

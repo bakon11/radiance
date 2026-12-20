@@ -309,7 +309,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
         const int64_t mixed_floor = cfg.max_seqs > 1 ? Q + draft_rows : 0;
         if ((cfg.busy_prefill_chunk > 0 && cfg.busy_prefill_chunk < Q) ||
             (mixed_floor > 0 && mixed_budget < mixed_floor)) {
-            RAD_ERR("--mixed-step-target-ms needs room for one legal prefill quantum and "
+            RAD_ERR("mixed-step target needs room for one legal prefill quantum and "
                     "the active decode rows: quantum=%lld, max_seqs=%lld, draft_rows=%lld, "
                     "mixed_step_budget=%lld, max_num_batched_tokens=%lld, busy_prefill_chunk=%lld",
                     (long long)Q, (long long)cfg.max_seqs, (long long)draft_rows,
@@ -320,13 +320,13 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
         const int64_t max_prefill_quanta = mixed_budget > draft_rows
             ? (mixed_budget - draft_rows) / Q : 0;
         if (cfg.max_seqs > 1 && cfg.max_seqs - 1 > max_prefill_quanta)
-            RAD_WARN("--mixed-step-target-ms: this batch budget can carry at most %lld legal "
+            RAD_WARN("mixed-step target: this batch budget can carry at most %lld legal "
                      "prefill quantum(s) beside a speculative decode row; with more simultaneous "
                      "prefills, priority and arrival order continue across later steps",
                      (long long)max_prefill_quanta);
         mixed_target_.seed(std::max<int64_t>(Q, geo_.shared_tok / 4), Q, geo_.shared_tok);
         m_.mixed_step_target_prefill_cap = mixed_target_.cap();
-        RAD_INFO("scheduler: --mixed-step-target-ms %lld: completed mixed steps teach an adaptive "
+        RAD_INFO("scheduler: mixed-step target %lld: completed mixed steps teach an adaptive "
                  "aggregate prefill-row cap; while another sequence decodes the cap starts at "
                  "%lld rows and aims for a full mixed-step duration near %lld ms (a soft target)",
                  (long long)cfg.mixed_step_target_ms, (long long)mixed_target_.cap(),
@@ -499,8 +499,8 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                      "temperature 0); use --draft-window fixed for deterministic output");
     }
     /* Depth 0, its probes and the hybrid (draft.h; hybrid_ in scheduler.h): --draft-depth0,
-     * --draft-probe, --draft-probe-backoff, --draft-hybrid and --draft-hybrid-match, each off
-     * (the plain adaptive window) by default. */
+     * --draft-probe, --draft-probe-backoff, --draft-hybrid and --draft-hybrid-match: the hybrid
+     * is on by default beside a chain head; the plain adaptive window is the other default. */
     draft_head_ = cfg.n_spec > 0 && (prog.drafter.kind == RAD_DRAFT_SERIAL ||
                                      prog.drafter.kind == RAD_DRAFT_BLOCK) &&
                   prog.drafter.depth > 0 && !tree_;
@@ -518,8 +518,9 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                      "probing the drafting depth every %d cycles there (back-off: %d doubling(s))",
                      dp.probe_every, dp.backoff);
         if (hybrid_ && !draft_head_) {
-            RAD_WARN("--draft-hybrid on: this deployment has no draft head that drafts chains%s; off",
-                     tree_ ? " (a tree head is verified only ahead)" : "");
+            if (cfg_.given.count("--draft-hybrid"))
+                RAD_WARN("--draft-hybrid on: this deployment has no draft head that drafts chains%s; off",
+                         tree_ ? " (a tree head is verified only ahead)" : "");
             hybrid_ = false;
         }
         if (hybrid_)
@@ -805,8 +806,9 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     by_id_[s.req->id] = slot;
     /* Enough headroom that a step preempting every running request does not grow the queue under
      * the lock. */
-    if (waiting_.capacity() < waiting_.size() + (size_t)cfg_.max_seqs + 1)
-        waiting_.reserve(waiting_.size() + (size_t)cfg_.max_seqs + 1);
+    const size_t need = waiting_.size() + (size_t)cfg_.max_seqs + 1;
+    if (waiting_.capacity() < need)
+        waiting_.reserve(std::max(need, waiting_.capacity() + waiting_.capacity() / 2));
     queue_insert(waiting_, slot);
     return RAD_OK;
 }
@@ -1123,6 +1125,7 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
     s.req->cvec_hold2.reset();
     /* Prompt lookup's index is this text's alone. */
     s.ngram_ix.reset();
+    s.guard_ix.reset();
     s.suffix_ix.reset();
     if (lookup_gate_on_ && s.look.started && s.look.proposed > 0)
         RAD_DEBUG("prompt lookup: request %llu made %lld proposals, held back %lld (%lld drafts, "
@@ -1283,6 +1286,21 @@ int Scheduler::fail_media_item(const mm::Item* item, int status, const char* why
         ++n;
     }
     return n;
+}
+
+int Scheduler::fail_request(uint64_t id, int status, const char* why) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = by_id_.find(id);
+    if (it == by_id_.end()) return RAD_E_NOTFOUND;
+    SchedReq& s = *reqs_[(size_t)it->second];
+    if (s.req->state == ReqState::Finished || s.req->state == ReqState::Cancelled ||
+        s.req->state == ReqState::Failed)
+        return RAD_OK;
+    const bool in_flight = in_step(s) || block_holds(id) || s.export_busy();
+    close_request(s, ReqState::Failed, "draft batch build failed", in_flight, true,
+                  status, why ? why : rad_strerror(status));
+    wake();
+    return RAD_OK;
 }
 
 int Scheduler::cancel(uint64_t id) {
@@ -1723,7 +1741,8 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
         const bool periodic = !geo_.window_ckpt || geo_.window_periodic;
         const int64_t next = periodic ? ((n_computed / I) + 1) * I : INT64_MAX;
         int64_t far = next;
-        if (geo_.span > 1 && span_now_ && n_computed >= I && n_computed % I == 0)
+        if (geo_.span > 1 && span_now_ && n_computed % I == 0 &&
+            (n_computed >= I || cfg_.prefill_span_first))
             far = n_computed + geo_.span * I;
         if (n_computed + want > far)
             want = far - n_computed;
@@ -2788,6 +2807,9 @@ const RadBatch* Scheduler::step(int* status) {
 
     plan_.reset();
     plan_.spec_is_tree = tree_;
+    /* `took_` names waiting_ positions only while the admission walk runs; a later step's
+     * overdue-preemption gate must not see the previous step's pre-compaction indices. */
+    took_.clear();
     step_prefill_tok_ = 0;
     step_decode_tok_ = 0;
     mixed_target_prefill_planned_ = 0;
@@ -3887,16 +3909,53 @@ bool Scheduler::ends_every_request() const {
 
 const RadBatch* Scheduler::step_next_locked() {
     if (!step_open_ || next_open_ || plan_.e.empty()) return nullptr;
-    /* An admission is a decision about the pool and the queue that the full step makes. */
-    if (!waiting_.empty()) return nullptr;
+    /* `conv_state_index` derives a cursor the commit advances by the accepted count; an ahead
+     * plan built before the commit cannot know it. No current plugin consumes this derivation,
+     * so the conservative hold costs nothing today and keeps it correct when one does. */
+    if (builder_.derives_conv_state_index()) return nullptr;
+    /* An admission is a decision about the pool and the queue that the full step makes. Ahead
+     * is safe only when no waiter can enter this step: the batch is full, every running sequence
+     * is decoding, no request can finish on this step's own limits, and no waiter outranks a
+     * runner (a priority inversion would preempt or reorder the next plan). Otherwise build the
+     * next plan after the commit, where admission has run. */
+    if (!waiting_.empty()) {
+        const int64_t cap = max_in_flight();
+        if (plan_.phase != RAD_PHASE_DECODE || plan_.e.empty() ||
+            plan_.e.size() != running_.size() || (int64_t)plan_.e.size() < cap)
+            return nullptr;
+        int32_t min_prio = INT32_MAX;
+        for (const StepEntry& e : plan_.e) {
+            if (e.slot < 0 || (size_t)e.slot >= reqs_.size()) return nullptr;
+            const SchedReq& s = *reqs_[(size_t)e.slot];
+            if (!s.req || !s.running || s.req->state != ReqState::Running ||
+                e.is_prefill || !e.req->stop.empty()) return nullptr;
+            const Request& r = *s.req;
+            if (r.priority < min_prio) min_prio = r.priority;
+            if (r.max_tokens > 0 &&
+                (int64_t)r.output.size() + 1 + e.n_spec >= r.max_tokens) return nullptr;
+            /* A decode row starts at seq_len() == n_computed + 1 and can emit a + 1 tokens,
+             * reaching n_computed + 2 + n_spec. */
+            if (ctx_limit_ > 0 &&
+                r.n_computed + 2 + e.n_spec >= ctx_limit_) return nullptr;
+        }
+        for (int32_t slot : waiting_) {
+            if (slot < 0 || (size_t)slot >= reqs_.size()) return nullptr;
+            const SchedReq& s = *reqs_[(size_t)slot];
+            if (!s.req || s.req->state != ReqState::Waiting ||
+                s.req->priority > min_prio) return nullptr;
+        }
+    }
     /* Once the hold is spent, the held chunk goes into the next full step rather than waiting
      * behind decode steps issued ahead. */
     if (held_prefill_ > 0 && interleave_left_ == 0) return nullptr;
     /* Before the loop below, which reserves the next step's KV. */
     if (ends_every_request()) return nullptr;
     /* The hybrid (scheduler.h): a sequence whose lookup matches long on the text committed so far
-     * verifies the lookup's proposal next, which only step() can plan, after the commit. Off, this
-     * is never entered and no step is held back from issuing ahead. */
+     * verifies the lookup's proposal next, which only step() can plan, after the commit. A match
+     * can also appear at the commit of the step in flight: its last tokens are a prefix of the
+     * current draft plus the target's bonus token, so a new H-token match needs a repeated (H-1)
+     * suffix after some accepted prefix. Hold back only in those cases. Off, this is never
+     * entered and no step is held back from issuing ahead. */
     if (hybrid_on() && draft_.head_runs()) {
         for (const StepEntry& e : plan_.e) {
             if (e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
@@ -3909,6 +3968,14 @@ const RadBatch* Scheduler::step_next_locked() {
                 ++hybrid_unahead_;
                 return nullptr;
             }
+            if (!e.produces_token) continue;
+            const int h = hybrid_match_ - 1;
+            if (h < 1 || h > NgramIndex::kMaxN || tree_ ||
+                e.n_spec > e.n_draft || !e.req) return nullptr;
+            const TokenSeq hist = history_of(*e.req);
+            auto& ix = s.guard_ix;
+            if (ix.owner() != e.req->id) ix.reset(e.req->id);
+            if (ix.may_repeat(hist, h, e.draft, e.n_spec)) return nullptr;
         }
     }
 
@@ -4728,12 +4795,13 @@ int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
     return n_draft_rows;
 }
 
-const RadBatch* Scheduler::serial_batch(int round, int step) {
+const RadBatch* Scheduler::serial_batch(int round, int step, BatchBuilder::BuildFault* fault) {
     /* RADIANCE_DEBUG_STAGE, below. Read before the lock so the timer covers the wait for it. */
     static const bool stg = std::getenv("RADIANCE_DEBUG_STAGE") != nullptr;
     const auto t_stage0 = stg ? std::chrono::steady_clock::now()
                               : std::chrono::steady_clock::time_point{};
     std::lock_guard<std::mutex> lk(mu_);
+    if (fault) *fault = BatchBuilder::BuildFault{};
     if (round < 0 || serial_.empty()) return nullptr;
     /* Round 1 has no pass of its own: the history pass carries it (RadBatch::draft_out_ids). */
     if (round == 1) return nullptr;
@@ -4783,12 +4851,12 @@ const RadBatch* Scheduler::serial_batch(int round, int step) {
     /* RADIANCE_DEBUG_STAGE: splits a draft pass's host staging into the plan loop above and
      * `builder_.build`, reporting the average of each. Both are small next to issuing the pass
      * (engine_draft.cpp has that split). Off by default; two clock reads when on. */
-    if (!stg) return builder_.build(serial_plan_, *kv_, step);
+    if (!stg) return builder_.build(serial_plan_, *kv_, step, fault);
 
     static double acc_plan = 0.0, acc_build = 0.0;
     static long   n_calls = 0;
     const auto t1 = std::chrono::steady_clock::now();
-    const RadBatch* b = builder_.build(serial_plan_, *kv_, step);
+    const RadBatch* b = builder_.build(serial_plan_, *kv_, step, fault);
     const auto t2 = std::chrono::steady_clock::now();
     acc_plan  += std::chrono::duration<double, std::micro>(t1 - t_stage0).count();
     acc_build += std::chrono::duration<double, std::micro>(t2 - t1).count();
@@ -5006,8 +5074,9 @@ void Scheduler::retire_ckpt_slot(int32_t slot) {
     if (pc_) pc_->retire_ckpt_slot(slot);
 }
 
-const RadBatch* Scheduler::block_context(int step) {
+const RadBatch* Scheduler::block_context(int step, BatchBuilder::BuildFault* fault) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (fault) *fault = BatchBuilder::BuildFault{};
     if (block_.empty()) return nullptr;
 
     /* On long multi-chunk prefills without --checkpoint-draft-window, any mid-prompt chunk whose
@@ -5053,11 +5122,12 @@ const RadBatch* Scheduler::block_context(int step) {
         block_plan_.n_tok += e.n_tokens;
     }
     if (block_plan_.e.empty()) return nullptr;
-    return builder_.build(block_plan_, *kv_, step);
+    return builder_.build(block_plan_, *kv_, step, fault);
 }
 
-const RadBatch* Scheduler::block_query(int step) {
+const RadBatch* Scheduler::block_query(int step, BatchBuilder::BuildFault* fault) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (fault) *fault = BatchBuilder::BuildFault{};
     if (block_.empty() || block_len_ < 2 || block_depth_ <= 0) return nullptr;
     const int32_t block = block_len_, steps = block - 1, depth = block_depth_;
 
@@ -5087,12 +5157,22 @@ const RadBatch* Scheduler::block_query(int step) {
         row += block;
     }
     if (block_plan_.e.empty()) return nullptr;
-    return builder_.build(block_plan_, *kv_, step);
+    return builder_.build(block_plan_, *kv_, step, fault);
 }
 
 /* The filled range moves over what the context pass wrote. The query pass's K and V are
  * speculative and not counted; the next step's context pass rewrites them from the trunk's real
  * hidden states. */
+void Scheduler::block_cancel() {
+    std::lock_guard<std::mutex> lk(mu_);
+    block_.clear();
+}
+
+void Scheduler::serial_cancel() {
+    std::lock_guard<std::mutex> lk(mu_);
+    serial_.clear();
+}
+
 void Scheduler::block_end() {
     std::lock_guard<std::mutex> lk(mu_);
     for (const BlockSeq& d : block_) {

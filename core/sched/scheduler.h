@@ -117,6 +117,7 @@ struct SchedReq {
      * and extended by each later one. It depends on the tokens alone, so preemption keeps it; it
      * is keyed by request id, so a recycled slot starts over, and a closed request frees it. */
     NgramIndex ngram_ix;
+    NgramIndex guard_ix;
     /* Prompt lookup's record on this text for the verify gate (lookup.h): it describes the text,
      * so preemption keeps it; a new request starts it over. */
     LookupSeq  look;
@@ -167,7 +168,7 @@ struct SchedReq {
     bool     media_no_skip = false;
     bool     media_skip_checked = false;
 
-    /* --sched-policy throughput: the waiting queue's sort keys (Scheduler::score_waiting). `cost`
+    /* throughput admission: the waiting queue's sort keys (Scheduler::score_waiting). `cost`
      * is the prefill left after the cache, a restored token counted at a fraction of a computed
      * one; until the request is scored it is the whole sequence. `aged`: it has waited past
      * --sched-max-wait-ms since it arrived or was last preempted, and goes first in its priority.
@@ -269,6 +270,9 @@ public:
     /* Frees blocks immediately rather than at completion (spec §14); otherwise the pool shrinks
      * under exactly the load that cancels. */
     int      cancel(uint64_t id);
+    /* A draft batch could not be staged for one request (e.g. its state/KV ran out): fail just
+     * that sequence with status/why, as a prefill build fault does, rather than the engine. */
+    int      fail_request(uint64_t id, int status, const char* why);
     Request* find(uint64_t id);
     /* Fail every request prefilling in the step just committed, with `why` for the client: a streamed
      * group's resolve latched overflow, so their selection tables no longer address the pool
@@ -537,7 +541,7 @@ public:
         int32_t  card = -1;
     };
     int serial_begin(int* rounds, SerialRow* out, int max);
-    const RadBatch* serial_batch(int round, int step);
+    const RadBatch* serial_batch(int round, int step, BatchBuilder::BuildFault* fault = nullptr);
     /* Round 0 is the history pass (null when no row needs one); round 1 is always null, because
      * round 0 carries it. Call serial_end() once the step has committed. */
     void serial_end(int rounds_done);
@@ -580,6 +584,9 @@ public:
      * in the order block_query() emits them. */
     int block_begin(int block, int depth, int window, int32_t mask, BlockRow* out, int max,
                     bool on_card = false);
+    /* Drop the snapshot after a failed draft batch build without advancing its watermarks. */
+    void block_cancel();
+    void serial_cancel();
     /* How many running sequences the step just run decoded (produced a token for), the load a
      * block drafter's block length is chosen by. Read before block_begin(). */
     int decoded_seqs() const;
@@ -594,7 +601,7 @@ public:
         if (decoded <= 1 || decoded + 2 <= from) return false;
         return was_on;
     }
-    const RadBatch* block_context(int step);
+    const RadBatch* block_context(int step, BatchBuilder::BuildFault* fault = nullptr);
     /* The engine saved the checkpoint of `seq` at `pos` without a valid drafter window (no
      * context pass behind its step, or the drafter group's window rows were not held): do not
      * commit it, and count it. The slot is released when the next step begins. */
@@ -606,7 +613,7 @@ public:
     /* Consumes the mark for (seq, pos), if any. Every entry of a step's checkpoint consumes its
      * mark in commit (running or not), so none outlives the step that made it. */
     bool take_ckpt_skip(uint64_t seq, int64_t pos);
-    const RadBatch* block_query(int step);
+    const RadBatch* block_query(int step, BatchBuilder::BuildFault* fault = nullptr);
     void block_end();
 
     const StepPlan&      plan() const { return plan_; }
@@ -1078,7 +1085,7 @@ private:
     double  ema_chunk_s_ = 0.0, ema_decode_s_ = 0.0;
     bool    has_decoding_locked() const;
     void    step_cost_locked(bool chunk, double seconds);
-    /* --mixed-step-target-ms: learned mixed-step cap and whether this planning pass has a decoder
+    /* optional mixed-step target: learned mixed-step cap and whether this planning pass has a decoder
      * whose output latency the cap protects. */
     MixedStepTarget mixed_target_;
     bool            mixed_target_active_ = false;
@@ -1103,7 +1110,7 @@ private:
 
     /* ordering */
     bool ahead_of(int32_t a, int32_t b) const;
-    /* waiting_'s order: ahead_of under --sched-policy latency; under throughput priority, then
+    /* waiting_'s order: ahead_of under latency admission; under throughput priority, then
      * the aged by how long they waited, then the cheapest to start (SchedReq::cost). */
     bool waits_ahead_of(int32_t a, int32_t b) const;
     bool throughput() const { return cfg_.sched_policy == Config::SchedPolicy::Throughput; }
