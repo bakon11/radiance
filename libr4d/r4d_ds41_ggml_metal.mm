@@ -46,7 +46,7 @@ static id<MTLComputePipelineState> g_pipe_dense_bf16 = nil;
 static id<MTLComputePipelineState> g_pipe_dense_f32 = nil;
 static id<MTLComputePipelineState> g_pipe_moe = nil;
 static id<MTLComputePipelineState> g_pipe_embed = nil;
-static id<MTLComputePipelineState> g_pipe_mv_bf16 = nil;
+static id<MTLComputePipelineState> g_pipe_mv[5] = {nil, nil, nil, nil, nil};
 static std::once_flag g_init_once;
 static bool g_init_ok = false;
 
@@ -83,9 +83,13 @@ static void metal_init() {
             g_pipe_dense_f32  = make_pipe(dev, @"gg_dense_f32");
             g_pipe_moe        = make_pipe(dev, @"gg_moe_bf16");
             g_pipe_embed      = make_pipe(dev, @"gg_embed_bf16");
-            g_pipe_mv_bf16    = make_pipe(dev, @"gg_mv_bf16");
+            g_pipe_mv[0]      = make_pipe(dev, @"gg_mv32_256_bf16");
+            g_pipe_mv[1]      = make_pipe(dev, @"gg_mv16_512_bf16");
+            g_pipe_mv[2]      = make_pipe(dev, @"gg_mv12_640_bf16");
+            g_pipe_mv[3]      = make_pipe(dev, @"gg_mv10_768_bf16");
+            g_pipe_mv[4]      = make_pipe(dev, @"gg_mv8_1024_bf16");
             g_init_ok = g_pipe_dense_bf16 && g_pipe_dense_f32 && g_pipe_moe && g_pipe_embed &&
-                        g_pipe_mv_bf16;
+                        g_pipe_mv[0] && g_pipe_mv[1] && g_pipe_mv[2] && g_pipe_mv[3] && g_pipe_mv[4];
         }
     });
 }
@@ -98,7 +102,11 @@ static id<MTLComputePipelineState> metal_pipe(int which) {
         case 1: return g_pipe_dense_f32;
         case 2: return g_pipe_moe;
         case 3: return g_pipe_embed;
-        case 4: return g_pipe_mv_bf16;
+        case 4: return g_pipe_mv[0];
+        case 5: return g_pipe_mv[1];
+        case 6: return g_pipe_mv[2];
+        case 7: return g_pipe_mv[3];
+        case 8: return g_pipe_mv[4];
         default: return nil;
     }
 }
@@ -119,13 +127,13 @@ static int metal_slice(const void* p, int64_t bytes, void** buf, int64_t* off, c
 /* Append the dispatch to the stream's open encoder (rad_metal.h, batched command buffer). */
 static int metal_launch(const char* who, id<MTLComputePipelineState> pipe, RadStream s,
                         void** bufs, const int64_t* offs, int nb, const void* args, size_t args_sz,
-                        int gx, int gy, bool groups = false) {
+                        int gx, int gy, bool groups = false, int tpt = 32) {
     if (!pipe) {
         std::fprintf(stderr, "[libr4d metal] %s: Metal pipelines unavailable\n", who);
         return RAD_E_DEVICE;
     }
     const int rc = rad_metal_dispatch(s, (__bridge void*)pipe, bufs, offs, nb, args, args_sz,
-                                      (uint32_t)gx, (uint32_t)gy, 32u, groups ? 1 : 0);
+                                      (uint32_t)gx, (uint32_t)gy, (uint32_t)tpt, groups ? 1 : 0);
     if (rc < 0) std::fprintf(stderr, "[libr4d metal] %s: launch %s\n", who, rad_strerror(rc));
     return rc;
 }
@@ -181,10 +189,15 @@ int gg_gemm_m(const RadArgs* a, RadStream s, const char* nN, const char* nK, boo
         metal_slice(y->data, ybytes, &bufs[2], &offs[2], "gemm_nt_ggml y") != RAD_OK)
         return RAD_E_STRIDE;
     GgMatArgsM ma{(long)x_ld, (long)w_ld, (long)y_ld, (long)M, (long)N, (long)K, (long)ty};
-    /* M = 1 bf16 gemv: exact-order threadgroup-per-row kernel (see gg_mv_bf16), one row a group. */
-    if (!logits && M == 1 && K <= 8192)
-        return metal_launch("gemm_nt_ggml", metal_pipe(4), s, bufs, offs, 3, &ma,
-                            sizeof ma, (int)N, 1, true);
+    /* M = 1 bf16 gemv: exact-order multi-row threadgroup kernel (see gg_mv_rows): R rows share
+     * one threadgroup, one 32-lane warp a row, sized to the 32 KiB threadgroup-memory pool. */
+    if (!logits && M == 1 && K <= 8192) {
+        const long long ng = K / 8;  /* group sums a row: uk * 4 */
+        const int which = ng <= 256 ? 4 : ng <= 512 ? 5 : ng <= 640 ? 6 : ng <= 768 ? 7 : 8;
+        const long long R = which == 4 ? 32 : which == 5 ? 16 : which == 6 ? 12 : which == 7 ? 10 : 8;
+        return metal_launch("gemm_nt_ggml", metal_pipe(which), s, bufs, offs, 3, &ma,
+                            sizeof ma, (int)((N + R - 1) / R), 1, true, (int)(R * 32));
+    }
     return metal_launch("gemm_nt_ggml", metal_pipe(logits ? 1 : 0), s, bufs, offs, 3, &ma,
                         sizeof ma, (int)N, (int)M);
 }
