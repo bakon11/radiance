@@ -562,7 +562,7 @@ void moe_i8(const RadKernelInfo* km, int N, int K, RadStream s, int ne = 64) {
     std::vector<Weight> ex;
     std::vector<uint8_t> all;
     for (int e = 0; e < ne; ++e) {
-        ex.emplace_back(true, N, K, 0x900u + (unsigned)e);
+        ex.emplace_back(kIq2, N, K, 0x900u + (unsigned)e);
         all.insert(all.end(), ex.back().w.begin(), ex.back().w.end());
     }
     const long long rb = ex[0].rb;
