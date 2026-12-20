@@ -77,6 +77,22 @@ TEST(cold_card_capabilities_are_typed_and_specific_to_the_model) {
     CHECK(refused("models: {a: {model: /a.rad, capabilities: true}}\n"));
 }
 
+/* keep-token is a per-model list, like lora: the OCR model's table tokens, not the chat model's. */
+TEST(keep_token_is_a_per_model_list) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("models:\n  ocr:\n    model: /m/o.rad\n    keep-token: [\"<td>\", \"</td>\", \"<tr>\", \"</tr>\"]\n"
+                  "  chat:\n    model: /m/c.rad\n", &fc), RAD_OK);
+    REQUIRE_EQ(fc.models.size(), 2u);
+    for (const fleet::ModelEntry& m : fc.models) {
+        if (m.name == "ocr") {
+            REQUIRE_EQ(m.cfg.keep_tokens.size(), 4u);
+            CHECK_EQ(m.cfg.keep_tokens[3], "</tr>");
+        } else {
+            CHECK(m.cfg.keep_tokens.empty());
+        }
+    }
+}
+
 TEST(server_and_memory_keys_reach_every_model) {
     fleet::FleetConfig fc;
     CHECK_EQ(yload("server:\n  host: \"::\"\n  port: 8123\n  log: debug\n  allow-host: [a.example, b.example]\n"
@@ -151,6 +167,32 @@ TEST(pinned_host_memory_can_name_its_node) {
     CHECK(refused("memory:\n  pinned-numa-node: node0\nmodels:\n  a: {model: /m/a.rad}\n"));
     /* The fleet's own key: a model entry that names it is the misplaced message, not a misspelling. */
     CHECK(refused("models:\n  a: {model: /m/a.rad, pinned-numa-node: 0}\n"));
+}
+
+TEST(host_floor_is_a_memory_key) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("models:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK_EQ(fc.host_floor_mib, 8192);
+    CHECK_EQ(yload("memory:\n  host-floor-mib: 2048\nmodels:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK_EQ(fc.host_floor_mib, 2048);
+    CHECK_EQ(yload("memory:\n  host-floor-mib: 16384\nmodels:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK_EQ(fc.host_floor_mib, 16384);
+    const std::string top = std::to_string(fleet::kMaxHostFloorMib);
+    CHECK_EQ(yload("memory:\n  host-floor-mib: " + top + "\nmodels:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK_EQ(fc.host_floor_mib, fleet::kMaxHostFloorMib);
+    /* Below the minimum, past the top (the floor plus the loads' reservations stay in an int64_t)
+     * and anything but a whole number of MiB. */
+    CHECK(refused("memory:\n  host-floor-mib: 2047\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("memory:\n  host-floor-mib: 0\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("memory:\n  host-floor-mib: -1\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("memory:\n  host-floor-mib: " + std::to_string(fleet::kMaxHostFloorMib + 1) +
+                  "\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("memory:\n  host-floor-mib: 8G\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("memory:\n  host-floor-mib: 4096.5\nmodels:\n  a: {model: /m/a.rad}\n"));
+    /* The fleet's own key: not a model's, not the defaults', not the server's. */
+    CHECK(refused("models:\n  a: {model: /m/a.rad, host-floor-mib: 4096}\n"));
+    CHECK(refused("defaults:\n  host-floor-mib: 4096\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("server:\n  host-floor-mib: 4096\nmodels:\n  a: {model: /m/a.rad}\n"));
 }
 
 TEST(structured_values_are_spelled_for_their_flag) {
@@ -377,6 +419,59 @@ TEST(metadata_is_carried_as_json) {
     CHECK(refused("models:\n  q: {model: /m/q.rad, metadata: [fast]}\n"));
     CHECK(refused("models:\n  q:\n    model: /m/q.rad\n    metadata:\n      tier: a\n      tier: b\n"));
     CHECK(refused("defaults: {metadata: {tier: fast}}\nmodels:\n  q: {model: /m/q.rad}\n"));
+}
+
+/* request-defaults: request fields as the JSON a request carries, typed and range-checked at
+ * load, on a model or a virtual id, outside the engine's flag list like metadata. */
+TEST(request_defaults_are_checked_and_carried_as_json) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("models:\n  q:\n    model: /m/q.rad\n    request-defaults:\n"
+                   "      num_inference_steps: 30\n      guidance_scale: 3\n      size: 1024x768\n"
+                   "      rebalance: balanced\n"
+                   "  v: {model: /m/v.rad, request-defaults: {latent_upscale: 2, upscale_refine_steps: 3}}\n"
+                   "  q-fast:\n    pool: [q]\n    request-defaults:\n"
+                   "      loras: [{name: style/fast, weight: 0.8}, {name: detail}]\n"
+                   "      num_inference_steps: 4\n      guidance_scale: 1\n", &fc), RAD_OK);
+    CHECK_EQ(fc.models[0].request_defaults, "{\"num_inference_steps\":30,\"guidance_scale\":3.0,"
+                                            "\"size\":\"1024x768\",\"rebalance\":\"balanced\"}");
+    CHECK_EQ(fc.models[1].request_defaults, "{\"latent_upscale\":2.0,\"upscale_refine_steps\":3}");
+    CHECK_EQ(fc.virtuals.size(), 1u);
+    if (!fc.virtuals.empty())
+        CHECK_EQ(fc.virtuals[0].request_defaults,
+                 "{\"loras\":[{\"name\":\"style/fast\",\"weight\":0.8},{\"name\":\"detail\"}],"
+                 "\"num_inference_steps\":4,\"guidance_scale\":1.0}");
+
+    fleet::FleetConfig a, b;
+    CHECK_EQ(yload("models:\n  q: {model: /m/q.rad, request-defaults: {rebalance: true}}\n", &a), RAD_OK);
+    CHECK_EQ(yload("models:\n  q: {model: /m/q.rad}\n", &b), RAD_OK);
+    CHECK_EQ(a.models[0].request_defaults, "{\"rebalance\":true}");
+    CHECK(a.models[0].args == b.models[0].args);
+
+    const std::string m = "models:\n  q: {model: /m/q.rad, request-defaults: ";
+    CHECK(refused(m + "{steps: 4}}\n"));
+    CHECK(refused(m + "{num_inference_steps: 0}}\n"));
+    CHECK(refused(m + "{num_inference_steps: 4.5}}\n"));
+    CHECK(refused(m + "{guidance_scale: -1}}\n"));
+    CHECK(refused(m + "{size: 1024}}\n"));
+    CHECK(refused(m + "{size: 1024x768x2}}\n"));
+    CHECK(refused(m + "{rebalance: strong}}\n"));
+    CHECK(refused(m + "{latent_upscale: 0.5}}\n"));
+    CHECK(refused(m + "{loras: style/fast}}\n"));
+    CHECK(refused(m + "{loras: [style/fast]}}\n"));
+    CHECK(refused(m + "{loras: [{weight: 1}]}}\n"));
+    CHECK(refused(m + "{loras: [{name: a, strength: 1}]}}\n"));
+    CHECK(refused(m + "[4]}\n"));
+    CHECK(refused(m + "{recommended_steps: [8, 4]}}\n"));
+    CHECK(refused(m + "{recommended_steps: [4]}}\n"));
+    CHECK(refused(m + "{recommended_steps: [0, 4]}}\n"));
+    CHECK(refused(m + "{recommended_guidance: [1, 200]}}\n"));
+
+    fleet::FleetConfig r;
+    CHECK_EQ(yload("models:\n  q: {model: /m/q.rad, request-defaults: {recommended_steps: [4, 8], "
+                   "recommended_guidance: [1, 1.5]}}\n", &r), RAD_OK);
+    CHECK_EQ(r.models[0].request_defaults,
+             "{\"recommended_steps\":[4,8],\"recommended_guidance\":[1.0,1.5]}");
+    CHECK(refused("defaults: {request-defaults: {num_inference_steps: 4}}\nmodels:\n  q: {model: /m/q.rad}\n"));
 }
 
 /* A model's own cards: a list among the fleet's, long enough for its ranks. They are not part of
@@ -1212,6 +1307,71 @@ TEST(yaml_alias_bomb_deep_nesting_and_nonfinite_numbers_are_refused) {
     REQUIRE_EQ(fc_big.models.size(), (size_t)1);
     const rad::Json meta = rad::Json::parse(fc_big.models[0].metadata);
     CHECK(meta.at("big").is_number_float());
+}
+
+TEST(memory_keep_sweep_buffers) {
+    /* Unset (default): false for a 1-model fleet, true for a multi-model fleet. */
+    {
+        fleet::FleetConfig one;
+        REQUIRE_EQ(yload("models:\n  a: {model: /m/a.rad}\n", &one), RAD_OK);
+        CHECK(!one.keep_sweep_buffers.has_value());
+        CHECK(!one.keep_sweep_buffers_enabled());
+
+        fleet::FleetConfig two;
+        REQUIRE_EQ(yload(
+            "models:\n"
+            "  a: {model: /m/a.rad}\n"
+            "  b: {model: /m/b.rad}\n", &two), RAD_OK);
+        CHECK(!two.keep_sweep_buffers.has_value());
+        CHECK(two.keep_sweep_buffers_enabled());
+    }
+
+    /* Explicit false disables keeping sweep buffers even in a multi-model fleet. */
+    {
+        fleet::FleetConfig fc;
+        REQUIRE_EQ(yload(
+            "memory:\n"
+            "  keep-sweep-buffers: false\n"
+            "models:\n"
+            "  a: {model: /m/a.rad}\n"
+            "  b: {model: /m/b.rad}\n", &fc), RAD_OK);
+        REQUIRE(fc.keep_sweep_buffers.has_value());
+        CHECK(!*fc.keep_sweep_buffers);
+        CHECK(!fc.keep_sweep_buffers_enabled());
+    }
+
+    /* Explicit true enables keeping sweep buffers even in a 1-model fleet. */
+    {
+        fleet::FleetConfig fc;
+        REQUIRE_EQ(yload(
+            "memory:\n"
+            "  keep-sweep-buffers: true\n"
+            "models:\n"
+            "  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+        REQUIRE(fc.keep_sweep_buffers.has_value());
+        CHECK(*fc.keep_sweep_buffers);
+        CHECK(fc.keep_sweep_buffers_enabled());
+    }
+
+    /* Non-boolean value and misplaced key outside memory: are refused. */
+    CHECK(refused("memory:\n  keep-sweep-buffers: yes\nmodels:\n  a: {model: /m/a.rad}\n"));
+    {
+        bool bad = false;
+        const std::string log = stderr_of([&] {
+            bad = refused("models:\n  a: {model: /m/a.rad, keep-sweep-buffers: false}\n");
+        });
+        CHECK(bad);
+        CHECK(has(log, "memory:"));
+    }
+    {
+        bool bad = false;
+        const std::string log = stderr_of([&] {
+            bad = refused("server:\n  keep-sweep-buffers: false\nmodels:\n  a: {model: /m/a.rad}\n");
+        });
+        CHECK(bad);
+        CHECK(has(log, "memory:"));
+    }
+    CHECK(refused("scheduler:\n  keep-sweep-buffers: false\nmodels:\n  a: {model: /m/a.rad}\n"));
 }
 
 RAD_TEST_MAIN()

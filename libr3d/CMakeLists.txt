@@ -26,6 +26,9 @@ endif()
 # listing both a chip and the family gets both, and the engine prefers the chip's object
 # (docs/PLUGIN.md §10).
 rad_plugin_gpu_targets(R3D_GPU_TARGETS "^gfx11")
+if("gfx11-generic" IN_LIST R3D_GPU_TARGETS)
+  list(FILTER R3D_GPU_TARGETS EXCLUDE REGEX "^gfx115[0-9]$")
+endif()
 if(NOT R3D_GPU_TARGETS)
   message(STATUS
     "libr3d: RDNA3 (gfx11xx) only, and this build targets ${RAD_GPU_TARGETS} -- not built")
@@ -90,11 +93,17 @@ set(R3D_UNITS
   # libhalo's windowed paged attention (scalar split-KV and wave-matrix), head_dim 256 / gqa 2 and
   # 512 / gqa 8, bf16 and int8 caches.
   "r3dh_attn_window|"
+  # libhalo's relative-position attention (attn_paged_rel): split-KV decode, packed WMMA verify,
+  # WMMA prefill and the generic fallback, head_dim 128 at gqa 1..8, bf16 and int8 caches.
+  "r3dh_attn_rel|"
   # Absorbed MLA: the per-head projections (absorb/expand through the shared latent weight).
   "r3d_mla_project|"
   # Dense causal latent attention over a paged [latent | rope] cache: a wave a (row, head), the
   # score one wave sum, split history with an f32 partial merge, the optional head gate.
   "r3d_mla_attn_paged|"
+  # Inkling 2's drafter-side fusions (libr4d's r4d_inkling.hip): loop_ctl, loop_ctl_blend,
+  # plane_copy, kv_clip_norm_store (bf16 and int8 caches) and qr_l2_clip.
+  "r3d_inkling|"
   # The sampler's spine: the row's top-R in one scan, and the stages that turn the candidate plane
   # the top-R produces into one token -- argmax, temp, top-k, the draw, and the four narrowings.
   # Activation quantisation: per-(row, group) symmetric E4M3 and int8, the gated form that

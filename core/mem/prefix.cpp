@@ -475,7 +475,7 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
 
 CacheHit PrefixCache::probe_hit(const std::vector<int32_t>& tokens,
                                 const std::vector<MMContentKey>& mm,
-                                const HitCap* cap) const {
+                                const HitCap* cap, bool include_host) const {
     CacheHit hit;
     if (!enabled_ || tokens.empty()) return hit;
 
@@ -488,7 +488,14 @@ CacheHit PrefixCache::probe_hit(const std::vector<int32_t>& tokens,
     for (; matched < n_full; ++matched) {
         auto it = map_.find(hs[(size_t)matched]);
         if (it == map_.end()) { departed = true; break; }
-        if (!it->second.in_lru) break;
+        if (!it->second.in_lru) {
+            /* A host-only entry is still a hit for a read-only coverage probe: restore() would
+             * bring it back before lookup() in admission. Keep it out of the default probe, whose
+             * callers act on VRAM-resident chains. */
+            if (!include_host || !tiers_ || !tiers_->host_on() ||
+                !tiers_->resident_off_device(hs[(size_t)matched]))
+                break;
+        }
         if (!same_tokens(it->second, tokens.data() + matched * block_size_)) break;
         last_entry = &it->second;
     }
@@ -813,9 +820,17 @@ std::vector<BlockHash> PrefixCache::restorable_from(const std::vector<int32_t>& 
         const int64_t upto = best == ck_by_prefix_.end() ? 0 : best->second.pos / block_size_;
         keep = std::lower_bound(at.begin(), at.begin() + keep, upto) - at.begin();
     }
-    RAD_DEBUG("prefix cache: restore of %zu entries cut to %lld: the pool holds %lld of them, and "
-              "the hit ends at token %lld", out.size(), (long long)keep,
-              (long long)std::max<int64_t>(0, fit), (long long)(at[(size_t)keep] * block_size_));
+    const int64_t dropped = (int64_t)out.size() - keep;
+    if (dropped > 0 && dropped * 2 >= (int64_t)out.size()) {
+        RAD_WARN("prefix cache: restore of %zu entries cut to %lld: the pool holds %lld of them, "
+                 "so the hit ends at token %lld (set prefill-room-gate: on to hold concurrent "
+                 "prefills back while restoring)", out.size(), (long long)keep,
+                 (long long)std::max<int64_t>(0, fit), (long long)(at[(size_t)keep] * block_size_));
+    } else {
+        RAD_DEBUG("prefix cache: restore of %zu entries cut to %lld: the pool holds %lld of them, "
+                  "and the hit ends at token %lld", out.size(), (long long)keep,
+                  (long long)std::max<int64_t>(0, fit), (long long)(at[(size_t)keep] * block_size_));
+    }
     out.resize((size_t)keep);
     return out;
 }

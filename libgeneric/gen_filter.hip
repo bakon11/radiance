@@ -2,7 +2,8 @@
  * residual (add_scaled), space to depth and back (pixel_unshuffle, pixel_shuffle), and DAT's
  * depthwise convolution with its GELU and gate (conv2d_dw), shifted-window attention (attn_swin),
  * channel attention's map and its application (attn_xca_map, attn_xca_apply), gated mix
- * (gate_mix) and global pool over long windows (pool_rows_wide).
+ * (gate_mix), global pool over long windows (pool_rows_wide), SeedVR2's wavelet blur
+ * (wavelet_blur) and U^2-Net's max pool (max_pool_nhwc).
  *
  * libref/ref_gen.cpp states each op; these follow it with f32 arithmetic, each product and sum
  * correctly rounded, and one rounding to the output's dtype. The elementwise and layout ops match
@@ -41,6 +42,26 @@ __global__ __launch_bounds__(kFT) void add_scaled_kernel(
     const long long r = i / n;
     const int c = (int)(i - r * n);
     st1(y, r * y_ld + c, __fadd_rn(ld1(a, r * a_ld + c), __fmul_rn(alpha, ld1(b, r * b_ld + c))));
+}
+
+/* ================================================================== max_pool_nhwc
+ * libref's ref_max_pool_nhwc: a thread an output element, pixel (oy, ox), channel c, the maximum
+ * of its window clipped to the input (ceil mode). */
+template <typename T>
+__global__ __launch_bounds__(kFT) void max_pool_kernel(
+    const T* __restrict__ x, T* __restrict__ y, int cin, int k, int st, int Hin, int Win, int Wo,
+    long long total, long long x_ld, long long y_ld) {
+    const long long t = (long long)blockIdx.x * kFT + threadIdx.x;
+    if (t >= total) return;
+    const long long pix = t / cin;
+    const int c = (int)(t - pix * cin);
+    const int oy = (int)(pix / Wo), ox = (int)(pix - (long long)oy * Wo);
+    const int y1 = min(oy * st + k, Hin), x1 = min(ox * st + k, Win);
+    float m = -INFINITY;
+    for (int iy = oy * st; iy < y1; ++iy)
+        for (int ix = ox * st; ix < x1; ++ix)
+            m = fmaxf(m, ld1(x, (long long)iy * x_ld + (long long)ix * cin + c));
+    st1(y, pix * y_ld + c, m);
 }
 
 /* ================================================================== pixel_unshuffle
@@ -104,6 +125,32 @@ __global__ __launch_bounds__(1024) void pool_rows_wide_kernel(
         const float mean = bf16_to_f32(f32_to_bf16(part[0][cx] * (1.0f / (float)k)));
         y[(long long)r * y_ld + c] = f32_to_bf16(mean * mult);
     }
+}
+
+/* ================================================================== wavelet_blur
+ * A thread an output element, the taps in libref's order; geom (T, H, W, d) read here. */
+template <typename T>
+__global__ __launch_bounds__(kFT) void wavelet_blur_kernel(
+    const T* __restrict__ x, const int* __restrict__ geom, T* __restrict__ y, long long rows, int n,
+    long long x_ld, long long y_ld) {
+    const long long t = (long long)blockIdx.x * kFT + threadIdx.x;
+    const int H = geom[1], W = geom[2], d = geom[3];
+    const long long plane = (long long)H * W;
+    if (t >= rows * n || H <= 0 || W <= 0 || d <= 0 || (long long)geom[0] * plane != rows) return;
+    const long long r = t / n;
+    const int c = (int)(t - r * n);
+    const long long frame = r / plane * plane;
+    const int i = (int)(r % plane / W), j = (int)(r % W);
+    const float tap[3] = { 0.25f, 0.5f, 0.25f };
+    float acc = 0.0f;
+    for (int ka = 0; ka < 3; ++ka) {
+        const int si = min(max(i + (ka - 1) * d, 0), H - 1);
+        for (int kb = 0; kb < 3; ++kb) {
+            const int sj = min(max(j + (kb - 1) * d, 0), W - 1);
+            acc = __fadd_rn(acc, __fmul_rn(tap[ka] * tap[kb], ld1(x, (frame + (long long)si * W + sj) * x_ld + c)));
+        }
+    }
+    st1(y, r * y_ld + c, acc);
 }
 
 /* ================================================================== conv2d_dw
@@ -387,6 +434,35 @@ extern "C" int gen_rad_add_scaled(const RadArgs* a, RadStream s) {
                          total, (int)n, alpha, al, bl, yl));
 }
 
+/* max_pool_nhwc: x [Hin, Win * cin] (rows at their pitch), y [Ho * Wo, cin] at its pitch; both bf16
+ * or both f32. */
+extern "C" int gen_rad_max_pool_nhwc(const RadArgs* a, RadStream s) {
+    const RadTensor *x = gen_opt(a, 0), *y = gen_opt(a, 1);
+    if (!x || !y) return GEN_NO(RAD_E_INVAL);
+    if (!is_fl(x) || x->dtype != y->dtype) return GEN_NO(RAD_E_DTYPE);
+    const long long cin = gen_geti_or(a, "cin", 0), k = gen_geti_or(a, "k", 0);
+    const long long st = gen_geti_or(a, "stride", 0);
+    if (cin <= 0 || k <= 0 || st <= 0 || x->rank != 2 || x->shape[1] % cin)
+        return GEN_NO(RAD_E_SHAPE);
+    if (x->stride[1] != 1 || x->stride[0] < x->shape[1]) return GEN_NO(RAD_E_STRIDE);
+    const long long Hin = x->shape[0], Win = x->shape[1] / cin;
+    if (Hin < k || Win < k || Hin >= (1ll << 30) || Win >= (1ll << 30)) return GEN_NO(RAD_E_SHAPE);
+    const long long Ho = (Hin - k + st - 1) / st + 1, Wo = (Win - k + st - 1) / st + 1;
+    long long ry = 0, yl = 0;
+    if (!rows_of(y, cin, &ry, &yl)) return GEN_NO(RAD_E_STRIDE);
+    if (ry != Ho * Wo) return GEN_NO(RAD_E_SHAPE);
+    const long long total = Ho * Wo * cin;
+    const unsigned nb = blocks_for(total);
+    if (!nb) return GEN_NO(RAD_E_SHAPE);
+#define GEN_MP(T)                                                                                  \
+    return done(GEN_EMIT(s, max_pool_kernel<T>, dim3(nb), dim3(kFT), 0, (const T*)gen_addr(x),     \
+                         (T*)gen_addr(y), (int)cin, (int)k, (int)st, (int)Hin, (int)Win, (int)Wo,  \
+                         total, (long long)x->stride[0], yl))
+    if (is_bf16(x)) GEN_MP(uint16_t);
+    GEN_MP(float);
+#undef GEN_MP
+}
+
 /* pixel_unshuffle: x [H, W * C] bf16 or f32 (rows at their pitch), y [H / r, (W / r) C r r]
  * bf16 or f32. */
 extern "C" int gen_rad_pixel_unshuffle(const RadArgs* a, RadStream s) {
@@ -468,6 +544,27 @@ extern "C" int gen_rad_pool_rows_wide(const RadArgs* a, RadStream s) {
     return done(GEN_EMIT(s, pool_rows_wide_kernel, dim3((unsigned)blocks), dim3(1024), 0,
                          (const uint16_t*)gen_addr(X), (uint16_t*)gen_addr(Y), (int)n, (int)k,
                          (float)gen_getf(a, "mult", 1.0), x_ld, y_ld, (int)ncb));
+}
+
+/* wavelet_blur: x, geom, y; x and y bf16 or f32 (one dtype, rows at their pitch), geom i32 [4]. */
+extern "C" int gen_rad_wavelet_blur(const RadArgs* a, RadStream s) {
+    const RadTensor *x = gen_opt(a, 0), *g = gen_opt(a, 1), *y = gen_opt(a, 2);
+    if (!x || !g || !y) return GEN_NO(RAD_E_INVAL);
+    if (!is_fl(x) || y->dtype != x->dtype || g->dtype != RAD_I32) return GEN_NO(RAD_E_DTYPE);
+    const long long n = gen_geti_or(a, "n", 0);
+    if (n <= 0 || gen_numel(g) < 4 || !gen_contig(g)) return GEN_NO(RAD_E_SHAPE);
+    long long ry = 0, yl = 0, rx = 0, xl = 0;
+    if (!rows_of(y, n, &ry, &yl) || !rows_of(x, n, &rx, &xl)) return GEN_NO(RAD_E_STRIDE);
+    if (ry <= 0 || rx < ry) return GEN_NO(RAD_E_SHAPE);
+    const unsigned nb = blocks_for(ry * n);
+    if (!nb) return GEN_NO(RAD_E_SHAPE);
+    if (is_bf16(x))
+        return done(GEN_EMIT(s, wavelet_blur_kernel<uint16_t>, dim3(nb), dim3(kFT), 0,
+                             (const uint16_t*)gen_addr(x), (const int*)gen_addr(g),
+                             (uint16_t*)gen_addr(y), ry, (int)n, xl, yl));
+    return done(GEN_EMIT(s, wavelet_blur_kernel<float>, dim3(nb), dim3(kFT), 0,
+                         (const float*)gen_addr(x), (const int*)gen_addr(g), (float*)gen_addr(y),
+                         ry, (int)n, xl, yl));
 }
 
 /* conv2d_dw: x, w, b?, g?, y; x, g, y bf16 (rows at their pitch), w and b bf16 or f32 (one dtype). */

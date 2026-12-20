@@ -169,6 +169,22 @@ int     r4d_rad_attn_decode_h128_gqa8w_i8   (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa8w_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa8w_bf16  (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa8w_scratch(const RadArgs*);
+/* A DFlash2 drafter's sliding window (r4d_attn_paged_h128_gqa4w.hip): head_dim 128, 4 queries per
+ * KV head, window >= 1. */
+int     r4d_rad_attn_prefill_h128_gqa4w_i8  (const RadArgs*, RadStream);
+int     r4d_rad_attn_prefill_h128_gqa4w_bf16 (const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_h128_gqa4w_i8   (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa4w_i8_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h128_gqa4w_bf16  (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa4w_scratch(const RadArgs*);
+/* Laguna S 2.1's sliding-window layers and DFlash drafter (r4d_attn_paged_h128_gqa9w.hip):
+ * head_dim 128, 9 queries per KV head, window >= 1, decode up to 128 rows. */
+int     r4d_rad_attn_prefill_h128_gqa9w_i8  (const RadArgs*, RadStream);
+int     r4d_rad_attn_prefill_h128_gqa9w_bf16 (const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_h128_gqa9w_i8   (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa9w_i8_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h128_gqa9w_bf16  (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa9w_scratch(const RadArgs*);
 /* attn_paged_qrow on the split-KV decode kernel: the h256/gqa2 decode with q at its own pitch, and
  * head_dim 128 at gqa 8 as the gqa-4 kernel with two query groups a kv head (R4DArgs::kv_rep). */
 int     r4d_rad_attn_qrow_decode_h256_gqa2_i8   (const RadArgs*, RadStream);
@@ -326,6 +342,14 @@ int     r4d_rad_attn_decode_h128_gqa7_i8 (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa7_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa7_bf16 (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa7_scratch(const RadArgs*);
+/* SIX queries a KV head, head_dim 128 -- Nanbeige4.3-3B (48 over 8) and its DFlash2 drafter.
+ * Same body at 24 warps and a 60-row decode cap (r4d_attn_paged_h128_gqa6.hip). */
+int     r4d_rad_attn_prefill_h128_gqa6_i8 (const RadArgs*, RadStream);
+int     r4d_rad_attn_prefill_h128_gqa6_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_h128_gqa6_i8 (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa6_i8_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h128_gqa6_bf16 (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa6_scratch(const RadArgs*);
 /* ONE query a KV head, head_dim 128 -- plain MHA, the Unlimited-OCR decoder (10 over 10). Both
  * legs from the generic body instantiated at ratio 1 (r4d_attn_paged_h128_gqa1.hip). */
 int     r4d_rad_attn_prefill_h128_gqa1_i8 (const RadArgs*, RadStream);
@@ -459,11 +483,13 @@ int     r4d_rad_attn_decode_h256_gqa8_bs4_bf16(const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h256_gqa8_bs4_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_gq_h256_gqa8_bs4_bf16(const RadArgs*, RadStream);
 int     r4d_rad_attn_decode_ghq_h256_gqa8_bs4_bf16(const RadArgs*, RadStream);
+int     r4d_try_attn_qsa_pair_ghq_bf16(const RadArgs*, RadStream);
 int     r4d_rad_attn_prefill_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
 int64_t r4d_rad_attn_prefill_h256_gqa8_bs4_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
 int     r4d_rad_attn_decode_gq_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
 int     r4d_rad_attn_decode_ghq_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
+int     r4d_try_attn_qsa_pair_ghq_i8(const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h256_gqa8_bs4_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_prefill_h256_gqa8_bs4_i4r(const RadArgs*, RadStream);
 int64_t r4d_rad_attn_prefill_h256_gqa8_bs4_i4r_scratch(const RadArgs*);
@@ -488,6 +514,10 @@ int64_t r4d_rad_attn_decode_h256_gqa8_i8_scratch(const RadArgs*);
 int r4d_rad_gdn_chunk_scan      (const RadArgs*, RadStream);
 int r4d_rad_gdn_kkt_solve       (const RadArgs*, RadStream);
 int r4d_rad_gdn_recurrent_update(const RadArgs*, RadStream);
+/* NemoChonk's gated DeltaProduct (r4d_gdp.hip): the recurrent and chunked forms. */
+int r4d_rad_gdp_update        (const RadArgs*, RadStream);
+int r4d_rad_gdp_chunk         (const RadArgs*, RadStream);
+int64_t r4d_rad_gdp_chunk_scratch(const RadArgs*);
 /* gdn_conv_update folded into the recurrent update's prologue for the decode shape; q/k/v are
  * never written (r4d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip). */
 int r4d_rad_gdn_conv_recurrent_update(const RadArgs*, RadStream);
@@ -567,15 +597,27 @@ int  r4d_rad_ar_ln_had_quant_i8(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
+int  r4d_rad_ar_rmsnorm_had_quant_i8g_4rank(const RadArgs*, RadStream);
+int  r4d_rad_ar_gather_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
+int64_t r4d_rad_ar_gather_rmsnorm_had_quant_i8g_scratch(const RadArgs*);
 int  r4d_rad_ar_hc_write(const RadArgs*, RadStream);
+int  r4d_rad_ar_wres_write(const RadArgs*, RadStream);
+int  r4d_rad_ar_wres_write_read_had_quant_i8g(const RadArgs*, RadStream);
 /* ar_hc_write at four ranks, exact wire only, on an instance of the wide family keyed by its own
  * M bound. */
 int  r4d_rad_ar_hc_wide_init(const RadParam*, int, int rank, int world, void** out);
 int  r4d_rad_ar_hc_write_4rank(const RadArgs*, RadStream);
+int  r4d_rad_ar_hc_write_6rank(const RadArgs*, RadStream);
 int  r4d_rad_ar_gather_hc_write(const RadArgs*, RadStream);
 int64_t r4d_rad_ar_gather_hc_write_scratch(const RadArgs*);
-/* ar_gather_hc_write at four ranks, exact wire only, on an instance from the same init. */
+/* ar_gather_hc_write at four and six ranks, exact wire only, on an instance from the same init. */
 int  r4d_rad_ar_gather_hc_write_4rank(const RadArgs*, RadStream);
+int  r4d_rad_ar_gather_hc_write_6rank(const RadArgs*, RadStream);
+int  r4d_rad_ar_gather_6rank(const RadArgs*, RadStream);
+int  r4d_rad_ar_oneshot_6rank_exact(const RadArgs*, RadStream);
+int  r4d_rad_ar_twoshot_6rank_exact(const RadArgs*, RadStream);
+int  r4d_rad_moe_gemm_iqr_sparse6(const RadArgs*, RadStream);
+int  r4d_rad_moe_gemm_w4a8i8_sparse6(const RadArgs*, RadStream);
 
 /* -- GEMM (r4d_gemm_*.hip) -- */
 int r4d_rad_gemm_bf16_m16   (const RadArgs*, RadStream);
@@ -613,6 +655,8 @@ int r4d_rad_gemm_mxfp4a8_gemv(const RadArgs*, RadStream);
  * weights to a device array of per-expert pointers, since after placement a layer's experts are
  * not contiguous. See abi/rad_runtime.h. */
 int     r4d_rad_router_topk        (const RadArgs*, RadStream);
+int     r4d_rad_router_sigmoid_topk(const RadArgs*, RadStream);
+int     r4d_rad_router_sigmoid_topk_scatter(const RadArgs*, RadStream);
 int     r4d_rad_moe_scatter        (const RadArgs*, RadStream);
 int     r4d_rad_router_topk_scatter(const RadArgs*, RadStream);
 /* The router GEMM, selection and sort in one launch, optionally with the shared gate. init takes
@@ -647,6 +691,14 @@ int     r4d_rad_moe_gemm_bf16      (const RadArgs*, RadStream);
 int64_t r4d_rad_moe_gemm_bf16_scratch(const RadArgs*);
 int     r4d_rad_moe_gather         (const RadArgs*, RadStream);
 int     r4d_rad_scale_rows         (const RadArgs*, RadStream);
+int     r4d_rad_relu2_clamped      (const RadArgs*, RadStream);
+int     r4d_rad_relu2_clamped_quant_fp8(const RadArgs*, RadStream);
+int     r4d_rad_relu2_clamped_had_quant_i8g(const RadArgs*, RadStream);
+int     r4d_rad_wres_read          (const RadArgs*, RadStream);
+int     r4d_rad_wres_read_had_quant_i8g(const RadArgs*, RadStream);
+int     r4d_rad_wres_read_had_quant_i8g_dual(const RadArgs*, RadStream);
+int     r4d_rad_gdp_gate_norm_had_quant_i8g(const RadArgs*, RadStream);
+int     r4d_rad_wres_write         (const RadArgs*, RadStream);
 int64_t r4d_rad_moe_gather_scratch (const RadArgs*);
 
 /* -- quantisation, norms and the fusions (r4d_*quant*.hip, r4d_qk_norm_rope_gate.hip) -- */
@@ -712,6 +764,7 @@ int r4d_rad_dflash_conv_add_rmsnorm(const RadArgs*, RadStream);
 /* The same accumulator over a plain bf16 activation, no scale operand. */
 int r4d_rad_gram_accum_bf16 (const RadArgs*, RadStream);
 int r4d_rad_qsa_score       (const RadArgs*, RadStream);
+int r4d_rad_qsa_score_h16   (const RadArgs*, RadStream);
 int r4d_rad_qsa_work_bkey_tail(const RadArgs*, RadStream);
 int r4d_rad_kv_store_streamed(const RadArgs*, RadStream);
 
@@ -883,8 +936,15 @@ int r4d_shape_hca_attn(const RadParam*, int, int, RadOpdDesc*);
 int r4d_rad_dsa_index_store(const RadArgs*, RadStream);
 int r4d_rad_dsa_token_score(const RadArgs*, RadStream);
 int r4d_rad_dsa_token_select(const RadArgs*, RadStream);
+int r4d_rad_dsa_token_score_h4(const RadArgs*, RadStream);
+int r4d_rad_dsa_token_select_nemo(const RadArgs*, RadStream);
+int64_t r4d_rad_dsa_token_select_nemo_scratch(const RadArgs*);
 int r4d_rad_mla_attn_sparse(const RadArgs*, RadStream);
 int64_t r4d_rad_mla_attn_sparse_scratch(const RadArgs*);
+int r4d_rad_mqa_attn_sparse_h256(const RadArgs*, RadStream);
+int64_t r4d_rad_mqa_attn_sparse_h256_scratch(const RadArgs*);
+int r4d_rad_dsa_quant_pow2(const RadArgs*, RadStream);
+int r4d_rad_kv_store_fp8ds(const RadArgs*, RadStream);
 int r4d_shape_dsa_index_store(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_dsa_token_score(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_dsa_token_select(const RadParam*, int, int, RadOpdDesc*);
@@ -987,6 +1047,7 @@ int r4d_shape_ar_rmsnorm_quant_fp8 (const RadParam*, int, int operand, RadOpdDes
 int r4d_shape_ar_rmsnorm      (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_mhc_post_collapse_rmsnorm(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_rmsnorm_had_quant_i8g (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_ar_gather_rmsnorm_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_hc_write          (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_gather_hc_write   (const RadParam*, int, int operand, RadOpdDesc*);
 
@@ -999,6 +1060,14 @@ int r4d_shape_moe_gemm_i8     (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_moe_gemm_i8_mod4(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_moe_gather     (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_scale_rows     (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_wres_read      (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_wres_read_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_wres_read_had_quant_i8g_dual(const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_ar_wres_write_read_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_gdp_gate_norm_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_relu2_clamped_quant_fp8(const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_relu2_clamped_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_wres_write     (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_scale          (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_attn_paged_rel (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_quant_act_fp8      (const RadParam*, int, int operand, RadOpdDesc*);
@@ -1073,6 +1142,7 @@ int r4d_rad_ihc_pre(const RadArgs*, RadStream);
 int r4d_rad_ihc_post(const RadArgs*, RadStream);
 int r4d_rad_gate_mul(const RadArgs*, RadStream);
 int r4d_rad_rmsnorm_ihc_junction(const RadArgs*, RadStream);
+int r4d_rad_ar_rmsnorm_ihc_junction_4rank(const RadArgs*, RadStream);
 int r4d_rad_idx_pool_gated(const RadArgs*, RadStream);
 int r4d_rad_idx_pool_gated_fp8(const RadArgs*, RadStream);
 int r4d_rad_idx_pool_gated_i8(const RadArgs*, RadStream);

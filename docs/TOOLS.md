@@ -42,17 +42,19 @@ Packs a `.gguf`, `.safetensors`, `index.json`, or Hugging Face checkpoint direct
 rad-convert <input> -o <model.rad> [options]
 ```
 
+A GGUF split (`<name>-00001-of-0000N.gguf` .. `<name>-0000N-of-0000N.gguf`, as `gguf-split` writes it) is given by its first part: the other parts are read from beside it and the split converts as one checkpoint. A missing part, a part whose `split.*` keys disagree with the first's, a tensor in two parts, or naming a part other than the first stops the conversion.
+
 **Common flags:**
 - `--recipe FILE` — Quantisation recipe file (see syntax below).
 - `--quant 'PATTERN=QUANTISER:k=v,...'` — Inline rule prepended ahead of `--recipe` (repeatable).
 - `--expert-stats FILE` — Ranks the model's experts for `rank:` recipe rules (below) from a `radiance-expert-stats` JSON (the file `--expert-stats` serves at runtime): its `decode` counts summed per expert over layers, rank 1 the busiest. Required when any rule names a rank.
 - `--list-quantizers` — Print all loaded quantisers and their options.
 - `--draft-model DIR` — Bundle a separate drafter repo (e.g. DFlash2) under `draft.`.
-- `--add FILE` — Merge additional `.safetensors` files (e.g. separate VAE / text encoder).
+- `--add FILE` — Merge additional `.safetensors` or torch.save (`.pt`, `.pth`) files (e.g. separate VAE / text encoder).
 - `--tokenizer F` / `--tokenizer2 F` / `--chat-template F` — Bake tokenizer(s) or override chat template.
 - `--imatrix F` — Apply llama.cpp importance matrix for weighting and expert popularity profile.
 - `--set K=V` — Set metadata key seen by declare and written into container (repeatable).
-- `--max-ctx N` / `--max-tok N` / `--kv-cache-dtype bf16|i8` — Declare bounds used to verify kernel coverage.
+- `--max-ctx N` / `--max-tok N` / `--max-seqs N` / `--kv-cache-dtype bf16|i8|i6r|i4r` — Declare bounds used to verify kernel coverage. For a small card served at a few sequences, `--max-seqs` keeps the check off kernels only wider batches resolve to (e.g. libr3d's 2-bit MTP draft head, whose skinny and tiled kernels store the weight differently), and `--kv-cache-dtype i6r` checks the rotated-cache attention rows (libr3d's head_dim 256 GQA-4 rows exist only at i4r/i6r).
 - `--gpus 0,1` — GPUs used by HIP-accelerated quantisers (e.g. trellis GPTQ).
 - `--reuse C --in-place [--replace]` — Append or replace weights in an existing container without rewriting untouched planes.
 
@@ -129,6 +131,13 @@ rad-schemas build/radiance_home/kernels/libref.so build/radiance_home/kernels/li
 
 # Verify tokenizer against reference & HF IDs
 rad-tokcheck tokenizer.json corpus.txt --hf-dir hf_ids/
+
+# A Mistral Tekken release (tekken.json only): convert, then check ids and decode round trip
+# against the independent tiktoken-style reference (tools/tekken_ref.py)
+python3 tools/tekken_to_hf.py tekken.json tok/
+python3 tools/tekken_ref.py tekken.json --selftest --corpus corpus/
+rad-tokcheck tok/tokenizer.json corpus/*.txt --hf-dir corpus/special --roundtrip --no-ref
+rad-tokcheck tok/tokenizer.json corpus/*.txt --hf-dir corpus/user --user --roundtrip --no-ref
 
 # Migrate legacy CLI flags to YAML
 rad-yaml --model model.rad --tp 2 --kv-cache-dtype i8 > radiance.yaml

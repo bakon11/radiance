@@ -1935,11 +1935,36 @@ static int tokenize_with_media_spans(const std::string& rendered, const OaiDeps&
         ++mi;
         pos = at + marker.size();
     }
-    if (mi != media.size()) {
-        *err = err_bad("messages",
-                       "the chat template dropped a media part: the request carried more media "
-                       "than the rendered prompt has markers for");
-        return RAD_E_INVAL;
+    /* A media part the template rendered no marker for. Normally that is the template dropping
+     * something it should not have, and it is refused. But a model whose clip is not in the token
+     * stream at all (RadEncoderDecl::cross) has an item that expands to NO tokens, so there is no
+     * marker for it to take and the item rides beside the prompt exactly as the transcription route
+     * places it. The test is the item's own expansion rather than the model's name: an item that
+     * expands to tokens and finds no marker has lost them, and one that expands to nothing has not. */
+    while (mi < media.size()) {
+        std::shared_ptr<mm::Item> item;
+        std::string why;
+        const int s = d.mm->prepare(media[mi].first, media[mi].second, opts_for(media[mi].first),
+                                    &item, &why);
+        if (s < 0 || !item) {
+            *err = err_bad("messages[].content[]",
+                           "the media could not be used: " +
+                               (why.empty() ? std::string(rad_strerror(s)) : why));
+            return s < 0 ? s : RAD_E_INVAL;
+        }
+        if (!item->expand.empty()) {
+            *err = err_bad("messages",
+                           "the chat template dropped a media part: the request carried more media "
+                           "than the rendered prompt has markers for");
+            return RAD_E_INVAL;
+        }
+        media[mi].second.clear();
+        media[mi].second.shrink_to_fit();
+        mm::Placed pl;
+        pl.item = item;
+        pl.tok  = (int32_t)out->tokens.size();
+        pm->items.push_back(std::move(pl));
+        ++mi;
     }
     pm->layout();
     out->media = std::move(pm);
@@ -2039,9 +2064,33 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
                           !d.tok->token_bytes(o[0]).empty();
         for (size_t i = 1; open_first && i < o.size(); ++i)
             if (d.tok->reply_bytes(o[i]).empty()) open_first = false;
-        if (c.size() == 1 && (render.think_starts_open || o.size() == 1 || open_first)) {
+        if (c.size() >= 1 && c.size() <= (size_t)ReasoningSpan::kMaxSeq &&
+            (render.think_starts_open ||
+             (o.size() >= 1 && o.size() <= (size_t)ReasoningSpan::kMaxSeq) || open_first)) {
             span.close       = c[0];
-            span.open        = (o.size() == 1 || open_first) ? o[0] : -1;
+            span.n_close     = (uint8_t)c.size();
+            for (size_t i = 0; i < c.size(); ++i) span.close_seq[i] = c[i];
+            if (c.size() > 1) {
+                const std::vector<int32_t> c_nl = d.tok->encode(render.think_close + "\n", false, true);
+                if (c_nl.size() == c.size() &&
+                    std::equal(c.begin(), c.end() - 1, c_nl.begin()) &&
+                    c_nl.back() != c.back())
+                    span.close_alt_last = c_nl.back();
+            }
+            if (open_first || o.size() == 1) {
+                span.open   = o[0];
+                span.n_open = 1;
+                span.open_seq[0] = o[0];
+            } else if (!render.think_starts_open && o.size() > 1) {
+                span.open   = o[0];
+                span.n_open = (uint8_t)o.size();
+                for (size_t i = 0; i < o.size(); ++i) span.open_seq[i] = o[i];
+                const std::vector<int32_t> o_nl = d.tok->encode(render.think_open + "\n", false, true);
+                if (o_nl.size() == o.size() &&
+                    std::equal(o.begin(), o.end() - 1, o_nl.begin()) &&
+                    o_nl.back() != o.back())
+                    span.open_alt_last = o_nl.back();
+            }
             span.starts_open = render.think_starts_open;
             /* A one-token message header the reply opens with, ahead of the opener. */
             if (span.open >= 0 && !render.think_frame.empty()) {
@@ -2136,14 +2185,14 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
         std::string why;
         if (render.think_close.empty())
             why = "this model's chat template has no reasoning block to hold bounds on";
-        else if (n_close != 1)
+        else if (n_close == 0 || n_close > (size_t)ReasoningSpan::kMaxSeq)
             why = "this model's reasoning block ends in `" + render.think_close + "`, which is " +
-                  std::to_string(n_close) + " tokens, and bounds are held by masking that end "
-                  "as one token";
+                  std::to_string(n_close) + " tokens, exceeding the " +
+                  std::to_string(ReasoningSpan::kMaxSeq) + "-token reasoning delimiter limit";
         else
             why = "this reply has to open its own reasoning block, and the opener `" +
-                  render.think_open + "` is " + std::to_string(n_open) + " tokens and does not "
-                  "start with a lone control token, so the block cannot be found by token";
+                  render.think_open + "` is " + std::to_string(n_open) + " tokens, exceeding the " +
+                  std::to_string(ReasoningSpan::kMaxSeq) + "-token reasoning delimiter limit";
         *err = err_unsupported(field, why);
         return RAD_E_UNSUPPORTED;
     }

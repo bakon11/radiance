@@ -254,8 +254,9 @@ int validate_refs(std::vector<gen::VideoRefMedia>& refs, const VideoGenInfo& inf
 }  /* namespace */
 
 /* A video model's capabilities on /v1/models and /server_info: the counts validate_refs applies,
- * its frame limits and cadence, image and keyframe inputs, whether it takes a song guide, the
- * samplers and the shifts. */
+ * its frame limits, cadence and default size, image and keyframe inputs, whether it takes a song
+ * guide, the steps num_inference_steps takes and the recommended ones, a latent upscaler's largest
+ * factor and its default refine steps, the samplers and the shifts. */
 void Server::video_caps(json& caps, const IVideoGen* gen) {
     const VideoGenInfo& info = gen->info();
     caps["video_min_frames"]     = frame_count(info, info.min_chunks);
@@ -263,6 +264,8 @@ void Server::video_caps(json& caps, const IVideoGen* gen) {
     caps["video_frame_step"]     = info.frames_per_chunk;
     caps["video_fps_num"]        = info.fps_num;
     caps["video_fps_den"]        = info.fps_den;
+    caps["video_default_size"]   = std::to_string(info.default_width) + "x" +
+                                   std::to_string(info.default_height);
     caps["video_max_text"]       = info.max_text;
     caps["video_image_cond"]     = info.image_cond;
     caps["video_keyframes"]      = info.max_enc_side > 0;
@@ -270,6 +273,17 @@ void Server::video_caps(json& caps, const IVideoGen* gen) {
     caps["video_max_ref_videos"] = std::min(kMaxRefVideos, (int32_t)info.max_ref_videos);
     caps["video_max_ref_audios"] = std::min(kMaxRefAudios, (int32_t)info.max_ref_audios);
     caps["video_guide_audio"]    = info.max_enc_samples > 0;
+    if (info.fixed_steps) {
+        caps["video_fixed_steps"] = info.max_steps;
+    } else {
+        caps["video_default_steps"] = info.default_steps;
+        caps["video_max_steps"] = info.max_steps;
+    }
+    recommended_caps(caps, "video", info.recommended);
+    if (info.upscale_max > 0.0) {
+        caps["video_latent_upscale_max"] = info.upscale_max;
+        caps["video_upscale_refine_steps"] = info.upscale_refine;
+    }
     caps["video_samplers"] = info.unipc_only ? json::array({"unipc"}) : json::array({ "euler", "res_multistep" });
     caps["video_shift"]       = info.shift_video;
     if (info.channels > 0) caps["video_audio_shift"] = info.shift_audio;
@@ -1005,9 +1019,13 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
     }
 
     /* ---- admitted and queued: the job holds its place until its file is written */
-    if (!loras.empty()) {
+    if (!loras.empty() || opt_.gen_lora_merge) {
         std::string why, note;
-        const int s = opt_.gen_lora_acquire(loras, &r->lora_slot, &r->lora_hold, &note, &why);
+        int s;
+        /* --lora-merge: the weights may hold another combination until its requests finish. */
+        while ((s = opt_.gen_lora_acquire(loras, &r->lora_slot, &r->lora_hold, &note, &why)) == RAD_E_FULL &&
+               opt_.gen_lora_merge && !req.peer_gone() && !stopping_.load())
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
         if (s < 0) {
             return error_response(err_lora_acquire(s, why), req.peer);
         }

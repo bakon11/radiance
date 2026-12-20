@@ -52,12 +52,17 @@ set(R4D_UNITS
   # A DFlash2 drafter's sliding window at head_dim 128, 8 queries per KV head (Qwen4-35B-A3B's,
   # 16 over 2), windowed decode and prefill.
   "r4d_attn_paged_h128_gqa8w|"
+  # The same drafter at TP4: 4 queries per replicated KV head.
+  "r4d_attn_paged_h128_gqa4w|"
   # One query head per KV head at 128 wide: plain MHA, the Unlimited-OCR decoder (10 over 10).
   # Both legs, prefill and decode; see the file's header for why it is not a drafter-shaped unit.
   "r4d_attn_paged_h128_gqa1|"
   # Eight queries per KV head, one body instantiated at head_dim 256 (the routed 35B-A3B) and 128
   # (MiniCPM5-2B).
   "r4d_attn_paged_gqa8|"
+  # Nine queries per KV head at head_dim 128, sliding window: Laguna S 2.1's SWA layers and its
+  # DFlash drafter (72 over 8, window 512); 18 warps keep the prefill block at 32 query positions.
+  "r4d_attn_paged_h128_gqa9w|"
   # The gqa12, gqa4 and gqa6_bs4 units set the ratio and include the parameterised body above.
   # gqa12, head_dim 256: Qwen3.8-Flash-Next's QSA layers (24 query heads over 2).
   "r4d_attn_paged_h256_gqa12|"
@@ -70,6 +75,8 @@ set(R4D_UNITS
   # one or two (16 query heads over 2).
   "r4d_attn_paged_h256_gqa4_bs4|"
   "r4d_attn_paged_h256_gqa8_bs4|"
+  "r4d_attn_qsa_pair_i8|"
+  "r4d_attn_qsa_pair_bf16|"
   # head_dim 128/256 and 512 at 1, 2, 4 or 8 queries per KV head with any window: Gemma 4's sliding
   # (h256/gqa2, window 1024) and full (h512, gqa 8 at TP1/TP2) layers and Unlimited-OCR's h128 MHA
   # decoder. One kernel per geometry covers every q_len and reads q at any row pitch
@@ -83,13 +90,19 @@ set(R4D_UNITS
   # Seven queries per KV head at head_dim 128: Nanbeige4.3-33B (56 over 8). Seven divides neither
   # 384 nor 64, so the unit runs 21 warps and caps a decode workgroup at 63 rows; see its header.
   "r4d_attn_paged_h128_gqa7|"
+  # Six queries per KV head at head_dim 128: Nanbeige4.3-3B (48 over 8) and its DFlash2 drafter.
+  "r4d_attn_paged_h128_gqa6|"
   "r4d_attn_vit_h72_bf16|"
+  "r4d_attn_embed_h64_bf16|"
   # An encoder's dense attention (bidirectional, GQA in the workgroup, a two-sided window) and
   # the small ops around it: act_mul, seg_mean, qk_norm_rope with a v norm, the f32 widening.
   "r4d_attn_dense_bf16|"
   # Unlimited-OCR's SAM tower: windowed attention with decomposed relative position.
   "r4d_sam_attn_bf16|"
   "r4d_nemotron_bf16|"
+  # NemoChonk-Nano's (mistrallarge5) elementwise ops: the clamped relu^2 between its expert GEMMs
+  # and the wide residual's read and write ports.
+  "r4d_nemochonk_elem_bf16|"
   # The image generator: attention over a paged prefix plus the pass's own rows, the causal
   # head_dim-128 dense form and the 1152-wide decoder head; plus the sampler, adaptive norm,
   # implicit-GEMM convolution and pixel ops.
@@ -115,6 +128,9 @@ set(R4D_UNITS
   "r4d_gdn_chunk_scan_k128_v128_c64_bf16|-mcumode"
   "r4d_gdn_kkt_solve_k128_c64_bf16|"
   "r4d_gdn_recurrent_update_k128_v128_bf16_fp32state|"
+  # NemoChonk's gated DeltaProduct: gdp_update (one wave a 32-row state slice) and gdp_chunk
+  # (the WY block with its exact-operand products on the matrix cores).
+  "r4d_gdp|"
   # The hyper-connection gated residual (in place of pre-norm plus residual add). hc_read is two
   # launches behind one entry point: the mix depends on every column of the low-rank waist, so it
   # needs a grid-wide barrier.
@@ -123,6 +139,10 @@ set(R4D_UNITS
   "r4d_mla|"
   "r4d_hca|"
   "r4d_ernie_dsa|"
+  # NemoChonk's sparse attention: the head_dim-256 MQA core over per-row slots (bf16 and the
+  # 528-byte FP8 row) and its power-of-two E4M3 quantisers.
+  "r4d_attn_mqa_sparse_h256|"
+  "r4d_quant_pow2_e4m3|"
   # Mamba-2's selective state update (Nemotron-H), the KDA kernel's register layout.
   # The all-reduce kernels share one instance (peer scratch, IPC-equivalent pointers, per-block
   # flags, device sequence counters) set up by one rendezvous across ranks, so all entry points
@@ -131,6 +151,7 @@ set(R4D_UNITS
   "r4d_ar_gather_2rank|"
   "r4d_ar_gather_Nrank|"
   "r4d_ar_oneshot_2rank_exact|"
+  "r4d_ar_wres_i8g|"
   "r4d_ar_oneshot_2rank_wht6|"
   "r4d_ar_oneshot_Nrank_exact|"
   "r4d_ar_twoshot_Nrank_exact|"
@@ -169,6 +190,7 @@ set(R4D_UNITS
   "r4d_dflash_conv_fused|"
   "r4d_gram_accum|"
   "r4d_qsa_score_bf16|"
+  "r4d_qsa_score_h16_bf16|"
   "r4d_qsa_work_bkey_tail_bf16|"
   "r4d_model_bf16|"
   # The windowed no-repeat-ngram ban: one block a row over the row's history.
@@ -189,6 +211,7 @@ set(R4D_UNITS
   # Routed MoE: router, scatter, the grouped expert GEMM and gather, in one unit because
   # the other three only feed the GEMM.
   "r4d_moe|"
+  "r4d_router_sigmoid|"
   # Inkling 2 loop controller and plane-copy fusions (device-only).
   "r4d_inkling|"
   # The GEMMs over llama.cpp's native blocks (GGUF imports): gemm_nt_ggml, moe_gemm_ggml,
@@ -217,6 +240,7 @@ set(R4D_UNITS
   "r4d_qsa_work_pool_tail_bf16|"
   "r4d_engram_bf16|"
   "r4d_ihc_bf16|"
+  "r4d_ar_ihc_junction|"
   "r4d_dfly|"
   "r4d_idx_util|"
 )

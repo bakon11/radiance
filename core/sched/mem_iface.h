@@ -132,6 +132,17 @@ struct IKVManager {
     /* A streamed group's RadKVStream for the step batch, or null for a resident group; its addresses
      * are fixed from bring-up. */
     virtual const RadKVStream* stream_view(int32_t group) const { (void)group; return nullptr; }
+    virtual void set_stream_gate(int32_t group, bool open) const { (void)group; (void)open; }
+    virtual bool stream_gate(int32_t group) const { (void)group; return false; }
+    virtual bool stream_identity(int32_t group) const { (void)group; return false; }
+    virtual void reset_stream_identity(int32_t group) const { (void)group; }
+    virtual void note_stream_past_ring(int32_t group, int step_parity, bool past) const {
+        (void)group; (void)step_parity; (void)past;
+    }
+    virtual bool stream_past_ring(int32_t group, int step_parity) const {
+        (void)group; (void)step_parity; return false;
+    }
+    virtual void break_stream_identity(int32_t group) { (void)group; }
     /* The resolve's cumulative traffic and the rings' depth, for the metrics; zero without
      * streaming. */
     virtual int64_t  stream_misses() const { return 0; }
@@ -223,6 +234,11 @@ struct IPrefixCache {
     virtual CacheHit probe(const Request& r, int64_t* off_device) const {
         *off_device = 0;
         return lookup(r, nullptr, nullptr);
+    }
+    /* Read-only, and unlike probe() it also sees entries whose VRAM copy has been given up to the
+     * host tier. Used before encoding to decide whether media rows are already covered. */
+    virtual CacheHit probe_cached(const Request& r, const HitCap* cap) const {
+        return lookup(r, nullptr, cap);
     }
     virtual const std::vector<int32_t>& cached_groups() const = 0;
     /* The drafter's refill window (Scheduler::init): retention keeps a snapshot that deep below a
@@ -497,6 +513,17 @@ struct KVBinding final : IKVManager {
     int64_t pool_bytes_used(int32_t g) const override { return m->pool_bytes_used(g); }
     int64_t pool_bytes_carved(int32_t g) const override { return m->pool_bytes_carved(g); }
     const RadKVStream* stream_view(int32_t g) const override { return m->stream_view(g); }
+    void set_stream_gate(int32_t g, bool open) const override { m->set_stream_gate(g, open); }
+    bool stream_gate(int32_t g) const override       { return m->stream_gate(g); }
+    bool stream_identity(int32_t g) const override   { return m->stream_identity(g); }
+    void reset_stream_identity(int32_t g) const override { m->reset_stream_identity(g); }
+    void note_stream_past_ring(int32_t g, int parity, bool past) const override {
+        m->note_stream_past_ring(g, parity, past);
+    }
+    bool stream_past_ring(int32_t g, int parity) const override {
+        return m->stream_past_ring(g, parity);
+    }
+    void break_stream_identity(int32_t g) override   { m->break_stream_identity(g); }
     int64_t stream_misses() const override { return (int64_t)m->stream_stats().misses; }
     int64_t stream_bytes_in() const override { return (int64_t)m->stream_stats().bytes_in; }
     int64_t stream_resident_blocks() const override {
@@ -600,6 +627,12 @@ struct PCBinding final : IPrefixCache {
         *off_device = restore_fn
             ? (int64_t)m->restorable_from(r.prompt, mm_).size() * m->block_size() : 0;
         return h;
+    }
+    CacheHit probe_cached(const Request& r, const HitCap* cap) const override {
+        media_keys(r, &mm_, salt_id);
+        /* Read-only, including host-only entries: restore() would bring them back before the
+         * admission's lookup(), so media coverage may count them. */
+        return m->probe_hit(r.prompt, mm_, cap, /*include_host=*/true);
     }
 
     /* Installed by the engine when the idle tiers are on; empty otherwise. */

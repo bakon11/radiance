@@ -38,6 +38,8 @@ struct RadCtx { };
 
 namespace rad {
 
+struct IKVManager;
+
 class Registry;
 struct XpState;
 struct CtState;
@@ -126,6 +128,8 @@ struct RouteSlot {
     /* Whether the drain has taken this bank. A bank recycled while this is false is an exact
      * count of one lost histogram. */
     bool       credited[kRouteBanks] = {};
+    /* Non-zero when every report into this bank came from a pure prefill pass. */
+    uint8_t    prefill[kRouteBanks]  = {};
     int        reported   = -1;      /* the last step this layer reported at all */
 };
 
@@ -183,9 +187,20 @@ struct KVPoolBinding {
     KVViewState ring;
     KVViewState stage;
     bool        has_stage = false;
+    /* True once a staged pass actually wrote or staged into this group's pool at depth 1 (set in
+     * kvstage_run). Guards the Stage->Ring reset so a pass that switched views without touching
+     * this group (e.g. a block drafter) never wipes the ring maps unnecessarily. */
+    bool        stage_dirty = false;
+    uint64_t    handoff_pass_id = 0;
     /* The ranges of a layer's mirror row a staged pass copies (kvstream/stage.h, "Volume"), set
-     * each step. Empty copies the whole row. */
+     * each step. Empty copies the whole row. `copy_runs` narrows `stage_runs` to pre-existing
+     * history blocks (excluding current-chunk unwritten blocks) when `has_copy_runs` is true.
+     * `handoff_runs` snapshots `stage_runs` on the last pass that actually staged this group, for
+     * the Stage->Ring hand-off fill. */
     std::vector<KVStageRun> stage_runs;
+    std::vector<KVStageRun> copy_runs;
+    bool                    has_copy_runs = false;
+    std::vector<KVStageRun> handoff_runs;
 };
 
 /* The KV stage's driver (kvstream/stage.cpp), declared here for Ctx::tape_kv_stage. */
@@ -311,6 +326,9 @@ public:
     KVPoolBinding* kv_binding(rad_kvgroup g) {
         return g < kv_.size() ? &kv_[(size_t)g] : nullptr;
     }
+    /* Rank 0's KV manager interface for covered-mode hand-off verdicts (kvstream/stage.cpp). */
+    void        set_kv_iface(IKVManager* kv) { kv_iface_ = kv; }
+    IKVManager* kv_iface() const             { return kv_iface_; }
 
     /* ---------------------------------------------------------- a checkpoint inside the step
      * (RadBatch::ckpt_cut, rad_ckpt_snap). The engine arms the rank before it releases such a
@@ -357,7 +375,9 @@ public:
      * device ranges and unit strides. Where there is nothing to do it stays off and the three
      * calls are no-ops. */
     void xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n);
+    void xp_update_pools(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n);
     void xp_close();
+    bool xp_on() const { return xp_ != nullptr; }
     /* The CPU tail (cputail.h): host-pool experts computed on the CPU at decode. ct_open at
      * bringup under RADIANCE_CPU_TAIL=1, after placement has made its pinned pools. ct_post
      * returns 1 when it issued its kernel, and the block must then issue ct_merge. */
@@ -392,6 +412,8 @@ public:
     int               last_histogram_step(int layer, int bank) const;
     /* Reports into that bank: 1 normally, n_spec for a draft head. See RouteSlot::reports. */
     int               last_histogram_reports(int layer, int bank) const;
+    /* True when every report into that bank came from a pure prefill pass. */
+    bool              last_histogram_prefill(int layer, int bank) const;
     /* Histograms the ring lost: banks recycled for a later step while still uncredited, i.e. the
      * ring is shallower than the host's run-ahead. Another pass of the same step reporting into
      * its bank is not a loss (it counts in `reports`). */
@@ -1035,6 +1057,7 @@ private:
     std::atomic<int64_t> pc_played_{0}, pc_recorded_{0}, pc_audited_{0};
     std::atomic<int64_t> pc_unkeyed_{0}, pc_refused_{0}, pc_first_{0};
     std::atomic<int64_t> pc_dispatched_{0}, pc_unordered_{0};
+    IKVManager*          kv_iface_ = nullptr;
 };
 
 }  /* namespace rad */

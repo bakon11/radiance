@@ -532,6 +532,16 @@ inline RadNameMap map_base(const char* declared, int mode) {
     return m;
 }
 
+/* Columns [first, first + cols) of one checkpoint matrix (RAD_MAP_COLS). */
+inline int map_cols(RadBuilder* b, const char* declared, const char* src, int first, int64_t cols) {
+    RadNameMap m = map_base(declared, RAD_MAP_COLS);
+    m.n_src = 1;
+    m.src[0] = src;
+    m.src_index[0] = first;
+    m.src_rows[0] = cols;
+    return rad_decl_name_map(b, &m);
+}
+
 /* Row ranges of checkpoint tensors joined along dim 0 (RAD_MAP_ROWS): each piece is (source,
  * first row, rows). */
 struct RowPiece { const char* src; int first; int64_t rows; };
@@ -976,6 +986,13 @@ struct Geom {
     /* --kv-host-tokens (RadBuildCtx::kv_host_tokens), 0 when not set: the streamed group's id
      * space is this in whole blocks when that is under max_seqs x max_ctx (kv_resolve_declare). */
     int64_t kv_host_tokens = 0;
+    /* The layers the streamed group binds, as far as the architecture can count them before it
+     * binds them; 0 when it does not say. kv_resolve_declare lets the ring's ceiling reach
+     * `blocks / kv_stream_layers`, the depth the one-layer stage already reserves (the group's
+     * allocation is max(ring, stage), core/kvstream/plan.h), so the engine can carve a ring that
+     * deep for no VRAM. An undercount only declares a higher ceiling, which the engine clamps to
+     * the real stage; an overcount only lowers the free ring. */
+    int64_t kv_stream_layers = 0;
     int     max_spec   = 0;
     /* Most rows the sampler can want in one step: one per sequence, or one per draft position per
      * sequence at a speculative verify. Bounds the logits buffer (at a 248K vocab, 63 MiB rather
@@ -1007,6 +1024,9 @@ struct Geom {
     float   theta      = 1e6f;
     float   rope_scale = 1.0f;
     RadYarn yarn;
+    /* Llama 3's frequency scaling, set by yarn_from only for a caller that serves it (its
+     * llama3_ok): every rotary that caller declares goes through decl_rotary, which passes it. */
+    RadLlama3 llama3{};
     /* M-RoPE: the checkpoint's `mrope_section`, if any. A multi-component rotary declares `rope`
      * with `rope_mode` and these sections and passes RadBatch::rope_pos; empty means
      * one-component NeoX over `positions`. Copied, because the container's strings may not
@@ -1493,14 +1513,23 @@ inline int geom_from(Geom& g, const RadModelMeta* m, const RadBuildCtx* c,
     }
 
     int s;
-    /* The attention world (see Geom::attn_world): the world itself when it is at most the KV head
-     * count or a multiple of it, else the largest multiple below it, with the ranks past it
-     * attention-zero. */
+    /* The attention world (see Geom::attn_world): the world itself when it splits both head
+     * counts (at most the KV head count and dividing it, or a multiple of it) and divides the
+     * query heads; else the largest world below it that does, with the ranks past it
+     * attention-zero. Three ranks over two KV heads attend on two; six over two KV heads and
+     * sixteen query heads, which six does not divide, attend on four. */
     g.attn_world = g.world;
     g.attn_rank  = g.rank;
     g.attn_zero  = false;
-    if (attn_world_ok && g.world > g.n_head_kv_all && g.world % g.n_head_kv_all != 0) {
-        g.attn_world = (int)(g.n_head_kv_all * (g.world / g.n_head_kv_all));
+    auto attn_fits = [&](int aw) {
+        const int64_t kv = g.n_head_kv_all;
+        const bool kv_ok = aw <= kv ? kv % aw == 0 : aw % kv == 0;
+        return kv_ok && g.n_head_all % aw == 0;
+    };
+    if (attn_world_ok && g.n_head_kv_all > 0 && !attn_fits(g.world)) {
+        int aw = g.world - 1;
+        while (aw > 1 && !attn_fits(aw)) --aw;
+        g.attn_world = aw;
         g.attn_zero  = g.rank >= g.attn_world;
         g.attn_rank  = g.attn_zero ? g.attn_world - 1 : g.rank;
         fprintf(stderr, "radiance: world_size = %d over n_head_kv = %lld: attention on %d rank(s), "
@@ -1651,7 +1680,12 @@ inline rad_op kv_resolve_declare(RadBuilder* b, const Geom& g, rad_kvgroup kv, r
     if (bs <= 0 || bbytes <= 0 || blocks <= 0) return 0;
     const int64_t ring  = g.kv_resident > 0 ? (g.kv_resident + bs - 1) / bs : 0;
     const int64_t step  = g.max_seqs * (1 + (g.max_spec > 0 ? g.max_spec : 0)) * sel_pitch;
-    const int64_t want  = ring > 0 && step > ring ? step : ring;
+    int64_t want        = ring > 0 && step > ring ? step : ring;
+    /* The free ring: as deep as the one-layer stage the group carves beside it (Geom::
+     * kv_stream_layers). The engine raises --kv-resident to it (kvstream_ring) but never past
+     * this declaration. */
+    if (want > 0 && g.kv_stream_layers > 0 && blocks / g.kv_stream_layers > want)
+        want = blocks / g.kv_stream_layers;
     const int64_t slots = want > 0 && want < blocks ? want : blocks;
     const rad_op op = RAD_OP(b, "kv_resolve",
                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("blocks", blocks),
@@ -1781,12 +1815,20 @@ inline rad_op decl_rotary(RadBuilder* b, const Geom& g, const char* name,
         return optional ? rad_decl_op_optional(b, name, p, np, weights, nw)
                         : rad_decl_op(b, name, p, np, weights, nw);
     };
-    if (g.yarn.factor == 0.0f) return emit(params, n);
+    if (g.yarn.factor == 0.0f && g.llama3.factor == 0.0f) return emit(params, n);
     std::vector<RadParam> p(params, params + n);
-    p.push_back(RAD_F64("yarn_factor", g.yarn.factor));
-    p.push_back(RAD_F64("yarn_low", g.yarn.low));
-    p.push_back(RAD_F64("yarn_high", g.yarn.high));
-    p.push_back(RAD_F64("yarn_magnitude", g.yarn.magnitude));
+    if (g.yarn.factor != 0.0f) {
+        p.push_back(RAD_F64("yarn_factor", g.yarn.factor));
+        p.push_back(RAD_F64("yarn_low", g.yarn.low));
+        p.push_back(RAD_F64("yarn_high", g.yarn.high));
+        p.push_back(RAD_F64("yarn_magnitude", g.yarn.magnitude));
+    }
+    if (g.llama3.factor != 0.0f) {
+        p.push_back(RAD_F64("llama3_factor", g.llama3.factor));
+        p.push_back(RAD_F64("llama3_low", g.llama3.low));
+        p.push_back(RAD_F64("llama3_high", g.llama3.high));
+        p.push_back(RAD_F64("llama3_orig", g.llama3.orig));
+    }
     return emit(p.data(), (int)p.size());
 }
 
@@ -1807,10 +1849,15 @@ inline rad_op decl_rotary(RadBuilder* b, const Geom& g, const char* name,
  *                    `original_max_position_embeddings`, `beta_fast`/`beta_slow` and `truncate`
  *                    give, cos/sin scaled by `attention_factor` (default 1 + 0.1 ln factor). The
  *                    factor is the config's, read as vLLM and transformers read it.
+ *   llama3           Llama 3's frequency scaling (`factor`, `low_freq_factor`, `high_freq_factor`,
+ *                    `original_max_position_embeddings`, transformers' defaults 8, 1, 4, 8192),
+ *                    into `g.llama3`, only where the caller passes `llama3_ok`: a plugin that
+ *                    declares every rotary through decl_rotary. Others refuse it by name.
  *
- * Anything else -- llama3, longrope, dynamic -- is refused by name, as is YaRN's `mscale` form. A
+ * Anything else -- longrope, dynamic -- is refused by name, as is YaRN's `mscale` form. A
  * refusal leaves the geometry as it was. */
-inline int yarn_from(Geom& g, const RadModelMeta* meta, const char* prefix, int64_t rot) {
+inline int yarn_from(Geom& g, const RadModelMeta* meta, const char* prefix, int64_t rot,
+                     bool llama3_ok = false) {
     const std::string root(prefix);
     const char* who = root.empty() ? "target" : "draft";
     const std::vector<std::string> homes = root.empty()
@@ -1826,6 +1873,7 @@ inline int yarn_from(Geom& g, const RadModelMeta* meta, const char* prefix, int6
     }
     if (!type || !std::strcmp(type, "default") || !std::strcmp(type, "mrope")) {
         g.yarn = {};
+        g.llama3 = {};
         g.rope_scale = 1.0f;
         return RAD_OK;
     }
@@ -1847,12 +1895,29 @@ inline int yarn_from(Geom& g, const RadModelMeta* meta, const char* prefix, int6
             return RAD_E_INVAL;
         }
         g.yarn = {};
+        g.llama3 = {};
         g.rope_scale = scale;
+        return RAD_OK;
+    }
+    if (llama3_ok && !std::strcmp(type, "llama3")) {
+        const RadLlama3 l3 = { (float)get("factor", 8.0), (float)get("low_freq_factor", 1.0),
+                               (float)get("high_freq_factor", 4.0),
+                               (float)get("original_max_position_embeddings", 8192.0) };
+        if (!rad_llama3_valid(l3) || l3.factor == 0.0f) {
+            fprintf(stderr, "radiance: %s llama3 rotary scaling (%s) needs a finite factor >= 1, "
+                            "0 < low_freq_factor < high_freq_factor and "
+                            "original_max_position_embeddings > 0\n", who, home.c_str());
+            return RAD_E_INVAL;
+        }
+        g.yarn = {};
+        g.llama3 = l3;
+        g.rope_scale = 1.0f; /* llama3 scales frequencies; it does not divide positions. */
         return RAD_OK;
     }
     if (std::strcmp(type, "yarn")) {
         fprintf(stderr, "radiance: %s rotary type '%s' (%s) is not implemented; default, linear "
-                        "and yarn are\n", who, type, type_key.c_str());
+                        "and yarn are%s\n", who, type, type_key.c_str(),
+                !std::strcmp(type, "llama3") ? " (llama3 only where the plugin declares it)" : "");
         return RAD_E_UNSUPPORTED;
     }
     /* `truncate` is a JSON boolean; the converter writes 1 or 0, and true/false are accepted. */
@@ -1897,6 +1962,7 @@ inline int yarn_from(Geom& g, const RadModelMeta* meta, const char* prefix, int6
         return RAD_E_INVAL;
     }
     g.yarn = y;
+    g.llama3 = {};
     g.rope_scale = 1.0f; /* YaRN blends frequencies; it does not divide positions. */
     return RAD_OK;
 }

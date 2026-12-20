@@ -1017,18 +1017,19 @@ AVX_KERNEL(im2col_nhwc) {
     if (!rad_args_have(a, 2)) return RAD_E_INVAL;
     const RadTensor *X = &a->t[0], *Y = &a->t[1];
     const int64_t cin = p_int(a, "cin", 0), k = p_int(a, "k", 0);
-    const int64_t stride = p_int(a, "stride", 1), up = p_int(a, "up", 1);
+    const int64_t stride = p_int(a, "stride", 1), up = p_int(a, "up", 1), dil = p_int(a, "dil", 1);
     const char* pad = p_str(a, "pad", "same");
     const bool down = pad && !std::strcmp(pad, "down");
     const bool causal = pad && !std::strcmp(pad, "causal");
-    if (cin <= 0 || k <= 0 || stride <= 0 || up <= 0) return RAD_E_SHAPE;
+    if (cin <= 0 || k <= 0 || stride <= 0 || up <= 0 || dil <= 0) return RAD_E_SHAPE;
     if (X->rank != 2 || X->shape[1] % cin) return RAD_E_SHAPE;
     const int64_t Hin = X->shape[0], Win = X->shape[1] / cin, kk = cin * k * k;
     if (Hin <= 0 || Win <= 0) return RAD_E_SHAPE;
-    const int64_t Hv = Hin * up, Wv = Win * up;
-    const int64_t pt = down ? 0 : causal ? k - 1 : k / 2, pb = down ? 1 : causal ? 0 : k / 2;
-    const int64_t pl = down ? 0 : k / 2, pr = down ? 1 : k / 2;
-    const int64_t Ho = (Hv + pt + pb - k) / stride + 1, Wo = (Wv + pl + pr - k) / stride + 1;
+    const int64_t Hv = Hin * up, Wv = Win * up, ke = dil * (k - 1) + 1;
+    const int64_t pt = down ? 0 : causal ? ke - 1 : dil * (k / 2);
+    const int64_t pb = down ? 1 : causal ? 0 : dil * (k / 2);
+    const int64_t pl = down ? 0 : dil * (k / 2), pr = down ? 1 : dil * (k / 2);
+    const int64_t Ho = (Hv + pt + pb - ke) / stride + 1, Wo = (Wv + pl + pr - ke) / stride + 1;
     if (Ho <= 0 || Wo <= 0 || rows_of(Y, kk) != Ho * Wo) return RAD_E_SHAPE;
     const int64_t xr = X->stride[0], xs = laststride(X), ys = laststride(Y);
     const bool bits = X->dtype == RAD_BF16 && Y->dtype == RAD_BF16;
@@ -1037,9 +1038,9 @@ AVX_KERNEL(im2col_nhwc) {
         for (int64_t ox = 0; ox < Wo; ++ox) {
             const int64_t yb = rowoff(Y, oy * Wo + ox, kk);
             for (int64_t i = 0; i < k; ++i) {
-                const int64_t iy = oy * stride + i - pt;
+                const int64_t iy = oy * stride + i * dil - pt;
                 for (int64_t j = 0; j < k; ++j) {
-                    const int64_t ix = ox * stride + j - pl;
+                    const int64_t ix = ox * stride + j * dil - pl;
                     const bool in = iy >= 0 && iy < Hv && ix >= 0 && ix < Wv;
                     const int64_t xb = in ? (iy / up) * xr + (ix / up) * cin * xs : 0;
                     const int64_t yt = yb + (i * k + j) * ys;
@@ -1053,6 +1054,37 @@ AVX_KERNEL(im2col_nhwc) {
                         }
                     }
                 }
+            }
+        }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ max_pool_nhwc */
+/* torch's MaxPool2d(k, stride, ceil_mode=True) with no padding (libref's definition): y [Ho * Wo,
+ * cin] the largest value of each k x k window of x [Hin, Win * cin], a window clipped where it
+ * overhangs the bottom or right edge. A copy, so exact in any dtype. Parallel over output rows. */
+AVX_KERNEL(max_pool_nhwc) {
+    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *X = &a->t[0], *Y = &a->t[1];
+    const int64_t cin = p_int(a, "cin", 0), k = p_int(a, "k", 0), st = p_int(a, "stride", 0);
+    if (cin <= 0 || k <= 0 || st <= 0) return RAD_E_SHAPE;
+    if (X->rank != 2 || X->shape[1] % cin) return RAD_E_SHAPE;
+    const int64_t Hin = X->shape[0], Win = X->shape[1] / cin;
+    if (Hin < k || Win < k) return RAD_E_SHAPE;
+    const int64_t Ho = (Hin - k + st - 1) / st + 1, Wo = (Win - k + st - 1) / st + 1;
+    if (rows_of(Y, cin) != Ho * Wo) return RAD_E_SHAPE;
+    const int64_t xr = X->stride[0], xs = laststride(X), ys = laststride(Y);
+    AVX_PARALLEL_FOR_IF(Ho * Wo * cin * k * k >= AVX_PAR_MIN)
+    for (int64_t oy = 0; oy < Ho; ++oy)
+        for (int64_t ox = 0; ox < Wo; ++ox) {
+            const int64_t yb = rowoff(Y, oy * Wo + ox, cin);
+            const int64_t y1 = std::min(oy * st + k, Hin), x1 = std::min(ox * st + k, Win);
+            for (int64_t c = 0; c < cin; ++c) {
+                float m = -INFINITY;
+                for (int64_t iy = oy * st; iy < y1; ++iy)
+                    for (int64_t ix = ox * st; ix < x1; ++ix)
+                        m = std::max(m, ldt(X, iy * xr + (ix * cin + c) * xs));
+                stt(Y, yb + c * ys, m);
             }
         }
     return RAD_OK;
@@ -1737,6 +1769,44 @@ AVX_KERNEL(conv2d_dw) {
             }
             if (act == 1) acc = 0.5f * acc * (1.0f + sc_erf(acc * 0.70710678118654752f));
             if (g) acc *= ldt(g, gb + c * gs);
+            stt(y, yb + c * ys, acc);
+        }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ wavelet_blur */
+/* One level of StableSR's wavelet decomposition (SeedVR2's colour fix): frames of H x W pixels
+ * held as rows, x [M, n] at its own pitch with geom = (T, H, W, d), each frame blurred alone by
+ * the 3 x 3 kernel K = [1 2 1]^T [1 2 1] / 16 at dilation d, its edges replicated:
+ *
+ *   y[t, i, j, c] = rd(sum K[a][b] x[t, clamp(i + (a - 1) d, 0, H - 1), clamp(j + (b - 1) d, 0, W - 1), c])
+ *
+ * in f32, row by row, one rounding. */
+AVX_KERNEL(wavelet_blur) {
+    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *g = &a->t[1], *y = &a->t[2];
+    const int64_t n = p_int(a, "n", 0);
+    if (n <= 0 || numel(g) < 4) return RAD_E_SHAPE;
+    const int64_t T = ldi(g, 0), H = ldi(g, 1), W = ldi(g, 2), d = ldi(g, 3);
+    const int64_t rows = rows_of(y, n);
+    if (T <= 0 || H <= 0 || W <= 0 || d <= 0 || rows != T * H * W || rows_of(x, n) < rows)
+        return RAD_E_SHAPE;
+    static const float kTap[3] = { 0.25f, 0.5f, 0.25f };
+    const int64_t xs = laststride(x), ys = laststride(y);
+    AVX_PARALLEL_FOR_IF(AVX_PAR_MIN <= rows * n * 9)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t frame = r / (H * W) * (H * W), i = r / W % H, j = r % W;
+        const int64_t yb = rowoff(y, r, n);
+        for (int64_t c = 0; c < n; ++c) {
+            float acc = 0.0f;
+            for (int64_t ka = 0; ka < 3; ++ka) {
+                const int64_t si = std::clamp(i + (ka - 1) * d, int64_t(0), H - 1);
+                for (int64_t kb = 0; kb < 3; ++kb) {
+                    const int64_t sj = std::clamp(j + (kb - 1) * d, int64_t(0), W - 1);
+                    acc += kTap[ka] * kTap[kb] * ldt(x, rowoff(x, frame + si * W + sj, n) + c * xs);
+                }
+            }
             stt(y, yb + c * ys, acc);
         }
     }

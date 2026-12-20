@@ -740,6 +740,10 @@ extern "C" int RAD_SHAPES_FN(shape_dsa_index_store)(const RadParam* p, int n_p, 
         opd((uint32_t)RAD_F32, M),
         opd_idx(M, 0, pages * bs, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE),
         opd((uint32_t)RAD_U8, pages, 1, bs, n + 4),
+        opd_none(),
+        opd_none(),
+        opd_none(),
+        opd_none(),
     };
     RAD_SHAPE_PICK(list);
 }
@@ -957,6 +961,7 @@ extern "C" int RAD_SHAPES_FN(shape_kv_store_streamed)(const RadParam* p, int n_p
         opd(KV, 1, kvh, bs, KV == (uint32_t)RAD_I6R ? rad_kvr_row_bytes(hd, 6) : 2 * hd),
         opd_idx(1, 0, 1, 0),                      /* res -- the block, resident in slot 0 */
         opd((uint32_t)RAD_U8, 1, row),            /* host -- the layer's mirror */
+        opd_idx(1, 0, 1, 0),                      /* slot_block -- holds block 0 */
     };
     RAD_SHAPE_PICK(l);
 }
@@ -1509,6 +1514,7 @@ extern "C" int RAD_SHAPES_FN(shape_qk_norm_rope_gate_kv_store_streamed)(const Ra
         opd(KV, 1, kvh, bs, 2 * hd),                   /* kv_cache -- the ring */
         opd_idx(1, 0, 1, 0),                           /* res -- the block, resident in slot 0 */
         opd((uint32_t)RAD_U8, 1, row),                 /* host -- the layer's mirror */
+        opd_idx(1, 0, 1, 0),                           /* slot_block -- holds block 0 */
     };
     RAD_SHAPE_PICK(l);
 }
@@ -2200,6 +2206,7 @@ extern "C" int RAD_SHAPES_FN(shape_qsa_score)(const RadParam* p, int n_p, int op
         opd_idx(s + 1, 1, M + 1, -1, RAD_OPD_F_IDX_CU),
         opd_idx(s, 1, nb + 1),         /* complete blocks per sequence, at most nb */
         opd((uint32_t)RAD_F32, M, nb),
+        opd_none(),                    /* optional causal positions */
     };
     RAD_SHAPE_PICK(l);
 }
@@ -2283,7 +2290,7 @@ extern "C" int RAD_SHAPES_FN(shape_gated_quant_fp8)(const RadParam* p, int n_p, 
 #if RAD_SHAPES_IS_R4D
     const int64_t g = pi(p, n_p, "group", RAD_SHAPES_SYM(I8_GROUP));
     const uint32_t D = dt_act(p, n_p, "dtype");
-    if (g != RAD_SHAPES_SYM(I8_GROUP)) return RAD_E_UNSUPPORTED;
+    if (g != RAD_SHAPES_SYM(I8_GROUP) && g != 32) return RAD_E_UNSUPPORTED;
 #else
     const int64_t g = pi(p, n_p, "group", RAD_SHAPES_SYM(FP8_BLOCK));
     const uint32_t D = dt_act(p, n_p, "dtype");
@@ -2377,7 +2384,6 @@ extern "C" int RAD_SHAPES_FN(shape_gate_quant_fp8)(const RadParam* p, int n_p, i
     RAD_SHAPE_PICK(l);
 }
 
-#if RAD_SHAPES_IS_R4D
 extern "C" int RAD_SHAPES_FN(shape_loop_ctl)(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), rank = pi(p, n_p, "rank");
     if (M <= 0 || n <= 0 || rank <= 0) return RAD_E_UNSUPPORTED;
@@ -2407,6 +2413,7 @@ extern "C" int RAD_SHAPES_FN(shape_loop_ctl_blend)(const RadParam* p, int n_p, i
     RAD_SHAPE_PICK(l);
 }
 
+#if RAD_SHAPES_IS_R4D
 extern "C" int RAD_SHAPES_FN(shape_plane_copy)(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
     if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
@@ -2418,6 +2425,7 @@ extern "C" int RAD_SHAPES_FN(shape_plane_copy)(const RadParam* p, int n_p, int o
     };
     RAD_SHAPE_PICK(l);
 }
+#endif
 
 extern "C" int RAD_SHAPES_FN(shape_kv_clip_norm_store)(const RadParam* p, int n_p, int operand,
                                             RadOpdDesc* out) {
@@ -2503,9 +2511,6 @@ extern "C" int RAD_SHAPES_FN(shape_attn_res_mix4)(const RadParam* p, int n_p, in
     };
     RAD_SHAPE_PICK(l);
 }
-#else
-
-#endif
 
 #undef RAD_SHAPES_SYM
 #undef RAD_SHAPES_FN

@@ -160,6 +160,12 @@ struct SchedReq {
     /* That attempt's restore came back cut (SchedMetrics::prefix_restore_cuts, counted once the
      * admission happens). */
     bool     restore_cut = false;
+    /* A media item a prefix-cache hit already covers is marked encoded without encoding. If
+     * admission cannot reuse that hit after all (an adoption failure, a capacity rewrite, an
+     * eviction), the request falls back to encoding its media: media_no_skip stops the pre-check
+     * from trusting the next hit, and media_skip_checked records that the one pre-check has run. */
+    bool     media_no_skip = false;
+    bool     media_skip_checked = false;
 
     /* --sched-policy throughput: the waiting queue's sort keys (Scheduler::score_waiting). `cost`
      * is the prefill left after the cache, a restored token counted at a fraction of a computed
@@ -236,8 +242,9 @@ public:
 
     /* The batch the last build produced for one rank; see BatchBuilder::batch_for. */
     const RadBatch* batch_for(int rank) const { return builder_.batch_for(rank); }
-    /* See BatchBuilder::step_seqs. */
+    /* See BatchBuilder::step_seqs / step_seq_ctx. */
     const std::vector<uint64_t>* step_seqs(const RadBatch* b) const { return builder_.step_seqs(b); }
+    const std::vector<int32_t>*  step_seq_ctx(const RadBatch* b) const { return builder_.step_seq_ctx(b); }
     /* The advance's view of that build on one rank; see BatchBuilder::advance_args. Also carries
      * the serial head's shape, which only the draft passes' modes read. */
     AdvanceArgs advance_args(int rank) const {
@@ -267,6 +274,9 @@ public:
      * group's resolve latched overflow, so their selection tables no longer address the pool
      * (docs/KV-STREAMING.md §3.4). */
     int      fail_prefilling(const char* why);
+    /* Fail every live request that owns `item`, cancelling its queued media items without crashing
+     * the engine. `why` must outlive the sink (pass a string literal). */
+    int      fail_media_item(const mm::Item* item, int status, const char* why);
     /* Whether the request is still admitted and Running, read under the lock. */
     bool     running(uint64_t id) const;
     /* What the step just committed left for `seq`, copied by commit under the lock. False when
@@ -820,6 +830,10 @@ private:
     /* --draft-suffix: the suffix proposal for `s`'s next step, over its committed history, into
      * `out` (RAD_SCHED_MAX_SPEC entries). Returns its length, 0 for none. */
     int suffix_propose(SchedReq& s, int32_t* out, int* match = nullptr);
+    /* The rows one sequence's chain verify may carry: 1 + RAD_SCHED_MAX_SPEC, or fewer when a
+     * gated-delta-net op keeps its state under the anchor form, whose replay records hold
+     * rad_gdn_anchor_tmax rows (abi/rad_gdn_anchor.h). Set by init() from the program's ops. */
+    int verify_rows_ = RAD_SCHED_MAX_SPEC + 1;
     /* The same lookup into `out` rather than s.draft, the match counted up to `match_cap`; never the
      * oracle's ids. For the hybrid, which must not touch a head's published proposal until it
      * takes the lookup's. */
@@ -928,7 +942,14 @@ private:
     /* Items a waiting request needs encoded, in the order its requests reached the queue's head;
      * each at most once (Item::queued). mu_ held. */
     std::vector<std::shared_ptr<mm::Item>> enc_want_;
-    /* Are all of this request's items encoded? The ones that are not are queued for the encoder. */
+    /* The effective prefix length admission could reuse for this request now, with the same
+     * checkpoint, exact-grid, window and drafter-refill rules. Used before encoding to tell whether
+     * a media item's rows are already covered. 0 when nothing can be reused. */
+    int64_t media_prefix_reuse(const Request& r) const;
+    /* True when every media run of `it` ends at or before `reuse`. */
+    bool    media_item_covered(const Request& r, const mm::Item& it, int64_t reuse) const;
+    /* Are all of this request's items encoded? A prefix hit may mark the rows it covers as
+     * encoded without running the tower; the rest are queued, one Item::queued at a time. */
     bool media_ready(SchedReq& s);
 
     /* Set by shutdown(); add() refuses from then on. */
@@ -1018,6 +1039,7 @@ private:
     StepPlan           block_plan_;
     int32_t            block_len_ = 0;
     int32_t            block_depth_ = 0;   /* tokens proposed; the head takes the last this many */
+    int32_t            block_win_ = 0;     /* the drafter's sliding window, 0 when unbounded */
     /* `block` - 1 copies of the drafter's mask token, which a query entry's `draft` points at:
      * token_at() walks prompt ++ output ++ draft, so the mask positions come from the accessor
      * every other pass uses. */

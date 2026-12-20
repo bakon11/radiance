@@ -30,10 +30,21 @@
 #include <cstdint>
 #include <cstdio>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace rad::fleet {
+
+/* memory.host-floor-mib: the host memory, in MiB, a fleet of more than one model keeps free beside
+ * everything it pins. Pinned pages cannot be reclaimed, so a swap that pins close to MemAvailable
+ * can leave the host unable to respond; the floor is that margin. The default is the margin the
+ * fleet always kept; below the minimum the host's own unpinned allocations and page cache have
+ * too little room. The top, a pebibyte, is past any host and keeps the floor plus the loads'
+ * reservations (the broker's host_margin) within an int64_t. */
+constexpr int64_t kDefaultHostFloorMib = 8192;
+constexpr int64_t kMinHostFloorMib     = 2048;
+constexpr int64_t kMaxHostFloorMib     = (int64_t)1 << 30;
 
 /* A model's share of the card's flex pool above its fixed part (§6.3). -1 is "not set": the
  * floor defaults to one sequence at the model's context bound and the ceiling to everything the
@@ -88,6 +99,9 @@ struct ModelEntry {
     /* `metadata:`, a JSON object as text, or empty: the operator's own notes on the model, which
      * its /v1/models card carries unchanged. Nothing in the process reads them. */
     std::string              metadata;
+    /* `request-defaults:`, a JSON object as text, or empty: image and video request fields a
+     * request naming this model gets when it leaves them out (server/front.h fill_defaults). */
+    std::string              request_defaults;
 
     bool preloads(size_t n_models) const {
         return pin || preload == Preload::Yes ||
@@ -120,6 +134,8 @@ struct VirtualEntry {
     bool                     balance = false;
     int64_t                  spill = 0; /* pool-spill: 0 never spills */
     std::string              metadata; /* as ModelEntry::metadata */
+    /* As ModelEntry::request_defaults, over the member's own. */
+    std::string              request_defaults;
 };
 
 struct FleetConfig {
@@ -138,10 +154,22 @@ struct FleetConfig {
 
     /* memory: the per-card keys travel inside every model's flag list; these are the fleet's own. */
     int64_t     host_mib = 0;       /* 0 = not set */
+    /* memory.host-floor-mib: host memory loads and parks leave free while more than one model is
+     * configured (kDefaultHostFloorMib). A model's bringup keeps the larger of its own
+     * host-headroom-mib and the floor plus what loads in flight will pin. */
+    int64_t     host_floor_mib = kDefaultHostFloorMib;
     std::string disk_tier;
     /* memory.pinned-numa-node: the NUMA node GPU-accessible pinned host memory prefers in place
      * of the node nearest each card (dev_pinned_numa_node); -1, the default, names none. */
     int         pinned_numa_node = -1;
+    /* memory.keep-sweep-buffers: whether to retain the ~1.5 GiB pinned weight-loader sweep
+     * staging pool (`g_sweep_kept`) between model loads for faster hot-swapping. Unset
+     * (`std::nullopt`, default): enabled when the fleet declares more than one model, disabled
+     * for a single-model fleet. */
+    std::optional<bool> keep_sweep_buffers;
+    bool keep_sweep_buffers_enabled() const {
+        return keep_sweep_buffers.value_or(models.size() > 1);
+    }
     /* memory.queue-reserve: the hardware queues each card keeps ready for its next stream. 0 is
      * the default (fleet.cpp kReserveQueues). Each one costs about 41 MiB of its card. */
     int64_t     queue_reserve = 0;

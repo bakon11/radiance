@@ -14,6 +14,8 @@
 #pragma once
 #include "iface.h"
 #include "mem/kvtier.h"
+#include "mm/align.h"
+#include "text/tokenizer.h"
 #include "sink.h"
 
 #if !defined(RAD_SERVER_NO_ENGINE_BRIDGE) && \
@@ -416,6 +418,7 @@ public:
         if (id < 0 || id >= vocab_->n_tokens()) return std::string();
         return utf8_sanitize(vocab_->text(id));
     }
+    int32_t find(std::string_view text) const override { return vocab_->find(text); }
     std::string token_bytes(int32_t id) const override {
         if (id < 0 || id >= vocab_->n_tokens()) return std::string();
         return tok_.decode({ id }, /*render_special=*/true);
@@ -536,6 +539,33 @@ public:
      *
      * `declared` is the architecture plugin's reply format (rad_arch_chat_format), or null to
      * derive it from the template. A declaration the parser cannot run is refused at startup. */
+    /* --keep-token: control tokens every chat reply renders as text. A spelling that is not one
+     * token of this vocabulary, or one the decoder already keeps, is named and skipped. Call
+     * before serving. Returns how many were taken. */
+    size_t set_keep_tokens(const Vocab& v, const std::vector<std::string>& toks) {
+        keep_.clear();
+        for (const std::string& t : toks) {
+            const int32_t id = v.find(t);
+            if (id < 0) {
+                RAD_WARN("--keep-token %s: not a token of this model's vocabulary; ignored", t.c_str());
+                continue;
+            }
+            const uint8_t ty = v.type(id);
+            if (ty != RAD_TT_CONTROL && ty != RAD_TT_UNKNOWN) {
+                RAD_WARN("--keep-token %s: token %d is not a control token, replies keep it already",
+                         t.c_str(), (int)id);
+                continue;
+            }
+            if (std::find(keep_.begin(), keep_.end(), t) == keep_.end()) keep_.push_back(t);
+        }
+        if (!keep_.empty()) {
+            std::string names;
+            for (const std::string& t : keep_) names += (names.empty() ? "" : " ") + t;
+            RAD_INFO("chat: replies keep %zu control token(s) as text: %s", keep_.size(), names.c_str());
+        }
+        return keep_.size();
+    }
+
     int init(const Vocab& v, const RadChatFormat* declared = nullptr,
              const std::string& plugin = std::string()) {
         const int st = t_.load_from_vocab(v);
@@ -678,6 +708,10 @@ public:
         out->additional_stops  = std::move(p.additional_stops);
         out->generation_prompt = p.generation_prompt;
         out->preserved_tokens  = declared_ ? chat_format_markers(f) : p.preserved_tokens;
+        for (const std::string& k : keep_)
+            if (std::find(out->preserved_tokens.begin(), out->preserved_tokens.end(), k) ==
+                out->preserved_tokens.end())
+                out->preserved_tokens.push_back(k);
         out->grammar_triggers.clear();
 
         /* The grammar and the parser below are pure functions of the tools, the schema, the
@@ -845,6 +879,7 @@ private:
     std::vector<std::string> terminators_;
     std::shared_ptr<const ReplyFormat> fmt_;
     bool declared_ = false;
+    std::vector<std::string> keep_;   /* --keep-token */
     std::string tool_refusal_;
     mutable std::mutex built_mu_;
     mutable BuiltMap   built_;
@@ -896,7 +931,14 @@ private:
  * image-only tower is refused with a reason instead of processed into unencodable patches. */
 class MultimodalBridge final : public IMultimodal {
 public:
-    MultimodalBridge(const mm::Processor* p, uint32_t modalities) : p_(p), mod_(modalities) {}
+    /* `at` is a tokeniser over the container's SECOND vocabulary, which spells the alignment
+     * labels, and `tok` the text model's, whose pieces are the words of a language written without
+     * spaces. Both are optional: a model whose encoder declares no alignment readback needs
+     * neither. */
+    MultimodalBridge(const mm::Processor* p, uint32_t modalities,
+                     mm::AudioConfig ac = mm::AudioConfig{}, const rad::Tokenizer* at = nullptr,
+                     const rad::Tokenizer* tok = nullptr)
+        : p_(p), mod_(modalities), ac_(ac), at_(at), tok_(tok) {}
 
     bool accepts(MediaKind k) const override {
         if (!p_ || !mm::decoder_available()) return false;
@@ -998,9 +1040,34 @@ public:
         return p_->audio_from(samples, out, why);
     }
 
+    /* A model times words when it declares an alignment vocabulary and the container carries that
+     * vocabulary's tokenizer. Naming the family here would make a second CTC-head model a core
+     * edit; `align_word` and the tokenizer are what the declaration amounts to. */
+    bool aligns_words() const override {
+        return accepts(MediaKind::Audio) && !ac_.align_word.empty() && at_ != nullptr;
+    }
+
+    int align_words(const std::shared_ptr<mm::Item>& item, const std::string& text,
+                    int split, int64_t frames,
+                    std::vector<mm::AlignWord>* out, std::string* why) override {
+        if (!accepts(MediaKind::Audio)) { if (why) *why = "audio is not served"; return RAD_E_UNSUPPORTED; }
+        mm::AlignConfig cfg;
+        cfg.hop          = ac_.hop;
+        cfg.rate         = ac_.rate;
+        cfg.merge        = ac_.merge;
+        cfg.window       = ac_.align_window;
+        cfg.penalty      = ac_.align_penalty;
+        cfg.min_duration = ac_.align_min_duration;
+        cfg.blank        = at_ ? at_->vocab().find(ac_.align_word) : -1;
+        return mm::align_words(*item, text, split, frames, cfg, at_, tok_, out, why);
+    }
+
 private:
     const mm::Processor* p_;
     uint32_t             mod_;
+    mm::AudioConfig      ac_;
+    const rad::Tokenizer* at_  = nullptr;
+    const rad::Tokenizer* tok_ = nullptr;
 };
 
 }  /* namespace server */

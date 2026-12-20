@@ -33,6 +33,7 @@
 #include "avx_rows.h"
 
 #include <algorithm>
+#include <cmath>
 #include <vector>
 
 using namespace avx;
@@ -1023,6 +1024,9 @@ static int gemm_ntq_impl(const RadArgs* a, bool bias_operand) {
     if (numel(A) < M * K || numel(B) < N * K) return RAD_E_SHAPE;
     if (bias && numel(bias) < N) return RAD_E_SHAPE;
 
+    if (B->dtype == rad_host_trellis::kCodes)
+        return bias_operand ? RAD_E_UNSUPPORTED : gemm_trellis(a, M, N, K);
+
     /* quant_act_i8's codes arrive with the middle two dwords of every 16-byte step exchanged;
      * exchange them back into a contiguous copy. */
     RadTensor Ac;
@@ -1194,6 +1198,113 @@ AVX_KERNEL(gemm_nt_q_gated) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------- gemm_nt_q_quant_fp8 */
+AVX_KERNEL(gemm_nt_q_quant_fp8) {
+    if (a->n_t < 6) return RAD_E_INVAL;
+    const RadTensor *A = &a->t[0], *B = &a->t[2], *q = &a->t[4], *s = &a->t[5];
+    const RadTensor* as_ = rad_arg_in(a, 1);
+    const RadTensor* bs_ = rad_arg_in(a, 3);
+    const RadTensor* ob  = rad_arg_in(a, 6);
+    if (!A->data || !B->data || !q->data || !s->data) return RAD_E_INVAL;
+
+    const int64_t K = p_int(a, "K", B->rank >= 2 ? B->shape[B->rank - 1] : 0);
+    const int64_t N = p_int(a, "N", B->rank >= 2 ? B->shape[B->rank - 2] : 0);
+    if (K <= 0 || N <= 0) return RAD_E_SHAPE;
+    int64_t og = p_int(a, "out_group", 0);
+    if (og <= 0 || og > N) og = N;
+    const bool ue8m0 = q->dtype != RAD_I8 && p_int(a, "ue8m0", 0) != 0;
+    const int64_t ngrp = (N + og - 1) / og;
+    const int64_t M = numel(q) / N;
+    if (M <= 0 || numel(A) < M * K || numel(B) < N * K) return RAD_E_SHAPE;
+    if (numel(s) < M * ngrp) return RAD_E_SHAPE;
+    if (ob && numel(ob) < M * N) return RAD_E_SHAPE;
+
+    const bool mx = B->dtype == RAD_FP4E2M1;
+    const Scales SA = make_scales(as_, M, K, false);
+    const Scales SB = make_scales(bs_, N, K, mx);
+    const Mat ma = as_mat(A, K), mb = as_mat(B, K);
+
+    static thread_local std::vector<float> plane;
+    if (plane.size() < (size_t)(M * N)) plane.resize((size_t)(M * N));
+    RadTensor Y{};
+    Y.data = plane.data();
+    Y.dtype = RAD_F32;
+    Y.rank = 2;
+    Y.shape[0] = M; Y.shape[1] = N;
+    Y.stride[0] = N; Y.stride[1] = 1;
+    const int rc = gemm_q_drive(ma, mb, &SA, &SB, &Y, nullptr, M, N, K);
+    if (rc != RAD_OK) return rc;
+
+    const float* P = plane.data();
+    AVX_PARALLEL_FOR_IF(M * N >= AVX_PAR_MIN)
+    for (int64_t m = 0; m < M; ++m) {
+        float* row = scratch_f32((size_t)N);
+        float* tmp = scratch_f32_b((size_t)N);
+        for (int64_t j = 0; j < N; ++j) row[j] = rad_bf16_to_f32(rad_f32_to_bf16(P[m * N + j]));
+        fp8_emit(row, tmp, N, og, q, s, ob, m, ue8m0);
+    }
+    return RAD_OK;
+}
+
+/* ----------------------------------------------------------- gemm_nt_q_relu2_had_i8g */
+AVX_KERNEL(gemm_nt_q_relu2_had_i8g) {
+    if (a->n_t < 6) return RAD_E_INVAL;
+    const RadTensor *A = &a->t[0], *B = &a->t[2], *q = &a->t[4], *s = &a->t[5];
+    const RadTensor* as_ = rad_arg_in(a, 1);
+    const RadTensor* bs_ = rad_arg_in(a, 3);
+    const RadTensor* ob  = rad_arg_in(a, 6);
+    if (!A->data || !B->data || !q->data || !s->data) return RAD_E_INVAL;
+    if (q->dtype != RAD_I8) return RAD_E_DTYPE;
+
+    const int64_t K = p_int(a, "K", B->rank >= 2 ? B->shape[B->rank - 1] : 0);
+    const int64_t N = p_int(a, "N", B->rank >= 2 ? B->shape[B->rank - 2] : 0);
+    const float limit = p_f32(a, "limit", 0.0f);
+    const bool round = p_int(a, "round", 0) != 0;
+    const int64_t g = p_int(a, "group", 128);
+    if (K <= 0 || N <= 0 || !std::isfinite(limit) || !(limit > 0.0f)) return RAD_E_SHAPE;
+    if ((g != 128 && g != 256) || N % g != 0) return RAD_E_SHAPE;
+    const int64_t ngrp = N / g;
+    const int64_t M = numel(q) / N;
+    if (M <= 0 || numel(A) < M * K || numel(B) < N * K) return RAD_E_SHAPE;
+    if (numel(s) < M * ngrp) return RAD_E_SHAPE;
+    if (ob && numel(ob) < M * N) return RAD_E_SHAPE;
+
+    const bool mx = B->dtype == RAD_FP4E2M1;
+    const Scales SA = make_scales(as_, M, K, false);
+    const Scales SB = make_scales(bs_, N, K, mx);
+    const Mat ma = as_mat(A, K), mb = as_mat(B, K);
+
+    static thread_local std::vector<float> plane;
+    if (plane.size() < (size_t)(M * N)) plane.resize((size_t)(M * N));
+    RadTensor Y{};
+    Y.data = plane.data();
+    Y.dtype = RAD_F32;
+    Y.rank = 2;
+    Y.shape[0] = M; Y.shape[1] = N;
+    Y.stride[0] = N; Y.stride[1] = 1;
+    const int rc = gemm_q_drive(ma, mb, &SA, &SB, &Y, nullptr, M, N, K);
+    if (rc != RAD_OK) return rc;
+
+    const float* P = plane.data();
+    const int64_t rw = g > 128 ? 128 : g;
+    AVX_PARALLEL_FOR_IF(M * N >= AVX_PAR_MIN)
+    for (int64_t m = 0; m < M; ++m) {
+        float* row = scratch_f32((size_t)N);
+        float* tmp = scratch_f32_b((size_t)N);
+        for (int64_t j = 0; j < N; ++j) {
+            const float x = rad_bf16_to_f32(rad_f32_to_bf16(P[m * N + j]));
+            float t = limit * std::tanh(x / limit);
+            if (round) t = rad_bf16_to_f32(rad_f32_to_bf16(t));
+            if (!(t >= 0.0f) && !std::isnan(t)) t = 0.0f;
+            row[j] = rad_bf16_to_f32(rad_f32_to_bf16(t * t));
+        }
+        if (ob) out_row(ob, rowoff(ob, m, N), N, row);
+        fwht_row(row, N, rw);
+        fp8_emit(row, tmp, N, g, q, s, nullptr, m, false);
+    }
+    return RAD_OK;
+}
+
 /* gemm_nt's arithmetic as a separate op: lm_head has its own access class (RAD_ACCESS_VOCAB) and
  * the sampler fuses against it, so the two must be selectable apart. N and K are n_vocab and
  * n_embd. */
@@ -1238,7 +1349,13 @@ static int embed_impl(const RadArgs* a) {
     const int64_t voff = p_int(a, "vocab_offset", 0);
     if (n_embd <= 0 || n_vocab <= 0 || voff < 0) return RAD_E_SHAPE;
     const int64_t M = numel(x) / n_embd;
-    if (M <= 0 || numel(tok) < M || numel(wte) < n_vocab * n_embd) return RAD_E_SHAPE;
+    const bool joined = !QUANT && avxp::joined_embedding(wte);
+    if (M <= 0 || numel(tok) < M || (!joined && numel(wte) < n_vocab * n_embd)) return RAD_E_SHAPE;
+    avxp::ScaledRows table;
+    if (joined) {
+        const int st = avxp::scaled_rows(wte, n_vocab, n_embd, &table);
+        if (st != RAD_OK) return st;
+    }
     /* An absent scale is 1 (see ref_embed_lookup_q). embed_lookup's `mult` is the same multiply
      * as a parameter. */
     const float scale = QUANT ? (sc->data && numel(sc) >= 1 ? ldt(sc, 0) : 1.0f)
@@ -1258,7 +1375,7 @@ static int embed_impl(const RadArgs* a) {
     const int64_t wc = wte->rank >= 2 ? wte->stride[wte->rank - 1] : 1;
     /* Byte copy when nothing changes (same dtype, no scale), the usual case for the unquantised
      * gather. Whole-byte dtypes only: a sub-byte row can start mid-byte. */
-    const bool copy = !QUANT && scale == 1.0f && wte->dtype == x->dtype && wc == 1 &&
+    const bool copy = !QUANT && !joined && scale == 1.0f && wte->dtype == x->dtype && wc == 1 &&
                       laststride(x) == 1 && rad_dtype_bits(x->dtype) % 8 == 0;
     const size_t rowb = copy ? (size_t)((rad_dtype_bits(x->dtype) * n_embd) / 8) : 0;
 
@@ -1277,8 +1394,9 @@ static int embed_impl(const RadArgs* a) {
         float* s = scratch_f32((size_t)n_embd);
         if (!have_row) {
             for (int64_t i = 0; i < n_embd; ++i) s[i] = 0.0f;
-        } else if (wc == 1) {
-            row_to_f32(wte->dtype, byte_at(wte->data, wte->dtype, id * ws), s, n_embd);
+        } else if (joined || wc == 1) {
+            if (joined) scaled_row(table, id, n_embd, s);
+            else row_to_f32(wte->dtype, byte_at(wte->data, wte->dtype, id * ws), s, n_embd);
             if (rscale != 1.0f) {
                 const vf vs = vf_set1(rscale);
                 int64_t i = 0;
@@ -1299,8 +1417,9 @@ AVX_KERNEL(embed_lookup)   { return embed_impl<false>(a); }
 /* ================================================================== a table's affine planes
  *
  * embed_lookup_planes: x[m, i] = v * scale[id, i / group] * mult, v = table[code] when a table is
- * given, else the code (ref_embed_lookup_planes). Both multiplies run in libref's order on the
- * same f32 operands, so every value -- and the output's one rounding of it -- is libref's.
+ * given, an E4M3 code's own value, else the code (ref_embed_lookup_planes). Both multiplies run in
+ * libref's order on the same f32 operands, so every value -- and the output's one rounding of it
+ * -- is libref's.
  *
  * The form a GPU deployment runs on the host, every step, is a table too large for any device pool
  * read in place from the container's mapping: DeepSeek-V4.1's Engram, IQ4_NL imported as u4 codes,
@@ -1326,11 +1445,12 @@ static int embed_planes_impl(const RadArgs* a) {
         cd->shape[1] != E || sc->rank != 2 || sc->shape[0] < V || sc->shape[1] != E / G)
         return RAD_E_SHAPE;
     const uint32_t cdt = cd->dtype;
-    const int bits = (cdt == RAD_U4 || cdt == RAD_I4) ? 4 : (cdt == RAD_U8 || cdt == RAD_I8) ? 8
-        : 0;
+    const bool fp8 = cdt == RAD_F8E4M3;
+    const int bits = (cdt == RAD_U4 || cdt == RAD_I4) ? 4
+        : (cdt == RAD_U8 || cdt == RAD_I8 || fp8) ? 8 : 0;
     if (!bits) return RAD_E_DTYPE;
     /* A table is indexed by an unsigned code and must hold every one of them. */
-    if (tab && (cdt == RAD_I4 || cdt == RAD_I8 || numel(tb) < (int64_t)1 << bits))
+    if (tab && (cdt == RAD_I4 || cdt == RAD_I8 || fp8 || numel(tb) < (int64_t)1 << bits))
         return RAD_E_DTYPE;
     const int64_t rb = rad_dtype_bytes(cdt, E);
     const int64_t M = numel(x) / E;
@@ -1340,10 +1460,14 @@ static int embed_planes_impl(const RadArgs* a) {
         for (int64_t m = 0; m < M; ++m)
             if (ldi(tok, offlin(tok, m)) >= V) return RAD_E_INVAL;
 
-    /* The table's values as f32, read the way libref reads them (element `code`). */
+    /* The table's values as f32, read the way libref reads them (element `code`); E4M3 codes
+     * look up all 256 of their own values, decoded once a call. */
     float lut[256];
-    const int nl = tab ? 1 << bits : 0;
-    for (int c = 0; c < nl; ++c) lut[c] = ld_elem(tb->data, tb->dtype, c);
+    const int nl = tab ? 1 << bits : fp8 ? 256 : 0;
+    for (int c = 0; c < nl; ++c) {
+        const uint8_t b = (uint8_t)c;
+        lut[c] = tab ? ld_elem(tb->data, tb->dtype, c) : ld_elem(&b, RAD_F8E4M3, 0);
+    }
     const int64_t ss = laststride(sc);
 #if AVX_LEVEL >= 3
     const bool vec = cdt == RAD_U4 && tab && E % 16 == 0 && G % 16 == 0;
@@ -1420,7 +1544,7 @@ static int embed_planes_impl(const RadArgs* a) {
                 const int u = (row[i >> 1] >> ((i & 1) * 4)) & 15;
                 code = cdt == RAD_I4 ? (u ^ 8) - 8 : u;
             }
-            const float v = tab ? lut[code] : (float)code;
+            const float v = nl ? lut[code] : (float)code;
             s[i] = v * ldt(sc, sb + (i / G) * ss) * mult;
         }
         out_row(x, xb, E, s);
@@ -1628,6 +1752,7 @@ static bool rows_form(const RadArgs* a, RowGather* g, RowScale* rs) {
     g->rank = a->rank;
     g->world_size = a->world_size;
     g->row_scale = nullptr;
+    g->instance = a->instance;
     if (per_row) {
         rs->ids = g->ids;
         rs->voff = g->voff;

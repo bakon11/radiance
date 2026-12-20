@@ -810,7 +810,7 @@ int rad_op_declared(RadBuilder* b, const char* op);
  * that knows both sides, and rad-convert reads the map from it (spec §2.4). */
 enum { RAD_MAP_COPY = 0, RAD_MAP_CONCAT = 1, RAD_MAP_WNORM = 2, RAD_MAP_ROWS = 3,
        RAD_MAP_TRANSPOSE = 4, RAD_MAP_EMA = 5, RAD_MAP_TAP = 6, RAD_MAP_COLS = 7,
-       RAD_MAP_MUL = 8, RAD_MAP_PAD = 9 };
+       RAD_MAP_MUL = 8, RAD_MAP_PAD = 9, RAD_MAP_BN = 10 };
 
 typedef struct RadNameMap {
     const char* declared;        /* the name given to rad_decl_weight */
@@ -832,6 +832,11 @@ typedef struct RadNameMap {
      * src[0] is rank 2 and src_rows[0] > 0 (a stack flattened over rows); otherwise src_index[0] is
      * the dim-0 sub-tensor of a higher-rank stack. */
     int64_t     src_rows[8];
+    /* RAD_MAP_BN only: the batch norm's eps, under its variance. torch's nn.BatchNorm1d defaults
+     * to 1e-5 and a checkpoint carries none of its own, so the plugin states what it folded with
+     * rather than the core guessing. Appended in ABI 51; zero folds with torch's default, which is
+     * what every map written before this had. */
+    double      bn_eps;
 } RadNameMap;
 
 /* RAD_MAP_COPY with n_src > 1: the first source present in the container wins. This expresses a
@@ -880,8 +885,17 @@ typedef struct RadNameMap {
  * extent `src_rows[0]` (`>= src_shape[concat_dim]`), supporting rank 1..RAD_MAX_RANK (e.g.
  * padding 3420 -> 3424 on 1-D biases and 2-D weights so GEMM alignment holds).
  *
- * TRANSPOSE, EMA, TAP, COLS and MUL are computed at convert in f32, like WNORM, and stored as the
- * recipe says. */
+ * RAD_MAP_BN folds a BatchNorm the checkpoint ships in evaluation mode into the per-channel
+ * affine it computes. The four sources are the running mean, the running variance, the gain and
+ * the bias, all of one length, and `concat_dim` says which half of the affine to write: 0 the
+ * mean' of (x - mean') / std', 1 std' itself. With std = sqrt(variance + eps), eps the model's
+ * own, mean' = mean - bias * std / gain and std' = std / gain, so a model whose norm is
+ * `chan_stats` needs no op of its own for a batch norm -- and `chan_stats` then reads the second
+ * half with `var` 0, because std' is already a standard deviation and `var` 1 would take its
+ * square root a second time. A gain of zero is refused: it would fold into a division.
+ *
+ * TRANSPOSE, EMA, TAP, COLS, MUL and BN are computed at convert in f32, like WNORM, and stored as
+ * the recipe says. */
 
 int rad_decl_name_map(RadBuilder* b, const RadNameMap* m);
 
@@ -1138,6 +1152,31 @@ typedef struct RadEncoderDecl {
      * follow out exactly. The core retains them before the next encoder pass. */
     int64_t     n_aux;
     rad_buf     aux_out[RAD_ENCODER_MAX_AUX];
+
+    /* ---- appended in ABI 51 (a language model that cross-attends over the item) */
+    /* 1: the language model reads the whole media item through a cross-attention rather than
+     * through placeholders -- Cohere Transcribe 2's decoder cross-attends over every encoder row
+     * at every step, and its transcription prompt holds no audio tokens at all. The core then
+     * stages each sequence's item rows whole on every step it runs and bounds them per sequence
+     * (RadBatch::mm_cu), and `mm_rows` stays null: the rows replace no token. 0: the rows replace
+     * the prompt's placeholder run, as every other encoder's do. */
+    int32_t     cross;
+
+    /* ---- appended in ABI 51 (an encoder pass's alignment readback) */
+    /* Two more outputs an audio encoder leaves beside `out`, for a model whose encoder feeds
+     * something the language model does not read. Cohere Transcribe 2's word-timestamp head reads
+     * one encoder block's states and its word-boundary head another's plus the log-mel, and their
+     * logits outlive the pass: the transcript they time is the decoder's, generated after it.
+     *
+     * `align_out` is [max_patches / merge, align_dim] device BF16, one row per output row, in the
+     * order of `out`. `bound_out` is [max_patches, bound_dim] device BF16, one row per input
+     * patch, in the order the processor staged them. The core retains both for the item's life,
+     * as it retains `out` and the aux planes, and a route reads them once it has the transcript.
+     * 0 align_dim: the encoder exports neither and the item carries neither. */
+    int64_t     align_dim;
+    int64_t     bound_dim;
+    rad_buf     align_out;
+    rad_buf     bound_out;
 } RadEncoderDecl;
 
 int rad_declare_encoder(RadBuilder* b, const RadEncoderDecl* d);
@@ -1186,7 +1225,8 @@ enum { RAD_GEN_PASS_COND = 1, RAD_GEN_PASS_DENOISE = 2, RAD_GEN_PASS_DECODE = 3 
  *                positions are four f32 components (t, h, w, l): a text or padding row is (0, 0,
  *                0, l), l its index with `rope_text_l` and 0 without; a picture's token at row h,
  *                column w (from 0) is (0, s h, s w, l) with s `rope_hw_scale`, l -(1 + k) for
- *                the k-th reference picture and 0 for the image being made. */
+ *                the k-th reference picture and 0 for the image being made (with
+ *                `rope_ref_t_stride` the pictures are told apart on t instead). */
 enum { RAD_GEN_LAYOUT_JOINT_GRID = 1, RAD_GEN_LAYOUT_JOINT_STEP = 2 };
 
 typedef struct RadGeneratorDecl {
@@ -1355,6 +1395,39 @@ typedef struct RadGeneratorDecl {
      * same. A reference's sides are then multiples of it, and its grid in the layout is its
      * size over it. */
     int64_t     ref_latent_scale;
+
+    /* ---- appended for FLUX.2 [klein] (the release assigns the ABI version) */
+    /* JOINT_STEP: when > 0, the k-th reference picture (from 0) sits on the rotary's t axis, its
+     * tokens at (t (1 + k), s h, s w, 0) with t `rope_ref_t_stride`, in place of l = -(1 + k). */
+    double      rope_ref_t_stride;
+    /* With `dyn_shift`: 1 takes mu from the image's token count AND the request's step count, as
+     * diffusers' FLUX.2 pipelines do (compute_empirical_mu), instead of the linear fit through
+     * base_shift and max_shift. */
+    int32_t     shift_empirical_mu;
+    /* JOINT_STEP: 1 puts each padding token at its own index in the rotary (a transformers model
+     * run over right-padded input with no position ids), 0 at position 1. Either way it attends
+     * to the prompt alone. */
+    int32_t     pad_positions;
+    /* The most tokens of prompt after `drop_prefix` the conditioning reads; the rest are cut off,
+     * as a reference tokenizer's truncation does. 0: no limit of its own. */
+    int32_t     max_text_tokens;
+
+    /* ---- appended with the generation canvas and short-edge references (ABI 51) */
+    /* A request for fewer than `min_gen_area` pixels is made on a larger canvas at its aspect,
+     * each side scaled by sqrt(min_gen_area / (w h)) and rounded to the nearest `size_multiple`
+     * (at least one), and the decoded image is resized back to the request's size (PIL's
+     * LANCZOS). 0: every image is made at its request's size. Not with RAD_GEN_COND_INPAINT. */
+    int64_t     min_gen_area;
+    /* With `ref_short_max` > 0, a reference picture is sized by its short edge: kept when that is
+     * in [ref_short_min, ref_short_max], otherwise resized at its aspect (PIL's LANCZOS) so the
+     * short edge lands on the nearer bound, each side rounded to the nearest reference multiple
+     * (at least one), then cut to that multiple. `ref_area` stays the most pixels one may have,
+     * which the core sizes its staging for. `vit_short_*` size the vision tower's copy the same
+     * way, rounded to `size_multiple` and in place of `vit_ref_area`. 0: the area rules above. */
+    int64_t     ref_short_min, ref_short_max;
+    int64_t     vit_short_min, vit_short_max;
+    /* 1: a reference picture is cut to its multiple from the top-left corner; 0: centred. */
+    int32_t     ref_crop_top_left;
 } RadGeneratorDecl;
 
 /* RadGeneratorDecl::rope_scheme. */
@@ -1395,13 +1468,23 @@ int rad_declare_generator(RadBuilder* b, const RadGeneratorDecl* d);
  * `clip_output`, a device U8 buffer of at least [clip_frames * tile_side * tile_side, 3] the decoder
  * writes those frames to; 0 for both restores stills only. A window of the clip runs through the video
  * passes, staged by rad_arch_encode_geom (below); a longer clip is cut into windows that overlap by
- * at least a quarter and cross-fade. */
+ * at least a quarter and cross-fade.
+ *
+ * A model that streams declares `clip_history` > 0 and keeps its state from one window to the
+ * next. Window w (RadVideoGenBatch::chunk, from 0 of n_chunks) then stages the encode geometry's
+ * entry 23 frames from clip frame w clip_frames - clip_history, a frame before the first or past
+ * the last standing in for it; its decoder writes the clip_frames frames from
+ * w clip_frames - clip_delay, those outside the clip dropped. The windows are consecutive,
+ * ceil((frames + clip_delay) / clip_frames) of them, and window w draws its noise from the
+ * request's seed plus w. */
 typedef struct RadRestorationDecl {
     int32_t tile_side;
     int32_t latent_scale;
     rad_buf output;
     int32_t clip_frames;
     rad_buf clip_output;
+    int32_t clip_history;
+    int32_t clip_delay;
 } RadRestorationDecl;
 
 int rad_declare_restoration(RadBuilder* b, const RadRestorationDecl* d);
@@ -1618,6 +1701,12 @@ typedef struct RadAudioGenDecl {
 } RadAudioGenDecl;
 
 int rad_declare_audio_generator(RadBuilder* b, const RadAudioGenDecl* d);
+
+/* What the audio generator this program declares makes, which its card states (audio_kind) for a
+ * client to offer: speech (`input` the words to speak) or music (`input` a song's lyrics).
+ * Optional, after the generator's declaration. Additive export; RAD_ABI_VERSION does not move. */
+enum { RAD_AUDIO_SPEECH = 1, RAD_AUDIO_MUSIC = 2 };
+int rad_audio_kind(RadBuilder* b, int32_t kind);
 
 /* ================================================================== the video generator */
 /* A program that makes a video and its soundtrack from text: a text encoder reads the prompt, one
@@ -1843,6 +1932,16 @@ typedef struct RadVideoGenDecl {
 
 int rad_declare_video_generator(RadBuilder* b, const RadVideoGenDecl* d);
 
+/* The step and guidance ranges the model's authors recommend for the image or video generator
+ * this program declares, which its card states (image_recommended_steps and
+ * image_recommended_guidance, or the video_ pair) for a client to offer: `min_steps` to
+ * `max_steps` denoising steps, and guidance in the card's terms from `min_cfg` to `max_cfg`, both
+ * negative to state none (a model that runs unguided). A request may still name anything the
+ * model takes. Optional, after the generator's declaration. Additive export; RAD_ABI_VERSION does
+ * not move. */
+int rad_gen_recommend(RadBuilder* b, int64_t min_steps, int64_t max_steps, double min_cfg,
+                      double max_cfg);
+
 /* ================================================================== the shape generator */
 /* A program that makes a 3-D shape from one picture: an image encoder reads the picture, a
  * denoiser steps a set of latent rows by flow matching, guided against an unconditioned branch,
@@ -1941,6 +2040,9 @@ int rad_declare_shape_generator(RadBuilder* b, const RadShapeGenDecl* d);
  * shapes never change. The network's receptive field past `halo` is what a seam can show; a
  * plugin picks `halo` from it.
  *
+ * A filter may instead see the picture whole at a fixed size (RAD_FILTER_INPUT_RESIZE), and write
+ * a one-channel mask rather than a picture (RadImageFilterDecl::output).
+ *
  * A program declares exactly one of this, the generators, logits or pooled vectors. */
 enum { RAD_GEN_PASS_FILTER = 19 };
 
@@ -1952,6 +2054,22 @@ enum {
      * corner alignment, the edge repeated) and the network maps tile -> tile, the result's size:
      * a restorer of an already upsampled picture (Kandinsky ImageSR). */
     RAD_FILTER_INPUT_PRESCALED = 1,
+    /* The core resizes the whole picture to `tile` x `tile` (Lanczos, its aspect not kept) and runs
+     * one pass; the result is resized back to the picture's size (Lanczos). A network that sees the
+     * picture whole at a fixed size: a salient-object mask (U^2-Net). Scale 1 only; `halo` and
+     * `blend` are not read. */
+    RAD_FILTER_INPUT_RESIZE = 2,
+};
+
+/* What a filter's pass writes to `image_out` (RadImageFilterDecl::output). */
+enum {
+    /* RGB in [0, 1], [out^2, 3]: a picture, served on /v1/images/edits. */
+    RAD_FILTER_OUTPUT_RGB = 0,
+    /* One channel in [0, 1], [out^2, 1]: the subject's mask, served on /v1/images/mask. */
+    RAD_FILTER_OUTPUT_MASK = 1,
+    /* As MASK, the core stretching each mask's range to [0, 1] first ((v - min) / (max - min)),
+     * as U^2-Net's own inference does. */
+    RAD_FILTER_OUTPUT_MASK_STRETCH = 2,
 };
 
 /* How the core joins a filter's tiles (RadImageFilterDecl::blend). */
@@ -1974,8 +2092,8 @@ typedef struct RadImageFilterDecl {
     int32_t     halo;
     /* The largest picture a request may send, in input pixels (0: 16384 x 16384). */
     int64_t     max_pixels;
-    /* A device f32 buffer of at least out^2 * 3 elements, out the pass's result side (tile * s
-     * for NATIVE at the largest scale s served, tile for PRESCALED). */
+    /* A device f32 buffer of at least out^2 * 3 elements (out^2 for a mask), out the pass's result
+     * side (tile * s for NATIVE at the largest scale s served, tile for PRESCALED and RESIZE). */
     rad_buf     image_out;
     /* The scales a request may ask for: bit s for scale s (1, 2, 4, 8). 0 is `scale` alone. The
      * pass's RadFilterBatch::scale says which one it runs. */
@@ -1988,6 +2106,8 @@ typedef struct RadImageFilterDecl {
      * "creativity": a timestep). */
     int32_t     levels;
     int32_t     default_level;
+    /* RAD_FILTER_OUTPUT_*; in the padding behind default_level, so the struct keeps its size. */
+    int32_t     output;
 } RadImageFilterDecl;
 
 int rad_declare_image_filter(RadBuilder* b, const RadImageFilterDecl* d);
@@ -2195,6 +2315,13 @@ typedef struct RadArchProbe {
     /* Nonzero for an image filter (rad_declare_image_filter), which the engine sizes as it does a
      * shape generator from `gen_rows` (a tile's pixels). It keeps no KV. */
     int32_t gen_filter;
+
+    /* ---- appended in ABI 51 */
+    /* Nonzero for a model that answers a request in one step with no KV cache (a pooled output,
+     * such as a forced aligner reading a whole clip and its words): the rows its longest request
+     * carries. The engine raises the default --max-num-batched-tokens to it, so such a request is
+     * not refused for a step sized for chunked prompts; an operator-given value is kept. */
+    int64_t step_rows;
 } RadArchProbe;
 
 int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);
@@ -2410,10 +2537,47 @@ typedef struct RadAudioFormat {
      * a request's `language` matches either spelling, and the name is what {language} takes. */
     const char* const* languages;
     uint32_t    n_languages;
+
+    /* ---- appended in ABI 51 */
+    /* Forced alignment (POST /v1/audio/align), for a model that answers where each word of a
+     * known transcript is spoken rather than writing one. Such a model declares a pooled output
+     * and reads its words as abi/rad_align.h lays them out. `align_prompt` has two slots, {audio}
+     * the clip and {words} the transcript's words, each followed by `align_marker` twice: the
+     * word's start, then its end. The model answers one class a marker, `align_unit_ms`
+     * milliseconds a class. NULL `align_prompt`: this model does not align. A model that aligns
+     * and does not transcribe leaves `transcribe_prompt` NULL; `languages` are then the ones it
+     * aligns. */
+    const char* align_prompt;
+    const char* align_marker;
+    uint32_t    align_unit_ms;
+
+    /* ---- appended in ABI 52 */
+    /* What {language} takes when the request names none: a model told its language by a token of
+     * its own says "unspecified" through one rather than through an empty slot. NULL, the default
+     * an older plugin's struct_size covers, leaves the slot empty and the model to say which it
+     * heard. */
+    const char* language_auto;
+    /* `transcribe_prompt` again, as its own tokens: a transcription template is a list of tokens
+     * and not a sentence, and a model whose word-start marker is also its decoder start needs that
+     * marker to be ONE id. Encoded as text the chain's Prepend fires on it and it comes out twice;
+     * looked up token by token it is the one id the reference feeds. NULL leaves `transcribe_prompt`
+     * the only template, which is every model that predates this. */
+    const char* const* prompt_tokens;
+    uint32_t            n_prompt_tokens;
 } RadAudioFormat;
 
 /* Return the format, or NULL when this model serves no speech route. Called once at startup. */
 const RadAudioFormat* rad_arch_audio_format(const RadModelMeta* meta);
+
+/* How a transcript is cut into the words an audio model's alignment heads time
+ * (rad_arch_align_words). Optional: a plugin that exports none has the core split on whitespace.
+ *
+ * `lang` is the request's language or "" when it named none, and `text` the transcript; the answer
+ * is one of RAD_ALIGN_WORDS_*. A model that times characters rather than words says so here, since
+ * only it knows what its alignment vocabulary treats as a word. Called on HTTP threads, so it
+ * keeps no state. */
+enum { RAD_ALIGN_WORDS_SPACE = 0, RAD_ALIGN_WORDS_TOKEN = 1 };
+int rad_arch_align_words(const char* lang, const char* text);
 
 /* A request's free text rewritten into the form the model was trained on, before it goes into the
  * audio generator's prompt template (RadAudioGenDecl::tmpl). Optional: absent, the text goes in

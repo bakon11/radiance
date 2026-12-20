@@ -62,6 +62,10 @@ int rad_add_vision(const std::string& base_path, const std::string& input,
                          const std::string& config_dir, const std::string& out,
                          const std::string& home, const std::vector<std::string>& hierarchy,
                          bool plan_only);
+int rad_replace_draft(const std::string& base_path, const std::string& draft_dir,
+                      const std::string& recipe_file, const std::string& out,
+                      const std::string& home, const std::vector<std::string>& hierarchy,
+                      bool plan_only);
 int clef_metadata(const std::string& in, const std::string& config_dir, const Checkpoint& ck,
                   MetaOwn& meta);
 int readout_metadata(const std::string& in, const std::string& config_dir, Checkpoint& ck,
@@ -229,9 +233,10 @@ void usage() {
         "                       reconstructed from a pre-tokenizer name\n"
         "      --tokenizer2 F   a second tokenizer.json, baked as the container's second vocab:\n"
         "                       a generator that reads its prompt through two tokenizers\n"
-        "      --add FILE       one more .safetensors file merged into the checkpoint, its tensor\n"
-        "                       names kept: a release shipped as separate single files (a\n"
-        "                       diffusion model, a text encoder and a VAE). Repeatable\n"
+        "      --add FILE       one more .safetensors or torch.save (.pt, .pth) file merged into\n"
+        "                       the checkpoint, its tensor names kept: a release shipped as\n"
+        "                       separate single files (a diffusion model, a text encoder and a\n"
+        "                       VAE). Repeatable\n"
         "      --config DIR     read config.json, generation_config.json and tokenizer.json from\n"
         "                       DIR, for a single-file checkpoint that ships none of them\n"
         "      --imatrix F      llama.cpp imatrix: the expert-popularity profile, the column\n"
@@ -247,11 +252,14 @@ void usage() {
         "                       stated once. Repeatable\n"
         "      --max-tok N      the max_tok declare is run at (default 8192, or a generator's\n"
         "                       largest pass)\n"
+        "      --max-seqs N     the max_seqs declare is run at (default 256), as --max-num-seqs\n"
+        "                       is on the engine: a container for a small card served at a few\n"
+        "                       sequences need not cover kernels only wider batches resolve to\n"
         "      --max-ctx N      the context bound declare is run at, as --max-model-len is on\n"
         "                       the engine. Default: the checkpoint's training context\n"
         "      --draft-model DIR  a drafter that ships as its own repository (DFlash2), merged\n"
         "                       under `draft.`\n"
-        "      --kv-cache-dtype T  bf16 | i8, the cache width declare is run at. Default: the\n"
+        "      --kv-cache-dtype T  bf16 | i8 | i6r | i4r, the cache width declare is run at. Default: the\n"
         "                       first of bf16, i8 at which every op resolves -- the container\n"
         "                       is the same at either, so this only picks the kernels it checks\n"
         "      --max-spec N     the max_spec declare is run at (default 4, or the block a\n"
@@ -268,6 +276,10 @@ void usage() {
         "                       Input is the vision safetensors with its source config. Copy all\n"
         "                       base weight planes, vocab and metadata to a new output.\n"
         "                       Supports --config, --home, --kernels and --plan-only.\n"
+        "      --replace-draft BASE.rad   replace the DFlash2 drafter weights (preserving\n"
+        "                       draft_head and all trunk weights) from a safetensors drafter\n"
+        "                       directory into a new output container.\n"
+        "                       Supports --recipe (at most one), --home, --kernels and --plan-only.\n"
         "      --reuse-only     with --reuse, refuse any weight not found with matching encoding,\n"
         "                       quantiser, options, shape and expert slot; no fresh conversion\n"
         "      --changed FILE   with --reuse: checkpoint tensors (one name a line) "
@@ -278,7 +290,10 @@ void usage() {
         "                       into the checkpoint tensors it names before they are converted:\n"
         "                       W + strength * (alpha/r where the adapter states one) * B @ A.\n"
         "                       Repeatable, merged in the order given; each merged tensor joins\n"
-        "                       the --changed set, so --reuse never copies an unmerged weight\n"
+        "                       the --changed set, so --reuse never copies an unmerged weight.\n"
+        "                       A PEFT adapter on a fused MoE layer's stacked experts (its\n"
+        "                       adapter_config.json lists them in target_parameters) merges into\n"
+        "                       each expert of that [E, N, K] tensor\n"
         "      --lora-strength F\n"
         "                       the strength of every --lora (default 1)\n"
         "      --lora-map FILE  with --lora: a JSON map for adapters trained on module names this\n"
@@ -374,6 +389,7 @@ int main(int argc, char** argv) {
     int64_t  max_tok = 8192;
     bool     max_tok_given = false;
     int64_t  max_ctx = 0;            /* 0: the checkpoint's training context */
+    int64_t  max_seqs = 256;
     static const int kMaxSpecDefault = 4;
     int      max_spec = kMaxSpecDefault;
     bool     max_spec_given = false;
@@ -382,7 +398,7 @@ int main(int argc, char** argv) {
     bool     verbose = false, plan_only = false, list_quant = false;
     int      resume_mode = 0;        /* --resume / --no-resume; 0 = by the journal's presence */
     int64_t  checkpoint_at = -1;     /* --checkpoint-at N: keep the files after N large weights */
-    std::string reuse_path, changed_path, vision_base, sources_path, dump_spec, dump_out;
+    std::string reuse_path, changed_path, vision_base, replace_draft_base, sources_path, dump_spec, dump_out;
     std::vector<std::string> reuse_more;   /* --reuse given again: more containers to copy from */
     std::vector<std::string> defer;        /* --defer: globs of the weights this run leaves out */
     std::vector<std::string> replace;      /* --replace: globs --in-place may rewrite */
@@ -434,6 +450,7 @@ int main(int argc, char** argv) {
             max_tok_given = true;
         }
         else if (a == "--max-ctx")   max_ctx = num("--max-ctx", 0, INT64_MAX);
+        else if (a == "--max-seqs")  max_seqs = num("--max-seqs", 1, INT32_MAX);
         else if (a == "--max-spec")  { max_spec = (int)num("--max-spec", 0, INT32_MAX);
                                        max_spec_given = true; }
         else if (a == "--draft-model") draft_dir = next("--draft-model");
@@ -444,6 +461,14 @@ int main(int argc, char** argv) {
                 return 2;
             }
             vision_base = path;
+        }
+        else if (a == "--replace-draft") {
+            const char* path = next("--replace-draft");
+            if (!*path || !replace_draft_base.empty()) {
+                RAD_ERR("--replace-draft takes one nonempty base container path");
+                return 2;
+            }
+            replace_draft_base = path;
         }
         else if (a == "--plan-only") plan_only = true;
         else if (a == "--resume")    resume_mode = 1;
@@ -497,8 +522,10 @@ int main(int argc, char** argv) {
             const std::string v = next("--kv-cache-dtype");
             if (v == "i8")        kv_dtype = RAD_I8;
             else if (v == "bf16") kv_dtype = RAD_BF16;
-            else { std::fprintf(stderr, "rad-convert: --kv-cache-dtype takes bf16 "
-                                                         "or i8, not '%s'\n", v.c_str());
+            else if (v == "i6r")  kv_dtype = RAD_I6R;
+            else if (v == "i4r")  kv_dtype = RAD_I4R;
+            else { std::fprintf(stderr, "rad-convert: --kv-cache-dtype takes bf16, i8, i6r "
+                                                         "or i4r, not '%s'\n", v.c_str());
                                     return 2; }
         }
         else if (a == "-v" || a == "--verbose") { verbose = true; log_set_level(Log::Debug); }
@@ -516,7 +543,7 @@ int main(int argc, char** argv) {
             !expert_stats.empty() || !arch_override.empty() || !tokjson.empty() || !tokjson2.empty() || !chat_tmpl.empty() ||
             !add_files.empty() || !draft_dir.empty() || !imat_path.empty() || !lora_paths.empty() ||
             !lora_map.empty() || lora_strength != 1.0 || !changed_path.empty() || !gpus.empty() ||
-            max_tok_given || max_ctx != 0 || max_spec_given || kv_dtype != RAD_DT_INVALID ||
+            max_tok_given || max_ctx != 0 || max_seqs != 256 || max_spec_given || kv_dtype != RAD_DT_INVALID ||
             report_n != 20) {
             RAD_ERR("--add-vision needs an input, a new -o path, and only its supported options "
                     "(see --help)");
@@ -525,6 +552,25 @@ int main(int argc, char** argv) {
         const int rc = rad_add_vision(vision_base, in, config_dir, out, home, hierarchy,
                                              plan_only);
         if (rc < 0) RAD_ERR("--add-vision: %s", rad_strerror(rc));
+        return rc < 0 ? 1 : 0;
+    }
+    if (!replace_draft_base.empty()) {
+        if (in.empty() || out.empty() || recipe_files.size() > 1 || in_place || list_quant ||
+            !reuse_path.empty() || !reuse_more.empty() || reuse_only || !quant_flags.empty() ||
+            !set_kv.empty() || !expert_stats.empty() || !arch_override.empty() ||
+            !tokjson.empty() || !tokjson2.empty() || !chat_tmpl.empty() || !add_files.empty() ||
+            !draft_dir.empty() || !imat_path.empty() || !lora_paths.empty() || !lora_map.empty() ||
+            lora_strength != 1.0 || !changed_path.empty() || !gpus.empty() || !defer.empty() ||
+            !replace.empty() || !config_dir.empty() || max_tok_given || max_ctx != 0 ||
+            max_seqs != 256 || max_spec_given || kv_dtype != RAD_DT_INVALID || report_n != 20) {
+            RAD_ERR("--replace-draft needs <draft_dir>, a new -o path, at most one --recipe, "
+                    "and only its supported options (see --help)");
+            return 2;
+        }
+        const std::string rfile = recipe_files.empty() ? std::string() : recipe_files[0];
+        const int rc = rad_replace_draft(replace_draft_base, in, rfile, out, home, hierarchy,
+                                         plan_only);
+        if (rc < 0) RAD_ERR("--replace-draft: %s", rad_strerror(rc));
         return rc < 0 ? 1 : 0;
     }
 
@@ -945,7 +991,7 @@ int main(int argc, char** argv) {
     ctx.max_tok = max_tok;
     /* The context bound is a declare input: an architecture whose graph depends on it (e.g.
      * Qwen3.8-Flash-Next's QSA, dense up to its indexer budget) may refuse some values. */
-    ctx.max_seqs = 256;
+    ctx.max_seqs = max_seqs;
     ctx.max_ctx = max_ctx > 0 ? max_ctx : meta.m.n_ctx_train;
     ctx.scope = "";
     RadArchProbe probe{};
@@ -1056,6 +1102,9 @@ int main(int argc, char** argv) {
     auto dead_ops = [](const Program& p) {
         size_t n = 0;
         for (size_t i = 1; i < p.ops.size(); ++i) {
+            /* Never handed to the plugin, so never issued (core/build/startup.cpp): an optional
+             * probe that did not resolve falls back to the ops declared beside it. */
+            if (p.ops[i].lora_declined || p.ops[i].optional_declined) continue;
             bool any = false;
             for (const Band& bd : p.ops[i].bands)
                 for (int d = 0; d < RAD_N_DOMAINS && !any; ++d) if (bd.dom[d]) any = true;
@@ -1069,7 +1118,9 @@ int main(int argc, char** argv) {
     const std::vector<int> widths = kv_dtype != RAD_DT_INVALID
                                         ? std::vector<int>{ kv_dtype }
                                         : std::vector<int>{ RAD_BF16, RAD_I8 };
-    auto width_name = [](int dt) { return dt == RAD_I8 ? "i8" : "bf16"; };
+    auto width_name = [](int dt) {
+        return dt == RAD_I8 ? "i8" : dt == RAD_I6R ? "i6r" : dt == RAD_I4R ? "i4r" : "bf16";
+    };
     Program prog;
     size_t dead = 0;
     for (size_t k = 0; k < widths.size(); ++k) {
@@ -1487,12 +1538,36 @@ int main(int argc, char** argv) {
         ww.slot = L.slot;
         return ww;
     };
+    /* Replace any non-empty `calib=<path>` token with `calib=*` so host-local calibration paths
+     * do not break reuse when extending a container built on another host, while still keeping
+     * calibrated and uncalibrated rules distinct. */
+    auto norm_calib_opts = [](std::string_view s) {
+        std::string out;
+        out.reserve(s.size());
+        size_t pos = 0;
+        while (pos <= s.size()) {
+            const size_t comma = s.find(',', pos);
+            const std::string_view tok =
+                comma == std::string_view::npos ? s.substr(pos) : s.substr(pos, comma - pos);
+            if (!out.empty()) out.push_back(',');
+            if (tok.size() > 6 && tok.substr(0, 6) == "calib=") out += "calib=*";
+            else out.append(tok.data(), tok.size());
+            if (comma == std::string_view::npos) break;
+            pos = comma + 1;
+        }
+        return out;
+    };
     /* Whether container R holds `ww` as entry `e` with the planes this run would write: the same
      * encoding, quantiser, options and shape, and for an expert the same place in its layer. */
-    auto held_same = [](const RadFile& R, const RadFileEntry& e, const RadWriter::Weight& ww) {
+    auto held_same = [&](const RadFile& R, const RadFileEntry& e, const RadWriter::Weight& ww,
+                         bool norm_calib = true) {
         const bool expert = ww.expert >= 0 || e.expert >= 0;
+        const std::string_view cur_opt = R.str(e.options);
+        const bool opts_same = norm_calib
+            ? norm_calib_opts(ww.options) == norm_calib_opts(cur_opt)
+            : ww.options == cur_opt;
         bool same = rad_enc_equal(&R.encoding(e), &ww.enc) && ww.quantizer == R.str(e.quantizer) &&
-                    ww.options == R.str(e.options) && e.rank == ww.rank &&
+                    opts_same && e.rank == ww.rank &&
                     (!expert || (e.layer == ww.layer && e.expert == ww.expert &&
                                  e.slot == ww.slot));
         for (uint32_t i = 0; same && i < RAD_MAX_RANK; ++i)
@@ -1512,12 +1587,43 @@ int main(int argc, char** argv) {
             if (Lp->expert < 0) continue;
             const RadWriter::Weight ww = weight_of(*Lp);
             const RadFileEntry* re = reuse.find(ww.name);
-            if (re && !held_same(reuse, *re, ww) && replace_names(ww.name))
+            if (re && replace_names(ww.name) && !held_same(reuse, *re, ww, false))
                 moved_layers.insert(ww.layer);
         }
     int64_t n_moved = 0, moved_bytes = 0;
     /* Written past the end of an --in-place container from another --reuse container's planes. */
     int64_t n_from_other = 0, other_bytes = 0;
+    /* Whether `a` and `b` are written as the same bytes: the same checkpoint tensors read the same
+     * way into the same encoding, kept as they are or cast (which reads nothing but the values).
+     * A tied output head and the embedding table are: the head reads the table. A quantiser that
+     * may read the name (a Hessian, an imatrix row) is never taken as giving the same bytes. */
+    auto same_bytes = [](const Logical& a, const Logical& b) {
+        const CkptWeight &x = a.src, &y = b.src;
+        if (a.expert >= 0 || b.expert >= 0 || x.pieces.empty()) return false;
+        const auto cast = [](const CompiledRule* r) {
+            return r && r->q && std::strcmp(r->q->name, "cast") == 0;
+        };
+        const bool kept = !a.rule && !b.rule;
+        const bool cast_alike = cast(a.rule) && cast(b.rule) && a.rule->keys == b.rule->keys &&
+                                a.rule->vals == b.rule->vals;
+        if ((!kept && !cast_alike) || a.import_rule != b.import_rule ||
+            !rad_enc_equal(&a.enc, &b.enc))
+            return false;
+        if (x.pieces != y.pieces || x.scales != y.scales || x.levels != y.levels ||
+            x.concat_dim != y.concat_dim || x.rank != y.rank || x.rows != y.rows ||
+            x.cols != y.cols || x.imported != y.imported || x.ggml_blocks != y.ggml_blocks ||
+            x.padded != y.padded)
+            return false;
+        for (uint32_t i = 0; i < RAD_MAX_RANK; ++i)
+            if (x.shape[i] != y.shape[i]) return false;
+        /* Values computed at resolve, or laid out from tables of their own: not compared. */
+        return !(x.paro || y.paro || x.wnorm || y.wnorm || !x.derived.empty() || !y.derived.empty());
+    };
+    /* Weights reserved with planes of their own, which a later one may share; and the pairs that
+     * do (the sharer, the weight it shares). */
+    std::vector<std::pair<const Logical*, int64_t>> own_planes;
+    std::vector<std::pair<Logical*, const Logical*>> sharers;
+    int64_t shared_bytes = 0;
 
     for (Logical* Lp : plan) {
         Logical& L = *Lp;
@@ -1546,19 +1652,21 @@ int main(int argc, char** argv) {
             ++n_changed;
         }
         if (re) {
-            /* The movement group is the declaration's either way (add_weight and add_existing
-             * record ww's), so a plugin that regroups a weight still reuses its planes; only an
-             * expert's layer, index and slot say where its planes sit in a stride table. */
-            const bool same = held_same(reuse, *re, ww);
+            bool rep = false;
             if (in_place) {
                 /* --replace: the weight is written again past the end and the old planes are
                  * left behind. Every glob that matches counts, as --defer's do. */
-                bool rep = false;
                 for (size_t d = 0; d < replace.size(); ++d)
                     if (recipe_glob(replace[d].c_str(), ww.name.c_str())) {
                         ++replace_hits[d];
                         rep = true;
                     }
+            }
+            /* The movement group is the declaration's either way (add_weight and add_existing
+             * record ww's), so a plugin that regroups a weight still reuses its planes; only an
+             * expert's layer, index and slot say where its planes sit in a stride table. */
+            const bool same = held_same(reuse, *re, ww, !(in_place && rep));
+            if (in_place) {
                 if (!same && !rep) {
                     RAD_ERR("--in-place: '%s' is in %s as %s by '%s %s', and this run would write "
                             "it as %s by '%s %s'. Name it with --replace to write it again past "
@@ -1574,6 +1682,7 @@ int main(int argc, char** argv) {
                  * planes, copied past the end (the job below reads them from the container). */
                 const bool moved = same && ww.expert >= 0 && moved_layers.count(ww.layer) != 0;
                 if (same && !moved) {
+                    ww.options = reuse.str(re->options);
                     if (w.add_existing(ww, reuse, *re) < 0) { w.abort(); return 1; }
                     reused_inplace += (int64_t)re->bytes;
                     ++n_inplace;
@@ -1596,6 +1705,26 @@ int main(int argc, char** argv) {
                 if (in_place) { ++n_from_other; other_bytes += (int64_t)e->bytes; }
             }
         }
+        if (re && rf) ww.options = rf->str(re->options);
+        /* --- The same bytes as a weight reserved before it: one copy of the planes, named by
+         * both entries. */
+        if (!re && !in_place) {
+            const std::pair<const Logical*, int64_t>* twin = nullptr;
+            for (const auto& o : own_planes)
+                if (same_bytes(*o.first, L)) { twin = &o; break; }
+            if (twin) {
+                if (w.add_same_as(ww, twin->second) < 0) { w.abort(); return 1; }
+                sharers.emplace_back(Lp, twin->first);
+                shared_bytes += plane_total;
+                std::string from;
+                for (const SrcTensor* t : L.src.pieces) from += (from.empty() ? "" : ", ") + t->name;
+                RAD_INFO("'%s' is written as '%s' is, from the same checkpoint tensor (%s), so "
+                         "the container holds those %s once and names them twice",
+                         ww.name.c_str(), twin->first->src.name.c_str(), from.c_str(),
+                         humanb(plane_total).c_str());
+                continue;
+            }
+        }
         if (reuse_only && !re) {
             RAD_ERR("--reuse-only: no matching source for '%s'; refusing fresh conversion",
                     ww.name.c_str());
@@ -1605,6 +1734,7 @@ int main(int argc, char** argv) {
         const int64_t idx = w.add_weight(ww);
         if (idx < 0) { w.abort(); return 1; }
         jobs.push_back(Job{ Lp, idx, re, rf, plane_total });
+        if (!re && !in_place && ww.expert < 0) own_planes.emplace_back(Lp, idx);
     }
     /* A --replace glob no weight of the container matches is a typo too. */
     for (size_t d = 0; d < replace.size(); ++d)
@@ -2060,6 +2190,11 @@ int main(int argc, char** argv) {
     RAD_INFO("weights  %zu written in %.0f s: %zu a thread each, %zu across every thread",
              jobs.size(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
                               .count(), small.size(), large.size());
+    /* A weight that shares another's planes has the error they were written with. */
+    for (auto& [sharer, of] : sharers) {
+        sharer->err = of->err;
+        sharer->err_imp = of->err_imp;
+    }
 
     /* What the calibratable fits could not calibrate: those weights rounded to nearest, one line
      * per stem somewhere in this run's stderr (rad_quant.h, RadQuantCalibMissesFn). Total and
@@ -2101,6 +2236,9 @@ int main(int argc, char** argv) {
     RAD_INFO("wrote %s: %lld weight(s), %s of weights, %u vocab token(s)", out.c_str(),
              (long long)w.weight_count(), humanb(written.load()).c_str(),
              (unsigned)vb.tokens.size());
+    if (!sharers.empty())
+        RAD_INFO("shared   %zu weight(s) name another's planes, %s not written twice",
+                 sharers.size(), humanb(shared_bytes).c_str());
     if (in_place) {
         RAD_INFO("--in-place: %lld weight(s), %s, kept where they were in %s; %lld added past "
                  "its end", (long long)(n_reused.load() - n_moved - n_from_other),
