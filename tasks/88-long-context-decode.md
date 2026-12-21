@@ -79,7 +79,7 @@ Harbor recipe: `radiance-mac`. Gate must be PASS (digest recorded) before finish
 - The AMD→Mac stock-weight rsync (DeepSeek-V4.1-Flash-1214 → `~/ai/models/`) may still be running the first
   ~45 min: it is NOT a bench input; Mac CPU/disk contention is possible early on.
 
-## Result (slice 88, 2026-12-21, gate `<pending>`, commits `77e16070` + `b2f80d7c` + this)
+## Result (slice 88, 2026-12-21, gate **2e125ac27341b8b9** PASS, commits `77e16070` + `b2f80d7c` + this Result commit)
 
 **A + B — the context-scaling op is the Metal indexer, fixed by 256-thread rows.** Before (slice 87,
 `--profile-ops` on `mac-daily.yaml`, short + 2337-token doc): the rows that grew with context are
@@ -145,5 +145,5 @@ doc 81.6 tok/s, code 106.5, 29×37 46.5 (Mac 197.5 beats it).
 (1.055e-08, tol 0), unchanged. `device_test` 22 pre-existing unrelated fails; rec85 8 pre-existing
 `stream_gate_add` gap untouched.
 
-**Gate:** `<pending>`. Commit on branch `night/88-prefill-long-context`; `:8020` stopped, no
+**Gate:** PASS **2e125ac27341b8b9** (build-host 177/177, build-mac, smoke-mac `radiance-on-mac-ok`). Commit on branch `night/88-prefill-long-context`; `:8020` stopped, no
 radiance process left; TensorFold `:8000` and AMD `:8010` untouched. Not merged to `mac/metal`.
