@@ -2356,18 +2356,23 @@ int Engine::step_loop() {
          * shows up in `collect`, the step's only host synchronisation. */
         if (t_on) {
             phase_mark(PH_DRAFT);
-            if (++phase_n_ == 128) {
+            static const int phase_every = [] {
+                const char* v = std::getenv("RADIANCE_PHASE_EVERY");
+                const int n = (v && *v) ? (int)std::strtol(v, nullptr, 10) : 128;
+                return n > 0 ? n : 128;
+            }();
+            if (++phase_n_ == phase_every) {
                 double tot = 0;
                 for (int i = 0; i < PH_N; ++i) tot += phase_us_[i];
                 RAD_DEBUG("step %s: %.2f ms = plan %.2f begin %.2f build %.2f pre %.2f "
-                          "ranks %.2f save %.2f ahead %.2f collect %.2f commit %.2f draft %.2f (mean/128)",
-                          b->phase == RAD_PHASE_DECODE ? "decode" : "other", tot / 128000.0,
-                          phase_us_[PH_PLAN] / 128000.0,  phase_us_[PH_BEGIN] / 128000.0,
-                          phase_us_[PH_BUILD] / 128000.0, phase_us_[PH_PRE] / 128000.0,
-                          phase_us_[PH_RANKS] / 128000.0, phase_us_[PH_SAVE] / 128000.0,
-                          phase_us_[PH_AHEAD] / 128000.0,
-                          phase_us_[PH_COLLECT] / 128000.0, phase_us_[PH_COMMIT] / 128000.0,
-                          phase_us_[PH_DRAFT] / 128000.0);
+                          "ranks %.2f save %.2f ahead %.2f collect %.2f commit %.2f draft %.2f (mean/%d)",
+                          b->phase == RAD_PHASE_DECODE ? "decode" : "other", tot / (phase_every * 1000.0),
+                          phase_us_[PH_PLAN] / (phase_every * 1000.0),  phase_us_[PH_BEGIN] / (phase_every * 1000.0),
+                          phase_us_[PH_BUILD] / (phase_every * 1000.0), phase_us_[PH_PRE] / (phase_every * 1000.0),
+                          phase_us_[PH_RANKS] / (phase_every * 1000.0), phase_us_[PH_SAVE] / (phase_every * 1000.0),
+                          phase_us_[PH_AHEAD] / (phase_every * 1000.0),
+                          phase_us_[PH_COLLECT] / (phase_every * 1000.0), phase_us_[PH_COMMIT] / (phase_every * 1000.0),
+                          phase_us_[PH_DRAFT] / (phase_every * 1000.0), phase_every);
                 for (int i = 0; i < PH_N; ++i) phase_us_[i] = 0;
                 phase_n_ = 0;
             }
