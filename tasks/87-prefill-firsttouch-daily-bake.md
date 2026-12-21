@@ -89,3 +89,74 @@ Harbor recipe: `radiance-mac`. Gate must be PASS (digest recorded) before finish
 - Pre-existing caveats unchanged: rec74 libref host `mhc_mix` hc=8 mismatch, 22 unrelated Metal `device_test`
   fails, `attn_sparse_sink` `precise::exp` rel 5.34e-05, stale iq2/iq3 `rows_*` fixtures, M=1-only MXFP4
   fixture, `--profile-ops` negative GPUEndTime tail rows / `embed_lookup_planes` host sync-attribution artifact.
+
+## Result (2026-12-20; child deleg_f08a704d died HTTP 402 after gate PASS — finished from recovered artifacts)
+
+Gate **`9810e233ff4508c3` PASS** (build-host, build-mac, smoke-mac). kbench: all 1272/1272 (worst rel_l2 4.20e-04),
+f32 80/80, fused 3/3. WIP commit **`0f49f1c3`**; branch **not merged**. Mac serve ran from `~/rad87-repo` (worktree copy)
+via `scripts/mac/serve-mac-daily.sh 8020`.
+
+### A. First-touch (fixed, partly) and prefill throughput
+
+- First prefill cost was host page-in of Metal shared buffers. 86 profile: first table **3466 ms**
+  (token_map 2252, embed_lookup_ggml 662, embed_lookup_planes 204, gemm_nt_ggml 119).
+- Fix: `rad_dev_prefault_all()` at engine start first-touches every ≥16 MiB shared buffer once
+  ("metal prefault: 6 buffer(s) >= 16 MiB first-touched in 330–381 ms"; load ~18.7–19.1 s).
+- After: first table **2317.8 ms** (1231 rows; attn_sparse_sink 767, gemm_nt_ggml 453, embed_lookup_ggml 240,
+  embed_lookup_planes 193) = **−33%**; token_map gone from top (73–132 ms/call); embed_lookup_ggml 662 → 240.
+  Cold 29×37 `prompt_ms` **2624.4 ms**. Still ~2.3 s on the first request (ops on <16 MiB buffers, mainly
+  `attn_sparse_sink` 767 ms) → open.
+- Prefill tok/s (post-fix, baked Mac daily config, `max_tokens` 2): 819 → **50.83** · 2989 → **54.18** ·
+  9726 → **37.97**; long4k prompt 5414 → 53.19 · 2394 → 42.78 · 2391 → 64.12. `cache_n` always 0.
+
+### A4. Long context — new finding: decode collapses with context
+
+| ctx/prompt | generation | result |
+|---|---|---|
+| 19 (29×37) | 3 tok | 14.6 ms → **205 tok/s** (equals 86 quiet) |
+| ~20 (code) | 128 tok | 5213 ms → 24.6 tok/s |
+| 12 (haiku) | 23 tok | 2551 ms → 9.0 tok/s (DSpark, known) |
+| 2337 (doc) | 128 tok | **66,934 ms → 1.91 tok/s** |
+| 5414 → 9500 (long4k) | 4096 tok | **4,807,000 ms → 0.85 tok/s**, finish length, no error |
+
+Per-token decode time grows with context (≈5 ms at ctx 22 → ≈40 ms at ~85 → ≈520 ms at 2.3k → ≈1.17 s at
+5.4–9.5k). The earlier probe's 4096-token request timed out at 1500 s; long4k did it in 80 min.
+- **Prefix cache miss**: turn2 with same prefix (2391 tok) `cache_n 0`, prompt 37.3 s again.
+- **11k prompt kills the engine**: prefill_p12k prompt 11,019 → after 126.6 s step 0 failed:
+  `moe_gemm_ggml … the weight stager could not stage this op's weights` (file tier 4208 demand reads, 19.24 GiB;
+  hint: raise --host-pool-mib) → HTTP 500 then 503; engine stopped. Baked `host-pool-mib: 4096` too small for ~11k.
+  → slice 88 items: context-scaling decode (attention path), prefix checkpoint hit, host-pool sizing.
+
+### B. Mac daily config bake + acceptance
+
+- `deploy/mac/mac-daily.yaml` (field-by-field AMD comparison in its comments; spec ON 5 / ngram 0 / hybrid on)
+  + `scripts/mac/serve-mac-daily.sh [PORT]` (default 8000; no install, no LaunchAgent). Nothing installed.
+- Benches on :8020 **not quiet**: TF ran 1–2 requests throughout (clean=False all reps). Contended:
+  ON 29×37 **115.4–131.9** · haiku 6.8–8.5 · 17×23 32.3–40.1 · hello 11.9–13.5;
+  OFF 29×37 13.8–16.2 · haiku 10.2–11.1 · 17×23 13.5–14.0 · hello 11.5–13.3. 4 reps each, 1 sha/tag;
+  the quiet probe rep of 29×37 (14.6 ms/3 tok) = 205 tok/s matches 86. Four answers byte-identical
+  (`be1722b1d104ffb2`, `4844c23e1041c41d`, `7da5942d2d08f248`, `4a134b7d15d09de3`).
+- AMD `:8010` cross-check: 29×37, haiku, 17×23 shas identical; hello text identical but AMD stopped at 6
+  tokens (max_tokens) vs Mac 8 → same text.
+
+### C. TensorFold same-prompt battery (greedy, :8000 read-only, streaming ttft)
+
+| prompt | prompt_n | TTFT s | prefill tok/s | comp | wall s | decode tok/s |
+|---|---|---|---|---|---|---|
+| 29×37 | 19 | 0.147 | 129 | 3 | 0.19 | 46.5 |
+| haiku | 12 | 0.123 | 97.6 | 21 | 0.46 | 59.3 |
+| 17×23 | 13 | 0.118 | 110 | 8 | 0.18 | 112.9 |
+| hello | 5 | 0.101 | 49.5 | 8 | 0.23 | 54.3 |
+| code | 13 | 0.118 | 110 | 128 | 1.31 | 106.5 |
+| doc | 2337 | 2.383 | **981** | 128 | 3.94 | **81.6** |
+
+TF text differs on haiku and long answers (different engine/sampling path; same prompt text). Mac-vs-TF: Mac wins
+ctx≈20 (205 vs 46.5) but TF is ~22× on 2.3k prefill (981 vs 45) and ~43× on decode at 2.3k (81.6 vs 1.9).
+
+### Verdict
+
+87 done as far as the gate: prefault fix is exact (kbench, 4 answers), config baked, TF parity table exists.
+**Cutover not yet**: daily chat >1k context on Mac would crawl (0.85–1.9 tok/s) and an 11k prompt stops the
+engine on host-pool-mib 4096. Slice 88 = prefill + context-scaling decode + prefix cache + pool sizing.
+`:8020` stopped; TF `:8000` and AMD `:8010` untouched. `~/ai/models/DeepSeek-V4.1-Flash-1214` rsync (AMD→Mac stock
+weights) ran concurrently starting ~20:01 (separate path, not a bench input).
