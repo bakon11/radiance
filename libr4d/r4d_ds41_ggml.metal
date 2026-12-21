@@ -1096,7 +1096,8 @@ typedef long           i64;
 
 struct GgMatArgs { long x_ld; long w_ld; long y_ld; long M; long N; long K; long type; };
 struct GgMoeArgs { long x_ld; long w_ld; long w_es; long y_ld; long M; long N; long K;
-                   long ne; long top_k; long a_sorted; long AR; long type; long table; };
+                   long ne; long top_k; long a_sorted; long AR; long type; long table;
+                   long nslots; };
 struct GgEmbedArgs { long w_ld; long x_ld; long E; long V; long M; long voff; long type; long mult_bits; };
 
 /* Block and field offsets are 2-byte aligned: read 16 bits at a time, not bytes. */
@@ -1695,3 +1696,239 @@ GG_MVB_KERNEL(gg_mvb_512_f32, 512, true)
 GG_MVB_KERNEL(gg_mvb_640_f32, 640, true)
 GG_MVB_KERNEL(gg_mvb_768_f32, 768, true)
 GG_MVB_KERNEL(gg_mvb_1024_f32, 1024, true)
+
+/* ================================ slice 90: tiled prefill GEMM ================================ */
+/* A threadgroup owns a BM-row x 128-col output tile (dense BM=64, 4-wide thread groups; MoE BM=32
+ * over one expert's sorted rows). A "slab" is one 32-value K slice in the weight layout's
+ * (block, unit, group) order: W (128 x 32) and X (BM x 32) are dequantised into threadgroup
+ * memory, then every thread chains its 4x4 outputs in the scalar kernel's order (an 8-term group
+ * sum, then acc += group sum; slabs ascend by block, unit), so gg_tile_* writes the exact bytes
+ * gg_dot / gg_moe write. */
+static inline int gg_tile_min(int a, int b) { return a < b ? a : b; }
+
+template <int T>
+static inline void gg_tile_stage_w(const device uchar* blk, int u, threadgroup float* ws, int r) {
+    using Q = Gg<T>;
+    uint raw[Q::NR];
+    Q::load(blk, u, raw);
+    float wv[8];
+    for (int G = 0; G < 4; ++G) {
+        if (G == 0)      Q::template dec<0>(raw, u, wv);
+        else if (G == 1) Q::template dec<1>(raw, u, wv);
+        else if (G == 2) Q::template dec<2>(raw, u, wv);
+        else             Q::template dec<3>(raw, u, wv);
+        for (int t = 0; t < 8; ++t) ws[(8 * G + t) * 132 + r] = wv[t];
+    }
+}
+
+template <int T, int XSP>
+static inline void gg_tile_stage_x(const device ushort* xr, int kb, int u, threadgroup float* xs,
+                                   int r, int G) {
+    using Q = Gg<T>;
+    const int off = kb + Q::goff(u, G);
+    for (int t = 0; t < 8; ++t) xs[(8 * G + t) * XSP + r] = gg_bf2f(xr[off + t]);
+}
+
+template <int XSP>
+static inline void gg_tile_stage_x_zero(threadgroup float* xs, int r, int G) {
+    for (int t = 0; t < 8; ++t) xs[(8 * G + t) * XSP + r] = 0.0f;
+}
+
+/* Dense: 512 threads, BM=64 rows x 128 cols. tid<128 stages the 128 weight rows (one per thread),
+ * tid 128..383 stages the 64 activation rows (4 group-chains each), all 512 threads accumulate. */
+template <int T, bool F32>
+static inline void gg_tile_dense64(const device ushort* x, const device uchar* w, device void* y,
+                                   constant GgMatArgs* a, threadgroup float* smem, uint gm, uint gn,
+                                   uint tid) {
+    using Q = Gg<T>;
+    const int M = (int)a->M, N = (int)a->N, K = (int)a->K;
+    const int m0 = (int)gm * 64, n0 = (int)gn * 128;
+    const int mv = gg_tile_min(64, M - m0), nv = gg_tile_min(128, N - n0);
+    threadgroup float* ws = smem;
+    threadgroup float* xs = smem + 32 * 132;
+    const int ns = K / 32;
+    const int ry = (int)(tid >> 5), tx = (int)(tid & 31);
+    float4 a0 = float4(0.0f), a1 = a0, a2 = a0, a3 = a0;
+    for (int S = 0; S < ns; ++S) {
+        const int b = S / Q::UPB, u = S - b * Q::UPB;
+        if (tid < 128) {
+            const int r = (int)tid;
+            if (r < nv) {
+                const device uchar* blk = w + (long)(n0 + r) * a->w_ld + (long)b * Q::BB;
+                gg_tile_stage_w<T>(blk, u, ws, r);
+            }
+        } else if (tid < 384) {
+            const int k = (int)tid - 128, r = k >> 2, G = k & 3;
+            if (r < mv) {
+                gg_tile_stage_x<T, 68>(x + (long)(m0 + r) * a->x_ld, b * Q::QK, u, xs, r, G);
+            } else {
+                gg_tile_stage_x_zero<68>(xs, r, G);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int G = 0; G < 4; ++G) {
+            float4 g0 = float4(0.0f), g1 = g0, g2 = g0, g3 = g0;
+            for (int t = 0; t < 8; ++t) {
+                const float4 av = *(threadgroup const float4*)(xs + (8 * G + t) * 68 + 4 * ry);
+                const float4 bv = *(threadgroup const float4*)(ws + (8 * G + t) * 132 + 4 * tx);
+                g0 += av.x * bv;
+                g1 += av.y * bv;
+                g2 += av.z * bv;
+                g3 += av.w * bv;
+            }
+            a0 += g0; a1 += g1; a2 += g2; a3 += g3;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const int r0 = m0 + 4 * ry, c0 = n0 + 4 * tx;
+    const long yl = a->y_ld;
+    const float4 aa[4] = {a0, a1, a2, a3};
+    for (int rr = 0; rr < 4; ++rr) {
+        const int row = r0 + rr;
+        if (row >= M) continue;
+        for (int cc = 0; cc < 4; ++cc) {
+            const int col = c0 + cc;
+            if (col >= N) continue;
+            float v;
+            if (cc == 0) v = aa[rr].x;
+            else if (cc == 1) v = aa[rr].y;
+            else if (cc == 2) v = aa[rr].z;
+            else v = aa[rr].w;
+            GgY<F32>::st(y, (long)row * yl + col, v);
+        }
+    }
+}
+
+/* MoE: 256 threads, BM=32 rows of one expert x 128 cols. A global slot order counts ceil(cnt/32)
+ * blocks per expert (walking off[] on tid 0); out-of-range rows are padded with zero activations.
+ * tid<128 stages W, tid 128..255 stages the 32 sorted rows across 4 group-chains each. */
+template <int T>
+static inline void gg_moe_tile32(const device ushort* x, const device uchar* w,
+                                 const device ulong* wtab, const device int* sorted,
+                                 const device int* off, device ushort* y, constant GgMoeArgs* a,
+                                 threadgroup float* smem, threadgroup int* ti, uint slot, uint gn,
+                                 uint tid) {
+    using Q = Gg<T>;
+    if (tid == 0) {
+        long s = (long)slot;
+        int e = -1, rows = 0;
+        long row0 = 0;
+        const int ne = (int)a->ne;
+        for (int i = 0; i < ne; ++i) {
+            const long o0 = off[i], o1 = off[i + 1], cnt = o1 - o0;
+            const int nb = (int)((cnt + 31) / 32);
+            if (s < nb) {
+                e = i;
+                row0 = o0 + s * 32;
+                rows = (int)gg_tile_min(32, o1 - row0);
+                break;
+            }
+            s -= nb;
+        }
+        ti[0] = e; ti[1] = (int)row0; ti[2] = rows; ti[3] = 0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int e = ti[0], rows = ti[2];
+    if (e < 0 || rows <= 0) return;
+    const long row0 = (long)ti[1];
+    const int N = (int)a->N, K = (int)a->K;
+    const int n0 = (int)gn * 128, nv = gg_tile_min(128, N - n0);
+    const device uchar* wb = a->table ? (const device uchar*)(ulong)wtab[e]
+                                      : w + (long)e * a->w_es;
+    threadgroup float* ws = smem;
+    threadgroup float* xs = smem + 32 * 132;
+    const int ns = K / 32;
+    const int ry = (int)(tid >> 5), tx = (int)(tid & 31);
+    float4 a0 = float4(0.0f), a1 = a0, a2 = a0, a3 = a0;
+    for (int S = 0; S < ns; ++S) {
+        const int b = S / Q::UPB, u = S - b * Q::UPB;
+        if (tid < 128) {
+            const int r = (int)tid;
+            if (r < nv) {
+                const device uchar* blk = wb + (long)(n0 + r) * a->w_ld + (long)b * Q::BB;
+                gg_tile_stage_w<T>(blk, u, ws, r);
+            }
+        } else {
+            const int k = (int)tid - 128, r = k >> 2, G = k & 3;
+            if (r < rows) {
+                const long row = row0 + r;
+                const int flat = sorted[row];
+                const long tok = a->a_sorted ? row : (flat < 0 ? -1 : (long)flat / a->top_k);
+                if (tok >= 0 && tok < a->AR) {
+                    gg_tile_stage_x<T, 36>(x + tok * a->x_ld, b * Q::QK, u, xs, r, G);
+                } else {
+                    gg_tile_stage_x_zero<36>(xs, r, G);
+                }
+            } else {
+                gg_tile_stage_x_zero<36>(xs, r, G);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int G = 0; G < 4; ++G) {
+            float4 g0 = float4(0.0f), g1 = g0, g2 = g0, g3 = g0;
+            for (int t = 0; t < 8; ++t) {
+                const float4 av = *(threadgroup const float4*)(xs + (8 * G + t) * 36 + 4 * ry);
+                const float4 bv = *(threadgroup const float4*)(ws + (8 * G + t) * 132 + 4 * tx);
+                g0 += av.x * bv;
+                g1 += av.y * bv;
+                g2 += av.z * bv;
+                g3 += av.w * bv;
+            }
+            a0 += g0; a1 += g1; a2 += g2; a3 += g3;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const int r0 = (int)row0 + 4 * ry, c0 = n0 + 4 * tx;
+    const int r_end = (int)row0 + rows;
+    const long yl = a->y_ld;
+    const float4 aa[4] = {a0, a1, a2, a3};
+    for (int rr = 0; rr < 4; ++rr) {
+        const int row = r0 + rr;
+        if (row >= r_end) continue;
+        for (int cc = 0; cc < 4; ++cc) {
+            const int col = c0 + cc;
+            if (col >= N) continue;
+            float v;
+            if (cc == 0) v = aa[rr].x;
+            else if (cc == 1) v = aa[rr].y;
+            else if (cc == 2) v = aa[rr].z;
+            else v = aa[rr].w;
+            y[(long)row * yl + col] = gg_bf16(v);
+        }
+    }
+}
+
+#define GG_TILE_KERNEL(NAME, T, F32)                                                          \
+kernel void NAME(device const ushort* x [[buffer(0)]],                                        \
+                 device const uchar* w [[buffer(1)]],                                         \
+                 device void* y [[buffer(2)]],                                                \
+                 constant GgMatArgs* a [[buffer(3)]],                                         \
+                 uint tg [[threadgroup_position_in_grid]],                                    \
+                 uint tid [[thread_position_in_threadgroup]]) {                               \
+    threadgroup float smem[32 * 132 + 32 * 68];                                               \
+    const uint nm = ((uint)a->M + 63u) / 64u;                                                 \
+    gg_tile_dense64<T, F32>(x, w, y, a, smem, tg % nm, tg / nm, tid);                         \
+}
+
+#define GG_MOE_TILE_KERNEL(NAME, T)                                                           \
+kernel void NAME(device const ushort* x [[buffer(0)]],                                        \
+                 device const uchar* w [[buffer(1)]],                                         \
+                 device const ulong* wtab [[buffer(2)]],                                      \
+                 device const int* sorted [[buffer(3)]],                                      \
+                 device const int* off [[buffer(4)]],                                         \
+                 device ushort* y [[buffer(5)]],                                              \
+                 constant GgMoeArgs* a [[buffer(6)]],                                         \
+                 uint tg [[threadgroup_position_in_grid]],                                    \
+                 uint tid [[thread_position_in_threadgroup]]) {                               \
+    threadgroup float smem[32 * 132 + 32 * 36];                                               \
+    threadgroup int ti[4];                                                                    \
+    const uint nslots = (uint)a->nslots;                                                      \
+    gg_moe_tile32<T>(x, w, wtab, sorted, off, y, a, smem, ti, tg % nslots, tg / nslots, tid); \
+}
+
+GG_TILE_KERNEL(gg_tile_q8_bf16, 0, false)
+GG_TILE_KERNEL(gg_tile_q5_bf16, 1, false)
+GG_TILE_KERNEL(gg_tile_q6_bf16, 2, false)
+GG_TILE_KERNEL(gg_tile_q6_f32,  2, true)
+GG_MOE_TILE_KERNEL(gg_moe_tile_iq2_bf16, 4)
+GG_MOE_TILE_KERNEL(gg_moe_tile_iq3_bf16, 6)

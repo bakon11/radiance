@@ -173,7 +173,10 @@ int RadFile::open(const char* path) {
         return RAD_E_FORMAT;
     }
 
-    void* m = ::mmap(nullptr, (size_t)size_, PROT_READ, MAP_PRIVATE, fd_, 0);
+    /* MAP_SHARED, not MAP_PRIVATE: Darwin's MADV_WILLNEED (the Engram row prefetcher) faults
+     * private-map pages synchronously (~35 us/page) but hints shared clean file pages asynchronously
+     * (~7 us/page); the map is PROT_READ and MADV_DONTNEED drops it the same. */
+    void* m = ::mmap(nullptr, (size_t)size_, PROT_READ, MAP_SHARED, fd_, 0);
     if (m == MAP_FAILED) { RAD_ERR("%s: mmap: %s", path, std::strerror(errno)); close(); return RAD_E_IO; }
     base_ = (uint8_t*)m;
 

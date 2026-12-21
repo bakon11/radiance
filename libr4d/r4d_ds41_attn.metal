@@ -1586,3 +1586,290 @@ struct DsEmbA { long ts, rb, sp, ss, xp, V, voff, M; u32 cdt, sdt, tdt; int E, G
     }
     x[m * a->xp + i] = ds_bf16(val);
 }
+
+/* ========================= slice 90: attn_sparse_sink over HG heads sharing one KV read ========= */
+/* The latent KV vector of a (layer, token) is one 512-value vector read by every query head, and a
+ * row's key set (window + top-k) is the same for all heads. One threadgroup now owns (row, HG
+ * heads): each key's 512 values are loaded and decoded once and dotted against HG staged queries,
+ * and the output pass reads each value once and weights it by HG probabilities. Each head keeps
+ * the scalar key/dim order, so its arithmetic is the slice-81 kernel's. */
+#define DS_ATTN_INVALID 0xffffffffu
+
+template <int HG, int NKMAX, int NT>
+static inline void ds_attn_mh_body(device const ushort* q, device const ushort* wc,
+                                   device const int* wbt, device const int* wused,
+                                   device const ushort* cc, device const int* cbt,
+                                   device const int* sel, device const int* pos,
+                                   device const int* cu, device const float* sink,
+                                   device ushort* out, constant DsAttnA* a,
+                                   uint grp, uint tid,
+                                   threadgroup float* sp, threadgroup u32* koff,
+                                   threadgroup float* red, threadgroup uint4* qv,
+                                   threadgroup float* e4,
+                                   threadgroup float* smx, threadgroup float* sden) {
+    const uint nH = (uint)a->H / (uint)HG;
+    const uint m = grp / nH, hg = grp % nH;
+    if (m >= (uint)a->M) return;
+    const uint hh0 = hg * (uint)HG;
+    const long lm = (long)m;
+    const int s = ds_seq_of_row(cu, a->cs, a->S, lm);
+    const long p = pos[lm * a->ps];
+    long lr = (long)cu[(long)(s + 1) * a->cs] - 1;
+    lr = lr < 0 ? 0 : (lr >= a->M ? a->M - 1 : lr);
+    const long first = pos[lr * a->ps] + 1 - (long)wused[(long)s * a->wus];
+    const int nk = a->nk, win = a->win;
+    threadgroup ushort* qs = (threadgroup ushort*)qv;
+    for (int j = (int)tid; j < HG * 512; j += NT) {
+        const int h = j >> 9, d = j & 511;
+        qs[j] = q[lm * a->qr + (long)(hh0 + (uint)h) * 512L + d];
+    }
+    if (tid < 256) e4[tid] = ds_e4m3(tid);
+    const device uchar* cc8 = (const device uchar*)cc;
+    const device ushort* cc16 = (const device ushort*)cc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int k = (int)tid; k < nk; k += NT) {
+        u32 off = 0xffffffffu;
+        if (k < win) {
+            const long j = p - win + 1 + k;
+            const long r = j - first;
+            if (j >= 0 && r >= 0 && r / a->bs < a->nwbt) {
+                const long blk = wbt[(long)s * a->wbtr + (r / a->bs) * a->wbtc];
+                if (blk >= 0 && blk < a->nwblk) off = (u32)((blk * a->bs + r % a->bs) * 512L);
+            }
+        } else if (a->comp) {
+            const long c = sel[lm * a->selr + (long)(k - win) * a->selc];
+            if (c >= 0) {
+                const long col = (c * a->ratio) / a->cbs;
+                if (col < a->ncbt) {
+                    const long blk = cbt[(long)s * a->cbtr + col * a->cbtc];
+                    if (blk >= 0 && blk < a->ncblk)
+                        off = (u32)((blk * a->cbs + (c * a->ratio) % a->cbs) * (long)a->cslot);
+                }
+            }
+        }
+        koff[k] = off;
+        float d[HG];
+        if (off == DS_ATTN_INVALID) {
+            for (int h = 0; h < HG; ++h) sp[h * NKMAX + k] = -INFINITY;
+            continue;
+        }
+#pragma unroll
+        for (int h = 0; h < HG; ++h) d[h] = 0.0f;
+        if (k < win) {
+            const device uint4* kp = (const device uint4*)(wc + off);
+#pragma unroll 1
+            for (int d0 = 0; d0 < 512; d0 += 8) {
+                const uint4 kv = kp[d0 >> 3];
+                const float k0 = ds_bf_lo(kv.x), k1 = ds_bf_hi(kv.x);
+                const float k2 = ds_bf_lo(kv.y), k3 = ds_bf_hi(kv.y);
+                const float k4 = ds_bf_lo(kv.z), k5 = ds_bf_hi(kv.z);
+                const float k6 = ds_bf_lo(kv.w), k7 = ds_bf_hi(kv.w);
+#pragma unroll
+                for (int h = 0; h < HG; ++h) {
+                    const uint4 qq = qv[h * 64 + (d0 >> 3)];
+                    d[h] = fma(ds_bf_lo(qq.x), k0, d[h]);
+                    d[h] = fma(ds_bf_hi(qq.x), k1, d[h]);
+                    d[h] = fma(ds_bf_lo(qq.y), k2, d[h]);
+                    d[h] = fma(ds_bf_hi(qq.y), k3, d[h]);
+                    d[h] = fma(ds_bf_lo(qq.z), k4, d[h]);
+                    d[h] = fma(ds_bf_hi(qq.z), k5, d[h]);
+                    d[h] = fma(ds_bf_lo(qq.w), k6, d[h]);
+                    d[h] = fma(ds_bf_hi(qq.w), k7, d[h]);
+                }
+            }
+        } else if (a->lf8) {
+            if ((a->cslot & 15) == 0) {
+                const device uint4* kp = (const device uint4*)(cc8 + off);
+#pragma unroll 1
+                for (int g = 0; g < 32; ++g) {
+                    const float ksc = e4[cc8[off + 512 + g]];
+                    const uint4 cv = kp[g];
+                    float kv[16];
+                    kv[0] = e4[cv.x & 255u] * ksc;
+                    kv[1] = e4[(cv.x >> 8) & 255u] * ksc;
+                    kv[2] = e4[(cv.x >> 16) & 255u] * ksc;
+                    kv[3] = e4[(cv.x >> 24) & 255u] * ksc;
+                    kv[4] = e4[cv.y & 255u] * ksc;
+                    kv[5] = e4[(cv.y >> 8) & 255u] * ksc;
+                    kv[6] = e4[(cv.y >> 16) & 255u] * ksc;
+                    kv[7] = e4[(cv.y >> 24) & 255u] * ksc;
+                    kv[8] = e4[cv.z & 255u] * ksc;
+                    kv[9] = e4[(cv.z >> 8) & 255u] * ksc;
+                    kv[10] = e4[(cv.z >> 16) & 255u] * ksc;
+                    kv[11] = e4[(cv.z >> 24) & 255u] * ksc;
+                    kv[12] = e4[cv.w & 255u] * ksc;
+                    kv[13] = e4[(cv.w >> 8) & 255u] * ksc;
+                    kv[14] = e4[(cv.w >> 16) & 255u] * ksc;
+                    kv[15] = e4[(cv.w >> 24) & 255u] * ksc;
+#pragma unroll
+                    for (int h = 0; h < HG; ++h) {
+                        const uint4 q0 = qv[h * 64 + 2 * g];
+                        const uint4 q1 = qv[h * 64 + 2 * g + 1];
+                        d[h] = fma(ds_bf_lo(q0.x), kv[0], d[h]);
+                        d[h] = fma(ds_bf_hi(q0.x), kv[1], d[h]);
+                        d[h] = fma(ds_bf_lo(q0.y), kv[2], d[h]);
+                        d[h] = fma(ds_bf_hi(q0.y), kv[3], d[h]);
+                        d[h] = fma(ds_bf_lo(q0.z), kv[4], d[h]);
+                        d[h] = fma(ds_bf_hi(q0.z), kv[5], d[h]);
+                        d[h] = fma(ds_bf_lo(q0.w), kv[6], d[h]);
+                        d[h] = fma(ds_bf_hi(q0.w), kv[7], d[h]);
+                        d[h] = fma(ds_bf_lo(q1.x), kv[8], d[h]);
+                        d[h] = fma(ds_bf_hi(q1.x), kv[9], d[h]);
+                        d[h] = fma(ds_bf_lo(q1.y), kv[10], d[h]);
+                        d[h] = fma(ds_bf_hi(q1.y), kv[11], d[h]);
+                        d[h] = fma(ds_bf_lo(q1.z), kv[12], d[h]);
+                        d[h] = fma(ds_bf_hi(q1.z), kv[13], d[h]);
+                        d[h] = fma(ds_bf_lo(q1.w), kv[14], d[h]);
+                        d[h] = fma(ds_bf_hi(q1.w), kv[15], d[h]);
+                    }
+                }
+            } else {
+#pragma unroll 1
+                for (int d0 = 0; d0 < 512; ++d0) {
+                    const float kv = e4[cc8[off + d0]] * e4[cc8[off + 512 + (d0 >> 4)]];
+#pragma unroll
+                    for (int h = 0; h < HG; ++h)
+                        d[h] = fma(ds_bf(qs[h * 512 + d0]), kv, d[h]);
+                }
+            }
+        } else {
+            const device uint4* kp = (const device uint4*)(cc16 + off);
+#pragma unroll 1
+            for (int d0 = 0; d0 < 512; d0 += 8) {
+                const uint4 kv = kp[d0 >> 3];
+                const float k0 = ds_bf_lo(kv.x), k1 = ds_bf_hi(kv.x);
+                const float k2 = ds_bf_lo(kv.y), k3 = ds_bf_hi(kv.y);
+                const float k4 = ds_bf_lo(kv.z), k5 = ds_bf_hi(kv.z);
+                const float k6 = ds_bf_lo(kv.w), k7 = ds_bf_hi(kv.w);
+#pragma unroll
+                for (int h = 0; h < HG; ++h) {
+                    const uint4 qq = qv[h * 64 + (d0 >> 3)];
+                    d[h] = fma(ds_bf_lo(qq.x), k0, d[h]);
+                    d[h] = fma(ds_bf_hi(qq.x), k1, d[h]);
+                    d[h] = fma(ds_bf_lo(qq.y), k2, d[h]);
+                    d[h] = fma(ds_bf_hi(qq.y), k3, d[h]);
+                    d[h] = fma(ds_bf_lo(qq.z), k4, d[h]);
+                    d[h] = fma(ds_bf_hi(qq.z), k5, d[h]);
+                    d[h] = fma(ds_bf_lo(qq.w), k6, d[h]);
+                    d[h] = fma(ds_bf_hi(qq.w), k7, d[h]);
+                }
+            }
+        }
+        for (int h = 0; h < HG; ++h) sp[h * NKMAX + k] = d[h] * a->scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    /* max over scores per head, floored at -1e30 (a NaN never wins) */
+    float mx[HG];
+    for (int h = 0; h < HG; ++h) mx[h] = -1e30f;
+    for (int k = (int)tid; k < nk; k += NT) {
+        for (int h = 0; h < HG; ++h) {
+            const float v = sp[h * NKMAX + k];
+            if (mx[h] < v) mx[h] = v;
+        }
+    }
+    for (ushort o = 16; o > 0; o >>= 1) {
+        for (int h = 0; h < HG; ++h) {
+            const float oo = simd_shuffle_xor(mx[h], o);
+            if (mx[h] < oo) mx[h] = oo;
+        }
+    }
+    const uint lane = tid & 31u, wid = tid >> 5;
+    if (lane == 0) for (int h = 0; h < HG; ++h) red[h * (NT / 32) + (int)wid] = mx[h];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((int)tid < HG) {
+        const int h = (int)tid;
+        float mm = red[h * (NT / 32)];
+        for (int w = 1; w < NT / 32; ++w)
+            if (mm < red[h * (NT / 32) + w]) mm = red[h * (NT / 32) + w];
+        smx[h] = mm;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int k = (int)tid; k < nk; k += NT) {
+        for (int h = 0; h < HG; ++h)
+            sp[h * NKMAX + k] = (koff[k] != DS_ATTN_INVALID) ? precise::exp(sp[h * NKMAX + k] - smx[h]) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((int)tid < HG) {
+        const int h = (int)tid;
+        float sum = 0.0f;
+        for (int k = 0; k < nk; ++k) sum = sum + sp[h * NKMAX + k];
+        sum = sum + precise::exp(sink[(long)(hh0 + (uint)h) * a->sks] - smx[h]);
+        sden[h] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 512) {
+        float acc[HG];
+#pragma unroll
+        for (int h = 0; h < HG; ++h) acc[h] = 0.0f;
+        const int wn = nk < win ? nk : win;
+        for (int k = 0; k < wn; ++k) {
+            const u32 off = koff[k];
+            if (off == DS_ATTN_INVALID) continue;
+            const float kv = ds_bf(wc[off + tid]);
+            for (int h = 0; h < HG; ++h) {
+                const float pk = sp[h * NKMAX + k];
+                if (pk != 0.0f) {
+                    const float prod = pk * kv;
+                    acc[h] = acc[h] + prod;
+                }
+            }
+        }
+        if (a->lf8) {
+            for (int k = wn; k < nk; ++k) {
+                const u32 off = koff[k];
+                if (off == DS_ATTN_INVALID) continue;
+                bool any = false;
+                for (int h = 0; h < HG; ++h) if (sp[h * NKMAX + k] != 0.0f) any = true;
+                if (!any) continue;
+                const float kv = e4[cc8[off + tid]] * e4[cc8[off + 512 + (tid >> 4)]];
+                for (int h = 0; h < HG; ++h) {
+                    const float pk = sp[h * NKMAX + k];
+                    if (pk != 0.0f) {
+                        const float prod = pk * kv;
+                        acc[h] = acc[h] + prod;
+                    }
+                }
+            }
+        } else {
+            for (int k = wn; k < nk; ++k) {
+                const u32 off = koff[k];
+                if (off == DS_ATTN_INVALID) continue;
+                bool any = false;
+                for (int h = 0; h < HG; ++h) if (sp[h * NKMAX + k] != 0.0f) any = true;
+                if (!any) continue;
+                const float kv = ds_bf(cc16[off + tid]);
+                for (int h = 0; h < HG; ++h) {
+                    const float pk = sp[h * NKMAX + k];
+                    if (pk != 0.0f) {
+                        const float prod = pk * kv;
+                        acc[h] = acc[h] + prod;
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < HG; ++h)
+            out[lm * a->outr + (long)(hh0 + (uint)h) * 512L + tid] = ds_bf16(acc[h] / sden[h]);
+    }
+}
+
+#define DS_ATTN_MH_KERNEL(NAME, HG, NKMAX, NT)                                                 \
+[[kernel]] void NAME(device const ushort* q [[buffer(0)]], device const ushort* wc [[buffer(1)]], \
+                     device const int* wbt [[buffer(2)]], device const int* wused [[buffer(3)]],  \
+                     device const ushort* cc [[buffer(4)]], device const int* cbt [[buffer(5)]],  \
+                     device const int* sel [[buffer(6)]], device const int* pos [[buffer(7)]],     \
+                     device const int* cu [[buffer(8)]], device const float* sink [[buffer(9)]],   \
+                     device ushort* out [[buffer(10)]], constant DsAttnA* a [[buffer(11)]],        \
+                     uint grp [[threadgroup_position_in_grid]],                                    \
+                     uint tid [[thread_index_in_threadgroup]]) {                                   \
+    threadgroup float sp[(HG) * (NKMAX)];                                                          \
+    threadgroup u32 koff[(NKMAX)];                                                                 \
+    threadgroup float red[(HG) * ((NT) / 32)];                                                     \
+    threadgroup float e4[256];                                                                     \
+    threadgroup uint4 qv[(HG) * 64];                                                               \
+    threadgroup float smx[(HG)];                                                                   \
+    threadgroup float sden[(HG)];                                                                  \
+    ds_attn_mh_body<HG, NKMAX, NT>(q, wc, wbt, wused, cc, cbt, sel, pos, cu, sink, out, a, grp, tid, \
+                                   sp, koff, red, qv, e4, smx, sden);                              \
+}
+DS_ATTN_MH_KERNEL(ds_attn_sparse_sink_mh4_768, 4, 768, 640)

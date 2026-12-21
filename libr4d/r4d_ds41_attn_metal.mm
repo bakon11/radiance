@@ -89,12 +89,12 @@ struct WalkA {
 };
 
 /* ---------------------------------------------------------------- Metal pipelines */
-enum { P_SCORE, P_CAND, P_TOPK, P_ATTN, P_ATTN_S, P_ROPE, P_ROPE_RT, P_POOL, P_COLLAPSE, P_MIX,
+enum { P_SCORE, P_CAND, P_TOPK, P_ATTN, P_ATTN_S, P_ATTN_MH, P_ROPE, P_ROPE_RT, P_POOL, P_COLLAPSE, P_MIX,
        P_NORM, P_QUANT, P_POST, P_POSTN, P_WALK, P_TOKMAP, P_GATE, P_QRT, P_ENTB, P_ENTF, P_RTR,
        P_VIT, P_PACK, P_SPAN, P_EMB, P_SWIGLU, P_COUNT };
 static const char* const kPipeNames[P_COUNT] = {
     "ds_index_score", "ds_index_candidates", "ds_index_topk", "ds_attn_sparse_sink",
-    "ds_attn_sparse_sink_768", "ds_rope_rows", "ds_rope_rows_roundtrip", "ds_softmax_pool",
+    "ds_attn_sparse_sink_768", "ds_attn_sparse_sink_mh4_768", "ds_rope_rows", "ds_rope_rows_roundtrip", "ds_softmax_pool",
     "ds_mhc_collapse", "ds_mhc_mix", "ds_rmsnorm_row", "ds_quant_row", "ds_mhc_post",
     "ds_mhc_post_collapse_norm", "ds_walk_step", "ds_token_map", "ds_stream_gate_add",
     "ds_quant_roundtrip", "ds_entry_store_bf16", "ds_entry_store_fp8", "ds_router_scored",
@@ -464,11 +464,13 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
     args.win = (int32_t)win; args.nk = (int32_t)(win + (comp ? topk : 0));
     args.cslot = comp ? (int32_t)(cslots / ratio) : 0;
     args.lf8 = lf8 ? 1 : 0; args.comp = comp ? 1 : 0; args.scale = scale;
-    const uint64_t groups = (uint64_t)q->shape[0] * (uint64_t)H;
-    if (groups > UINT32_MAX) return RAD_E_SHAPE;
     const bool small = args.nk <= 768;
-    return mrun(small ? P_ATTN_S : P_ATTN, "attn_sparse_sink", s, bufs, offs, 11, &args,
-                sizeof args, true, (uint32_t)groups, 1, small ? 640 : 512);
+    /* Prefill rows (M >= 8): 4 heads per threadgroup share one KV read per key (slice 90). */
+    const bool mh = small && (H % 4) == 0 && q->shape[0] >= 8;
+    const uint64_t groups = (uint64_t)q->shape[0] * (uint64_t)(mh ? H / 4 : H);
+    if (groups > UINT32_MAX) return RAD_E_SHAPE;
+    return mrun(mh ? P_ATTN_MH : (small ? P_ATTN_S : P_ATTN), "attn_sparse_sink", s, bufs, offs,
+                11, &args, sizeof args, true, (uint32_t)groups, 1, small ? 640 : 512);
 }
 
 /* ---------------------------------------------------------------- rope_rows */

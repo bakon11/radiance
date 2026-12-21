@@ -38,7 +38,8 @@ bool gg_inner1(const RadTensor* t) { return t->rank < 2 || t->shape[t->rank - 1]
 
 struct GgMatArgsM { long x_ld; long w_ld; long y_ld; long M; long N; long K; long type; };
 struct GgMoeArgsM { long x_ld; long w_ld; long w_es; long y_ld; long M; long N; long K;
-                    long ne; long top_k; long a_sorted; long AR; long type; long table; };
+                    long ne; long top_k; long a_sorted; long AR; long type; long table;
+                    long nslots; };
 struct GgEmbedArgsM { long w_ld; long x_ld; long E; long V; long M; long voff; long type; long mult_bits; };
 
 static id<MTLLibrary> g_lib = nil;
@@ -50,6 +51,8 @@ static id<MTLComputePipelineState> g_pipe_mv[5] = {nil, nil, nil, nil, nil};
 static id<MTLComputePipelineState> g_pipe_mvb[5] = {nil, nil, nil, nil, nil};
 static id<MTLComputePipelineState> g_pipe_mv_f32[5] = {nil, nil, nil, nil, nil};
 static id<MTLComputePipelineState> g_pipe_mvb_f32[5] = {nil, nil, nil, nil, nil};
+static id<MTLComputePipelineState> g_pipe_tile[4] = {nil, nil, nil, nil};
+static id<MTLComputePipelineState> g_pipe_moe_tile[2] = {nil, nil};
 static std::once_flag g_init_once;
 static bool g_init_ok = false;
 
@@ -106,12 +109,19 @@ static void metal_init() {
             g_pipe_mvb_f32[2] = make_pipe(dev, @"gg_mvb_640_f32");
             g_pipe_mvb_f32[3] = make_pipe(dev, @"gg_mvb_768_f32");
             g_pipe_mvb_f32[4] = make_pipe(dev, @"gg_mvb_1024_f32");
+            g_pipe_tile[0]    = make_pipe(dev, @"gg_tile_q8_bf16");
+            g_pipe_tile[1]    = make_pipe(dev, @"gg_tile_q5_bf16");
+            g_pipe_tile[2]    = make_pipe(dev, @"gg_tile_q6_bf16");
+            g_pipe_tile[3]    = make_pipe(dev, @"gg_tile_q6_f32");
+            g_pipe_moe_tile[0] = make_pipe(dev, @"gg_moe_tile_iq2_bf16");
+            g_pipe_moe_tile[1] = make_pipe(dev, @"gg_moe_tile_iq3_bf16");
             g_init_ok = g_pipe_dense_bf16 && g_pipe_dense_f32 && g_pipe_moe && g_pipe_embed &&
                         g_pipe_mv[0] && g_pipe_mv[1] && g_pipe_mv[2] && g_pipe_mv[3] && g_pipe_mv[4] &&
                         g_pipe_mvb[0] && g_pipe_mvb[1] && g_pipe_mvb[2] && g_pipe_mvb[3] && g_pipe_mvb[4] &&
                         g_pipe_mv_f32[0] && g_pipe_mv_f32[1] && g_pipe_mv_f32[2] && g_pipe_mv_f32[3] &&
                         g_pipe_mv_f32[4] && g_pipe_mvb_f32[0] && g_pipe_mvb_f32[1] && g_pipe_mvb_f32[2] &&
-                        g_pipe_mvb_f32[3] && g_pipe_mvb_f32[4];
+                        g_pipe_mvb_f32[3] && g_pipe_mvb_f32[4] && g_pipe_tile[0] && g_pipe_tile[1] &&
+                        g_pipe_tile[2] && g_pipe_tile[3] && g_pipe_moe_tile[0] && g_pipe_moe_tile[1];
         }
     });
 }
@@ -144,6 +154,12 @@ static id<MTLComputePipelineState> metal_pipe(int which) {
         case 21: return g_pipe_mvb_f32[2];
         case 22: return g_pipe_mvb_f32[3];
         case 23: return g_pipe_mvb_f32[4];
+        case 24: return g_pipe_tile[0];
+        case 25: return g_pipe_tile[1];
+        case 26: return g_pipe_tile[2];
+        case 27: return g_pipe_tile[3];
+        case 28: return g_pipe_moe_tile[0];
+        case 29: return g_pipe_moe_tile[1];
         default: return nil;
     }
 }
@@ -246,6 +262,15 @@ int gg_gemm_m(const RadArgs* a, RadStream s, const char* nN, const char* nK, boo
         return metal_launch("gemm_nt_ggml", metal_pipe(which + (logits ? 10 : 0)), s, bufs, offs, 3,
                             &ma, sizeof ma, (int)N, 1, true, (int)T);
     }
+    /* M >= 64 prefill: BM=64 x 128-col tiled kernels (gg_tile_*), same arithmetic as gg_dot.
+     * Only q8_0 / q5_K / q6_K have a tiled instantiation (q6_K f32 writes logits). */
+    if (M >= 64) {
+        const int which = ty == 0 ? 24 : ty == 1 ? 25 : ty == 2 ? (logits ? 27 : 26) : -1;
+        const long long nm = (M + 63) / 64, nb = (N + 127) / 128;
+        if (which >= 0 && nm * nb <= 0x7fffffffLL)
+            return metal_launch("gemm_nt_ggml", metal_pipe(which), s, bufs, offs, 3, &ma, sizeof ma,
+                                (int)(nm * nb), 1, true, 512);
+    }
     return metal_launch("gemm_nt_ggml", metal_pipe(logits ? 1 : 0), s, bufs, offs, 3, &ma,
                         sizeof ma, (int)N, (int)M);
 }
@@ -315,7 +340,17 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
         bufs[2] = bufs[1]; offs[2] = offs[1];
     }
     GgMoeArgsM ma{(long)x_ld, (long)w_ld, (long)w_es, (long)y_ld, (long)T, (long)N, (long)K,
-                  (long)ne, (long)top_k, (long)(a_sorted ? 1 : 0), (long)AR, (long)ty, (long)(table ? 1 : 0)};
+                  (long)ne, (long)top_k, (long)(a_sorted ? 1 : 0), (long)AR, (long)ty, (long)(table ? 1 : 0),
+                  (long)((T + 31) / 32 + ne)};
+    /* Prefill band (>=24 routed rows per expert): one BM=32 tile per ceil(cnt/32) block of the
+     * ~q2/~q3 experts; slots past the last block only scan off[] and exit. */
+    const int mt = ty == 4 ? 0 : ty == 6 ? 1 : -1;
+    if (mt >= 0 && T >= 24 * ne) {
+        const long long nb = (N + 127) / 128;
+        if (ma.nslots * nb <= 0x7fffffffLL)
+            return metal_launch("moe_gemm_ggml", metal_pipe(28 + mt), s, bufs, offs, 6, &ma,
+                                sizeof ma, (int)(ma.nslots * nb), 1, true, 256);
+    }
     return metal_launch("moe_gemm_ggml", metal_pipe(2), s, bufs, offs, 6, &ma,
                         sizeof ma, (int)N, (int)T);
 }
