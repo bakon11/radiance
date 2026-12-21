@@ -24,11 +24,14 @@ struct DsDenseNormA { int64_t x_ld, y_ld, n, M; int32_t wmode; float eps, wadd, 
 struct DsMhcPostA { int64_t M, n, hc, xp, hp, pp, cp, op; };
 struct DsCastA { int64_t xp, yp, n, M; };
 struct DsArgmaxA { int64_t ld, n, tp, M; };
+struct DsKvA { int64_t hd, kp, vp, sb, sh, so, sd, M; int32_t block; };
+struct DsFillA { int64_t yp, n, M; float val; };
 
 enum {
     P_GB = 0, P_GB1 = 1, P_GB2 = 2, P_GB3 = 3, P_GB4 = 4, P_GB5 = 5, P_GB6 = 6,
     P_GF = 7, P_GF1 = 8, P_GF2 = 9, P_GF3 = 10, P_GF4 = 11, P_GF5 = 12, P_GF6 = 13,
-    P_FT1, P_FT2, P_FT3, P_FT4, P_NORM, P_MHC, P_CAST, P_ARGMAX, P_COUNT
+    P_FT1, P_FT2, P_FT3, P_FT4, P_NORM, P_MHC, P_CAST, P_ARGMAX, P_KVSTORE, P_FILL_BF16, P_FILL_F32,
+    P_COUNT
 };
 static const char* const kPipeNames[P_COUNT] = {
     "ds_gemm_nt_bf16_m1", "ds_gemm_nt_bf16_m2", "ds_gemm_nt_bf16_m3", "ds_gemm_nt_bf16_m4",
@@ -37,6 +40,7 @@ static const char* const kPipeNames[P_COUNT] = {
     "ds_gemm_nt_f32_m5", "ds_gemm_nt_f32_m6", "ds_gemm_nt_f32_m8",
     "ds_gemm_nt_f32_t1", "ds_gemm_nt_f32_t2", "ds_gemm_nt_f32_t3", "ds_gemm_nt_f32_t4",
     "ds_rmsnorm_bf16", "ds_mhc_post_bf16", "ds_cast_bf16", "ds_sample_argmax_f32",
+    "ds_kv_store_bf16", "ds_fill_bf16", "ds_fill_f32",
 };
 
 static id<MTLLibrary> g_lib = nil;
@@ -344,6 +348,61 @@ extern "C" int r4d_rad_sample_argmax_f32(const RadArgs* a, RadStream s) {
     return mrun(P_ARGMAX, "sample_argmax", s, bufs, offs, 2, &args, sizeof args,
                 (uint32_t)M, 1, 256);
 }
+
+/* kv_store bf16 into a paged bf16 cache (the DS41 window latent cache), bit-exact copy. */
+static int kv_store_m(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 4) return RAD_E_INVAL;
+    const RadTensor *k = r4d_opt(a, 0), *v = r4d_opt(a, 1), *sm = r4d_opt(a, 2), *kv = r4d_opt(a, 3);
+    if (!k || !v || !sm || !kv || !k->data || !v->data || !sm->data || !kv->data)
+        return RAD_E_INVAL;
+    if (k->dtype != RAD_BF16 || v->dtype != RAD_BF16 || kv->dtype != RAD_BF16 ||
+        sm->dtype != RAD_I32) return RAD_E_DTYPE;
+    const long hd = r4d_geti_or(a, "head_dim", 0);
+    const long block = r4d_geti_or(a, "block_size", 0);
+    if (hd < 1 || block < 1 || block > 65535 || hd > 4096) return RAD_E_SHAPE;
+    if (kv->rank != 4 || kv->shape[1] != 1 || kv->shape[2] != block ||
+        kv->shape[3] < 2 * hd || kv->stride[3] != 1) return RAD_E_SHAPE;
+    const long M = (long)rad_tensor_numel(sm);
+    if (M < 1 || M > 65535) return RAD_E_SHAPE;
+    long long kM = 0, vM = 0;
+    const long kp = r4d_rows_pitch(k, hd, &kM), vp = r4d_rows_pitch(v, hd, &vM);
+    if (kp < 0 || vp < 0 || kM != M || vM != M) return RAD_E_SHAPE;
+    void* bufs[4] = {nullptr, nullptr, nullptr, nullptr};
+    int64_t offs[4] = {0, 0, 0, 0};
+    if (!mslice_t(k, &bufs[0], &offs[0], "kv_store k") ||
+        !mslice_t(v, &bufs[1], &offs[1], "kv_store v") ||
+        !mslice_t(sm, &bufs[2], &offs[2], "kv_store sm") ||
+        !mslice_t(kv, &bufs[3], &offs[3], "kv_store kv")) return RAD_E_STRIDE;
+    DsKvA args{};
+    args.hd = hd; args.kp = kp; args.vp = vp;
+    args.sb = kv->stride[0]; args.sh = kv->stride[1]; args.so = kv->stride[2]; args.sd = kv->stride[3];
+    args.M = M; args.block = (int32_t)block;
+    return mrun(P_KVSTORE, "kv_store", s, bufs, offs, 4, &args, sizeof args,
+                (uint32_t)((hd + 255) / 256), (uint32_t)M, 256);
+}
+
+/* fill: a constant into every element of the output rows. */
+static int fill_m(const RadArgs* a, RadStream s, bool bf16) {
+    if (!a || a->n_t < 1) return RAD_E_INVAL;
+    const RadTensor* y = r4d_opt(a, 0);
+    if (!y || !y->data) return RAD_E_INVAL;
+    if (y->dtype != (bf16 ? RAD_BF16 : RAD_F32)) return RAD_E_DTYPE;
+    const long n = r4d_geti_or(a, "n", 0);
+    if (n < 1 || n > 1048576) return RAD_E_SHAPE;
+    long long M = 0;
+    const long yp = r4d_rows_pitch(y, n, &M);
+    if (yp < 0 || M < 1 || M > 65535) return RAD_E_SHAPE;
+    void* bufs[2] = {nullptr, nullptr};
+    int64_t offs[2] = {0, 0};
+    if (!mslice_t(y, &bufs[0], &offs[0], "fill y")) return RAD_E_STRIDE;
+    DsFillA args{};
+    args.yp = yp; args.n = n; args.M = M; args.val = (float)r4d_getf(a, "value", 0.0);
+    return mrun(bf16 ? P_FILL_BF16 : P_FILL_F32, "fill", s, bufs, offs, 1, &args, sizeof args,
+                (uint32_t)((n + 255) / 256), (uint32_t)M, 256);
+}
+extern "C" int r4d_rad_kv_store_bf16(const RadArgs* a, RadStream s) { return kv_store_m(a, s); }
+extern "C" int r4d_rad_fill_bf16(const RadArgs* a, RadStream s) { return fill_m(a, s, true); }
+extern "C" int r4d_rad_fill_f32(const RadArgs* a, RadStream s) { return fill_m(a, s, false); }
 
 /* Slice 87: compile the dense MSL library at plugin open (load) rather than on the first prefill. */
 extern "C" void r4d_ds41_metal_warm_dense(void) { if (rad_metal_device()) metal_init(); }

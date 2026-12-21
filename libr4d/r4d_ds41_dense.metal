@@ -237,3 +237,39 @@ kernel void ds_sample_argmax_f32(device const float* lg [[buffer(0)]],
         tok[m * a->tp] = id;
     }
 }
+
+/* kv_store bf16: scatter k and v into the paged bf16 cache at slot_mapping; bf16 bits copied
+ * as-is (kv_store_bf16's values), a negative slot skipped. One thread a (row, dim). */
+struct DsKvA { long hd, kp, vp, sb, sh, so, sd, M; int block; };
+[[kernel]] void ds_kv_store_bf16(device const ushort* k [[buffer(0)]],
+                                 device const ushort* vv [[buffer(1)]],
+                                 device const int* sm [[buffer(2)]],
+                                 device ushort* kv [[buffer(3)]],
+                                 constant DsKvA* a [[buffer(4)]],
+                                 uint2 gid [[thread_position_in_grid]]) {
+    const long d = (long)gid.x, t = (long)gid.y;
+    if (t >= a->M || d >= a->hd) return;
+    const int slot = sm[t];
+    if (slot < 0) return;
+    const long blk = (long)slot / a->block, off = (long)slot % a->block;
+    const long cb = blk * a->sb + off * a->so;
+    kv[cb + d * a->sd] = k[t * a->kp + d];
+    kv[cb + (a->hd + d) * a->sd] = vv[t * a->vp + d];
+}
+
+/* fill: y[m, i] = value; the reference's f32->bf16 rounding for the bf16 form. */
+struct DsFillA { long yp, n, M; float val; };
+[[kernel]] void ds_fill_bf16(device ushort* y [[buffer(0)]],
+                             constant DsFillA* a [[buffer(1)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+    const long m = (long)gid.y, i = (long)gid.x;
+    if (m >= a->M || i >= a->n) return;
+    y[m * a->yp + i] = ds77_bf16(a->val);
+}
+[[kernel]] void ds_fill_f32(device float* y [[buffer(0)]],
+                            constant DsFillA* a [[buffer(1)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    const long m = (long)gid.y, i = (long)gid.x;
+    if (m >= a->M || i >= a->n) return;
+    y[m * a->yp + i] = a->val;
+}

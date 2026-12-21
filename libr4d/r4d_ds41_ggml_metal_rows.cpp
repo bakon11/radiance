@@ -60,6 +60,16 @@ static const RadConstraint cMetalCastBf16[] = {
 static const RadConstraint cMetalSampleArgmax[] = {
     C_GE("M", 1), C_LE("M", 65535), C_GE("n_vocab", 1),
 };
+/* Slice 91: the DS41 window cache store and the constant fill rows. */
+static const RadConstraint cMetalKvStoreBf16[] = {
+    C_EQ("head_dim", 256), C_EQ("n_head_kv", 1), C_EQ("block_size", 16), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cMetalFillBf16[] = {
+    C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalFillF32[] = {
+    C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "f32"),
+};
 
 static const RadKernelInfo kKernels[] = {
 #define R4D_DS41_ROWS
@@ -158,6 +168,21 @@ static const RadKernelInfo kKernels[] = {
         "f32 logits, RadSampleParams, i32 tokens out",
         R4D_PRIO_ONLY, cMetalSampleArgmax, r4d_rad_sample_argmax_f32, nullptr, nullptr, nullptr,
         r4d_shape_sample_argmax),
+    ROW_DEV_NOTUNE("kv_store_bf16", "kv_store", "attn",
+        "scatter k and v into a paged bf16 cache, the values copied bit for bit",
+        "head_dim 256, one kv head, block 16; a negative slot stores nothing",
+        "bf16 k / v / cache, i32 slot mapping",
+        R4D_PRIO_ONLY, cMetalKvStoreBf16, r4d_rad_kv_store_bf16, nullptr, nullptr, nullptr, nullptr),
+    ROW_DEV_NOTUNE("fill_bf16", "fill", "elem",
+        "constant fill of bf16 rows, the reference's f32->bf16 rounding",
+        "any rows and n; row pitches honoured",
+        "bf16 out, f32 value",
+        R4D_PRIO_ONLY, cMetalFillBf16, r4d_rad_fill_bf16, nullptr, nullptr, nullptr, nullptr),
+    ROW_DEV_NOTUNE("fill_f32", "fill", "elem",
+        "constant fill of f32 rows",
+        "any rows and n; row pitches honoured",
+        "f32 out, f32 value",
+        R4D_PRIO_ONLY, cMetalFillF32, r4d_rad_fill_f32, nullptr, nullptr, nullptr, nullptr),
 };
 
 static const RadPluginInfo kInfo = {
