@@ -1,6 +1,6 @@
 # 91c — Decode step cost: close the review, hit ≥40, prove every new symbol
 
-**Status:** done — gate `a4691ca9cbd1d841` PASS (see Result; branch pushed, NOT merged)
+**Status:** done — gate `c21737c5cedddb0f` PASS (see Result; branch pushed, NOT merged)
 **Size:** L · **Base:** `night/91b-decode-step-cost-fixes` @ `2eff4203` · **Branch:** `night/91c-decode-step-cost-final` · **Do NOT merge into `mac/metal`**.
 
 ## Why
@@ -66,7 +66,7 @@ Everything below is on top of `night/91b-decode-step-cost-fixes`; the 91b gains 
 
 ## Result
 
-- **Gate:** final Harbor `radiance-mac` PASS, digest **`a4691ca9cbd1d841`** on this worktree (branch `night/91c-decode-step-cost-final` pushed to `fork`, **not merged** into `mac/metal`).
+- **Gate:** final Harbor `radiance-mac` PASS, digest **`c21737c5cedddb0f`** on this worktree (branch `night/91c-decode-step-cost-final` pushed to `fork`, **not merged** into `mac/metal`).
 - **Point 1 (WIP rows):** all five dense/ggml Metal rows are **kept and proved live**, not table-only. Committed `docs/reports/91c-decode-profile.md` (new) gives per-step profile call deltas on the final build: spec ON q=6 verify step / spec OFF 1-row ctx-2337 → `kv_store` 46/40, `fill_bf16` 43/40, `fill_f32` 4/2, `gather_rows` 2/1, `mhc_contract` 3/0, `qsa_tail_store` 3/3, `rope_table` 8/6, `qsa_work` 3/3 calls, every row at `site dev` (Metal device event pairs). A trial build that deleted the five moved them to `libref` host fallbacks and cost ~4 tok/s (`c91_batt7` doc 30.9 tok/s vs restored `c91_batt9` **34.86 tok/s**, byte-identical battery); so each kept symbol's probe is the per-step profile count (plus deletion A/B).
 - **Point 2 (target ≥40):** **NOT met** — best quiet doc 2337 spec ON decode **34.86 tok/s** (`predicted_ms` 3671.542 / 128; `c91_batt9` quiet window 2026-12-21T23:22:11Z→23:23:02Z, TF `tensorfold:requests_running` **0** at both ends). Prefill **257.5 tok/s** (`prompt_ms` 9075.277 ⇒ 2337/9.0753s, ≥242); code 128 **49.57 tok/s** (`predicted_ms` 2582.187, ≥33); all six battery contents byte-identical to `m90_battery.json`; 29×37 quiet: warm `prompt_ms` **210.4** (first cold battery request 2031.2; ≈197 within 7 %, decode 25.94 tok/s). Metal `advance` kernel (added `core/sched/advance_metal.mm`, hook in `core/sched/advance.cpp`, compiled via `core/CMakeLists.txt`) bought +0.5 tok/s (91b 34.34→34.86); attempted warp-per-output MoE was slower and inexact (`MOE_CHECK bad=251`) and was reverted to the old MoE body before final builds. Remaining lever: `moe_gemm_ggml` 19.92 ms/80 calls + ~1593 launches/step dispatch gap; prefill of 11k also regressed vs 91b under same box (below).
 - **Long-context quiet:** `long4k` 5414→2048 prefill **338.57 tok/s** / decode **35.38 tok/s** (wall 73.94 s); 11k turn1 **276.46 tok/s** (39.86 s) / turn2 `cache_n=10992` **0.59 s** (window start 2026-12-21T23:34:06Z, end 23:37:18Z, TF requests_running **0** both ends; 91b: 340.4 / 35.18; 292.62 / 0.6 s).
