@@ -144,6 +144,7 @@ struct MAlloc {
     id<MTLBuffer> buf = nil;
     int64_t       bytes = 0;
     int           kind = 0;
+    bool          mapped = false;   /* a no-copy wrapper over a mapped file; not in g_used */
 };
 
 std::mutex                        g_alloc_mu;
@@ -213,17 +214,20 @@ void m_free(void* p, int kind) {
 }
 
 /* Host and device views are the same pointer: unified memory, one address space. An interior
- * pointer into a registered buffer (a pool reservation, an offset in the arena) is a valid
- * host/device address; span_of finds the covering buffer when a kernel binds it. */
+ * pointer into a registered buffer (a pool reservation, an offset in the arena, a mapped file
+ * wrapped by m_wrap_mapped) is a valid host/device address; span_of finds the covering buffer
+ * when a kernel binds it. Page-rounded mapped wrappers can nest inside one another, so the walk
+ * goes back past a start whose range ends before `a` to one that still covers it. */
 void* m_host_ptr(void* p) {
     if (!p) return nullptr;
     const uintptr_t a = (uintptr_t)p;
     std::lock_guard<std::mutex> lk(g_alloc_mu);
     auto it = g_allocs.upper_bound(a);
-    if (it == g_allocs.begin()) return nullptr;
-    --it;
-    if (a < it->first) return nullptr;
-    return ((uint64_t)(a - it->first) < (uint64_t)it->second.bytes) ? p : nullptr;
+    while (it != g_allocs.begin()) {
+        --it;
+        if (a >= it->first && (uint64_t)(a - it->first) < (uint64_t)it->second.bytes) return p;
+    }
+    return nullptr;
 }
 void* m_device_ptr(void* p) { return m_host_ptr(p); }
 
@@ -249,7 +253,7 @@ bool span_of(const void* p, int64_t bytes, id<MTLBuffer>* out_buf, NSUInteger* o
     if (n > UINTPTR_MAX - a) return false;
     std::lock_guard<std::mutex> lk(g_alloc_mu);
     auto it = g_allocs.upper_bound(a);
-    if (it != g_allocs.begin()) {
+    while (it != g_allocs.begin()) {
         --it;
         if (a >= it->first) {
             const uintptr_t start = it->first;
@@ -270,6 +274,38 @@ bool span_of(const void* p, int64_t bytes, id<MTLBuffer>* out_buf, NSUInteger* o
         }
     }
     return false;
+}
+
+/* A mapped file (the container's mmap, or a --ngram-placement disk file) is not an allocated
+ * MTLBuffer, so no kernel can bind it. One no-copy MTLBuffer over the page-rounded range makes it
+ * a device operand in place: unified memory shares the pages, nothing is copied, and it is not
+ * charged to g_used (the bytes are file pages, not allocated device memory). Already-covered
+ * ranges (a --ngram-placement ram copy, an earlier wrapper) are left alone. */
+int m_wrap_mapped(const void* p, int64_t bytes) {
+    if (!p || bytes <= 0) return RAD_E_INVAL;
+    id<MTLDevice> d = metal_dev();
+    if (!d) return RAD_E_DEVICE;
+    const uint64_t pg = (uint64_t)::sysconf(_SC_PAGESIZE);
+    if (pg == 0 || (pg & (pg - 1))) return RAD_E_DEVICE;
+    const uint64_t base = (uint64_t)(uintptr_t)p & ~(pg - 1);
+    const uint64_t end = ((uint64_t)(uintptr_t)p + (uint64_t)bytes + pg - 1) & ~(pg - 1);
+    const uint64_t len = end - base;
+    if (len == 0 || base > UINTPTR_MAX - len) return RAD_E_INVAL;
+    id<MTLBuffer> have = nil;
+    NSUInteger hoff = 0;
+    if (span_of(p, bytes, &have, &hoff)) return RAD_OK;
+    @autoreleasepool {
+        id<MTLBuffer> buf = [d newBufferWithBytesNoCopy:(void*)(uintptr_t)base length:(NSUInteger)len
+                                                options:MTLResourceStorageModeShared deallocator:nil];
+        if (!buf) {
+            device_set_error("wrap_mapped(%p, %lld): newBufferWithBytesNoCopy(%p, %llu) failed",
+                             p, (long long)bytes, (void*)(uintptr_t)base, (unsigned long long)len);
+            return RAD_E_NOMEM;
+        }
+        std::lock_guard<std::mutex> lk(g_alloc_mu);
+        g_allocs[(uintptr_t)base] = MAlloc{buf, (int64_t)len, RAD_MEM_HOST_MAPPED, true};
+    }
+    return RAD_OK;
 }
 
 /* ------------------------------------------------------------------ streams and events */
@@ -898,6 +934,7 @@ const DeviceBackend g_metal = {
     .gate_room        = m_gate_room,
     .vmem_commit_units = m_vmem_commit_units,
     .stored_ptr       = m_stored_ptr,
+    .wrap_mapped      = m_wrap_mapped,
 };
 
 }  /* namespace */

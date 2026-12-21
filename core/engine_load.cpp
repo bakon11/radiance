@@ -1941,6 +1941,18 @@ int Engine::load_weights() {
                     w.ptr = m;
                     w.host_ptr = m;
                 }
+                /* A device-gather table read in place from the mapping (unified memory,
+                 * --ngram-placement disk): wrap the range in a no-copy device buffer so the
+                 * Metal gather kernel binds it where it lies; no copy, no extra RAM. */
+                if (w.site == Site::DeviceZeroCopy) {
+                    const int ws = rad_dev_wrap_mapped((const void*)w.ptr, n);
+                    if (ws < 0) {
+                        RAD_ERR("rank %d: '%s' (%s, %s, site %s): %s", r->index,
+                                w.name.c_str(), humanb(n).c_str(), tier_name(w.tier),
+                                site_name(w.site), rad_dev_last_error());
+                        return ws;
+                    }
+                }
                 /* No readahead on a mapped weight: a host kernel gathers a few rows from a table
                  * too large to be resident, so the default 128 KiB readahead would read 32 pages
                  * for a row of a few hundred bytes. MADV_RANDOM is per range, so the rest of the

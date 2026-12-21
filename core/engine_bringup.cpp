@@ -3030,6 +3030,7 @@ int Engine::plan() {
         in.file_relayout = file_ != nullptr;
         in.host_backend = device_is_host();
         in.host_on_device = device_unified();
+        in.mapped_wrap = rad_dev_wrap_mapped_supported();
         Planner planner(in);
         s = planner.plan(&r->plan);
         if (cfg_.debug_placement || s < 0)
