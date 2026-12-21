@@ -1,6 +1,7 @@
 # 91 — Decode step cost at long context (verify-row batch), spec-ON step profiling
 
 **Size:** L · **Base:** `mac/metal` @ `081cd3f6` (slice 90 merged) · **Branch:** `night/91-decode-step-cost` · **Do NOT merge into `mac/metal`** until the Result is reviewed.
+**Status:** blocked — merge review verdict **reject** (2026-12-21); fixed in `91b-decode-step-cost-fixes`.
 
 ## Where 90 left the Mac (gate `aad6a80334edf234` PASS, tip `081cd3f6` / code `3f439d0a`)
 
