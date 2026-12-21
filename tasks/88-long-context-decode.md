@@ -78,3 +78,72 @@ Harbor recipe: `radiance-mac`. Gate must be PASS (digest recorded) before finish
   ref-updates with `cannot lock references` — retry a few times before giving up.
 - The AMD→Mac stock-weight rsync (DeepSeek-V4.1-Flash-1214 → `~/ai/models/`) may still be running the first
   ~45 min: it is NOT a bench input; Mac CPU/disk contention is possible early on.
+
+## Result (slice 88, 2026-12-21, gate `<pending>`, commits `77e16070` + `b2f80d7c` + this)
+
+**A + B — the context-scaling op is the Metal indexer, fixed by 256-thread rows.** Before (slice 87,
+`--profile-ops` on `mac-daily.yaml`, short + 2337-token doc): the rows that grew with context are
+`index_topk` and `index_candidates` at `width=409601`: `index_topk` **2091.9 ms / 49 calls =
+42.69 ms a call** (four layers `#1390 #1222 #1054 #1558`; width=204801 rows 573 ms / 49 = 11.7 ms a
+call) and `index_candidates` **351.8 ms / 49 = 7.18 ms a call** (`#885`). Both MSL kernels began
+`if (t != 0 || row >= M) return;` — **one thread a row** scanning all 409,601 keys serially, which is
+the ~0.22 ms per context token. `attn_sparse_sink` (40 calls, 240 ms; per call grows with keys) and
+host `embed_lookup_planes` were secondary. Fix in `libr4d/r4d_ds41_attn.metal` +
+`libr4d/r4d_ds41_attn_metal.mm` (`77e16070`): `ds_index_candidates` and `ds_index_topk` run 256
+threads a row — threadgroup `taken` bitset, per-warp `simd_shuffle_xor` key/index max, one 8-warp
+combine by thread 0 with barriers; the `nw > 2048` / `C > 32768` cases keep the original one-thread
+path. After rebuild: profile `index_topk` **16.4 ms / 12 = 1.37 ms a call** (×31), `index_candidates`
+**4.8 ms / 14 = 0.34 ms a call** (×21). No selection or ABI change; both rows already resolved to
+`ds41_*` on Metal, the slowdown was in the kernels' thread count.
+
+**C — 12k prefill completes.** `deploy/mac/mac-daily.yaml` `host-pool-mib: 4096 → 8192` (host pool
+budget 4.51 → 8.51 GiB, 372 → 935 pinned slots). On the baked config, `~/m87_pfx12k.py` (11,019
+tok) **completes both turns**: turn1 prefill **118.1 s = 93.28 tok/s**, 4 tok decode 208.7 ms,
+wall 118.34 s, finish length, engine alive; turn2 `cache_n 10992`, wall **0.73 s** (was step-0
+`moe_gemm_ggml … weight stager could not stage` at 126.6 s → HTTP 500/503). Caveat: the Mac rebooted
+between slice 87 and this test and the finished 476 GiB rsync left the page cache cold, so the
+startup "already held" card memory fell 372 → 176 GiB and the weights pool grew 121.38 → 150.98 GiB
+(all experts resident, SSD tier 0 B); the 8192 setting is the baked margin for the low-memory case.
+
+**D — turn2 `cache_n 0` root cause: linear-state chunk geometry ignored the trunk window's tail
+snapshot.** DS41 declares 40 `RAD_KV_WINDOW` trunk layers *and* `RAD_KV_CONV` state (the 2 eng tokens
+layers, `kv_engram_tokens conv`), so `restored_state()` sets `has_linear=true`; `ChunkGeometry::
+window_ckpt = !has_linear && interval > 0` is therefore **false** while the checkpoint slot does carry
+the trunk window (`KVManager::has_window_snapshot()` true, "a checkpoint slot carries its window").
+Under `prefix-resume: nearest` + `checkpoint-interval: 12288`, `tail_checkpoint` on the linear path
+returns −1 below the interval, so a <12288-token prompt takes **no snapshot at all**
+(`checkpoints_written 0`); turn2 finds the block hit (956/2391 tok) but `deepest_ckpt` has no slot →
+`reuse 0` (`hit_cut no_snapshot`). Fix (`b2f80d7c`): `ChunkGeometry::window_tail` = `has_linear &&
+has_window && prefix_cache && interval > 0`; `tail_checkpoint` applies the window-margin rule
+(block − 16, floor `min(I, 528)`); `plan_chunk` cuts the chunk at that `wtail` when linear (so the
+saved linear state is the snapshot's last token, unlike the window-only in-chunk snapshot). Turn2
+now reuses **2368/2394** tokens in 0.53 s (was 37.3 s re-prefill); 11k turn2 reuses 10992/11019.
+
+**E — same-prompt benches after the fix (final Mac build, quiet; `mac_battery.py` + `m87_pfx12k.py`).**
+
+| prompt | before slice 87 | after slice 88 |
+|---|---|---|
+| 29×37 (ctx 19) | 205 tok/s decode quiet (≈5 ms/tok) | **197.5 tok/s** decode (15.2 ms / 3 tok = 5.1 ms/tok), prompt_ms 1809.1, wall 1.83 s, `1073` |
+| code (13 tok prompt, 128 gen) | 24.6 tok/s (≈40 ms/tok at ctx ~85) | **26.81 tok/s** (4774.6 ms / 128 = 37.3 ms/tok), prompt_ms 393.7, wall 5.17 s |
+| doc 2337 (128 gen) | 1.91 tok/s (523 ms/tok; 66.9 s) | **19.40 tok/s** (6596.8 ms / 128 = 51.5 ms/tok), prefill 32.2 s = 72.6 tok/s, wall 38.8 s |
+| long4k 5414 → 2048 gen | 0.85 tok/s (1.17 s/tok; 4096 gen 4807 s) | **25.18 tok/s** (81.35 s / 2048 = 39.7 ms/tok), prefill 36.2 s = 149.4 tok/s, wall 117.6 s |
+| 11k prompt 11019 | step 0 stager fail at 126.6 s, HTTP 500/503 | **turn1 prefill 118.1 s = 93.28 tok/s**, 4 tok 19.2 tok/s, wall 118.3 s; turn2 cache 10992 wall 0.73 s |
+| prefix 2391 tok turn2 | cache_n 0, re-prefill 37.3 s | **cache_n 2368**, wall 0.53 s (turn1 22.7 s) |
+
+The context slope is gone: spec OFF after the fix is **short ctx 14 = 64.8 ms/tok** (15.44 tok/s)
+vs **doc ctx 2337 = 55.9 ms/tok** (17.89 tok/s) — flat/slightly faster at long ctx, versus old
+0.22 ms per context token. What remains (~40–52 ms/tok typical, 5.1 ms/tok when DSpark accepts 3)
+is fixed per-token forward work/acceptance, not context scaling. TF yardstick still ahead:
+doc 81.6 tok/s, code 106.5, 29×37 46.5 (Mac 197.5 beats it).
+
+**Exactness / kbench.** Four serve answers byte-identical (`mac_battery_on.json` vs
+`m88_battery.json`: `1073`, haiku `Snow-capped peaks…still.`, `17 multiplied by 23 is **391`,
+`Hello! How can\n can I help`; all six contents same). Mac rad-kbench: `rec74.rkb --all-rows
+--max-cases 0 -v --op index_topk --op index_candidates`: **6 checked, 6 passed, 0 failed**, rel
+0.000e+00 for both device rows vs libref host (both `ds41_index_*` exact). Full `rec74.rkb --all-rows`:
+30 checked, 29 passed, 1 failed — the known pre-existing libref host `mhc_mix` hc=8 exact mismatch
+(1.055e-08, tol 0), unchanged. `device_test` 22 pre-existing unrelated fails; rec85 8 pre-existing
+`stream_gate_add` gap untouched.
+
+**Gate:** `<pending>`. Commit on branch `night/88-prefill-long-context`; `:8020` stopped, no
+radiance process left; TensorFold `:8000` and AMD `:8010` untouched. Not merged to `mac/metal`.
