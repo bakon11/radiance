@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 
 namespace {
 
@@ -230,7 +231,16 @@ static bool ensure_pipe() {
 /* 0: dispatched; 1: this mode/args go to the host path; <0: launch error. */
 extern "C" int rad_step_advance_metal(const rad::AdvanceArgs* ap, RadStream s) {
     if (!ap || ap->n_seq <= 0) return 0;
+    if (std::getenv("RADIANCE_NO_METAL_ADVANCE")) return 1;
     const rad::AdvanceArgs& a = *ap;
+    if (std::getenv("RADIANCE_DEBUG_ADVANCE")) {
+        static unsigned seen = 0;
+        if (!(seen & (1u << a.mode))) {
+            seen |= 1u << a.mode;
+            std::fprintf(stderr, "[advance metal] first mode=%d n=%d par=%d parent=%ld proj=%d\n",
+                         a.mode, a.n_seq, a.par != nullptr, a.parent_off, a.proj_on != nullptr);
+        }
+    }
     if (a.mode != rad::ADV_ACCEPT && a.mode != rad::ADV_TRUNK && a.mode != rad::ADV_BLOCK &&
         a.mode != rad::ADV_BTAKE)
         return 1;
