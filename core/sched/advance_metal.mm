@@ -78,7 +78,7 @@ static inline int adv_slot(device const char* slab, const MAdvGroup& e, int i, i
                ? bt[bi] * e.block_size + p % e.block_size : -1;
 }
 
-static inline void adv_groups(device char* slab, const MAdvArgs& a, int i, int k, int base, int n) {
+static inline void adv_groups(device char* slab, constant MAdvArgs& a, int i, int k, int base, int n) {
     const device MAdvGroup* G = (const device MAdvGroup*)(slab + a.grp_off);
     const device int* pos = ci32_at(slab, a.pos_off);
     for (int g = 0; g < (int)a.n_groups; ++g) {
@@ -101,7 +101,7 @@ static inline void adv_groups(device char* slab, const MAdvArgs& a, int i, int k
     }
 }
 
-static inline void adv_pos(const MAdvArgs& a, device char* slab, int row, int p) {
+static inline void adv_pos(constant MAdvArgs& a, device char* slab, int row, int p) {
     device int* pos = i32_at(slab, a.pos_off);
     const int was = pos[row];
     pos[row] = p;
@@ -231,7 +231,8 @@ static bool ensure_pipe() {
 extern "C" int rad_step_advance_metal(const rad::AdvanceArgs* ap, RadStream s) {
     if (!ap || ap->n_seq <= 0) return 0;
     const rad::AdvanceArgs& a = *ap;
-    if (a.mode != ADV_ACCEPT && a.mode != ADV_TRUNK && a.mode != ADV_BLOCK && a.mode != ADV_BTAKE)
+    if (a.mode != rad::ADV_ACCEPT && a.mode != rad::ADV_TRUNK && a.mode != rad::ADV_BLOCK &&
+        a.mode != rad::ADV_BTAKE)
         return 1;
     if (a.parent_off >= 0 || a.proj_on || a.cvec_init_off >= 0 || a.par) return 1;
     if (!a.slab || !a.st || !a.src) return 1;
