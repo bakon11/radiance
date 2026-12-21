@@ -257,14 +257,75 @@ struct DsKvA { long hd, kp, vp, sb, sh, so, sd, M; int block; };
     kv[cb + (a->hd + d) * a->sd] = vv[t * a->vp + d];
 }
 
-/* fill: y[m, i] = value. */
+/* fill: y[m, i] = value; the reference's f32->bf16 rounding for the bf16 form. */
 struct DsFillA { long yp, n, M; float val; };
+[[kernel]] void ds_fill_bf16(device ushort* y [[buffer(0)]],
+                             constant DsFillA* a [[buffer(1)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+    const long m = (long)gid.y, i = (long)gid.x;
+    if (m >= a->M || i >= a->n) return;
+    y[m * a->yp + i] = ds77_bf16(a->val);
+}
 [[kernel]] void ds_fill_f32(device float* y [[buffer(0)]],
                             constant DsFillA* a [[buffer(1)]],
                             uint2 gid [[thread_position_in_grid]]) {
     const long m = (long)gid.y, i = (long)gid.x;
     if (m >= a->M || i >= a->n) return;
     y[m * a->yp + i] = a->val;
+}
+
+/* gather_rows bf16: y[m] = pool[idx[m]]; a negative idx writes zero; the ref's ldt/stt round trip. */
+struct DsGatherA { long xp, yp, n, M, pool, ip; };
+[[kernel]] void ds_gather_rows_bf16(device const ushort* x [[buffer(0)]],
+                                    device const int* idx [[buffer(1)]],
+                                    device ushort* y [[buffer(2)]],
+                                    constant DsGatherA* a [[buffer(3)]],
+                                    uint2 gid [[thread_position_in_grid]]) {
+    const long m = (long)gid.y, i = (long)gid.x;
+    if (m >= a->M || i >= a->n) return;
+    const int r = idx[m * a->ip];
+    if (r < 0) { y[m * a->yp + i] = 0; return; }
+    if ((long)r < a->pool) y[m * a->yp + i] = ds77_bf16(ds77_bf(x[(long)r * a->xp + i]));
+    else y[m * a->yp + i] = 0;
+}
+
+/* mhc_contract bf16: x[r,i] = mean over the hc streams h[r, s*n + i], rounded once. */
+struct DsContractA { long hp, xp, n, hc, M; };
+[[kernel]] void ds_mhc_contract_bf16(device const ushort* h [[buffer(0)]],
+                                     device ushort* x [[buffer(1)]],
+                                     constant DsContractA* a [[buffer(2)]],
+                                     uint2 gid [[thread_position_in_grid]]) {
+    const long r = (long)gid.y, i = (long)gid.x;
+    if (r >= a->M || i >= a->n) return;
+    float v = 0.0f;
+    for (long j = 0; j < a->hc; ++j) v += ds77_bf(h[r * a->hp + j * a->n + i]);
+    x[r * a->xp + i] = ds77_bf16(v / (float)a->hc);
+}
+
+/* qsa_tail_store f32: state[sidx[s]][0][pos[t] % ring] = k[t] for the last `ring` rows of a seq. */
+struct DsTailA { long n, ratio, ring, T, S, cp, pp, sx, k0, k1, s0, s2, s3; };
+[[kernel]] void ds_qsa_tail_store_f32(device const float* k [[buffer(0)]],
+                                      device const int* pos [[buffer(1)]],
+                                      device const int* cu [[buffer(2)]],
+                                      device float* st [[buffer(3)]],
+                                      device const int* sx [[buffer(4)]],
+                                      constant DsTailA* a [[buffer(5)]],
+                                      uint2 gid [[thread_position_in_grid]]) {
+    const long d = (long)gid.x, t = (long)gid.y;
+    if (t >= a->T || d >= a->n) return;
+    long s = -1;
+    for (long i = 0; i < a->S; ++i) {
+        const long c0 = (long)cu[i * a->cp], c1 = (long)cu[(i + 1) * a->cp];
+        if (t >= c0 && t < c1) { s = i; break; }
+    }
+    if (s < 0) return;
+    if (t < (long)cu[(s + 1) * a->cp] - a->ring) return;
+    const long si = (long)sx[s * a->sx];
+    if (si < 0) return;
+    const long p = (long)pos[t * a->pp];
+    if (p < 0) return;
+    st[si * a->s0 + (p % a->ring) * a->s2 + d * a->s3] =
+        k[t * a->k0 + d * a->k1];
 }
 
 /* qsa_work f32: work items per sequence's completing blocks; page/bpos/nc and the staged keys. */
