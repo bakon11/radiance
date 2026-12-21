@@ -1697,6 +1697,88 @@ GG_MVB_KERNEL(gg_mvb_640_f32, 640, true)
 GG_MVB_KERNEL(gg_mvb_768_f32, 768, true)
 GG_MVB_KERNEL(gg_mvb_1024_f32, 1024, true)
 
+/* M = 2..6 verify batch, warp per output row: lane l owns the contiguous 32-weight units
+ * [l*U/32, (l+1)*U/32), decodes each block once for all M x rows, and keeps its partial in
+ * registers; lane 0 adds the 32 partials in lane order and writes each row. No threadgroup
+ * memory, so occupancy is no longer one row a threadgroup (slice 91b). */
+template <int T, int M, bool F32>
+static inline void gg_warr_lane(const device ushort* x, const device uchar* wr, device void* y,
+                                constant GgMatArgs* a, uint n, uint lane) {
+    using Q = Gg<T>;
+    const int U = (int)a->K / 32;
+    const uint u0 = (uint)((lane * (uint)U) / 32), u1 = (uint)(((lane + 1u) * (uint)U) / 32);
+    float acc[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) acc[m] = 0.0f;
+    for (uint UU = u0; UU < u1; ++UU) {
+        const int b = (int)(UU / (uint)Q::UPB), u = (int)(UU - (uint)(b * Q::UPB));
+        uint raw[Q::NR];
+        Q::load(wr + (long)b * Q::BB, u, raw);
+        float wv[32];
+        Q::template dec<0>(raw, u, wv);
+        Q::template dec<1>(raw, u, wv + 8);
+        Q::template dec<2>(raw, u, wv + 16);
+        Q::template dec<3>(raw, u, wv + 24);
+        const int kb = b * Q::QK;
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const device ushort* xm = x + (long)m * a->x_ld;
+#pragma unroll
+            for (int G = 0; G < 4; ++G) {
+                const int base = kb + Q::goff(u, G);
+                float sv = 0.0f;
+#pragma unroll
+                for (int t = 0; t < 8; ++t) sv += wv[8 * G + t] * gg_bf2f(xm[base + t]);
+                acc[m] += sv;
+            }
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        float sum = 0.0f;
+#pragma unroll
+        for (ushort b = 0; b < 32; ++b) sum += simd_shuffle(acc[m], b);
+        if (lane == 0) GgY<F32>::st(y, (long)m * a->y_ld + (long)n, sum);
+    }
+}
+
+template <int M, bool F32>
+static inline void gg_warr_type(const device ushort* x, const device uchar* wr, device void* y,
+                                constant GgMatArgs* a, uint n, uint lane) {
+    switch ((int)a->type) {
+        case 0: gg_warr_lane<0, M, F32>(x, wr, y, a, n, lane); break;
+        case 1: gg_warr_lane<1, M, F32>(x, wr, y, a, n, lane); break;
+        case 2: gg_warr_lane<2, M, F32>(x, wr, y, a, n, lane); break;
+        case 3: gg_warr_lane<3, M, F32>(x, wr, y, a, n, lane); break;
+        case 4: gg_warr_lane<4, M, F32>(x, wr, y, a, n, lane); break;
+        case 5: gg_warr_lane<5, M, F32>(x, wr, y, a, n, lane); break;
+        case 6: gg_warr_lane<6, M, F32>(x, wr, y, a, n, lane); break;
+        case 7: gg_warr_lane<7, M, F32>(x, wr, y, a, n, lane); break;
+        default: break;
+    }
+}
+
+#define GG_WARR_KERNEL(NAME, MM, OUT)                                                       \
+kernel void NAME(device const ushort* x [[buffer(0)]],                                     \
+                 device const uchar* w [[buffer(1)]],                                      \
+                 device void* y [[buffer(2)]],                                             \
+                 constant GgMatArgs* a [[buffer(3)]],                                      \
+                 uint gid [[thread_position_in_grid]]) {                                   \
+    if (gid >= (uint)a->N * 32u) return;                                                   \
+    gg_warr_type<MM, OUT>(x, w + (long)(gid >> 5) * a->w_ld, y, a, gid >> 5, gid & 31u);   \
+}
+GG_WARR_KERNEL(gg_warr_m2_bf16, 2, false)
+GG_WARR_KERNEL(gg_warr_m3_bf16, 3, false)
+GG_WARR_KERNEL(gg_warr_m4_bf16, 4, false)
+GG_WARR_KERNEL(gg_warr_m5_bf16, 5, false)
+GG_WARR_KERNEL(gg_warr_m6_bf16, 6, false)
+GG_WARR_KERNEL(gg_warr_m2_f32, 2, true)
+GG_WARR_KERNEL(gg_warr_m3_f32, 3, true)
+GG_WARR_KERNEL(gg_warr_m4_f32, 4, true)
+GG_WARR_KERNEL(gg_warr_m5_f32, 5, true)
+GG_WARR_KERNEL(gg_warr_m6_f32, 6, true)
+
+
 /* ================================ slice 90: tiled prefill GEMM ================================ */
 /* A threadgroup owns a BM-row x 128-col output tile (dense BM=64, 4-wide thread groups; MoE BM=32
  * over one expert's sorted rows). A "slab" is one 32-value K slice in the weight layout's

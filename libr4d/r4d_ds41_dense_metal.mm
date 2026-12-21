@@ -509,26 +509,19 @@ static int rope_table_m(const RadArgs* a, RadStream) {
     };
     /* Rows also filled ahead by count: positions read from the batch can be a step behind
      * (device-produced), so the named rows alone can miss a prefill chunk's rows. Every cos/sin
-     * table is canonical per position, so filling the next M rows is always safe. */
-    struct Tab { const void* base; long rot; float theta, rscale, fac, low, high, mag; int64_t hi; };
-    static Tab tabs[8]; static int ntabs = 0;
-    Tab* tb = nullptr;
-    for (int i = 0; i < ntabs && !tb; ++i)
-        if (tabs[i].base == cs->data && tabs[i].rot == rot && tabs[i].theta == theta &&
-            tabs[i].rscale == rscale && tabs[i].fac == y.factor && tabs[i].low == y.low &&
-            tabs[i].high == y.high && tabs[i].mag == y.magnitude) tb = &tabs[i];
-    if (!tb) {
-        if (ntabs >= 8) return RAD_E_STATE;
-        tb = &tabs[ntabs++];
-        *tb = Tab{cs->data, rot, theta, rscale, y.factor, y.low, y.high, y.magnitude, 0};
-    }
-    const int64_t oldhi = tb->hi, newhi = oldhi + M < rows ? oldhi + M : rows;
-    for (int64_t q = oldhi; q < newhi; ++q) putrow(q);
-    tb->hi = newhi;
+     * table is canonical per position, so filling the M rows after the highest named position is
+     * always safe; deriving that from the batch keeps this stateless (the old high-water cache
+     * was a global static with a bounded table count and no invalidation). */
+    int64_t hi = -1;
     for (int64_t m = 0; m < M; ++m) {
         const int64_t pp = dsl_ldi(pos, rad_host::offlin(pos, m));
-        if (pp < 0 || pp >= rows || (pp >= oldhi && pp < newhi)) continue;
+        if (pp < 0 || pp >= rows) continue;
         putrow(pp);
+        if (pp > hi) hi = pp;
+    }
+    if (hi >= 0) {
+        const int64_t end = hi + M < rows ? hi + M : rows;
+        for (int64_t q = hi + 1; q < end; ++q) putrow(q);
     }
     return RAD_OK;
 }

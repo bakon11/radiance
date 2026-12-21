@@ -370,10 +370,59 @@ struct DsTopkA {
     device const float* srow = sc + m * a->sr;
     device const int* krow = a->has_keep ? (keep + m * a->kr) : nullptr;
     device int* srowsel = sel + m * a->selr;
+    /* One 32 KiB threadgroup arena: the fast path sorts packed (key, ~position) pairs in it;
+     * the old bitset path uses its first words. */
+    threadgroup u64 wbuf[4096];
+    threadgroup u32* taken = (threadgroup u32*)wbuf;
+    threadgroup u32* rk = taken + 1024;
+    threadgroup int* rj = (threadgroup int*)(taken + 1032);
+    /* A short candidate list (a context of a few thousand entries) is one bitonic sort over
+     * packed key/~position pairs, descending by key then ascending by position: the same order
+     * the pass-per-rank search writes, at 78 barriers instead of 512. */
+    if (C <= 4096 && K <= 4096) {
+        uint N = 512u;
+        while (N < (uint)K) N <<= 1;
+        while (N < (uint)C) N <<= 1;
+        if (N <= 4096u) {
+            for (uint i = t; i < N; i += 256u) {
+                u64 pk = 0;
+                if ((long)i < C) {
+                    bool ok = true;
+                    if (a->has_keep) {
+                        const u32 b = a->bshift >= 0 ? ((u32)i >> a->bshift)
+                                                     : ((u32)i / (u32)a->block);
+                        ok = (((u32)krow[((long)(b >> 5)) * a->kcs] >> (b & 31)) & 1u) != 0;
+                    }
+                    if (ok) {
+                        const float v = srow[(long)i * a->scs];
+                        if (v > -INFINITY)
+                            pk = ((u64)ds_key(v) << 32) | (u64)(0xffffffffu - i);
+                    }
+                }
+                wbuf[i] = pk;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint k = 2u; k <= N; k <<= 1) {
+                for (uint j = k >> 1; j > 0; j >>= 1) {
+                    for (uint i = t; i < N; i += 256u) {
+                        const uint ixj = i ^ j;
+                        if (ixj > i) {
+                            const u64 av = wbuf[i], bv = wbuf[ixj];
+                            const bool up = (i & k) == 0;
+                            if (up ? av < bv : av > bv) { wbuf[i] = bv; wbuf[ixj] = av; }
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+            for (uint r = t; r < (uint)K; r += 256u) {
+                const u64 pk = wbuf[r];
+                srowsel[(long)r * a->selc] = pk ? (int)(0xffffffffu - (u32)(pk & 0xffffffffu)) : -1;
+            }
+            return;
+        }
+    }
     /* threadgroup bitset over positions; 1024 words = 32768 positions */
-    threadgroup u32 taken[1024];
-    threadgroup u32 rk[8];
-    threadgroup int rj[8];
     const long NW = ((long)a->C + 31) / 32;
     for (long w = (long)t; w < NW && w < 1024; w += 256) taken[w] = 0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
