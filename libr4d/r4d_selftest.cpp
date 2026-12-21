@@ -11573,6 +11573,9 @@ void ds41_fp8_kv_cases(const Plugin& pl, bool attn, bool score) {
             /* the decode band: M x H at each of the tiled forms' bands (32, 64, 128, more) */
             kvf8::attn_case(pl, 1, 16, ratio, 512, false);
             kvf8::attn_case(pl, 1, 64, ratio, 512, false);
+            /* the >= 2 gate: RL rows 2..7 take the multi-head threadgroup path */
+            for (int64_t m = 2; m <= 7; ++m)
+                kvf8::attn_case(pl, m, 64, ratio, 512, false);
             kvf8::attn_case(pl, 2, 32, ratio, 512, false);
             kvf8::attn_case(pl, 4, 32, ratio, 300, false);
             kvf8::attn_case(pl, 48, 64, ratio, 512, false);

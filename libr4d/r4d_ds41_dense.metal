@@ -342,13 +342,13 @@ struct DsQsaWA { long n, ratio, ring, T, S, cp, pp, sx, sl0, sl2, sl3, bt0, bt1,
                                 device int* bp [[buffer(8)]],
                                 device int* nc [[buffer(9)]],
                                 constant DsQsaWA* a [[buffer(10)]],
-                                uint gid [[thread_position_in_grid]]) {
-    const long w = (long)gid;
-    if (w < a->S) {
+                                uint grp [[threadgroup_position_in_grid]],
+                                uint tid [[thread_position_in_threadgroup]]) {
+    const long w = (long)grp;
+    if (w < a->S && tid == 0) {
         const long t0 = (long)cu[w * a->cp], t1 = (long)cu[(w + 1) * a->cp];
         nc[w * a->ncp] = t1 > t0 ? (long)(((long)pos[(t1 - 1) * a->pp] + 1) / a->ratio) : 0;
     }
-    if (w >= a->mw) return;
     long items = 0, ssel = -1, b = 0;
     for (long s = 0; s < a->S; ++s) {
         const long t0 = (long)cu[s * a->cp], t1 = (long)cu[(s + 1) * a->cp];
@@ -360,23 +360,24 @@ struct DsQsaWA { long n, ratio, ring, T, S, cp, pp, sx, sl0, sl2, sl3, bt0, bt1,
         if (w >= items && w < items + nb) { ssel = s; b = bf + (w - items); break; }
         items += nb;
     }
-    if (w >= a->S && w >= items) {
-        /* past the item count: page -1, position 0; stage untouched */
-    }
     if (ssel < 0) {
-        pg[w * a->pgp] = -1;
-        bp[w * a->bpp] = 0;
+        if (tid == 0) {
+            pg[w * a->pgp] = -1;
+            bp[w * a->bpp] = 0;
+        }
         return;
     }
     const long t0 = (long)cu[ssel * a->cp];
     const long p0 = (long)pos[t0 * a->pp];
     const long si = (long)sx[ssel * a->sx];
-    pg[w * a->pgp] = si < 0 ? -1 : (long)bt[ssel * a->bt0 + b * a->bt1];
-    bp[w * a->bpp] = b * a->ratio;
+    if (tid == 0) {
+        pg[w * a->pgp] = si < 0 ? -1 : (long)bt[ssel * a->bt0 + b * a->bt1];
+        bp[w * a->bpp] = b * a->ratio;
+    }
     if (si < 0) return;
     for (long i = 0; i < a->ratio; ++i) {
         const long q = b * a->ratio + i;
-        for (long d = 0; d < a->n; ++d) {
+        for (long d = (long)tid; d < a->n; d += 256) {
             const float v = q >= p0 ? k[(t0 + q - p0) * a->k0 + d * a->k1]
                                     : tl[si * a->sl0 + (q % a->ring) * a->sl2 + d * a->sl3];
             stg[(w * a->ratio + i) * a->stg0 + d * a->stg1] = v;

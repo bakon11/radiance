@@ -510,8 +510,7 @@ static int rope_table_m(const RadArgs* a, RadStream) {
     /* Rows also filled ahead by count: positions read from the batch can be a step behind
      * (device-produced), so the named rows alone can miss a prefill chunk's rows. Every cos/sin
      * table is canonical per position, so filling the M rows after the highest named position is
-     * always safe; deriving that from the batch keeps this stateless (the old high-water cache
-     * was a global static with a bounded table count and no invalidation). */
+     * always safe; deriving that from the batch keeps this stateless. */
     int64_t hi = -1;
     for (int64_t m = 0; m < M; ++m) {
         const int64_t pp = dsl_ldi(pos, rad_host::offlin(pos, m));
@@ -606,7 +605,7 @@ static int qsa_work_m(const RadArgs* a, RadStream s) {
     args.ncp = nc->rank == 1 ? nc->stride[0] : 1;
     args.k0 = k->stride[0]; args.k1 = k->stride[1]; args.mw = mw;
     return mrun(P_QSA_WORK, "qsa_work", s, bufs, offs, 10, &args, sizeof args,
-                (uint32_t)((mw + 255) / 256), 1, 256);
+                (uint32_t)mw, 1, 256);
 }
 extern "C" int r4d_rad_gather_rows(const RadArgs* a, RadStream s) { return gather_m(a, s); }
 extern "C" int r4d_rad_mhc_contract_bf16(const RadArgs* a, RadStream s) { return contract_m(a, s); }

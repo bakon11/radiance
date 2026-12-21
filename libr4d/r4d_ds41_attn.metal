@@ -370,22 +370,24 @@ struct DsTopkA {
     device const float* srow = sc + m * a->sr;
     device const int* krow = a->has_keep ? (keep + m * a->kr) : nullptr;
     device int* srowsel = sel + m * a->selr;
-    /* One 32 KiB threadgroup arena: the fast path sorts packed (key, ~position) pairs in it;
-     * the old bitset path uses its first words. */
-    threadgroup u64 wbuf[4096];
-    threadgroup u32* taken = (threadgroup u32*)wbuf;
-    threadgroup u32* rk = taken + 1024;
-    threadgroup int* rj = (threadgroup int*)(taken + 1032);
-    /* A short candidate list (a context of a few thousand entries) is one bitonic sort over
-     * packed key/~position pairs, descending by key then ascending by position: the same order
-     * the pass-per-rank search writes, at 78 barriers instead of 512. */
-    if (C <= 4096 && K <= 4096) {
-        uint N = 512u;
-        while (N < (uint)K) N <<= 1;
+    /* Threadgroup memory: fast path uses packed parallel key/position arrays (24 KiB); the
+     * bitset path uses taken/rk/rj (~4 KiB): total stays under the 32 KiB limit. */
+    threadgroup u32 fk[4096];
+    threadgroup ushort fi[4096];
+    threadgroup u32 taken[1024];
+    threadgroup u32 rk[8];
+    threadgroup int rj[8];
+    /* A short candidate list (a context of a few thousand entries) is one bitonic sort of
+     * (key desc, position asc) followed by a position-ascending sort of the top K, producing
+     * the same ascending-position selection list as the pass-per-rank search. */
+    if (a->M <= 8 && C <= 4096 && K <= 4096) {
+        const uint R = (uint)(K < C ? K : C);
+        uint N = 1u;
         while (N < (uint)C) N <<= 1;
         if (N <= 4096u) {
             for (uint i = t; i < N; i += 256u) {
-                u64 pk = 0;
+                u32 kk = 0;
+                uint pp = 0xffffu;
                 if ((long)i < C) {
                     bool ok = true;
                     if (a->has_keep) {
@@ -395,11 +397,11 @@ struct DsTopkA {
                     }
                     if (ok) {
                         const float v = srow[(long)i * a->scs];
-                        if (v > -INFINITY)
-                            pk = ((u64)ds_key(v) << 32) | (u64)(0xffffffffu - i);
+                        if (v > -INFINITY) { kk = ds_key(v); pp = i; }
                     }
                 }
-                wbuf[i] = pk;
+                fk[i] = kk;
+                fi[i] = (ushort)pp;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint k = 2u; k <= N; k <<= 1) {
@@ -407,18 +409,43 @@ struct DsTopkA {
                     for (uint i = t; i < N; i += 256u) {
                         const uint ixj = i ^ j;
                         if (ixj > i) {
-                            const u64 av = wbuf[i], bv = wbuf[ixj];
+                            const u32 ka = fk[i], kb = fk[ixj];
+                            const ushort pa = fi[i], pb = fi[ixj];
+                            const bool a_better = ka > kb || (ka == kb && pa < pb);
+                            const bool b_better = kb > ka || (kb == ka && pb < pa);
                             const bool up = (i & k) == 0;
-                            if (up ? av < bv : av > bv) { wbuf[i] = bv; wbuf[ixj] = av; }
+                            const bool sw = up ? b_better : a_better;
+                            if (sw) { fk[i] = kb; fi[i] = pb; fk[ixj] = ka; fi[ixj] = pa; }
                         }
                     }
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
             }
-            for (uint r = t; r < (uint)K; r += 256u) {
-                const u64 pk = wbuf[r];
-                srowsel[(long)r * a->selc] = pk ? (int)(0xffffffffu - (u32)(pk & 0xffffffffu)) : -1;
+            uint S = 1u;
+            while (S < R) S <<= 1;
+            for (uint i = t; i < S; i += 256u) {
+                if (i >= R) fi[i] = 0xffffu;
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint k = 2u; k <= S; k <<= 1) {
+                for (uint j = k >> 1; j > 0; j >>= 1) {
+                    for (uint i = t; i < S; i += 256u) {
+                        const uint ixj = i ^ j;
+                        if (ixj > i) {
+                            const ushort pa = fi[i], pb = fi[ixj];
+                            const bool up = (i & k) == 0;
+                            const bool sw = up ? (pa > pb) : (pa < pb);
+                            if (sw) { fi[i] = pb; fi[ixj] = pa; }
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+            for (uint r = t; r < R; r += 256u) {
+                const ushort p = fi[r];
+                srowsel[(long)r * a->selc] = p < (ushort)C ? (int)p : -1;
+            }
+            for (uint r = R + t; r < (uint)K; r += 256u) srowsel[(long)r * a->selc] = -1;
             return;
         }
     }
@@ -916,6 +943,146 @@ static inline void ds_mix_body(device const ushort* h, device const float* fn,
         case 6: ds_mix_body<6>(h, fn, scale, base, pre, post, comb, *a, row, tid, lane, part); break;
         case 7: ds_mix_body<7>(h, fn, scale, base, pre, post, comb, *a, row, tid, lane, part); break;
         default: ds_mix_body<8>(h, fn, scale, base, pre, post, comb, *a, row, tid, lane, part); break;
+    }
+}
+
+/* Eight warp chunks per row in separate threadgroups (rows x 8 small groups fill the GPU), then a
+ * one-threadgroup finish per row sums the eight partials in the original order. */
+template <int HC>
+static inline void ds_mix_part_body(device const ushort* h, device const float* fn,
+                                    device float* scratch, DsMixA a, long row, uint sg, uint lane) {
+    constexpr int MIX = HC * (HC + 2);
+    constexpr int Q = MIX + 1;
+    float acc[Q];
+#pragma unroll
+    for (int j = 0; j < Q; ++j) acc[j] = 0.0f;
+    const uint tid = sg * 32u + lane;
+    for (long i = (long)tid; i < (long)a.width; i += 256) {
+        const float v = ds_bf(h[row * a.hp + i]);
+#pragma unroll
+        for (int j = 0; j < MIX; ++j) {
+            const float w = fn[(long)j * a.fp + i];
+            acc[j] = acc[j] + v * w;
+        }
+        acc[MIX] = acc[MIX] + v * v;
+    }
+    const long chunks = ((long)a.width + 1023) / 1024;
+    device float* part = scratch + row * chunks * Q + (long)sg * Q;
+#pragma unroll
+    for (int j = 0; j < Q; ++j) {
+        const float s = ds_wave_sum(acc[j]);
+        if (lane == 0) part[j] = s;
+    }
+}
+[[kernel]] void ds_mhc_mix_part(device const ushort* h [[buffer(0)]], device const float* fn [[buffer(1)]],
+                                device float* scratch [[buffer(2)]], constant DsMixA* a [[buffer(3)]],
+                                uint rowg [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+    const long row = (long)(rowg >> 3);
+    const uint sg = rowg & 7u;
+    if (row >= a->rows) return;
+    switch (a->hc) {
+        case 2: ds_mix_part_body<2>(h, fn, scratch, *a, row, sg, tid); break;
+        case 3: ds_mix_part_body<3>(h, fn, scratch, *a, row, sg, tid); break;
+        case 4: ds_mix_part_body<4>(h, fn, scratch, *a, row, sg, tid); break;
+        case 5: ds_mix_part_body<5>(h, fn, scratch, *a, row, sg, tid); break;
+        case 6: ds_mix_part_body<6>(h, fn, scratch, *a, row, sg, tid); break;
+        case 7: ds_mix_part_body<7>(h, fn, scratch, *a, row, sg, tid); break;
+        default: ds_mix_part_body<8>(h, fn, scratch, *a, row, sg, tid); break;
+    }
+}
+template <int HC>
+static inline void ds_mix_fin_body(device const float* scratch, device const float* scale,
+                                   device const float* base, device float* pre, device float* post,
+                                   device float* comb, DsMixA a, long row, uint tid,
+                                   threadgroup float* tb) {
+    constexpr int MIX = HC * (HC + 2), NN = HC * HC, Q = MIX + 1;
+    const long chunks = ((long)a.width + 1023) / 1024;
+    const device float* part = scratch + row * chunks * Q;
+    if (tid < (uint)Q) {
+        float s = part[tid];
+        for (uint u = 1; u < 8; ++u) s = s + part[u * Q + tid];
+        tb[tid] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid != 0) return;
+    const float inv = 1.0f / sqrt(tb[MIX] / (float)a.width + a.eps);
+    float cf[Q];
+#pragma unroll
+    for (int j = 0; j < Q; ++j) cf[j] = tb[j] * inv;
+    const float s0 = scale[0], s1 = scale[a.sst], s2 = scale[2 * a.sst];
+    for (int jl = 0; jl < HC; ++jl) {
+        const float bpre = base[(long)jl * a.bst];
+        const float zpre = -(cf[jl] * s0 + bpre);
+        const float bpost = base[(long)(HC + jl) * a.bst];
+        const float zz = cf[HC + jl] * s1 + bpost;
+        pre[row * a.prp + (long)jl * a.prs] = 1.0f / (1.0f + precise::exp(zpre)) + a.heps;
+        post[row * a.pop + (long)jl * a.pos] = 2.0f / (1.0f + precise::exp(-zz));
+    }
+    float cmat[NN];
+#pragma unroll
+    for (int e = 0; e < NN; ++e) {
+        const float bc = base[(long)(2 * HC + e) * a.bst];
+        cmat[e] = cf[2 * HC + e] * s2 + bc;
+    }
+#pragma unroll
+    for (int r = 0; r < HC; ++r) {
+        float mxr = -INFINITY;
+#pragma unroll
+        for (int k = 0; k < HC; ++k) {
+            const float v = cmat[r * HC + k];
+            if (mxr < v) mxr = v;
+        }
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < HC; ++k) {
+            cmat[r * HC + k] = precise::exp(cmat[r * HC + k] - mxr);
+            sum = sum + cmat[r * HC + k];
+        }
+#pragma unroll
+        for (int k = 0; k < HC; ++k) cmat[r * HC + k] = cmat[r * HC + k] / sum + a.heps;
+    }
+    for (int it = 0; it < a.iters; ++it) {
+        if (it) {
+#pragma unroll
+            for (int r = 0; r < HC; ++r) {
+                float s = 0.0f;
+#pragma unroll
+                for (int k = 0; k < HC; ++k) s = s + cmat[r * HC + k];
+                const float den = s + a.heps;
+#pragma unroll
+                for (int k = 0; k < HC; ++k) cmat[r * HC + k] = cmat[r * HC + k] / den;
+            }
+        }
+#pragma unroll
+        for (int col = 0; col < HC; ++col) {
+            float s = 0.0f;
+#pragma unroll
+            for (int j = 0; j < HC; ++j) s = s + cmat[j * HC + col];
+            const float den = s + a.heps;
+#pragma unroll
+            for (int j = 0; j < HC; ++j) cmat[j * HC + col] = cmat[j * HC + col] / den;
+        }
+    }
+#pragma unroll
+    for (int e = 0; e < NN; ++e) comb[row * a.cp + (long)e * a.cs] = cmat[e];
+}
+[[kernel]] void ds_mhc_mix_fin(device const float* scratch [[buffer(0)]], device const float* scale [[buffer(1)]],
+                               device const float* base [[buffer(2)]], device float* pre [[buffer(3)]],
+                               device float* post [[buffer(4)]], device float* comb [[buffer(5)]],
+                               constant DsMixA* a [[buffer(6)]], uint rowg [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+    const long row = (long)rowg;
+    if (row >= a->rows) return;
+    threadgroup float tb[81];
+    switch (a->hc) {
+        case 2: ds_mix_fin_body<2>(scratch, scale, base, pre, post, comb, *a, row, tid, tb); break;
+        case 3: ds_mix_fin_body<3>(scratch, scale, base, pre, post, comb, *a, row, tid, tb); break;
+        case 4: ds_mix_fin_body<4>(scratch, scale, base, pre, post, comb, *a, row, tid, tb); break;
+        case 5: ds_mix_fin_body<5>(scratch, scale, base, pre, post, comb, *a, row, tid, tb); break;
+        case 6: ds_mix_fin_body<6>(scratch, scale, base, pre, post, comb, *a, row, tid, tb); break;
+        case 7: ds_mix_fin_body<7>(scratch, scale, base, pre, post, comb, *a, row, tid, tb); break;
+        default: ds_mix_fin_body<8>(scratch, scale, base, pre, post, comb, *a, row, tid, tb); break;
     }
 }
 

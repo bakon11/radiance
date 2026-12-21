@@ -1697,63 +1697,72 @@ GG_MVB_KERNEL(gg_mvb_640_f32, 640, true)
 GG_MVB_KERNEL(gg_mvb_768_f32, 768, true)
 GG_MVB_KERNEL(gg_mvb_1024_f32, 1024, true)
 
-/* M = 2..6 verify batch, warp per output row: lane l owns the contiguous 32-weight units
- * [l*U/32, (l+1)*U/32), decodes each block once for all M x rows, and keeps its partial in
- * registers; lane 0 adds the 32 partials in lane order and writes each row. No threadgroup
- * memory, so occupancy is no longer one row a threadgroup (slice 91b). */
+/* M = 2..6 batch, one warp per output row: the warp walks the weight in 32-unit chunks,
+ * stores every unit's 4 group sums for every x row in a tiny threadgroup buffer, and lanes
+ * 0..M-1 add the sums in scalar (block, unit, group) order into their row's accumulator.
+ * That addition order is exactly gg_dot's, but only 3 KiB shared keeps many warps resident. */
 template <int T, int M, bool F32>
-static inline void gg_warr_lane(const device ushort* x, const device uchar* wr, device void* y,
-                                constant GgMatArgs* a, uint n, uint lane) {
+static inline void gg_warr_row(const device ushort* x, const device uchar* wr, device void* y,
+                               long x_ld, long y_ld, int K, uint n, uint lane,
+                               threadgroup float* gb) {
     using Q = Gg<T>;
-    const int U = (int)a->K / 32;
-    const uint u0 = (uint)((lane * (uint)U) / 32), u1 = (uint)(((lane + 1u) * (uint)U) / 32);
-    float acc[M];
+    const int U = K / 32;
+    float acc = 0.0f;
+    for (int base = 0; base < U; base += 32) {
+        const int cnt = U - base < 32 ? U - base : 32;
+        if ((int)lane < cnt) {
+            const int UU = base + (int)lane;
+            const int b = UU / Q::UPB, u = UU - b * Q::UPB;
+            uint raw[Q::NR];
+            Q::load(wr + (long)b * Q::BB, u, raw);
+            float wv[32];
+            Q::template dec<0>(raw, u, wv);
+            Q::template dec<1>(raw, u, wv + 8);
+            Q::template dec<2>(raw, u, wv + 16);
+            Q::template dec<3>(raw, u, wv + 24);
+            const int kb = b * Q::QK;
 #pragma unroll
-    for (int m = 0; m < M; ++m) acc[m] = 0.0f;
-    for (uint UU = u0; UU < u1; ++UU) {
-        const int b = (int)(UU / (uint)Q::UPB), u = (int)(UU - (uint)(b * Q::UPB));
-        uint raw[Q::NR];
-        Q::load(wr + (long)b * Q::BB, u, raw);
-        float wv[32];
-        Q::template dec<0>(raw, u, wv);
-        Q::template dec<1>(raw, u, wv + 8);
-        Q::template dec<2>(raw, u, wv + 16);
-        Q::template dec<3>(raw, u, wv + 24);
-        const int kb = b * Q::QK;
+            for (int m = 0; m < M; ++m) {
+                const device ushort* xm = x + (long)m * x_ld;
+                threadgroup float* gm = gb + m * 128;
 #pragma unroll
-        for (int m = 0; m < M; ++m) {
-            const device ushort* xm = x + (long)m * a->x_ld;
+                for (int G = 0; G < 4; ++G) {
+                    const int base = kb + Q::goff(u, G);
+                    float sv = 0.0f;
 #pragma unroll
-            for (int G = 0; G < 4; ++G) {
-                const int base = kb + Q::goff(u, G);
-                float sv = 0.0f;
-#pragma unroll
-                for (int t = 0; t < 8; ++t) sv += wv[8 * G + t] * gg_bf2f(xm[base + t]);
-                acc[m] += sv;
+                    for (int t = 0; t < 8; ++t) sv += wv[8 * G + t] * gg_bf2f(xm[base + t]);
+                    gm[G * 32 + (int)lane] = sv;
+                }
             }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane < (uint)M) {
+            threadgroup const float* gm = gb + lane * 128;
+            for (int l = 0; l < cnt; ++l) {
+                acc += gm[0 * 32 + l];
+                acc += gm[1 * 32 + l];
+                acc += gm[2 * 32 + l];
+                acc += gm[3 * 32 + l];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-#pragma unroll
-    for (int m = 0; m < M; ++m) {
-        float sum = 0.0f;
-#pragma unroll
-        for (ushort b = 0; b < 32; ++b) sum += simd_shuffle(acc[m], b);
-        if (lane == 0) GgY<F32>::st(y, (long)m * a->y_ld + (long)n, sum);
-    }
+    if (lane < (uint)M) GgY<F32>::st(y, (long)lane * y_ld + n, acc);
 }
 
 template <int M, bool F32>
-static inline void gg_warr_type(const device ushort* x, const device uchar* wr, device void* y,
-                                constant GgMatArgs* a, uint n, uint lane) {
-    switch ((int)a->type) {
-        case 0: gg_warr_lane<0, M, F32>(x, wr, y, a, n, lane); break;
-        case 1: gg_warr_lane<1, M, F32>(x, wr, y, a, n, lane); break;
-        case 2: gg_warr_lane<2, M, F32>(x, wr, y, a, n, lane); break;
-        case 3: gg_warr_lane<3, M, F32>(x, wr, y, a, n, lane); break;
-        case 4: gg_warr_lane<4, M, F32>(x, wr, y, a, n, lane); break;
-        case 5: gg_warr_lane<5, M, F32>(x, wr, y, a, n, lane); break;
-        case 6: gg_warr_lane<6, M, F32>(x, wr, y, a, n, lane); break;
-        case 7: gg_warr_lane<7, M, F32>(x, wr, y, a, n, lane); break;
+static inline void gg_warr_type_t(const device ushort* x, const device uchar* wr, device void* y,
+                                  long x_ld, long y_ld, int K, int type, uint n, uint lane,
+                                  threadgroup float* gb) {
+    switch (type) {
+        case 0: gg_warr_row<0, M, F32>(x, wr, y, x_ld, y_ld, K, n, lane, gb); break;
+        case 1: gg_warr_row<1, M, F32>(x, wr, y, x_ld, y_ld, K, n, lane, gb); break;
+        case 2: gg_warr_row<2, M, F32>(x, wr, y, x_ld, y_ld, K, n, lane, gb); break;
+        case 3: gg_warr_row<3, M, F32>(x, wr, y, x_ld, y_ld, K, n, lane, gb); break;
+        case 4: gg_warr_row<4, M, F32>(x, wr, y, x_ld, y_ld, K, n, lane, gb); break;
+        case 5: gg_warr_row<5, M, F32>(x, wr, y, x_ld, y_ld, K, n, lane, gb); break;
+        case 6: gg_warr_row<6, M, F32>(x, wr, y, x_ld, y_ld, K, n, lane, gb); break;
+        case 7: gg_warr_row<7, M, F32>(x, wr, y, x_ld, y_ld, K, n, lane, gb); break;
         default: break;
     }
 }
@@ -1763,9 +1772,12 @@ kernel void NAME(device const ushort* x [[buffer(0)]],                          
                  device const uchar* w [[buffer(1)]],                                      \
                  device void* y [[buffer(2)]],                                             \
                  constant GgMatArgs* a [[buffer(3)]],                                      \
-                 uint gid [[thread_position_in_grid]]) {                                   \
-    if (gid >= (uint)a->N * 32u) return;                                                   \
-    gg_warr_type<MM, OUT>(x, w + (long)(gid >> 5) * a->w_ld, y, a, gid >> 5, gid & 31u);   \
+                 uint n [[threadgroup_position_in_grid]],                                  \
+                 uint lane [[thread_position_in_threadgroup]]) {                           \
+    threadgroup float gb[(MM) * 128];                                                      \
+    if (n >= (uint)a->N) return;                                                           \
+    gg_warr_type_t<MM, OUT>(x, w + (long)n * a->w_ld, y, a->x_ld, a->y_ld, (int)a->K,     \
+                            (int)a->type, n, lane, gb);                                    \
 }
 GG_WARR_KERNEL(gg_warr_m2_bf16, 2, false)
 GG_WARR_KERNEL(gg_warr_m3_bf16, 3, false)
@@ -1777,6 +1789,28 @@ GG_WARR_KERNEL(gg_warr_m3_f32, 3, true)
 GG_WARR_KERNEL(gg_warr_m4_f32, 4, true)
 GG_WARR_KERNEL(gg_warr_m5_f32, 5, true)
 GG_WARR_KERNEL(gg_warr_m6_f32, 6, true)
+
+/* Eight same-shape projection rows (attn_output_a.g0..g7) in one dispatch. Pointers are GPU
+ * addresses in the model/arena buffers, passed by value; every row runs the same gg_warr_row. */
+struct GgG8Args { long x_ld, w_ld, y_ld, M, N, K, type; ulong xp[8], wp[8], yp[8]; };
+#define GG_G8_KERNEL(NAME, MM, OUT)                                                         \
+kernel void NAME(constant GgG8Args* a [[buffer(0)]],                                      \
+                 uint grp [[threadgroup_position_in_grid]],                               \
+                 uint lane [[thread_position_in_threadgroup]]) {                           \
+    threadgroup float gb[(MM) * 128];                                                      \
+    const uint g = grp / (uint)a->N, n = grp - g * (uint)a->N;                             \
+    if (g >= 8u || n >= (uint)a->N) return;                                                \
+    const device ushort* x = (const device ushort*)(ulong)a->xp[g];                       \
+    const device uchar* w = (const device uchar*)(ulong)a->wp[g];                          \
+    device void* y = (device void*)(ulong)a->yp[g];                                        \
+    gg_warr_type_t<MM, OUT>(x, w + (long)n * a->w_ld, y, a->x_ld, a->y_ld, (int)a->K,     \
+                            (int)a->type, n, lane, gb);                                    \
+}
+GG_G8_KERNEL(gg_g8_m2_bf16, 2, false)
+GG_G8_KERNEL(gg_g8_m3_bf16, 3, false)
+GG_G8_KERNEL(gg_g8_m4_bf16, 4, false)
+GG_G8_KERNEL(gg_g8_m5_bf16, 5, false)
+GG_G8_KERNEL(gg_g8_m6_bf16, 6, false)
 
 
 /* ================================ slice 90: tiled prefill GEMM ================================ */
