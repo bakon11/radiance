@@ -466,7 +466,7 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
     args.lf8 = lf8 ? 1 : 0; args.comp = comp ? 1 : 0; args.scale = scale;
     const bool small = args.nk <= 768;
     /* Prefill rows (M >= 8): 4 heads per threadgroup share one KV read per key (slice 90). */
-    const bool mh = small && (H % 4) == 0 && q->shape[0] >= 8;
+    const bool mh = small && (H % 4) == 0 && q->shape[0] >= 2;
     const uint64_t groups = (uint64_t)q->shape[0] * (uint64_t)(mh ? H / 4 : H);
     if (groups > UINT32_MAX) return RAD_E_SHAPE;
     return mrun(mh ? P_ATTN_MH : (small ? P_ATTN_S : P_ATTN), "attn_sparse_sink", s, bufs, offs,
