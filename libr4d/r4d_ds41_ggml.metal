@@ -1790,67 +1790,6 @@ GG_WARR_KERNEL(gg_warr_m4_f32, 4, true)
 GG_WARR_KERNEL(gg_warr_m5_f32, 5, true)
 GG_WARR_KERNEL(gg_warr_m6_f32, 6, true)
 
-/* Decode MoE band (small routed count, e.g. a verify batch's 6 rows x top-k): one warp per
- * (routed row r, output column n), lanes decode the row's 32-value weight units in parallel and
- * leave the four 8-value group sums of each unit in threadgroup memory; 12 lanes then add a
- * column's sums in the scalar order of gg_dot/gg_moe_bf16 (block, unit, group). Reading a weight
- * row across the warp's lanes coalesces what the naive one-thread-per-output kernel strides. */
-#define GG_MOE_MV_R 12
-#define GG_MOE_MV_NGW 640
-kernel void gg_moe_mv_bf16(device const ushort* x [[buffer(0)]],
-                          device const uchar* w [[buffer(1)]],
-                          device const ulong* wtab [[buffer(2)]],
-                          device const int* sorted [[buffer(3)]],
-                          device const int* off [[buffer(4)]],
-                          device ushort* y [[buffer(5)]],
-                          constant GgMoeArgs* a [[buffer(6)]],
-                          uint tg [[threadgroup_position_in_grid]],
-                          uint tid [[thread_position_in_threadgroup]]) {
-    constexpr int R = GG_MOE_MV_R, NGW = GG_MOE_MV_NGW;
-    threadgroup float gb[R * NGW];
-    const int N = (int)a->N, K = (int)a->K;
-    const int nb = (N + R - 1) / R;
-    const int r = (int)tg / nb, b0 = (int)tg - r * nb;
-    const int warp = (int)(tid >> 5), lane = (int)(tid & 31);
-    const int uk = (K / 8) >> 2;
-    const long flat = (r < (int)a->M) ? sorted[r] : -1;
-    long lo = 0, hi = (long)a->ne;
-    if (flat >= 0 && r >= off[0] && r < off[a->ne]) {
-        while (lo + 1 < hi) {
-            const long mid = (lo + hi) / 2;
-            if (off[mid] <= r) lo = mid; else hi = mid;
-        }
-    }
-    const long tok = flat < 0 ? -1 : (a->a_sorted ? (long)r : flat / a->top_k);
-    const bool valid = flat >= 0 && r >= off[0] && r < off[a->ne] && tok >= 0 && tok < a->AR;
-    if (valid) {
-        const int n = b0 * R + warp;
-        if (n < N) {
-            const device uchar* wr = a->table ? (const device uchar*)(ulong)wtab[lo]
-                                              : w + lo * a->w_es;
-            gg_ord_type((int)a->type, wr + (long)n * a->w_ld, x + tok * a->x_ld, K, lane,
-                        gb + warp * NGW, uk, warp);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < (uint)R) {
-        const int nn = b0 * R + (int)tid;
-        if (nn < N) {
-            float acc = 0.0f;
-            if (valid) {
-                threadgroup const float* gr = gb + (int)tid * NGW;
-                for (int U = 0; U < uk; ++U) {
-                    acc += gr[(0 * uk + U) ^ (int)tid];
-                    acc += gr[(1 * uk + U) ^ (int)tid];
-                    acc += gr[(2 * uk + U) ^ (int)tid];
-                    acc += gr[(3 * uk + U) ^ (int)tid];
-                }
-            }
-            y[(long)r * a->y_ld + nn] = gg_bf16(acc);
-        }
-    }
-}
-
 /* Eight same-shape projection rows (attn_output_a.g0..g7) in one dispatch. Pointers are GPU
  * addresses in the model/arena buffers, passed by value; every row runs the same gg_warr_row. */
 struct GgG8Args { long x_ld, w_ld, y_ld, M, N, K, type; ulong xp[8], wp[8], yp[8]; };

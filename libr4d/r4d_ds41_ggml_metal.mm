@@ -90,7 +90,6 @@ static void metal_init() {
             g_pipe_dense_bf16 = make_pipe(dev, @"gg_dense_bf16");
             g_pipe_dense_f32  = make_pipe(dev, @"gg_dense_f32");
             g_pipe_moe        = make_pipe(dev, @"gg_moe_bf16");
-            g_pipe_moe_mv     = make_pipe(dev, @"gg_moe_mv_bf16");
             g_pipe_embed      = make_pipe(dev, @"gg_embed_bf16");
             g_pipe_mv[0]      = make_pipe(dev, @"gg_mv32_256_bf16");
             g_pipe_mv[1]      = make_pipe(dev, @"gg_mv16_512_bf16");
@@ -123,7 +122,7 @@ static void metal_init() {
                 g_pipe_warr[m - 2][1] = make_pipe(dev, [NSString stringWithFormat:@"gg_warr_m%d_f32", m]);
                 g_pipe_g8[m - 2] = make_pipe(dev, [NSString stringWithFormat:@"gg_g8_m%d_bf16", m]);
             }
-            g_init_ok = g_pipe_dense_bf16 && g_pipe_dense_f32 && g_pipe_moe && g_pipe_moe_mv && g_pipe_embed &&
+            g_init_ok = g_pipe_dense_bf16 && g_pipe_dense_f32 && g_pipe_moe && g_pipe_embed &&
                         g_pipe_mv[0] && g_pipe_mv[1] && g_pipe_mv[2] && g_pipe_mv[3] && g_pipe_mv[4] &&
                         g_pipe_mvb[0] && g_pipe_mvb[1] && g_pipe_mvb[2] && g_pipe_mvb[3] && g_pipe_mvb[4] &&
                         g_pipe_mv_f32[0] && g_pipe_mv_f32[1] && g_pipe_mv_f32[2] && g_pipe_mv_f32[3] &&
@@ -426,14 +425,6 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
         if (ma.nslots * nb <= 0x7fffffffLL)
             return metal_launch("moe_gemm_ggml", metal_pipe(28 + mt), s, bufs, offs, 6, &ma,
                                 sizeof ma, (int)(ma.nslots * nb), 1, true, 256);
-    }
-    /* Decode band: warp-per-output kernel for every block type, with K fitting its 12-warp
-     * threadgroup tile (4 * K/32 <= 640 -> K <= 5120). */
-    if (ty >= 0 && ty <= 6 && K <= 5120) {
-        const long long nb = (N + 11) / 12;
-        if (T * nb <= 0x7fffffffLL)
-            return metal_launch("moe_gemm_ggml", g_pipe_moe_mv, s, bufs, offs, 6, &ma, sizeof ma,
-                                (int)(T * nb), 1, true, 384);
     }
     return metal_launch("moe_gemm_ggml", metal_pipe(2), s, bufs, offs, 6, &ma,
                         sizeof ma, (int)N, (int)T);

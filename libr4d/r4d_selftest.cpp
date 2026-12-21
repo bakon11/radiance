@@ -21427,6 +21427,72 @@ static bool mr_setup(MrLaunch& L, const Plugin& pl, const MrShape& sh, const MrT
  * form and the first differing output. Also, as information (MRINFO): whether the stock path gives row m of an
  * M-row call the bytes it gives the row alone, for every m < M <= 48 (whether a speculative verify pass's rows can
  * ever differ from plain decode's). */
+/* g_g8's pending batch (Metal's eight same-shape gemm_nt_ggml batching): prove the
+ * flush-on-stream-change path by batching on stream A, switching to stream B, then forcing
+ * the batch out; stream A's output must equal the single-call (n<8 flush) path byte for byte. */
+static void g8_stream_flush_case(const Plugin& pl) {
+    const RadKernelInfo* r = find(pl, "gemm_nt_ggml_qk256_gemv");
+    if (!r) return;  /* a plugin without the ggml rows: the row is not its smoke case */
+    const MrTy q6 = kMrTypes[1];
+    const int64_t M = 2, N = 1024, K = 4096, rb = K / q6.qk * q6.bb;
+    const int64_t xld = K + 64, yld = N + 32;
+    std::vector<uint8_t> hw;
+    mr_weights(hw, q6, N, K, 0x9E3779B97F4A7C15ull);
+    std::vector<uint16_t> hact;
+    mr_acts(hact, K, 0x123456789abcdefull);
+    auto pad_x = [&](int row0) {
+        std::vector<uint16_t> v((size_t)(M * xld), 0);
+        for (int64_t m = 0; m < M; ++m)
+            for (int64_t k = 0; k < K; ++k) v[(size_t)(m * xld + k)] = hact[(size_t)(((m + row0) % 48) * K + k)];
+        return v;
+    };
+    std::vector<uint16_t> hxA = pad_x(0), hxB = pad_x(8);
+    const size_t xbytes = (size_t)(M * xld) * 2, ybytes = (size_t)(M * yld) * 2;
+    void* dW = dalloc(hw.size());
+    void* dXA = dalloc(xbytes); void* dXB = dalloc(xbytes);
+    void* dYref = dalloc(ybytes); void* dYA = dalloc(ybytes); void* dYB = dalloc(ybytes);
+    void* dDummy = dalloc((size_t)N * 2);
+    dput_into(dW, hw);
+    dput_into(dXA, hxA); dput_into(dXB, hxB);
+    MrLaunch L;
+    if (!mr_setup(L, pl, kMrShapes[1], q6, M)) return;  /* attn_output_a: N=1024 K=4096 */
+    L.ts[0].stride[0] = xld; L.ts[2].stride[0] = yld;
+    auto args_at = [&](void* dy) { L.ts[0].data = dXA; L.ts[1].data = dW; L.ts[2].data = dy; };
+    auto non_g8 = [&](void* dx, RadStream st) {  /* M=1 turns g8ok off, flushing the pending batch first */
+        RadTensor t0 = T(nullptr, RAD_BF16, { 1, K }), t1 = L.ts[1], t2 = T(nullptr, RAD_BF16, { 1, N });
+        t0.data = dx; t1.data = dW; t2.data = dDummy;
+        std::vector<RadTensor> ts = { t0, t1, t2 };
+        std::vector<RadParam> ps = { PI("M", 1), PI("N", N), PI("K", K), PS("type", q6.name), PS("dtype", "bf16") };
+        RadArgs a{}; a.t = ts.data(); a.n_t = 3; a.p = ps.data(); a.n_p = (int)ps.size(); a.world_size = 1;
+        r->launch(&a, st);
+    };
+    hipStream_t sa = nullptr, sb = nullptr;
+    if (hipStreamCreate(&sa) != hipSuccess || hipStreamCreate(&sb) != hipSuccess) {
+        ok("g8_stream_flush streams", false, "hipStreamCreate failed"); return;
+    }
+    /* Reference: one g8-shaped call, flushed by an M=1 call on another stream (n < 8 path). */
+    st_memset(dYref, 0xAB, ybytes);
+    args_at(dYref);
+    L.row->launch(&L.a, (RadStream)sa);
+    non_g8(dXB, (RadStream)sb);  /* different stream flushes A on sa, then runs M=1 on sb */
+    st_stream_sync(sa); st_stream_sync(sb);
+    std::vector<uint16_t> ref((size_t)(M * yld));
+    st_memcpy(ref.data(), dYref, ybytes, hipMemcpyDeviceToHost);
+    /* Stream change: pending on A, then a call on B flushes A; flush B through an M=1 call. */
+    st_memset(dYA, 0xAB, ybytes); st_memset(dYB, 0xCD, ybytes);
+    args_at(dYA); L.row->launch(&L.a, (RadStream)sa);
+    args_at(dYB); L.row->launch(&L.a, (RadStream)sb);
+    non_g8(dXA, (RadStream)sa);  /* flushes B on sb (stream change), runs M=1 on sa */
+    st_stream_sync(sa); st_stream_sync(sb);
+    std::vector<uint16_t> aout((size_t)(M * yld)), bout((size_t)(M * yld));
+    st_memcpy(aout.data(), dYA, ybytes, hipMemcpyDeviceToHost);
+    st_memcpy(bout.data(), dYB, ybytes, hipMemcpyDeviceToHost);
+    bool b_written = false; for (uint16_t v : bout) b_written |= v != 0xCDCD;
+    ok("g8 pending batch flushes on stream change (A equals the n<8 flush byte for byte)", aout == ref);
+    ok("g8 pending batch reaches B's output when B flushes it", b_written);
+    hipStreamDestroy(sa); hipStreamDestroy(sb);
+}
+
 static void ds_mr_check(const Plugin& pl, const char* tlist) {
     const MrHooks h = mr_hooks(pl);
     if (!h.pin) { std::printf("--mrcheck: r4d_gg_mr_pin absent (a plugin without the multi-row form)\n"); return; }
@@ -39728,6 +39794,7 @@ static void device_phase(const Plugin& pl) {
         for (int64_t rows : { 64, 128, 1024 })
             mhc_check(pl, "dsa_query_fp8", rows, 128, 0, false, true);
     }
+    if (sel("gemm_nt_ggml_qk256_gemv")) g8_stream_flush_case(pl);
     if (sel("gemm_nt_f32_bf16")) {
         for (int64_t rows : { 1, 2, 4, 33 })
             for (int64_t cols : { 32, 288 }) mhc_check(pl, "gemm_nt_f32_bf16", rows, cols, 4096);

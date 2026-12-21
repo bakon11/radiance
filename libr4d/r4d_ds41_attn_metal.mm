@@ -605,6 +605,8 @@ int mhc_mix_m(const RadArgs* a, RadStream s) {
     args.width = (int32_t)width; args.hc = (int32_t)hc; args.iters = (int32_t)iters;
     args.eps = eps; args.heps = heps;
     const int64_t chunks = (width + 1023) / 1024, split_need = rows * chunks * (mix + 1) * 4;
+    /* Split arm engages iff the caller passes a->scratch with scratch_bytes >= split_need and it
+     * resolves to a Metal buffer via mspan; otherwise the fused single-launch kernel below runs. */
     if (a->scratch && a->scratch_bytes >= split_need &&
         mspan(a->scratch, split_need, &bufs[7], &offs[7], "mhc_mix scratch")) {
         void* pb[3] = {bufs[0], bufs[1], bufs[7]};

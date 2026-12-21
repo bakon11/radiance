@@ -4,6 +4,7 @@
 ref_add
 ref_attn_dense
 ref_attn_paged
+ref_attn_sparse_sink
 ref_cast
 ref_dflash_select
 ref_embed_lookup
