@@ -70,6 +70,22 @@ static const RadConstraint cMetalFillBf16[] = {
 static const RadConstraint cMetalFillF32[] = {
     C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "f32"),
 };
+/* Slice 91: the per-step DS41 host ops moved to Metal rows. */
+static const RadConstraint cMetalGatherRows[] = {
+    C_GE("n", 1), C_LE("n", 65536), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalMhcContract[] = {
+    C_GE("n", 1), C_LE("n", 65536), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalRopeTable[] = {
+    C_GE("rot", 2), C_IN("dtype", "f32"),
+};
+static const RadConstraint cMetalQsaTail[] = {
+    C_EQ("n", 1024), C_EQ("ratio", 2), C_GE("ring", 1), C_IN("dtype", "f32"),
+};
+static const RadConstraint cMetalQsaWork[] = {
+    C_EQ("n", 1024), C_EQ("ratio", 2), C_GE("ring", 1), C_IN("dtype", "f32"),
+};
 
 static const RadKernelInfo kKernels[] = {
 #define R4D_DS41_ROWS
@@ -183,6 +199,31 @@ static const RadKernelInfo kKernels[] = {
         "any rows and n; row pitches honoured",
         "f32 out, f32 value",
         R4D_PRIO_ONLY, cMetalFillF32, r4d_rad_fill_f32, nullptr, nullptr, nullptr, nullptr),
+    ROW_DEV_NOTUNE("gather_rows_bf16", "gather_rows", "elem",
+        "pool[idx[m]] -> y[m], negative idx zeroes the row",
+        "any rows and n; row pitches honoured",
+        "bf16 in and out, i32 idx",
+        R4D_PRIO_ONLY, cMetalGatherRows, r4d_rad_gather_rows, nullptr, nullptr, nullptr, nullptr),
+    ROW_DEV_NOTUNE("mhc_contract_bf16", "mhc_contract", "norm",
+        "mean over the hc manifold streams, rounded once to bf16",
+        "n <= 65536, hc 2..8; row pitches honoured",
+        "bf16 h and x",
+        R4D_PRIO_ONLY, cMetalMhcContract, r4d_rad_mhc_contract_bf16, nullptr, nullptr, nullptr, nullptr),
+    ROW_DEV_NOTUNE("rope_table_f32", "rope_table", "attn",
+        "cos/sin rows for the positions a step names, the reference's double trig and YaRN blend",
+        "rot >= 2 even, f32 table; positions read on the host at launch (rows are idempotent)",
+        "f32 cos/sin out",
+        R4D_PRIO_ONLY, cMetalRopeTable, r4d_rad_rope_table, nullptr, nullptr, nullptr, nullptr),
+    ROW_DEV_NOTUNE("qsa_tail_store_f32", "qsa_tail_store", "attn",
+        "state[sidx[s]][0][pos[t] % ring] = k[t] for the last ring rows of each sequence",
+        "n 1024, ratio 2, f32 entries; ring >= ratio",
+        "f32 k and state, i32 pos/cu/sidx",
+        R4D_PRIO_ONLY, cMetalQsaTail, r4d_rad_qsa_tail_store, nullptr, nullptr, nullptr, nullptr),
+    ROW_DEV_NOTUNE("qsa_work_f32", "qsa_work", "attn",
+        "the completing blocks' page/bpos/nc and staged raw keys",
+        "n 1024, ratio 2, f32 entries; ring >= ratio; no M-RoPE components",
+        "f32 k/tail/stage, i32 pos/cu/sidx/bt/page/bpos/nc",
+        R4D_PRIO_ONLY, cMetalQsaWork, r4d_rad_qsa_work, nullptr, nullptr, nullptr, nullptr),
 };
 
 static const RadPluginInfo kInfo = {

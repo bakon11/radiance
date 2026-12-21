@@ -273,3 +273,113 @@ struct DsFillA { long yp, n, M; float val; };
     if (m >= a->M || i >= a->n) return;
     y[m * a->yp + i] = a->val;
 }
+
+/* gather_rows bf16: y[m] = pool[idx[m]]; a negative idx writes zero; the ref's ldt/stt round trip. */
+struct DsGatherA { long xp, yp, n, M, pool, ip; };
+[[kernel]] void ds_gather_rows_bf16(device const ushort* x [[buffer(0)]],
+                                    device const int* idx [[buffer(1)]],
+                                    device ushort* y [[buffer(2)]],
+                                    constant DsGatherA* a [[buffer(3)]],
+                                    uint2 gid [[thread_position_in_grid]]) {
+    const long m = (long)gid.y, i = (long)gid.x;
+    if (m >= a->M || i >= a->n) return;
+    const int r = idx[m * a->ip];
+    if (r < 0) { y[m * a->yp + i] = 0; return; }
+    if ((long)r < a->pool) y[m * a->yp + i] = ds77_bf16(ds77_bf(x[(long)r * a->xp + i]));
+    else y[m * a->yp + i] = 0;
+}
+
+/* mhc_contract bf16: x[r,i] = mean over the hc streams h[r, s*n + i], rounded once. */
+struct DsContractA { long hp, xp, n, hc, M; };
+[[kernel]] void ds_mhc_contract_bf16(device const ushort* h [[buffer(0)]],
+                                     device ushort* x [[buffer(1)]],
+                                     constant DsContractA* a [[buffer(2)]],
+                                     uint2 gid [[thread_position_in_grid]]) {
+    const long r = (long)gid.y, i = (long)gid.x;
+    if (r >= a->M || i >= a->n) return;
+    float v = 0.0f;
+    for (long j = 0; j < a->hc; ++j) v += ds77_bf(h[r * a->hp + j * a->n + i]);
+    x[r * a->xp + i] = ds77_bf16(v / (float)a->hc);
+}
+
+/* qsa_tail_store f32: state[sidx[s]][0][pos[t] % ring] = k[t] for the last `ring` rows of a seq. */
+struct DsTailA { long n, ratio, ring, T, S, cp, pp, sx, k0, k1, s0, s2, s3; };
+[[kernel]] void ds_qsa_tail_store_f32(device const float* k [[buffer(0)]],
+                                      device const int* pos [[buffer(1)]],
+                                      device const int* cu [[buffer(2)]],
+                                      device float* st [[buffer(3)]],
+                                      device const int* sx [[buffer(4)]],
+                                      constant DsTailA* a [[buffer(5)]],
+                                      uint2 gid [[thread_position_in_grid]]) {
+    const long d = (long)gid.x, t = (long)gid.y;
+    if (t >= a->T || d >= a->n) return;
+    long s = -1;
+    for (long i = 0; i < a->S; ++i) {
+        const long c0 = (long)cu[i * a->cp], c1 = (long)cu[(i + 1) * a->cp];
+        if (t >= c0 && t < c1) { s = i; break; }
+    }
+    if (s < 0) return;
+    if (t < (long)cu[(s + 1) * a->cp] - a->ring) return;
+    const long si = (long)sx[s * a->sx];
+    if (si < 0) return;
+    const long p = (long)pos[t * a->pp];
+    if (p < 0) return;
+    st[si * a->s0 + (p % a->ring) * a->s2 + d * a->s3] =
+        k[t * a->k0 + d * a->k1];
+}
+
+/* qsa_work f32: work items per sequence's completing blocks; page/bpos/nc and the staged keys. */
+struct DsQsaWA { long n, ratio, ring, T, S, cp, pp, sx, sl0, sl2, sl3, bt0, bt1,
+                 stg0, stg1, pgp, bpp, ncp, k0, k1, mw; };
+[[kernel]] void ds_qsa_work_f32(device const float* k [[buffer(0)]],
+                                device const int* pos [[buffer(1)]],
+                                device const int* cu [[buffer(2)]],
+                                device const float* tl [[buffer(3)]],
+                                device const int* sx [[buffer(4)]],
+                                device const int* bt [[buffer(5)]],
+                                device float* stg [[buffer(6)]],
+                                device int* pg [[buffer(7)]],
+                                device int* bp [[buffer(8)]],
+                                device int* nc [[buffer(9)]],
+                                constant DsQsaWA* a [[buffer(10)]],
+                                uint gid [[thread_position_in_grid]]) {
+    const long w = (long)gid;
+    if (w < a->S) {
+        const long t0 = (long)cu[w * a->cp], t1 = (long)cu[(w + 1) * a->cp];
+        nc[w * a->ncp] = t1 > t0 ? (long)(((long)pos[(t1 - 1) * a->pp] + 1) / a->ratio) : 0;
+    }
+    if (w >= a->mw) return;
+    long items = 0, ssel = -1, b = 0;
+    for (long s = 0; s < a->S; ++s) {
+        const long t0 = (long)cu[s * a->cp], t1 = (long)cu[(s + 1) * a->cp];
+        if (t1 <= t0) continue;
+        const long p0 = (long)pos[t0 * a->pp], p1 = (long)pos[(t1 - 1) * a->pp];
+        const long bf = p0 / a->ratio, be = (p1 + 1) / a->ratio - 1;
+        if (be < bf) continue;
+        const long nb = be - bf + 1;
+        if (w >= items && w < items + nb) { ssel = s; b = bf + (w - items); break; }
+        items += nb;
+    }
+    if (w >= a->S && w >= items) {
+        /* past the item count: page -1, position 0; stage untouched */
+    }
+    if (ssel < 0) {
+        pg[w * a->pgp] = -1;
+        bp[w * a->bpp] = 0;
+        return;
+    }
+    const long t0 = (long)cu[ssel * a->cp];
+    const long p0 = (long)pos[t0 * a->pp];
+    const long si = (long)sx[ssel * a->sx];
+    pg[w * a->pgp] = si < 0 ? -1 : (long)bt[ssel * a->bt0 + b * a->bt1];
+    bp[w * a->bpp] = b * a->ratio;
+    if (si < 0) return;
+    for (long i = 0; i < a->ratio; ++i) {
+        const long q = b * a->ratio + i;
+        for (long d = 0; d < a->n; ++d) {
+            const float v = q >= p0 ? k[(t0 + q - p0) * a->k0 + d * a->k1]
+                                    : tl[si * a->sl0 + (q % a->ring) * a->sl2 + d * a->sl3];
+            stg[(w * a->ratio + i) * a->stg0 + d * a->stg1] = v;
+        }
+    }
+}

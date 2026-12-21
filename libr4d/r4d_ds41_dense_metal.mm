@@ -5,6 +5,8 @@
  * row. */
 #include "r4d_plugin.h"
 #include "rad_metal.h"
+#include "rad_host_common.h"
+#include "rad_yarn.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -26,11 +28,17 @@ struct DsCastA { int64_t xp, yp, n, M; };
 struct DsArgmaxA { int64_t ld, n, tp, M; };
 struct DsKvA { int64_t hd, kp, vp, sb, sh, so, sd, M; int32_t block; };
 struct DsFillA { int64_t yp, n, M; float val; };
+struct DsGatherA { int64_t xp, yp, n, M, pool, ip; };
+struct DsContractA { int64_t hp, xp, n, hc, M; };
+struct DsTailA { int64_t n, ratio, ring, T, S, cp, pp, sx, k0, k1, s0, s2, s3; };
+struct DsQsaWA { int64_t n, ratio, ring, T, S, cp, pp, sx, sl0, sl2, sl3, bt0, bt1,
+                         stg0, stg1, pgp, bpp, ncp, k0, k1, mw; };
 
 enum {
     P_GB = 0, P_GB1 = 1, P_GB2 = 2, P_GB3 = 3, P_GB4 = 4, P_GB5 = 5, P_GB6 = 6,
     P_GF = 7, P_GF1 = 8, P_GF2 = 9, P_GF3 = 10, P_GF4 = 11, P_GF5 = 12, P_GF6 = 13,
     P_FT1, P_FT2, P_FT3, P_FT4, P_NORM, P_MHC, P_CAST, P_ARGMAX, P_KVSTORE, P_FILL_BF16, P_FILL_F32,
+    P_GATHER, P_CONTRACT, P_QSA_TAIL, P_QSA_WORK,
     P_COUNT
 };
 static const char* const kPipeNames[P_COUNT] = {
@@ -41,6 +49,7 @@ static const char* const kPipeNames[P_COUNT] = {
     "ds_gemm_nt_f32_t1", "ds_gemm_nt_f32_t2", "ds_gemm_nt_f32_t3", "ds_gemm_nt_f32_t4",
     "ds_rmsnorm_bf16", "ds_mhc_post_bf16", "ds_cast_bf16", "ds_sample_argmax_f32",
     "ds_kv_store_bf16", "ds_fill_bf16", "ds_fill_f32",
+    "ds_gather_rows_bf16", "ds_mhc_contract_bf16", "ds_qsa_tail_store_f32", "ds_qsa_work_f32",
 };
 
 static id<MTLLibrary> g_lib = nil;
@@ -403,6 +412,214 @@ static int fill_m(const RadArgs* a, RadStream s, bool bf16) {
 extern "C" int r4d_rad_kv_store_bf16(const RadArgs* a, RadStream s) { return kv_store_m(a, s); }
 extern "C" int r4d_rad_fill_bf16(const RadArgs* a, RadStream s) { return fill_m(a, s, true); }
 extern "C" int r4d_rad_fill_f32(const RadArgs* a, RadStream s) { return fill_m(a, s, false); }
+
+static long long dsl_ldi(const RadTensor* t, int64_t off) {
+    if (!t || !t->data) return 0;
+    if (t->dtype == RAD_I32) return (long long)((const int32_t*)t->data)[off];
+    if (t->dtype == RAD_I64) return (long long)((const int64_t*)t->data)[off];
+    if (t->dtype == RAD_F32) return (long long)((const float*)t->data)[off];
+    return 0;
+}
+
+/* gather_rows bf16: pool[idx[m]] -> y[m] (negative idx -> zeros), the reference's exact copy. */
+static int gather_m(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor *x = r4d_opt(a, 0), *idx = r4d_opt(a, 1), *y = r4d_opt(a, 2);
+    if (!x || !idx || !y || !x->data || !idx->data || !y->data) return RAD_E_INVAL;
+    if (x->dtype != RAD_BF16 || y->dtype != RAD_BF16 || idx->dtype != RAD_I32) return RAD_E_DTYPE;
+    const long n = r4d_geti_or(a, "n", y->rank >= 1 ? y->shape[y->rank - 1] : 0);
+    if (n < 1 || n > 65536) return RAD_E_SHAPE;
+    long long M = 0, pool = 0;
+    const long xp = r4d_rows_pitch(x, n, &pool), yp = r4d_rows_pitch(y, n, &M);
+    if (xp < 0 || yp < 0 || M < 1 || M > 65535 || pool < 1) return RAD_E_SHAPE;
+    if ((long)rad_tensor_numel(idx) < M) return RAD_E_SHAPE;
+    const long ip = idx->rank == 1 ? idx->stride[0] : 1;
+    void* bufs[3] = {nullptr, nullptr, nullptr};
+    int64_t offs[3] = {0, 0, 0};
+    if (!mslice_t(x, &bufs[0], &offs[0], "gather x") || !mslice_t(idx, &bufs[1], &offs[1], "gather idx") ||
+        !mslice_t(y, &bufs[2], &offs[2], "gather y")) return RAD_E_STRIDE;
+    DsGatherA args{}; args.xp = xp; args.yp = yp; args.n = n; args.M = M; args.pool = pool; args.ip = ip;
+    return mrun(P_GATHER, "gather_rows", s, bufs, offs, 3, &args, sizeof args,
+                (uint32_t)((n + 255) / 256), (uint32_t)M, 256);
+}
+
+/* mhc_contract bf16: mean of the hc streams, the reference's order and round. */
+static int contract_m(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 2) return RAD_E_INVAL;
+    const RadTensor *h = r4d_opt(a, 0), *x = r4d_opt(a, 1);
+    if (!h || !x || !h->data || !x->data) return RAD_E_INVAL;
+    if (h->dtype != RAD_BF16 || x->dtype != RAD_BF16) return RAD_E_DTYPE;
+    const long n = r4d_geti_or(a, "n", x->rank >= 1 ? x->shape[x->rank - 1] : 0);
+    const long hc = r4d_geti_or(a, "hc", 0);
+    if (n < 1 || n > 65536 || hc < 2 || hc > 8) return RAD_E_SHAPE;
+    long long M = 0, hM = 0;
+    const long xp = r4d_rows_pitch(x, n, &M), hp = r4d_rows_pitch(h, hc * n, &hM);
+    if (xp < 0 || hp < 0 || M < 1 || M > 65535 || hM < M) return RAD_E_SHAPE;
+    void* bufs[2] = {nullptr, nullptr};
+    int64_t offs[2] = {0, 0};
+    if (!mslice_t(h, &bufs[0], &offs[0], "contract h") || !mslice_t(x, &bufs[1], &offs[1], "contract x"))
+        return RAD_E_STRIDE;
+    DsContractA args{}; args.hp = hp; args.xp = xp; args.n = n; args.hc = hc; args.M = M;
+    return mrun(P_CONTRACT, "mhc_contract", s, bufs, offs, 2, &args, sizeof args,
+                (uint32_t)((n + 255) / 256), (uint32_t)M, 256);
+}
+
+/* rope_table: the reference's own double-precision trig and YaRN blend, written at launch (the
+ * rows it writes are idempotent per position, so no stream order is needed). */
+static int rope_table_m(const RadArgs* a, RadStream) {
+    if (!a || a->n_t < 2) return RAD_E_INVAL;
+    const RadTensor *pos = r4d_opt(a, 0), *cs = r4d_opt(a, 1);
+    if (!pos || !cs || !pos->data || !cs->data) return RAD_E_INVAL;
+    if (cs->dtype != RAD_F32) return RAD_E_DTYPE;
+    const long rot = r4d_geti_or(a, "rot", 0);
+    const long head_dim = r4d_geti_or(a, "head_dim", 0);
+    const float theta = (float)r4d_getf(a, "theta", 10000.0);
+    const float rscale = (float)r4d_getf(a, "scale", 1.0);
+    if (rot < 2 || (rot & 1)) return RAD_E_SHAPE;
+    long den = rot;
+    if (const char* lad = r4d_gets(a, "ladder")) {
+        if (!std::strcmp(lad, "rotary")) den = rot;
+        else if (!std::strcmp(lad, "head")) { if (head_dim <= 0) return RAD_E_SHAPE; den = head_dim; }
+        else return RAD_E_UNSUPPORTED;
+    }
+    const float factor = (float)r4d_getf(a, "yarn_factor", 0.0);
+    RadYarn y{}; y.factor = factor;
+    if (factor != 0.0f) {
+        y.low = (float)r4d_getf(a, "yarn_low", 0.0);
+        y.high = (float)r4d_getf(a, "yarn_high", 0.0);
+        y.magnitude = (float)r4d_getf(a, "yarn_magnitude", 1.0);
+    }
+    if (!rad_yarn_valid(y) || (y.factor != 0.0f && rscale != 1.0f)) return RAD_E_INVAL;
+    const int64_t M = rad_tensor_numel(pos);
+    if (M <= 0 || (rad_tensor_numel(cs) % rot)) return RAD_E_SHAPE;
+    const int64_t rows = rad_tensor_numel(cs) / rot, half = rot / 2;
+    if (half <= 0 || half > 1024) return RAD_E_SHAPE;
+    float* dst = (float*)cs->data;
+    float invb[1024];
+    for (int64_t i = 0; i < half; ++i)
+        invb[i] = y.frequency(1.0f / rad_host::pow(theta, (float)(2 * i) / (float)den), (int)i);
+    auto putrow = [&](int64_t q) {
+        const float p = (float)q / (rscale != 0.0f ? rscale : 1.0f);
+        const int64_t cb = rad_host::offlin(cs, q * rot);
+        for (int64_t i = 0; i < half; ++i) {
+            const float ang = p * invb[i];
+            dst[cb + i]        = rad_host::cos(ang) * y.magnitude;
+            dst[cb + half + i] = rad_host::sin(ang) * y.magnitude;
+        }
+    };
+    /* Rows also filled ahead by count: positions read from the batch can be a step behind
+     * (device-produced), so the named rows alone can miss a prefill chunk's rows. Every cos/sin
+     * table is canonical per position, so filling the next M rows is always safe. */
+    struct Tab { const void* base; long rot; float theta, rscale, fac, low, high, mag; int64_t hi; };
+    static Tab tabs[8]; static int ntabs = 0;
+    Tab* tb = nullptr;
+    for (int i = 0; i < ntabs && !tb; ++i)
+        if (tabs[i].base == cs->data && tabs[i].rot == rot && tabs[i].theta == theta &&
+            tabs[i].rscale == rscale && tabs[i].fac == y.factor && tabs[i].low == y.low &&
+            tabs[i].high == y.high && tabs[i].mag == y.magnitude) tb = &tabs[i];
+    if (!tb) {
+        if (ntabs >= 8) return RAD_E_STATE;
+        tb = &tabs[ntabs++];
+        *tb = Tab{cs->data, rot, theta, rscale, y.factor, y.low, y.high, y.magnitude, 0};
+    }
+    const int64_t oldhi = tb->hi, newhi = oldhi + M < rows ? oldhi + M : rows;
+    for (int64_t q = oldhi; q < newhi; ++q) putrow(q);
+    tb->hi = newhi;
+    for (int64_t m = 0; m < M; ++m) {
+        const int64_t pp = dsl_ldi(pos, rad_host::offlin(pos, m));
+        if (pp < 0 || pp >= rows || (pp >= oldhi && pp < newhi)) continue;
+        putrow(pp);
+    }
+    return RAD_OK;
+}
+
+/* qsa_tail_store f32: state[sidx[s]][0][pos[t] % ring] = k[t] for the last ring rows. */
+static int qsa_tail_m(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 5) return RAD_E_INVAL;
+    const RadTensor *k = r4d_opt(a, 0), *po = r4d_opt(a, 1), *cu = r4d_opt(a, 2),
+                    *st = r4d_opt(a, 3), *sx = r4d_opt(a, 4);
+    if (!k || !po || !cu || !st || !sx || !k->data || !po->data || !cu->data || !st->data || !sx->data)
+        return RAD_E_INVAL;
+    if (k->dtype != RAD_F32 || st->dtype != RAD_F32 || po->dtype != RAD_I32 || cu->dtype != RAD_I32 ||
+        sx->dtype != RAD_I32) return RAD_E_DTYPE;
+    const long n = r4d_geti_or(a, "n", k->rank == 2 ? k->shape[1] : 0);
+    const long ratio = r4d_geti_or(a, "ratio", 0), ring = r4d_geti_or(a, "ring", 0);
+    if (n < 1 || n > 65536 || ratio < 1 || ring < ratio) return RAD_E_SHAPE;
+    if (k->rank != 2 || k->shape[1] != n || st->rank != 4 || st->shape[1] != 1 ||
+        st->shape[2] < ring || st->shape[3] < n) return RAD_E_SHAPE;
+    const long T = k->shape[0];
+    const long S = (long)rad_tensor_numel(cu) - 1;
+    if (T < 1 || T > 65535 || S < 1 || rad_tensor_numel(po) < T || rad_tensor_numel(sx) < S)
+        return RAD_E_SHAPE;
+    void* bufs[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    int64_t offs[5] = {0, 0, 0, 0, 0};
+    if (!mslice_t(k, &bufs[0], &offs[0], "tail k") || !mslice_t(po, &bufs[1], &offs[1], "tail pos") ||
+        !mslice_t(cu, &bufs[2], &offs[2], "tail cu") || !mslice_t(st, &bufs[3], &offs[3], "tail state") ||
+        !mslice_t(sx, &bufs[4], &offs[4], "tail sx")) return RAD_E_STRIDE;
+    DsTailA args{};
+    args.n = n; args.ratio = ratio; args.ring = ring; args.T = T; args.S = S;
+    args.cp = cu->rank == 1 ? cu->stride[0] : 1;
+    args.pp = po->rank == 1 ? po->stride[0] : 1;
+    args.sx = sx->rank >= 2 ? sx->stride[0] : (sx->rank == 1 ? sx->stride[0] : 1);
+    args.k0 = k->stride[0]; args.k1 = k->stride[1];
+    args.s0 = st->stride[0]; args.s2 = st->stride[2]; args.s3 = st->stride[3];
+    return mrun(P_QSA_TAIL, "qsa_tail_store", s, bufs, offs, 5, &args, sizeof args,
+                (uint32_t)((n + 255) / 256), (uint32_t)T, 256);
+}
+
+/* qsa_work f32: completing blocks per sequence -> page/bpos/nc and staged keys. */
+static int qsa_work_m(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 11) return RAD_E_INVAL;
+    const RadTensor *k = r4d_opt(a, 0), *po = r4d_opt(a, 1), *cu = r4d_opt(a, 2),
+                    *tl = r4d_opt(a, 3), *sx = r4d_opt(a, 4), *bt = r4d_opt(a, 5), *rp = r4d_opt(a, 6),
+                    *stg = r4d_opt(a, 7), *pg = r4d_opt(a, 8), *bp = r4d_opt(a, 9), *nc = r4d_opt(a, 10);
+    if (!k || !po || !cu || !tl || !sx || !bt || !stg || !pg || !bp || !nc ||
+        !k->data || !po->data || !cu->data || !tl->data || !sx->data || !bt->data ||
+        !stg->data || !pg->data || !bp->data || !nc->data) return RAD_E_INVAL;
+    if (rp && rp->data) return RAD_E_UNSUPPORTED; /* DS41's compressor has no M-RoPE components */
+    if (k->dtype != RAD_F32 || tl->dtype != RAD_F32 || stg->dtype != RAD_F32 ||
+        po->dtype != RAD_I32 || cu->dtype != RAD_I32 || sx->dtype != RAD_I32 ||
+        bt->dtype != RAD_I32 || pg->dtype != RAD_I32 || bp->dtype != RAD_I32 ||
+        nc->dtype != RAD_I32) return RAD_E_DTYPE;
+    const long n = r4d_geti_or(a, "n", k->rank == 2 ? k->shape[1] : 0);
+    const long ratio = r4d_geti_or(a, "ratio", 0), ring = r4d_geti_or(a, "ring", 0);
+    if (n < 1 || n > 65536 || ratio < 1 || ring < ratio) return RAD_E_SHAPE;
+    if (k->rank != 2 || k->shape[1] != n || bt->rank != 2 || stg->rank != 2 || tl->rank != 4 ||
+        tl->shape[1] != 1 || tl->shape[2] < ring || tl->shape[3] < n) return RAD_E_SHAPE;
+    const long T = k->shape[0];
+    const long S = (long)rad_tensor_numel(cu) - 1;
+    const long mw = (long)rad_tensor_numel(pg);
+    if (T < 1 || T > 65535 || S < 1 || mw < 1 || mw > 65535 || rad_tensor_numel(po) < T ||
+        rad_tensor_numel(sx) < S || rad_tensor_numel(nc) < S || rad_tensor_numel(bp) < mw) return RAD_E_SHAPE;
+    void* bufs[10] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                      nullptr};
+    int64_t offs[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    if (!mslice_t(k, &bufs[0], &offs[0], "work k") || !mslice_t(po, &bufs[1], &offs[1], "work pos") ||
+        !mslice_t(cu, &bufs[2], &offs[2], "work cu") || !mslice_t(tl, &bufs[3], &offs[3], "work tl") ||
+        !mslice_t(sx, &bufs[4], &offs[4], "work sx") || !mslice_t(bt, &bufs[5], &offs[5], "work bt") ||
+        !mslice_t(stg, &bufs[6], &offs[6], "work stg") || !mslice_t(pg, &bufs[7], &offs[7], "work pg") ||
+        !mslice_t(bp, &bufs[8], &offs[8], "work bp") || !mslice_t(nc, &bufs[9], &offs[9], "work nc"))
+        return RAD_E_STRIDE;
+    DsQsaWA args{};
+    args.n = n; args.ratio = ratio; args.ring = ring; args.T = T; args.S = S;
+    args.cp = cu->rank == 1 ? cu->stride[0] : 1;
+    args.pp = po->rank == 1 ? po->stride[0] : 1;
+    args.sx = sx->rank >= 2 ? sx->stride[0] : (sx->rank == 1 ? sx->stride[0] : 1);
+    args.sl0 = tl->stride[0]; args.sl2 = tl->stride[2]; args.sl3 = tl->stride[3];
+    args.bt0 = bt->stride[0]; args.bt1 = bt->stride[1];
+    args.stg0 = stg->stride[0]; args.stg1 = stg->stride[1];
+    args.pgp = pg->rank == 1 ? pg->stride[0] : 1;
+    args.bpp = bp->rank == 1 ? bp->stride[0] : 1;
+    args.ncp = nc->rank == 1 ? nc->stride[0] : 1;
+    args.k0 = k->stride[0]; args.k1 = k->stride[1]; args.mw = mw;
+    return mrun(P_QSA_WORK, "qsa_work", s, bufs, offs, 10, &args, sizeof args,
+                (uint32_t)((mw + 255) / 256), 1, 256);
+}
+extern "C" int r4d_rad_gather_rows(const RadArgs* a, RadStream s) { return gather_m(a, s); }
+extern "C" int r4d_rad_mhc_contract_bf16(const RadArgs* a, RadStream s) { return contract_m(a, s); }
+extern "C" int r4d_rad_rope_table(const RadArgs* a, RadStream s) { return rope_table_m(a, s); }
+extern "C" int r4d_rad_qsa_tail_store(const RadArgs* a, RadStream s) { return qsa_tail_m(a, s); }
+extern "C" int r4d_rad_qsa_work(const RadArgs* a, RadStream s) { return qsa_work_m(a, s); }
 
 /* Slice 87: compile the dense MSL library at plugin open (load) rather than on the first prefill. */
 extern "C" void r4d_ds41_metal_warm_dense(void) { if (rad_metal_device()) metal_init(); }

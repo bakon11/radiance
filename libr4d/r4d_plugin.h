@@ -1071,6 +1071,12 @@ int r4d_rad_sample_argmax_f32(const RadArgs*, RadStream);
 int r4d_rad_kv_store_bf16(const RadArgs*, RadStream);
 int r4d_rad_fill_bf16(const RadArgs*, RadStream);
 int r4d_rad_fill_f32(const RadArgs*, RadStream);
+/* Slice 91: the remaining per-step host ops as Metal rows (r4d_ds41_dense_metal.mm on Apple). */
+int r4d_rad_gather_rows(const RadArgs*, RadStream);
+int r4d_rad_mhc_contract_bf16(const RadArgs*, RadStream);
+int r4d_rad_rope_table(const RadArgs*, RadStream);
+int r4d_rad_qsa_tail_store(const RadArgs*, RadStream);
+int r4d_rad_qsa_work(const RadArgs*, RadStream);
 
 /* DeepSeek-V4.1's ops and the GEMMs over llama.cpp's native blocks: launches (r4d_ds41_<group>.hip)
  * and shapes (r4d_ds41_<group>_shapes.inc). */
