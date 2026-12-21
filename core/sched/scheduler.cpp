@@ -1744,8 +1744,9 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
          * step's first query, KVManager::recycle_window), so it is taken inside whichever chunk
          * carries that position, and the prompt is not split there: no extra step. It wins over
          * an interval snapshot at the same chunk's end, which lies past it. */
-        const int64_t wtail = geo_.window_ckpt ? tail_checkpoint(n_target) : -1;
+        const int64_t wtail = (geo_.window_ckpt || geo_.window_tail) ? tail_checkpoint(n_target) : -1;
         if (wtail > n_computed && wtail <= n_computed + want) {
+            if (!geo_.window_ckpt) want = wtail - n_computed; /* cut for the linear state */
             if (checkpoint_pos) *checkpoint_pos = wtail;
         } else if ((geo_.window_ckpt && n_computed + want == next) ||
                    (!geo_.window_ckpt && (n_computed + want) % I == 0 &&
@@ -1903,7 +1904,7 @@ int64_t Scheduler::tail_checkpoint(int64_t target, bool in_step) const {
      * of 16. The snapshot is the only way a hit resumes on a model whose windowed layers the cache
      * does not index, so the floor is low: copying the window out and back costs a few
      * milliseconds, recomputing the prompt a prefill. */
-    if (geo_.window_ckpt) {
+    if (geo_.window_ckpt || geo_.window_tail) {
         const int64_t t = (target - std::max<int64_t>(Q, 16)) / Q * Q;
         return t >= std::min<int64_t>(I, kWindowSnapshotMin) ? t : -1;
     }

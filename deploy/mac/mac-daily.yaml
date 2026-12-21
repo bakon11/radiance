@@ -21,7 +21,7 @@ models:
     busy-prefill-chunk: 3072
     kv-cache-dtype: fp8
     placement: expert_tiered
-    host-pool-mib: 4096    # Mac: one rank, 512 GiB unified RAM (AMD daily: 72000 across tp 4)
+    host-pool-mib: 8192    # Mac: one rank, 512 GiB unified RAM (AMD daily: 72000 across tp 4); 4096 could not stage an 11k prompt's routed layers
     weights-disk-tier: true
     ngram-placement: disk
     prefix-resume: nearest
