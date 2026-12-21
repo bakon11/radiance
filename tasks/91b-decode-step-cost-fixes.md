@@ -1,6 +1,6 @@
 # 91b — Decode step cost: review fixes and the ≥40 target (clean diff, quiet re-bench)
 
-**Status:** ready
+**Status:** blocked — merge review verdict **reject** (2026-12-21, `21-07-37-290Z-night-91b-…json`); continued in `91c-decode-step-cost-final`.
 **Size:** L · **Base:** `night/91-decode-step-cost` @ tip (slice 91 rejected by review) · **Branch:** `night/91b-decode-step-cost-fixes` · **Do NOT merge into `mac/metal`**.
 
 ## Why
