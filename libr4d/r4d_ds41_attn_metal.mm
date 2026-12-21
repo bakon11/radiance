@@ -605,7 +605,7 @@ int mhc_mix_m(const RadArgs* a, RadStream s) {
     args.width = (int32_t)width; args.hc = (int32_t)hc; args.iters = (int32_t)iters;
     args.eps = eps; args.heps = heps;
     return mrun(P_MIX, "mhc_mix", s, bufs, offs, 7, &args, sizeof args, true,
-                (uint32_t)rows, 1, 256);
+                (uint32_t)rows, 1, 1024);
 }
 
 /* ---------------------------------------------------------------- mhc_collapse */

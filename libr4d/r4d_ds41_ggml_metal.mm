@@ -54,6 +54,7 @@ static id<MTLComputePipelineState> g_pipe_mvb_f32[5] = {nil, nil, nil, nil, nil}
 static id<MTLComputePipelineState> g_pipe_tile[4] = {nil, nil, nil, nil};
 static id<MTLComputePipelineState> g_pipe_moe_tile[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_warr[5][2] = {};
+static id<MTLComputePipelineState> g_pipe_moe_warr = nil;
 static std::once_flag g_init_once;
 static bool g_init_ok = false;
 
@@ -120,6 +121,7 @@ static void metal_init() {
                 g_pipe_warr[m - 2][0] = make_pipe(dev, [NSString stringWithFormat:@"gg_warr_m%d_bf16", m]);
                 g_pipe_warr[m - 2][1] = make_pipe(dev, [NSString stringWithFormat:@"gg_warr_m%d_f32", m]);
             }
+            g_pipe_moe_warr = make_pipe(dev, @"gg_moe_warr");
             g_init_ok = g_pipe_dense_bf16 && g_pipe_dense_f32 && g_pipe_moe && g_pipe_embed &&
                         g_pipe_mv[0] && g_pipe_mv[1] && g_pipe_mv[2] && g_pipe_mv[3] && g_pipe_mv[4] &&
                         g_pipe_mvb[0] && g_pipe_mvb[1] && g_pipe_mvb[2] && g_pipe_mvb[3] && g_pipe_mvb[4] &&
@@ -128,6 +130,7 @@ static void metal_init() {
                         g_pipe_mvb_f32[3] && g_pipe_mvb_f32[4] && g_pipe_tile[0] && g_pipe_tile[1] &&
                         g_pipe_tile[2] && g_pipe_tile[3] && g_pipe_moe_tile[0] && g_pipe_moe_tile[1];
             for (int m = 0; m < 5; ++m) g_init_ok = g_init_ok && g_pipe_warr[m][0] && g_pipe_warr[m][1];
+            g_init_ok = g_init_ok && g_pipe_moe_warr;
         }
     });
 }
@@ -168,6 +171,7 @@ static id<MTLComputePipelineState> metal_pipe(int which) {
         case 29: return g_pipe_moe_tile[1];
         case 30: case 31: case 32: case 33: case 34: return g_pipe_warr[which - 30][0];
         case 35: case 36: case 37: case 38: case 39: return g_pipe_warr[which - 35][1];
+        case 40: return g_pipe_moe_warr;
         default: return nil;
     }
 }
@@ -357,6 +361,9 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
             return metal_launch("moe_gemm_ggml", metal_pipe(28 + mt), s, bufs, offs, 6, &ma,
                                 sizeof ma, (int)(ma.nslots * nb), 1, true, 256);
     }
+    if (!a_sorted && (ty == 4 || ty == 6) && AR <= 6 && N <= 0x7fffffffLL / 32)
+        return metal_launch("moe_gemm_ggml", metal_pipe(40), s, bufs, offs, 6, &ma,
+                            sizeof ma, (int)(N * 32), (int)T, false, 256);
     return metal_launch("moe_gemm_ggml", metal_pipe(2), s, bufs, offs, 6, &ma,
                         sizeof ma, (int)N, (int)T);
 }

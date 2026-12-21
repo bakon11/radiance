@@ -1778,6 +1778,110 @@ GG_WARR_KERNEL(gg_warr_m4_f32, 4, true)
 GG_WARR_KERNEL(gg_warr_m5_f32, 5, true)
 GG_WARR_KERNEL(gg_warr_m6_f32, 6, true)
 
+/* MoE verify batch (token order): one warp per (first expert slot, output row n). The first
+ * slot of an expert walks every slot that shares it, decoding each weight block once and
+ * summing the M token rows; lanes own contiguous 32-weight units and lane 0 adds the 32
+ * partials in lane order. Falls back to gg_moe_bf16 for sorted A or >6 slots per expert. */
+template <int T, int ME>
+static inline void gg_moe_warr_lane(const device ushort* x, const device uchar* wr,
+                                    const device int* sorted, long first, long top_k, long AR,
+                                    device ushort* y, constant GgMoeArgs* a, long n, uint lane) {
+    using Q = Gg<T>;
+    const int U = (int)a->K / 32;
+    const uint u0 = (uint)((lane * (uint)U) / 32), u1 = (uint)(((lane + 1u) * (uint)U) / 32);
+    long tok[ME];
+    float acc[ME];
+#pragma unroll
+    for (int m = 0; m < ME; ++m) {
+        const long flat = sorted[first + m];
+        tok[m] = flat < 0 ? -1 : (long)(flat / top_k);
+        acc[m] = 0.0f;
+    }
+    for (uint UU = u0; UU < u1; ++UU) {
+        const int b = (int)(UU / (uint)Q::UPB), u = (int)(UU - (uint)(b * Q::UPB));
+        uint raw[Q::NR];
+        Q::load(wr + (long)b * Q::BB, u, raw);
+        float wv[32];
+        Q::template dec<0>(raw, u, wv);
+        Q::template dec<1>(raw, u, wv + 8);
+        Q::template dec<2>(raw, u, wv + 16);
+        Q::template dec<3>(raw, u, wv + 24);
+        const int kb = b * Q::QK;
+#pragma unroll
+        for (int m = 0; m < ME; ++m) {
+            if (tok[m] < 0 || tok[m] >= AR) continue;
+            const device ushort* xm = x + tok[m] * a->x_ld;
+#pragma unroll
+            for (int G = 0; G < 4; ++G) {
+                const int base = kb + Q::goff(u, G);
+                float sv = 0.0f;
+#pragma unroll
+                for (int t = 0; t < 8; ++t) sv += wv[8 * G + t] * gg_bf2f(xm[base + t]);
+                acc[m] += sv;
+            }
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < ME; ++m) {
+        float sum = 0.0f;
+#pragma unroll
+        for (ushort b = 0; b < 32; ++b) sum += simd_shuffle(acc[m], b);
+        if (lane == 0) {
+            const long row = first + m;
+            y[row * a->y_ld + n] = (tok[m] >= 0 && tok[m] < AR) ? gg_bf16(sum) : (ushort)0;
+        }
+    }
+}
+
+template <int T>
+static inline void gg_moe_warr_type(const device ushort* x, const device uchar* wr,
+                                    const device int* sorted, long first, int count, long top_k,
+                                    long AR, device ushort* y, constant GgMoeArgs* a, long n,
+                                    uint lane) {
+    switch (count) {
+        case 1: gg_moe_warr_lane<T, 1>(x, wr, sorted, first, top_k, AR, y, a, n, lane); break;
+        case 2: gg_moe_warr_lane<T, 2>(x, wr, sorted, first, top_k, AR, y, a, n, lane); break;
+        case 3: gg_moe_warr_lane<T, 3>(x, wr, sorted, first, top_k, AR, y, a, n, lane); break;
+        case 4: gg_moe_warr_lane<T, 4>(x, wr, sorted, first, top_k, AR, y, a, n, lane); break;
+        case 5: gg_moe_warr_lane<T, 5>(x, wr, sorted, first, top_k, AR, y, a, n, lane); break;
+        default: gg_moe_warr_lane<T, 6>(x, wr, sorted, first, top_k, AR, y, a, n, lane); break;
+    }
+}
+
+kernel void gg_moe_warr(device const ushort* x [[buffer(0)]],
+                        device const uchar* w [[buffer(1)]],
+                        device const ulong* wtab [[buffer(2)]],
+                        device const int* sorted [[buffer(3)]],
+                        device const int* off [[buffer(4)]],
+                        device ushort* y [[buffer(5)]],
+                        constant GgMoeArgs* a [[buffer(6)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= (uint)a->N * 32u || gid.y >= (uint)a->M) return;
+    const uint lane = gid.x & 31u, n = gid.x >> 5;
+    const long i = (long)gid.y;
+    const long flat = sorted[i];
+    if (flat < 0) {
+        if (lane == 0) y[i * a->y_ld + (long)n] = 0;
+        return;
+    }
+    if (i < off[0] || i >= off[a->ne]) return;
+    long lo = 0, hi = a->ne;
+    while (lo + 1 < hi) {
+        const long mid = (lo + hi) / 2;
+        if (off[mid] <= i) lo = mid;
+        else hi = mid;
+    }
+    if (i != off[lo]) return;   /* the first slot of the expert writes every slot it owns */
+    const int count = (int)(off[lo + 1] - off[lo]);
+    const device uchar* ew = a->table ? (const device uchar*)(ulong)wtab[lo]
+                                      : w + lo * a->w_es;
+    const device uchar* wr = ew + (long)n * a->w_ld;
+    if ((int)a->type == 4)
+        gg_moe_warr_type<4>(x, wr, sorted, i, count, a->top_k, a->AR, y, a, (long)n, lane);
+    else
+        gg_moe_warr_type<6>(x, wr, sorted, i, count, a->top_k, a->AR, y, a, (long)n, lane);
+}
+
 
 /* ================================ slice 90: tiled prefill GEMM ================================ */
 /* A threadgroup owns a BM-row x 128-col output tile (dense BM=64, 4-wide thread groups; MoE BM=32

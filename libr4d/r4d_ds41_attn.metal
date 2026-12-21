@@ -800,10 +800,11 @@ struct DsMixA {
     int width, hc, iters;
     float eps, heps;
 };
-/* The TensorFold hc.metal shape: every thread chains its own columns t, t+256, .. upward, each
- * simdgroup folds its partials, and the eight partials add in order on thread 0. HC is a template
- * so the acc/tot/cmat arrays are registers, not thread-local spills (the slice-74 generic form
- * spent 7.5 ms a call on 5120x4 at rows 1). */
+/* The TensorFold hc.metal shape: every thread chains its own columns t, t+1024, .. upward, each
+ * simdgroup folds its partials, and the 32 partials add in order on thread 0. HC is a template
+ * so the acc/tot/cmat arrays are registers, not thread-local spills. 1024 threads a row (32
+ * warps) fills a core's issue slots where the 256-thread form sat at 8 warps on ~6 of 80
+ * cores (slice 91b). */
 template <int HC>
 static inline void ds_mix_body(device const ushort* h, device const float* fn,
                                device const float* scale, device const float* base,
@@ -813,7 +814,7 @@ static inline void ds_mix_body(device const ushort* h, device const float* fn,
     float acc[MIX + 1];
 #pragma unroll
     for (int j = 0; j < Q; ++j) acc[j] = 0.0f;
-    for (long i = (long)tid; i < (long)a.width; i += 256) {
+    for (long i = (long)tid; i < (long)a.width; i += 1024) {
         const float v = ds_bf(h[row * a.hp + i]);
 #pragma unroll
         for (int j = 0; j < MIX; ++j) {
@@ -834,7 +835,7 @@ static inline void ds_mix_body(device const ushort* h, device const float* fn,
 #pragma unroll
     for (int j = 0; j < Q; ++j) {
         float s = part[j];
-        for (uint u = 1; u < 8; ++u) s = s + part[u * Q + j];
+        for (uint u = 1; u < 32; ++u) s = s + part[u * Q + j];
         tot[j] = s;
     }
     const float inv = 1.0f / sqrt(tot[MIX] / (float)a.width + a.eps);
@@ -907,7 +908,7 @@ static inline void ds_mix_body(device const ushort* h, device const float* fn,
     const long row = (long)rowg;
     if (row >= a->rows) return;
     const uint lane = tid & 31u;
-    threadgroup float part[8 * 81];
+    threadgroup float part[32 * 81];
     switch (a->hc) {
         case 2: ds_mix_body<2>(h, fn, scale, base, pre, post, comb, *a, row, tid, lane, part); break;
         case 3: ds_mix_body<3>(h, fn, scale, base, pre, post, comb, *a, row, tid, lane, part); break;
