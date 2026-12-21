@@ -329,7 +329,7 @@ int index_candidates_m(const RadArgs* a, RadStream s) {
     args.block = (int32_t)block; args.KB = (int32_t)(kb < INT_MAX ? kb : INT_MAX);
     args.ratio = (int32_t)(ratio < INT_MAX ? ratio : INT_MAX);
     return mrun(P_CAND, "index_candidates", s, bufs, offs, 3, &args, sizeof args, true,
-                (uint32_t)args.M, 1, 32);
+                (uint32_t)args.M, 1, 256);
 }
 
 /* ---------------------------------------------------------------- index_topk */
@@ -373,7 +373,7 @@ int index_topk_m(const RadArgs* a, RadStream s) {
         if ((1LL << sh) == (long long)args.block) args.bshift = sh;
     args.has_keep = keep ? 1 : 0;
     return mrun(P_TOPK, "index_topk", s, bufs, offs, 4, &args, sizeof args, true,
-                (uint32_t)args.M, 1, 32);
+                (uint32_t)args.M, 1, 256);
 }
 
 /* ---------------------------------------------------------------- attn_sparse_sink */
