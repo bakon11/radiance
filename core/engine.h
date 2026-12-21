@@ -1108,7 +1108,7 @@ private:
     /* Step-time attribution, Debug only (see the barrier in step_loop): time per scheduler phase.
      * The nine phases sum to the whole step, including the readback, commit and drafter after the
      * join. */
-    enum Ph { PH_PLAN, PH_BEGIN, PH_BUILD, PH_PRE, PH_RANKS, PH_SAVE, PH_COLLECT, PH_COMMIT,
+    enum Ph { PH_PLAN, PH_BEGIN, PH_BUILD, PH_PRE, PH_RANKS, PH_SAVE, PH_AHEAD, PH_COLLECT, PH_COMMIT,
               PH_DRAFT, PH_N };
     double phase_us_[PH_N] = {};
     int    phase_n_ = 0;
