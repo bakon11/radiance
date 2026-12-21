@@ -307,10 +307,6 @@ struct PlannerInput {
      * (weight_file_relaid), so such a unit may go there too, not only one stored as it is read.
      * The engine's mover does; a caller whose mover has no relayout leaves it false. */
     bool                  file_relayout = false;
-    /* The device can bind a mapped weight in place (DeviceBackend::wrap_mapped, Metal's no-copy
-     * MTLBuffer over the container's mapping). With host_on_device, a --ngram-placement disk table
-     * is then read by the device kernel where it lies instead of forced to the host site. */
-    bool                  mapped_wrap = false;
 };
 
 /* Whether a host-only unit stays in the container's mapping. On a card, always: a host kernel

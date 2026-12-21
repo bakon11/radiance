@@ -198,10 +198,6 @@ extern "C" void    rad_dev_free_uncached(void* p);
  * RAD_MEM_HOST_MAPPED), which unpins and unmaps and leaves the file alone. Null with the reason in
  * rad_dev_last_error() on a backend without it or a failure. */
 extern "C" void*   rad_dev_map_file(int fd, int64_t foff, int64_t bytes);
-/* rad_dev_wrap_mapped: bind [p, p + bytes) to the device in place, no copy. The device reads a
- * mapped Tier::Mapped weight directly (Metal's unified memory, where a no-copy MTLBuffer covers
- * the page-rounded range). RAD_E_UNSUPPORTED on a backend without wrap_mapped. */
-extern "C" int     rad_dev_wrap_mapped(const void* p, int64_t bytes);
 
 /* A gate on a stream: the stream stops at the point rad_stream_gate enqueues and goes on once the
  * host calls rad_gate_open. Everything enqueued behind the gate meanwhile is then ready at once, so
@@ -238,9 +234,6 @@ bool        device_is_host();
 /* 1 when the device's allocations are host-addressable shared memory (Metal, integrated GPU).
  * Host kernels may then read and write device-arena buffers and weights directly. */
 bool        device_unified();
-/* 1 when the backend can bind a mapped weight in place (DeviceBackend::wrap_mapped), so the
- * planner may keep an n-gram table in the container and gather it on the device. */
-bool        rad_dev_wrap_mapped_supported();
 const char* device_backend_name();      /* "host" or "aql" */
 
 /* ------------------------------------------------------------------ two contract notes
@@ -466,11 +459,6 @@ struct DeviceBackend {
      * weight table). Metal's MTLBuffer contents are host addresses while its GPU address differs;
      * null on a backend where the two coincide. */
     void* (*stored_ptr)(void* p);
-    /* ---- register [p, p + bytes) as device-addressable in place, without a copy: the device
-     * reads a mapped file (a Tier::Mapped weight) directly. The pointer and length need not be
-     * page-aligned. Null on a backend that cannot bind mapped memory (a discrete card). Last, so
-     * a backend that fills this table by position leaves it null. */
-    int (*wrap_mapped)(const void* p, int64_t bytes);
 };
 
 

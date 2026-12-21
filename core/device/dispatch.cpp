@@ -912,11 +912,6 @@ void  rad_dev_free(void* p, int kind) {
 }
 void* rad_dev_host_ptr(void* p)                   { return dev()->host_ptr(p); }
 void* rad_dev_device_ptr(void* p)                 { return dev()->device_ptr(p); }
-int   rad_dev_wrap_mapped(const void* p, int64_t bytes) {
-    const auto f = dev()->wrap_mapped;
-    if (!f) return RAD_E_UNSUPPORTED;
-    return f(p, bytes);
-}
 
 int  rad_stream_create(RadStream* out, int hi)    { return dev()->stream_create(out, hi); }
 void rad_stream_destroy(RadStream s)              { dev()->stream_destroy(s); }
@@ -930,7 +925,6 @@ int  rad_stream_sync(RadStream s) {
 namespace rad {
 
 bool    tape_supported()       { return dev()->tape_begin != nullptr; }
-bool    rad_dev_wrap_mapped_supported() { return dev()->wrap_mapped != nullptr; }
 void*   dev_stored_ptr(void* p) { const auto f = dev()->stored_ptr; return (p && f) ? f(p) : p; }
 int     dev_vram_used(int device, int64_t* out) {
     return dev()->vram_used ? dev()->vram_used(device, out) : RAD_E_UNSUPPORTED;

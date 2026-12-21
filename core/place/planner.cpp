@@ -367,11 +367,6 @@ int Planner::pin_mapped(const Program& prog, Plan* p) {
             mu.site = Site::DeviceZeroCopy;
             mu.reason = "--ngram-placement ram: a pinned copy in RAM the card reads in place, made "
                         "at load";
-        } else if (in_.host_on_device && in_.mapped_wrap) {
-            /* Unified memory: the device reads the container's mapping in place, so a device gather
-             * kernel runs on the zero-copy side and nothing is copied. */
-            mu.site = Site::DeviceZeroCopy;
-            mu.reason = "--ngram-placement disk: the device reads it from the container";
         } else {
             mu.site = Site::Host;
             mu.reason = "--ngram-placement disk: the host gather reads it from the container";

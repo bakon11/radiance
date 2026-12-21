@@ -4094,34 +4094,6 @@ TEST(an_ngram_table_a_device_kernel_reads_goes_where_the_placement_says) {
           std::string::npos);
 }
 
-/* A unified device that binds mapped memory in place (Metal) reads a Disk n-gram table at the
- * zero-copy site: no copy, and no host kernel required. A discrete card still needs the host. */
-TEST(an_ngram_table_on_a_unified_device_reads_disk_in_place) {
-    Fixture f;
-    build_dense_lookup(f, /*layers=*/1, /*per_layer=*/4 * MiB);
-    const rad_weight t = f.weight("ngram.weight", 8 * MiB, RAD_ACCESS_VOCAB, -1, -1);
-    f.op("embed_lookup_q", {t}, /*host_kernel=*/false);
-
-    Config cfg = base_config();
-    cfg.placement = "all_vram";
-    cfg.ngram_resolved = TablePlacement::Disk;
-    PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
-
-    Plan card;
-    CHECK_EQ(Planner(in).plan(&card), RAD_E_UNSUPPORTED);    /* no host kernel to gather it */
-    CHECK(card.weight[t].tier == Tier::Mapped);
-    CHECK(card.weight[t].site == Site::Host);
-
-    in.host_on_device = true;
-    in.mapped_wrap = true;
-    Plan wrap;
-    CHECK_OK(Planner(in).plan(&wrap));
-    CHECK(wrap.weight[t].tier == Tier::Mapped);
-    CHECK(wrap.weight[t].site == Site::DeviceZeroCopy);
-    CHECK_EQ(wrap.ngram_copy_bytes, 0ll);
-    CHECK(std::string(wrap.weight[t].reason).find("the device reads it") != std::string::npos);
-}
-
 /* Disk needs the host gather kernel: an n-gram table only a device kernel reads has no host site,
  * and the footprint reports that. */
 TEST(an_ngram_table_with_no_host_kernel_cannot_stay_on_disk) {
