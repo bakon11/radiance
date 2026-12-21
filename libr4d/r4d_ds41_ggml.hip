@@ -4256,14 +4256,19 @@ int gg_weight2(const RadTensor* w, const GgType* gt, long long N, long long K, i
     return R4D_NO(RAD_E_DTYPE);
 }
 
-/* r4d_ggml_wmma.hip: the decode band over IQ2_XXS and Q8_0 with the bf16 WMMA; 1 = not served. */
-extern "C" int r4d_ggml_wmma_gemm(int iq2, const void* w, long long w_ld, const void* x, long long x_ld,
+/* r4d_ggml_wmma.hip: the decode band over IQ2_XXS, IQ3_XXS and Q8_0 with the bf16 WMMA; 1 = not
+ * served. ty: 1 = IQ2_XXS, 2 = IQ3_XXS, 0 = Q8_0. */
+extern "C" int r4d_ggml_wmma_gemm(int ty, const void* w, long long w_ld, const void* x, long long x_ld,
                                   void* y, long long y_ld, int f32out, int M, int N, int K, RadStream s,
                                   int chain);
 extern "C" int r4d_ggml_wmma_moe(const void* W, const void* const* Wtab, long long w_ld, long long w_es,
                                  const void* x, long long x_ld, const int32_t* sorted, const int32_t* off,
                                  int T, int ne, int top_k, int a_sorted, int AR, void* y, long long y_ld,
                                  int N, int K, RadStream s, int chain);
+extern "C" int r4d_ggml_wmma_moe_iq3(const void* W, const void* const* Wtab, long long w_ld, long long w_es,
+                                     const void* x, long long x_ld, const int32_t* sorted, const int32_t* off,
+                                     int T, int ne, int top_k, int a_sorted, int AR, void* y, long long y_ld,
+                                     int N, int K, RadStream s, int chain);
 
 /* gemm_nt_ggml and logits_gemm_ggml: y[M, N] = x[M, K] . w[N, K]^T. */
 int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool logits, bool gemv) {
@@ -4296,8 +4301,9 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
     (void)gemv;
     /* IQ2_XXS and Q8_0 over the whole decode band: the bf16 WMMA of r4d_ggml_wmma.hip (exact
      * products, a sum order that depends on K alone, so a row keeps its bits at every M here). */
-    if (M <= kGgDecodeRows && x_al && (ty == GG_IQ2_XXS || ty == GG_Q8_0)) {
-        const int wr = r4d_ggml_wmma_gemm(ty == GG_IQ2_XXS, w->data, w_ld, x->data, x_ld, y->data, y_ld,
+    if (M <= kGgDecodeRows && x_al && (ty == GG_IQ2_XXS || ty == GG_Q8_0 || ty == GG_IQ3_XXS)) {
+        const int wr = r4d_ggml_wmma_gemm(ty == GG_IQ2_XXS ? 1 : ty == GG_IQ3_XXS ? 2 : 0,
+                                          w->data, w_ld, x->data, x_ld, y->data, y_ld,
                                           logits ? 1 : 0, (int)M, (int)N, (int)K, s, chain ? 1 : 0);
         if (wr != 1) return wr;
     }
@@ -4412,6 +4418,16 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
                                          (const int32_t*)of->data, (int)T, (int)ne, (int)top_k,
                                          a_sorted ? 1 : 0, (int)AR, Y->data, y_ld, (int)N, (int)K, s,
                                          chain ? 1 : 0);
+        if (wr != 1) return wr;
+    }
+    /* IQ3_XXS one-token rows over the decode band: the IQ3 tile of r4d_ggml_wmma.hip (the same
+     * tile code as gemm_nt_ggml's IQ3 band, so a row's bits match it). */
+    if (T <= kMdMaxT && ty == GG_IQ3_XXS && gg_al16(A_->data, x_ld)) {
+        const int wr = r4d_ggml_wmma_moe_iq3(table ? nullptr : W->data, table ? (const void* const*)W->data : nullptr,
+                                             w_ld, w_es, A_->data, x_ld, (const int32_t*)so->data,
+                                             (const int32_t*)of->data, (int)T, (int)ne, (int)top_k,
+                                             a_sorted ? 1 : 0, (int)AR, Y->data, y_ld, (int)N, (int)K, s,
+                                             chain ? 1 : 0);
         if (wr != 1) return wr;
     }
     if (T <= kMdMaxT && (ty == GG_IQ1_S || ty == GG_IQ2_XXS)) {
