@@ -1,6 +1,6 @@
 # 93 — Prefill compute II: doc 2337 prefill ≥ 1,000 tok/s
 
-**Status:** ready
+**Status:** blocked — merge review verdict **reject** (2026-12-22, `2026-12-22T12-11-26-493Z-night-93-prefill-compute-2-1797939485446.json`, see `93b-prefill-closeout`); gate `9743df79bd8ed930` PASS.
 **Size:** L · **Base:** `mac/metal` @ `9312eea9` (91→91d merged) · **Branch:** `night/93-prefill-compute-2` · **Do NOT merge into `mac/metal`**.
 
 ## Where the merged stack stands (quiet, TF `requests_running 0`)
