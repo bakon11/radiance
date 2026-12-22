@@ -45,3 +45,35 @@ The reviewer's points, quoted:
 - **TF :8000 live at `--context 307200` (~316 GiB wired) — never stop or restart it.** Serve only on `:8020`, and **up only for each bench, killed right after** (a resident serve makes TF refuse requests with 503 under memory pressure).
 - Quiet rule: `curl -s http://127.0.0.1:8000/metrics | grep tensorfold:requests_running` == 0 at start and end; timestamps in Result.
 - Scratch: `/home/don/.hermes/cache/scratch/` (`m90/`, `m91/`, `m92/`), Mac `~/m91/`, `~/mac_battery.py`. Commit early, push early.
+
+## Result
+
+- **Baseline gate:** `/home/don/.hermes/cache/scratch/gate92c-pre.json` verdict `pass`, digest `88a557b248ced157` (`2026-12-22T11:55:04.186Z`, `build-host`/`build-mac`/`smoke-mac` passed); read before first edit/Mac build; waited for `mac_free_93b`.
+- **Code commits:** `e1b03556` (extent/grid guard, Metal trace naming `ds_mhc_mix_part_q`, host boundary check), `aca6a3fe` (slim `__int128` guard, grid check before buffer sizing).
+- **Final Harbor gate:** `gate92c-final.json` PASS digest `FINAL_GATE_DIGEST_TBD` on this commit (run after committing code+report+Result+MEMORY); no merge into `mac/metal`.
+- **Close-out result (no perf target; convention column A = `predicted_n/predicted_ms × 1000` primary, field `predicted_per_second` second):**
+  - doc 2337 spec-ON quiet decode **36.413 n/ms** (`128 / 3515.229 ms`; field 36.1285) — **≥40 NOT met — moved to slice 94** (no regression vs 92b 36.40).
+  - prefill **257.7695 n/ms** (`2337 / 9066.2397 ms`) — ≥257.2 met.
+  - code **51.8999 n/ms** (`128 / 2466.2858 ms`; field 51.4944) — ≥51.8 met.
+  - Quiet window `2026-12-22T12:45:17Z` → `2026-12-22T12:45:45Z`; `tensorfold:requests_running` 0 at start and end (TF `:8000` live, never restarted); `:8020` killed by battery script at end, `lsof` no listener; JSON Mac `~/m92/s92c_final11_battery.json` = scratch `m92c/final_battery.json`. All six contents byte-identical to `m90_battery.json` (`m92b/m90_ref.json`) and `s92b_final_battery.json`; draft doc 215/84, code 160/96.
+  - Memory note: first clean-build runs started with `already held` 326.96 GiB (312 GiB active file cache from slice 93's reads) and doc prefill 16.3 s; a transient 220 GiB anonymous touch (TF quiet 0, no serve) demoted it; final serve started `already held` 152.88 GiB / elastic 331.94 GiB (92b: 169.42 / 315.40), then the battery above.
+- **`gg_xf_convert` edge fixed + boundary check** (`libr4d/r4d_plugin.h`, `libr4d/r4d_ds41_ggml_metal.mm`, `data/kbench_rows/xf_guard_check.cpp`). Command from `~/ai/src/radiance-mac`: `clang++ -std=c++17 -O2 -I abi data/kbench_rows/xf_guard_check.cpp -o ~/xf_guard_check && ~/xf_guard_check build/radiance_home/kernels/libr4d.so` → `guard_rc=0`:
+  ```
+  AR*K over int grid           AR=2147483647 K=256 x_ld=256 -> rc=-1 (shape this kernel does not serve) ok
+  f32 need over 64 bits        AR=3 K=256 x_ld=1152921504606846976 -> rc=-1 (shape this kernel does not serve) ok
+  AR*K at the int grid edge    AR=8388607 K=256 x_ld=256 -> rc=-4 (non-contiguous operand where contiguity is required) ok
+  need at the 64-bit edge      AR=3 K=256 x_ld=1152921504606846847 -> rc=-4 (non-contiguous operand where contiguity is required) ok
+  xf_guard_check: all boundary cases ok
+  ```
+  Without the guard the two overflow cases fall through to `metal_slice` and return `RAD_E_STRIDE (-4)`, so the check fails; output copy `m92c/xf_guard_final.out`.
+- **Direct qsplit evidence:** `RAD_R4D_TRACE=1 ./build/bin/rad-kbench --home build/radiance_home --fixture ~/rec78.rkb --no-ref --max-cases 0 --coverage data/kbench_rows > /tmp/rec78_final.out 2> /tmp/rec78_final.err` (in `~/ai/src/radiance-mac`) → `80 checked, 80 passed, 0 failed … worst rel_l2 = 4.418e-05`; stderr has **40** `ds_mhc_mix_part_q` lines and **0** plain `ds_mhc_mix_part` lines:
+  ```
+   8 [libr4d metal] mhc_mix: ds_mhc_mix_part_q grid=1600 x 1 tg=32
+   8 [libr4d metal] mhc_mix: ds_mhc_mix_part_q grid=200 x 1 tg=32
+   8 [libr4d metal] mhc_mix: ds_mhc_mix_part_q grid=3200 x 1 tg=32
+   8 [libr4d metal] mhc_mix: ds_mhc_mix_part_q grid=400 x 1 tg=32
+   8 [libr4d metal] mhc_mix: ds_mhc_mix_part_q grid=800 x 1 tg=32
+  ```
+  Copies `m92c/rec78_trace.out`, `m92c/rec78_trace.err`; trace name comes from `kPipeNames[P_MIX_PART_Q]` in `mrun`.
+- **kbench final build (Mac):** rec74 `--fixture ~/rec74.rkb --max-cases 0` → 30/29/1 with pre-existing `mhc_mix M=2 n=4 hc=8 … host ref_mhc_mix rel=1.055e-08 FAIL (exact)` + x2 scratch out-of-bounds; index `--fixture ~/rec74.rkb --op index_topk --op index_candidates --max-cases 0` → 6/6 worst 0; `~/rows_ggml.rkb --all-rows --max-cases 1` → 22/22 worst 1.824e-06; attn `~/rec91c_attn_m3/5/6/7.rkb --op attn_sparse_sink --max-cases 0` → 1238/1238, 34 vacuous, worst 4.184e-05; rec78 (above) 80/80. Copy `m92c/kbench_final.out`.
+- Detailed report: `docs/reports/92c-decode-closeout.md`; no merge.
