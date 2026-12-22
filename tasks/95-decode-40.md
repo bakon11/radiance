@@ -1,6 +1,6 @@
 # 95 — Decode ≥ 40 (spec-ON verify step: MoE GEMV, dense GEMV, host embed, glue)
 
-**Status:** in review (not merged) — branch `night/95-decode-40`; quiet row doc prefill 589.2 / decode 39.0 / code 52.3 (floors met; targets 40/54 missed)
+**Status:** merged — review **merge** (`2026-12-22T21-12-19-282Z-night-95-decode-40-1797973626916.json`), `mac/metal` fast-forward to `b5b3e673`; tip gate `45255581a15d530e` PASS (on `b5b3e673`); quiet row doc prefill 589.2 / decode 38.96 / code 52.34 (floors met; targets 40/54 missed).
 **Size:** M–L · **Base:** `mac/metal` @ `1f585310` (94 merged: `1a6b79bc`, gates `cf93a06ef39dec2c` / `e34ea3a42d8ee3be`) · **Branch:** `night/95-decode-40` · **Do NOT merge into `mac/metal`**.
 
 ## Where we stand (merged, quiet)
