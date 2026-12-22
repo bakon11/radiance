@@ -59,11 +59,31 @@ void row_runs_merge(std::vector<PageRun>* runs) {
 
 int64_t row_prefetch(const RowPrefetch& rp, const RadTensor& ids, int64_t m, const RadTensor* t,
                      RowPrefetchScratch* s) {
-    return row_page_runs(rp, ids, m, t, row_prefetch_page(), s, [](const PageRun& r) {
-        /* The table is read-only and mapped; a failure (a range the kernel will not read ahead)
-         * leaves the read to the fault, as without the hint. */
-        (void)::madvise((void*)r.first, (size_t)(r.second - r.first), MADV_WILLNEED);
-    });
+    std::vector<PageRun> all;
+    const int64_t pages = row_page_runs(rp, ids, m, t, row_prefetch_page(), s,
+                                        [&](const PageRun& r) { all.push_back(r); });
+    if (pages <= 0 || all.empty()) return pages;
+    /* Darwin's MADV_WILLNEED is ~3 us a run on one thread but scales across threads; a decode
+     * verify gather is 240 runs and a few hundred us of syscalls on the critical path. */
+    auto hint = [&](size_t lo, size_t hi) {
+        for (size_t i = lo; i < hi; ++i) {
+            /* The table is read-only and mapped; a failure (a range the kernel will not read
+             * ahead) leaves the read to the fault, as without the hint. */
+            (void)::madvise((void*)all[i].first, (size_t)(all[i].second - all[i].first),
+                            MADV_WILLNEED);
+        }
+    };
+    const size_t n = all.size();
+    if (n >= 64) {
+        const int nt = 4;
+        std::thread th[nt - 1];
+        for (int k = 1; k < nt; ++k) th[k - 1] = std::thread(hint, n * k / nt, n * (k + 1) / nt);
+        hint(0, n / nt);
+        for (auto& x : th) x.join();
+    } else {
+        hint(0, n);
+    }
+    return pages;
 }
 
 /* ------------------------------------------------------------------ beside the kernel */

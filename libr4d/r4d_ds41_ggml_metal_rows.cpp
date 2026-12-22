@@ -164,7 +164,9 @@ static int r4d_host_embed_planes(const RadArgs* a, RadStream) {
         const unsigned hw = std::thread::hardware_concurrency();
         int nth = (int)(hw ? hw : 1u);
         if (nth > 8) nth = 8;
-        if (M < 512) nth = 1;
+        /* decode's few rows each fault their own mapped row pages from storage; one thread
+         * a row overlaps those faults (12 sequential faults ~1 ms, 6 threads ~0.3 ms). */
+        if (M < 512) nth = (int)(M > 8 ? 8 : M);
         if (nth <= 1) {
             rows(0, M);
         } else {

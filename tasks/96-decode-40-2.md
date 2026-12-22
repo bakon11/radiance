@@ -1,6 +1,6 @@
 # 96 — Decode ≥ 40, II: glue fusion, MoE decode GEMV, host embed
 
-**Status:** in progress
+**Status:** done — floors met (quiet `bat96u`: prefill 589.62 / decode 38.98 / code 52.33; stretch 40/54 missed); not merged
 **Size:** M–L · **Base:** `mac/metal` @ `86361ca0` (95 merged: `b5b3e673`, tip gate `45255581a15d530e` PASS; base tree gated — no new pre-gate) · **Branch:** `night/96-decode-40-2` · **Do NOT merge into `mac/metal`**.
 
 ## Where we stand (merged, quiet)
@@ -42,7 +42,7 @@
 
 ## Files
 
-- `libr4d/r4d_ds41_ggml.metal`, `libr4d/r4d_ds41_ggml_metal.mm`, `libr4d/r4d_ds41_ggml_metal_rows.cpp`
+- `libr4d/r4d_ds41_ggml_metal_rows.cpp`, `core/runtime/rowprefetch.cpp`
 - `libr4d/r4d_ds41_moe.metal`, `libr4d/r4d_ds41_moe_metal.mm`, `libr4d/r4d_ds41_attn.metal` (only if touched)
 - `libr4d/r4d_plugin.h` (if new helper signatures)
 - `data/kbench_rows/` (fixture + manifest if a new kernel path is entered)
