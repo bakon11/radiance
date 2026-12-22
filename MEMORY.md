@@ -69,6 +69,7 @@ Sections: **Decisions** (chosen, with the reason), **Dead ends** (tried, failed,
 - 2026-12-21 · harbor-abl · 87-gemm-nt-ggml-port · gate d218e69e4b04d14d · passed
 - 2026-12-21 · harbor-abl · 89-moe-gemm-ggml-port · gate 652dede1fa47e22a · passed
 - 2026-12-21 · harbor-abl · 89b-moe-dx-kw-guard · iq2w_moe_dx_kernel requires iq2w_kw(K)==8 (one 16-column tile per blockIdx.x and the fixed 8-partial order); guard added to the dx condition in r4d_ggml_wmma_moe so K=3072 (nb=12, kw=4) falls through to sa/ls or walk with tpb=2 and kw=4 sum order, and the stale all-32-lanes-store comment on the lane<16 store corrected; gate f5479c8b9278747f passed, 14/14 host tests, no GPU opened, daily unchanged.
+- 2026-12-22 · harbor-abl · 89b-moe-dx-kw-guard · gate 2e63640bab42f8c5 · passed
 
 ## Dead ends
 
