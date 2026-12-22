@@ -35,12 +35,9 @@ list(APPEND RAD_CORE_SRC ${CMAKE_SOURCE_DIR}/libquant/lq_ggml_planes.cpp
 list(REMOVE_ITEM RAD_CORE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/util/simd.cpp
                               ${CMAKE_CURRENT_SOURCE_DIR}/util/simd_kernels.cpp
                               ${CMAKE_CURRENT_SOURCE_DIR}/util/json.cpp)
-# metal.cpp and advance_metal.mm are Objective-C++ on Apple; a build without Metal does not
-# compile them at all. advance.cpp needs the Metal advance call compiled in.
+# metal.cpp is Objective-C++ on Apple; a build without Metal does not compile it at all.
 if(APPLE AND RAD_WITH_METAL)
-  list(APPEND RAD_CORE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/sched/advance_metal.mm)
   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/device/metal.cpp
-                              ${CMAKE_CURRENT_SOURCE_DIR}/sched/advance_metal.mm
                               PROPERTIES LANGUAGE OBJCXX)
   set_source_files_properties(
     ${CMAKE_CURRENT_SOURCE_DIR}/device/dispatch.cpp
