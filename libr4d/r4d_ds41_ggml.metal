@@ -1370,7 +1370,7 @@ static inline float gg_dot_type(int type, const device uchar* wr, const device u
 }
 
 template <int T, int G>
-static inline float gg_dot_group_f(const device float* xr, int kb, int u, const uint* raw) {
+static inline float gg_dot_group_f(const device float* xr, int kb, int u, thread const uint* raw) {
     using Q = Gg<T>;
     float wv[8];
     Q::template dec<G>(raw, u, wv);
@@ -2174,6 +2174,18 @@ static inline void gg_nax_stage_x(const device ushort* xr, int kb, int u, thread
     for (int t = 0; t < 8; ++t) sx[r * 32 + 8 * G + t] = half(gg_bf2f(xr[off + t]));
 }
 
+static inline void gg_nax_stage_xv(const device ushort* xr, int off, threadgroup half* sx,
+                                   int r, int G) {
+    const uint4 v = *(const device uint4*)(xr + off);
+    const float4 f0 = float4(as_type<float>(v.x << 16), as_type<float>(v.x & 0xffff0000u),
+                             as_type<float>(v.y << 16), as_type<float>(v.y & 0xffff0000u));
+    const float4 f1 = float4(as_type<float>(v.z << 16), as_type<float>(v.z & 0xffff0000u),
+                             as_type<float>(v.w << 16), as_type<float>(v.w & 0xffff0000u));
+    threadgroup half4* d = (threadgroup half4*)(sx + r * 32 + 8 * G);
+    d[0] = half4(f0);
+    d[1] = half4(f1);
+}
+
 template <int T, bool F32>
 static inline void gg_nax_dense64(const device ushort* x, const device uchar* w, device void* y,
                                   constant GgMatArgs* a, threadgroup half* sw, threadgroup half* sw2,
@@ -2237,7 +2249,7 @@ static inline void gg_nax_moe64(const device ushort* x, const device uchar* w,
                                 const device ulong* wtab, const device int* sorted,
                                 const device int* off, device ushort* y, constant GgMoeArgs* a,
                                 threadgroup half* sw, threadgroup half* sw2, threadgroup half* sx,
-                                uint tid, uint gn, uint e) {
+                                threadgroup int* tok_s, uint tid, uint gn, uint e) {
     using Q = Gg<T>;
     const int ne = (int)a->ne;
     if ((int)e >= ne) return;
@@ -2255,8 +2267,16 @@ static inline void gg_nax_moe64(const device ushort* x, const device uchar* w,
     auto tW = tensor(sw, dextents<int32_t, 2>(32, 128), array<int, 2>{1, 32});
     auto tW2 = tensor(sw2, dextents<int32_t, 2>(32, 128), array<int, 2>{1, 32});
     auto tX = tensor(sx, dextents<int32_t, 2>(32, 64), array<int, 2>{1, 32});
+    const bool aligned = ((a->x_ld & 7) == 0) && ((((ulong)x) & 15ul) == 0);
     for (long m0 = o0; m0 < o1; m0 += 64) {
         const int rows = (int)gg_tile_min(64, o1 - m0);
+        if ((int)tid < rows) {
+            const int row = (int)m0 + (int)tid;
+            const int flat = sorted[row];
+            const long tok = a->a_sorted ? (long)row : (flat < 0 ? -1 : (long)flat / a->top_k);
+            tok_s[tid] = (tok >= 0 && tok < a->AR) ? (int)tok : -1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
         for (int S = 0; S < ns; ++S) {
             const int b = S / Q::UPB, u = S - b * Q::UPB;
@@ -2264,22 +2284,18 @@ static inline void gg_nax_moe64(const device ushort* x, const device uchar* w,
             if (rw < nv) {
                 const device uchar* blk = wb + (long)(n0 + rw) * a->w_ld + (long)b * Q::BB;
                 gg_nax_stage_w<T>(blk, u, sw, sw2, rw);
-            } else {
-                for (int k = 0; k < 32; ++k) { sw[rw * 32 + k] = half(0); if (sw2) sw2[rw * 32 + k] = half(0); }
             }
             const int kb = b * Q::QK;
-            for (int idx = (int)tid; idx < 64 * 4; idx += 128) {
+            for (int idx = (int)tid; idx < rows * 4; idx += 128) {
                 const int r = idx >> 2, G = idx & 3;
-                bool zero = true;
-                const device ushort* xr = nullptr;
-                if (r < rows) {
-                    const int row = (int)m0 + r;
-                    const int flat = sorted[row];
-                    const long tok = a->a_sorted ? (long)row : (flat < 0 ? -1 : (long)flat / a->top_k);
-                    if (tok >= 0 && tok < a->AR) { zero = false; xr = x + tok * a->x_ld; }
-                }
-                if (!zero) gg_nax_stage_x<T>(xr, kb, u, sx, r, G);
-                else for (int t = 0; t < 8; ++t) sx[r * 32 + 8 * G + t] = half(0);
+                const int tok = tok_s[r];
+                if (tok < 0) continue;
+                const device ushort* xr = x + (long)tok * a->x_ld;
+                if (aligned) gg_nax_stage_xv(xr, kb + Q::goff(u, G), sx, r, G);
+                else gg_nax_stage_x<T>(xr, kb, u, sx, r, G);
+            }
+            if (kCompMoe) {
+                if (rw >= nv) for (int k = 0; k < 32; ++k) sw2[rw * 32 + k] = half(0);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             mm.run(tX, tW, cT);
@@ -2318,7 +2334,8 @@ static inline void gg_nax_moe64(const device ushort* x, const device uchar* w,
                      uint tid [[thread_index_in_threadgroup]]) {                                \
     threadgroup half sw[128 * 32 + (kCompMoe ? 128 * 32 : 0)];                                 \
     threadgroup half sx[64 * 32];                                                              \
-    gg_nax_moe64<T>(x, w, wtab, sorted, off, y, a, sw, kCompMoe ? sw + 128 * 32 : nullptr, sx, tid, tg.x, tg.y); \
+    threadgroup int tok_s[64];                                                                 \
+    gg_nax_moe64<T>(x, w, wtab, sorted, off, y, a, sw, kCompMoe ? sw + 128 * 32 : nullptr, sx, tok_s, tid, tg.x, tg.y); \
 }
 
 GG_NAX_DENSE_KERNEL(gg_nax_dense_q8_bf16, 0, false)
