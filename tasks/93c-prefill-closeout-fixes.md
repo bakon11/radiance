@@ -1,6 +1,6 @@
 # 93c — Prefill close-out fixes: re-measure the floors quietly, make the rec93b fixture re-derivable
 
-**Status:** done — quiet battery after the 220 GiB memory-state demote (92c precedent): no-warmup `bat93d4` meets all three floors (doc prefill 530.38 ≥ 529.4, doc decode 36.73 ≥ 36.4, code 128 49.88 ≥ 49.4, six contents byte-identical; serve `already held` 155.38 / `elastic` 329.44 GiB); two-warmup `bat93d3` also meets all three (539.72 / 36.73 / 49.88 at 154.79 / 330.03); pre-demote rows missed decode floors (budget artifact); manifest + byte-identical rerecord added.
+**Status:** merged — review **merge** (`2026-12-22T17-38-49-297Z-night-93c-prefill-closeout-fixes-1797960067984.json`), `mac/metal` = `fdc32e59` (merge commit, gate `a16de376b0c71280` PASS); final gate `23f0fcb86b31b1ac` on `eff48e1b`; quiet battery after the 220 GiB memory-state demote (92c precedent): no-warmup `bat93d4` meets all three floors (doc prefill 530.38 ≥ 529.4, doc decode 36.73 ≥ 36.4, code 128 49.88 ≥ 49.4, six contents byte-identical; serve `already held` 155.38 / `elastic` 329.44 GiB); two-warmup `bat93d3` also meets all three (539.72 / 36.73 / 49.88 at 154.79 / 330.03); pre-demote rows missed decode floors (budget artifact); manifest + byte-identical rerecord added.
 **Size:** S · **Base:** `night/93b-prefill-closeout` @ `278f119b` (gate `998485c38d084acb` on `d2c95997`) · **Branch:** `night/93c-prefill-closeout-fixes` · **Do NOT merge into `mac/metal`**.
 
 ## Why

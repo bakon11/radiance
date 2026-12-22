@@ -1,6 +1,6 @@
 # 93b — Prefill close-out: probe the M≥64 kernels, fix the host-embed edge, reconcile the profile table
 
-**Status:** blocked — merge review verdict **reject** (2026-12-22T15-35-09-313Z-night-93b-prefill-closeout-1797952857373.json: decode 35.76 / code 48.34 under floors in `bat93b14`, Result says no regression, `rec93b_prefill.rkb` not re-derivable); gate `998485c38d084acb` PASS on `d2c95997`; close-out in `93c-prefill-closeout-fixes` (follow-up after 220 GiB memory-state demote: `bat93d4` 530.38 / 36.73 / 49.88 meets all three floors).
+**Status:** merged — via close-out `93c` (review **merge** `2026-12-22T17-38-49-297Z-night-93c-prefill-closeout-fixes-1797960067984.json`), `mac/metal` = `fdc32e59` (merge commit, gate `a16de376b0c71280` PASS); gate `998485c38d084acb` PASS on `d2c95997`.
 **Size:** M · **Base:** `night/93-prefill-compute-2` @ `95706003` · **Branch:** `night/93b-prefill-closeout` · **Do NOT merge into `mac/metal`**.
 
 ## Why
