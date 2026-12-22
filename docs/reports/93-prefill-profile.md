@@ -1,0 +1,89 @@
+# 93 — Prefill compute II profile (doc 2337)
+
+Raw dumps (host `~/.hermes/cache/scratch/m93/`): `prof_final.log` is this tree (slice 93, final);
+`prof_doc1.log` is the pre-change baseline on this branch (dense/MoE tile + mh4 scalar); `prof_A2.log`
+is the mid-change dump (before mh8 attention). On the Mac they live under `~/m93/`.
+
+Method: config copy of `deploy/mac/mac-daily.yaml` with `profile-ops: true`, `RADIANCE_PROFILE_EVERY=1`,
+single `doc_prompt.txt` request `max_tokens=1` on `:8020`; first dump taken after the prefill step.
+`--profile-ops` restores per-op synchronisations (transcript line: "not comparable with an
+unprofiled run"); absolute ms are inflated, shares and the three dominant families are the signal.
+The profile table also sums small negative `dev` event-pair rows (sub-resolution pairs); the family
+sum is `total` 4157.8 ms in `prof_final.log`.
+
+## Final tree family totals (doc 2337 prefill step, profiled sum 4157.8 ms)
+
+| family | ms | calls | note |
+|---|---:|---:|---|
+| `moe_gemm_ggml` | 1414.4 | 160 | iq2/iq3 expert gate_up + down, matmul2d half, BM64×BN128, expert-grid |
+| `gemm_nt_ggml` | 893.0 | 1124 | dense q8_0/q5_K/q6_K, matmul2d half **with dense hi+lo compensation** |
+| `attn_sparse_sink` | 875.5 | 80 | scalar window/compressed attention, mh8 (8 heads/TG, half q/e4) |
+| `gemm_nt` | 180.4 | 50 | bf16 dense (`dspark.fc` 103.6 ms is the top row) |
+| `moe_scatter` | 137.7 | 80 | |
+| `gemm_nt_f32` | 126.5 | 86 | |
+| `index_score` | 118.7 | 80 | |
+| `index_topk` | 115.8 | 80 | |
+| `embed_lookup_planes` | 75.2 | 4 | host row, u4/f16/i8 -> bf16, 8 CPU threads |
+| `embed_lookup_ggml` | 72.3 | 2 | q6_K token_embd gather |
+| `mhc_mix` | 69.9 | 160 | |
+| `rope_rows_roundtrip` | 28.0 | 104 | |
+| `mhc_post_collapse_rmsnorm` | 23.7 | 156 | |
+| `moe_gather` | 22.6 | 80 | |
+| other (< 25 ms each) | 130.0 | — | stream_gate_add, index_candidates, swiglu_clamped, mhc_post, cast, ... |
+
+Top individual rows (same dump): `gemm_nt N=5120 K=15360` 103.6 ms; `embed_lookup_ggml token_embd`
+72.3 ms; `embed_lookup_planes` 39.7 + 35.4 ms; `moe_gemm_ggml N=4608 K=5120 iq3_xxs` 34.6 ms;
+`moe_gemm_ggml N=4608 K=5120 iq2_xxs` 25–30 ms per layer (38 iq2 + 2 iq3 layers).
+
+Baseline on this branch before slice 93 (`prof_doc1.log`, same method): sum 4389.9 ms, dominated by
+`moe_gemm_ggml` 1404.4, `embed_lookup_planes` 962.1, `gemm_nt_ggml` 670.8, `attn_sparse_sink` 426.7
+(mh4 scalar) and `gemm_nt` 180.6; `gemm_nt_f32` 126.5, `moe_scatter` 136.0. The 90-tree report
+numbers (12,650 ms profiled) predate the 91 line and are not comparable. Note baseline `prof_doc1`
+was taken before the final attention choice; the 91d baseline quiet prefill is 254.86 tok/s.
+
+## What slice 93 changed / why the profile looks like this
+
+- Dense (`gemm_nt_ggml`): Metal 4 `matmul2d` descriptor 64×128×32, 4 simdgroups, 128 threads;
+  q8_0/q5_K/q6_K decoded to half in shared tiles. Half weight rounding drifts the doc-2337 battery
+  continuation (tokens differ from `m90_battery.json`); a second MMA on the weight residual
+  (`hi + lo`, 20 KiB shared) restores six byte-identical contents. It is the larger dense cost in
+  this table (893 ms vs 671 ms uncompensated).
+- MoE (`moe_gemm_ggml`): `matmul2d` 64×128×32 per expert, 2D grid `(N/128, n_expert)`, one
+  threadgroup loops the expert's 64-row blocks; weights decoded to half once per 64-row block.
+  Runs uncompensated (`kCompMoe=false`, no second shared tile) — with dense compensated the six
+  battery contents stay byte-identical. Removing the unused second shared tile and its stores was
+  the MoE occupancy win here.
+- Attention (`attn_sparse_sink`): Metal 4 tensor attention (descriptor 16/32, bf16, online softmax)
+  was **2.4× faster in the row bench** (`m93/test_attn_nax`) and cut this row to 427 ms, but its
+  reduction order changed the doc-2337 battery text; reverted for exactness. Scalar `mh4` was
+  specialised to float q with the same arithmetic (`1265 ms`), then an `mh8` kernel (8 heads/TG,
+  half q/e4, NKMAX 640, 32,448 B shared) brought it to 875 ms without changing outputs.
+- `embed_lookup_planes`: DeepSeek Engram table is 103 GiB mapped (`u4` codes, `f16` scale,
+  `i8[16]` table); libref's scalar OpenMP loop is slow on this Mac. Added host row
+  `host_embed_planes_ds41` (libr4d rows, `RAD_DOMAIN_HOST`, priority 60, guarded by `n_embd=256`,
+  `group=32`, `dtype=bf16`) with a u4/f16/i8 fast path over 8 std::threads; exact same
+  `v * scale * mult` and one bf16 rounding. 962 → 75 ms (page-cache dependent; cold mapped pages
+  can still cost up to ~1 s).
+- MSL4 strictness: explicit `thread`/`device` qualifiers added to existing ggml/attn helper params
+  so the same source compiles under `MTLLanguageVersion4_0`; no arithmetic change.
+
+## Quiet measurements on the final tree (all `:8020`, TF `requests_running` 0 pre/post; TF token counters unchanged)
+
+- Battery `bat_mh8.json`: `START 2026-12-22T11:28:51Z` / `END 11:29:04Z`. Six contents
+  byte-identical to `m90_battery.json`. doc prefill `2337 / 4413.2 ms = 529.5 tok/s`; doc decode
+  `128 / 3507.2 = 36.50 n/ms` (≥ 34.0 floor); code 128 `128 / 2586.6 = 49.48 n/ms` (≥ 33 floor).
+- long4k `long4k.json`: `START 11:30:52Z` / `END 11:31:23Z`; `5414 / 11030.8 ms = 490.81 tok/s`
+  (prompt built as first 15000 chars of docs/*.md as in `d91_long4k.py`).
+- 11k `p11k.json`: `11015 / 20412.0 ms = 539.63 tok/s` (prompt first 36000 chars as in
+  `d91_11k.py`, max_tokens 1 turn-1 probe).
+- Targets 1000 / 1100 / 1000 sought are **not met** on this tree: prefill gains are ~1.5–1.8× over
+  91d, not 3.9×; remaining dominant costs are still MoE 1.41 s, dense 0.89 s and scalar attention
+  0.88 s, and compensated dense + scalar attention were needed for the byte-identical battery.
+
+## kbench (Mac, libref oracle)
+
+- `rows_ggml.rkb --all-rows --max-cases 1`: 22 checked, 22 passed, worst rel_l2 1.824e-06.
+- `rec91c_attn*.rkb` M3/M5/M6/M7 + `rec91c_attn.rkb`: all checked rows passed (worst rel_l2
+  3.261e-09 / 2.831e-05 / 4.184e-05 / 2.490e-05; 70/70 on `rec91c_attn`).
+- `rec74.rkb --all-rows --max-cases 1`: 30 checked, 29 passed, 1 failed (pre-existing libref
+  host `mhc_mix` hc=8 mismatch; unchanged).

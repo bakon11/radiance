@@ -3,9 +3,13 @@
  * declared against libr4d's row ABI.  Only the rows the Metal build serves are in kKernels; the
  * launchers live in r4d_ds41_ggml_metal.mm, r4d_ds41_attn_metal.mm and r4d_ds41_moe_metal.mm. */
 #include "r4d_plugin.h"
+#include "r4d_args.h"
 #include "rad_op_schemas.h"
 #include "rad_abi_layout.h"
 #include "rad_row_macros.h"
+#include "rad_host_common.h"
+
+#include <thread>
 
 #define R4D_DS41_SPECS
 #include "r4d_ds41_ggml.inc"
@@ -85,6 +89,118 @@ static const RadConstraint cMetalQsaTail[] = {
 };
 static const RadConstraint cMetalQsaWork[] = {
     C_EQ("n", 1024), C_EQ("ratio", 2), C_GE("ring", 1), C_IN("dtype", "f32"),
+};
+
+/* Host fast row for the Engram affine-plane gather: u4 codes, f16 per-group scale, optional i8
+ * codebook, bf16 out -- DeepSeek-V4.1's mapped 103 GiB table.  Reformulates nothing: the same
+ * `v * scale * mult` and the same one bf16 rounding libref does, the inner loop specialised and
+ * spread over a few CPU threads when the operand is the flat contiguous form. */
+static int r4d_host_embed_planes(const RadArgs* a, RadStream) {
+    if (!a || a->n_t < 5 || !rad_arg_in(a, 0) || !rad_arg_in(a, 1) || !rad_arg_in(a, 2) ||
+        !rad_arg_in(a, 4))
+        return RAD_E_INVAL;
+    const RadTensor *tok = r4d_opt(a, 0), *cd = r4d_opt(a, 1), *sc = r4d_opt(a, 2),
+                    *tb = r4d_opt(a, 3), *x = r4d_opt(a, 4);
+    const bool tab = tb && tb->data != nullptr;
+    const int64_t E = r4d_geti_or(a, "n_embd", 0), V = r4d_geti_or(a, "n_vocab", 0),
+                  G = r4d_geti_or(a, "group", 0);
+    const int64_t voff = r4d_geti_or(a, "vocab_offset", 0);
+    const float mult = (float)r4d_getf(a, "mult", 1.0);
+    if (E <= 0 || V <= 0 || G <= 0 || E % G || voff < 0 || cd->rank != 2 || cd->shape[0] < V ||
+        cd->shape[1] != E || sc->rank != 2 || sc->shape[0] < V || sc->shape[1] != E / G)
+        return RAD_E_SHAPE;
+    const uint32_t cdt = cd->dtype;
+    const int bits = (cdt == RAD_U4 || cdt == RAD_I4) ? 4 : (cdt == RAD_U8 || cdt == RAD_I8) ? 8 : 0;
+    if (!bits) return RAD_E_DTYPE;
+    if (tab && (cdt == RAD_I4 || cdt == RAD_I8 || rad_tensor_numel(tb) < (int64_t)1 << bits))
+        return RAD_E_DTYPE;
+    const int64_t rb = rad_dtype_bytes(cdt, E), M = rad_tensor_numel(x) / E;
+    if (rb <= 0 || M <= 0 || rad_tensor_numel(tok) < M) return RAD_E_SHAPE;
+    if (voff == 0 && a->world_size <= 1)
+        for (int64_t m = 0; m < M; ++m)
+            if (rad_host::ld_int(tok->dtype, tok->data, rad_host::offlin(tok, m)) >= V)
+                return RAD_E_INVAL;
+
+    const int64_t ss = rad_host::laststride(sc);
+    const bool fast = cdt == RAD_U4 && sc->dtype == RAD_F16 && (!tab || tb->dtype == RAD_I8) &&
+                      x->dtype == RAD_BF16 && E % 16 == 0 && E / G <= 64 &&
+                      rad_tensor_is_contiguous(cd) && rad_tensor_is_contiguous(x);
+    float lut[256];
+    const int nl = tab ? 1 << bits : 0;
+    for (int c = 0; c < nl; ++c) lut[c] = rad_load_f32(tb->data, tb->dtype, c);
+
+    if (fast) {
+        const bool tok_i32 = tok->dtype == RAD_I32 && rad_tensor_is_contiguous(tok);
+        const int32_t* tok32 = tok_i32 ? (const int32_t*)tok->data : nullptr;
+        const int ng = (int)(E / G);
+        auto rows = [&](int64_t lo, int64_t hi) {
+            for (int64_t m = lo; m < hi; ++m) {
+                const int64_t id = (tok32 ? (int64_t)tok32[m]
+                                          : rad_host::ld_int(tok->dtype, tok->data,
+                                                             rad_host::offlin(tok, m))) - voff;
+                uint16_t* dst = (uint16_t*)x->data + m * E;
+                if (id < 0 || id >= V) {
+                    for (int64_t i = 0; i < E; ++i) dst[i] = 0;
+                    continue;
+                }
+                const uint8_t* row = (const uint8_t*)cd->data + id * rb;
+                const int64_t sb = rad_host::rowoff(sc, id, E / G);
+                float sv[64];
+                for (int g = 0; g < ng; ++g)
+                    sv[g] = rad_f16_to_f32(((const uint16_t*)sc->data)[sb + (int64_t)g * ss]);
+                for (int64_t i = 0; i < E; ++i) {
+                    const int code = (row[i >> 1] >> ((i & 1) * 4)) & 15;
+                    const float v = tab ? lut[code] : (float)code;
+                    const float y = (v * sv[i / G]) * mult;
+                    dst[i] = rad_f32_to_bf16(y);
+                }
+            }
+        };
+        const unsigned hw = std::thread::hardware_concurrency();
+        int nth = (int)(hw ? hw : 1u);
+        if (nth > 8) nth = 8;
+        if (M < 512) nth = 1;
+        if (nth <= 1) {
+            rows(0, M);
+        } else {
+            std::thread th[8];
+            for (int t = 1; t < nth; ++t) {
+                const int64_t lo = M * t / nth, hi = M * (t + 1) / nth;
+                th[t] = std::thread(rows, lo, hi);
+            }
+            rows(0, M / nth);
+            for (int t = 1; t < nth; ++t) th[t].join();
+        }
+        return RAD_OK;
+    }
+
+    for (int64_t m = 0; m < M; ++m) {
+        const int64_t id = rad_host::ld_int(tok->dtype, tok->data, rad_host::offlin(tok, m)) - voff;
+        const int64_t xb = rad_host::rowoff(x, m, E), xs = rad_host::laststride(x);
+        if (id < 0 || id >= V) {
+            for (int64_t i = 0; i < E; ++i) rad_store_f32(x->data, x->dtype, xb + i * xs, 0.0f);
+            continue;
+        }
+        const uint8_t* row = (const uint8_t*)cd->data + id * rb;
+        const int64_t sb = rad_host::rowoff(sc, id, E / G);
+        for (int64_t i = 0; i < E; ++i) {
+            int code;
+            if (bits == 8) {
+                code = cdt == RAD_I8 ? (int)(int8_t)row[i] : (int)row[i];
+            } else {
+                const int u = (row[i >> 1] >> ((i & 1) * 4)) & 15;
+                code = cdt == RAD_I4 ? (u ^ 8) - 8 : u;
+            }
+            const float v = tab ? lut[code] : (float)code;
+            const float y = (v * rad_load_f32(sc->data, sc->dtype, sb + (i / G) * ss)) * mult;
+            rad_store_f32(x->data, x->dtype, xb + i * xs, y);
+        }
+    }
+    return RAD_OK;
+}
+
+static const RadConstraint cHostEmbedPlanes[] = {
+    C_EQ("n_embd", 256), C_EQ("group", 32), C_IN("dtype", "bf16"),
 };
 
 static const RadKernelInfo kKernels[] = {
@@ -224,6 +340,12 @@ static const RadKernelInfo kKernels[] = {
         "n 1024, ratio 2, f32 entries; ring >= ratio; no M-RoPE components",
         "f32 k/tail/stage, i32 pos/cu/sidx/bt/page/bpos/nc",
         R4D_PRIO_ONLY, cMetalQsaWork, r4d_rad_qsa_work, nullptr, nullptr, nullptr, nullptr),
+    { "host_embed_planes_ds41", "embed_lookup_planes", "vocab",
+      "affine-plane gather from the mapped table, specialised for bf16 output",
+      "n_embd 256, group 32, bf16 out; every other form uses libref",
+      "u4 codes, f16 scales, i8 codebook (other dtypes: generic fallback)",
+      RAD_DOMAIN_HOST, 60, ROW(cHostEmbedPlanes), NOTUNE,
+      nullptr, nullptr, r4d_host_embed_planes, nullptr, nullptr, nullptr, nullptr },
 };
 
 static const RadPluginInfo kInfo = {

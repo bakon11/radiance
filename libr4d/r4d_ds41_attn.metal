@@ -1455,7 +1455,7 @@ struct DsGateA { long hp, kp, vp, wst, op, mp; int n, hc, rows, has_mask; float 
         return;
     }
     const long rh = (long)r * a->hp + base, rk = (long)r * a->kp + base, rv = (long)r * a->vp;
-    const float* ws = w + (long)s * a->n * a->wst;
+    const device float* ws = w + (long)s * a->n * a->wst;
     if (tid == 0) {
         float sh = 0.0f, sk = 0.0f, dot = 0.0f;
         int i = 0;
@@ -1506,7 +1506,7 @@ struct DsQrtA { long xp, rows; int n, block, fmt, sc; };
     const long row = (long)(gid / (uint)nb);
     const int blk = (int)(gid % (uint)nb);
     if (row >= a->rows) return;
-    ushort* r = x + row * a->xp;
+    device ushort* r = x + row * a->xp;
     const int c0 = blk * a->block;
     float amax = 0.0f;
     for (int i = 0; i < a->block; ++i) {
@@ -1811,7 +1811,7 @@ struct DsEmbA { long ts, rb, sp, ss, xp, V, voff, M; u32 cdt, sdt, tdt; int E, G
  * the scalar key/dim order, so its arithmetic is the slice-81 kernel's. */
 #define DS_ATTN_INVALID 0xffffffffu
 
-template <int HG, int NKMAX, int NT>
+template <int HG, int NKMAX, int NT, bool QH>
 static inline void ds_attn_mh_body(device const ushort* q, device const ushort* wc,
                                    device const int* wbt, device const int* wused,
                                    device const ushort* cc, device const int* cbt,
@@ -1820,9 +1820,15 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
                                    device ushort* out, constant DsAttnA* a,
                                    uint grp, uint tid,
                                    threadgroup float* sp, threadgroup u32* koff,
-                                   threadgroup float* red, threadgroup uint4* qv,
-                                   threadgroup float* e4,
+                                   threadgroup float* red, threadgroup void* qraw,
+                                   threadgroup void* e4raw,
                                    threadgroup float* smx, threadgroup float* sden) {
+    threadgroup float* qf = (threadgroup float*)qraw;
+    threadgroup half* qh = (threadgroup half*)qraw;
+    threadgroup float* e4 = (threadgroup float*)e4raw;
+    threadgroup half* e4h = (threadgroup half*)e4raw;
+#define QV(h, d) (QH ? (float)qh[(h) * 512 + (d)] : qf[(h) * 512 + (d)])
+#define EV(idx) (QH ? (float)e4h[(idx)] : e4[(idx)])
     const uint nH = (uint)a->H / (uint)HG;
     const uint m = grp / nH, hg = grp % nH;
     if (m >= (uint)a->M) return;
@@ -1834,12 +1840,12 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
     lr = lr < 0 ? 0 : (lr >= a->M ? a->M - 1 : lr);
     const long first = pos[lr * a->ps] + 1 - (long)wused[(long)s * a->wus];
     const int nk = a->nk, win = a->win;
-    threadgroup ushort* qs = (threadgroup ushort*)qv;
     for (int j = (int)tid; j < HG * 512; j += NT) {
         const int h = j >> 9, d = j & 511;
-        qs[j] = q[lm * a->qr + (long)(hh0 + (uint)h) * 512L + d];
+        const float qv = ds_bf(q[lm * a->qr + (long)(hh0 + (uint)h) * 512L + d]);
+        if (QH) qh[j] = half(qv); else qf[j] = qv;
     }
-    if (tid < 256) e4[tid] = ds_e4m3(tid);
+    if (tid < 256) { const float ev = ds_e4m3(tid); if (QH) e4h[tid] = half(ev); else e4[tid] = ev; }
     const device uchar* cc8 = (const device uchar*)cc;
     const device ushort* cc16 = (const device ushort*)cc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1866,7 +1872,7 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
         koff[k] = off;
         float d[HG];
         if (off == DS_ATTN_INVALID) {
-            for (int h = 0; h < HG; ++h) sp[h * NKMAX + k] = -INFINITY;
+            for (int h = 0; h < HG; ++h) sp[k * HG + h] = -INFINITY;
             continue;
         }
 #pragma unroll
@@ -1882,15 +1888,14 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
                 const float k6 = ds_bf_lo(kv.w), k7 = ds_bf_hi(kv.w);
 #pragma unroll
                 for (int h = 0; h < HG; ++h) {
-                    const uint4 qq = qv[h * 64 + (d0 >> 3)];
-                    d[h] = fma(ds_bf_lo(qq.x), k0, d[h]);
-                    d[h] = fma(ds_bf_hi(qq.x), k1, d[h]);
-                    d[h] = fma(ds_bf_lo(qq.y), k2, d[h]);
-                    d[h] = fma(ds_bf_hi(qq.y), k3, d[h]);
-                    d[h] = fma(ds_bf_lo(qq.z), k4, d[h]);
-                    d[h] = fma(ds_bf_hi(qq.z), k5, d[h]);
-                    d[h] = fma(ds_bf_lo(qq.w), k6, d[h]);
-                    d[h] = fma(ds_bf_hi(qq.w), k7, d[h]);
+                    d[h] = fma(QV(h, d0 + 0), k0, d[h]);
+                    d[h] = fma(QV(h, d0 + 1), k1, d[h]);
+                    d[h] = fma(QV(h, d0 + 2), k2, d[h]);
+                    d[h] = fma(QV(h, d0 + 3), k3, d[h]);
+                    d[h] = fma(QV(h, d0 + 4), k4, d[h]);
+                    d[h] = fma(QV(h, d0 + 5), k5, d[h]);
+                    d[h] = fma(QV(h, d0 + 6), k6, d[h]);
+                    d[h] = fma(QV(h, d0 + 7), k7, d[h]);
                 }
             }
         } else if (a->lf8) {
@@ -1898,54 +1903,52 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
                 const device uint4* kp = (const device uint4*)(cc8 + off);
 #pragma unroll 1
                 for (int g = 0; g < 32; ++g) {
-                    const float ksc = e4[cc8[off + 512 + g]];
+                    const float ksc = EV(cc8[off + 512 + g]);
                     const uint4 cv = kp[g];
                     float kv[16];
-                    kv[0] = e4[cv.x & 255u] * ksc;
-                    kv[1] = e4[(cv.x >> 8) & 255u] * ksc;
-                    kv[2] = e4[(cv.x >> 16) & 255u] * ksc;
-                    kv[3] = e4[(cv.x >> 24) & 255u] * ksc;
-                    kv[4] = e4[cv.y & 255u] * ksc;
-                    kv[5] = e4[(cv.y >> 8) & 255u] * ksc;
-                    kv[6] = e4[(cv.y >> 16) & 255u] * ksc;
-                    kv[7] = e4[(cv.y >> 24) & 255u] * ksc;
-                    kv[8] = e4[cv.z & 255u] * ksc;
-                    kv[9] = e4[(cv.z >> 8) & 255u] * ksc;
-                    kv[10] = e4[(cv.z >> 16) & 255u] * ksc;
-                    kv[11] = e4[(cv.z >> 24) & 255u] * ksc;
-                    kv[12] = e4[cv.w & 255u] * ksc;
-                    kv[13] = e4[(cv.w >> 8) & 255u] * ksc;
-                    kv[14] = e4[(cv.w >> 16) & 255u] * ksc;
-                    kv[15] = e4[(cv.w >> 24) & 255u] * ksc;
+                    kv[0] = EV(cv.x & 255u) * ksc;
+                    kv[1] = EV((cv.x >> 8) & 255u) * ksc;
+                    kv[2] = EV((cv.x >> 16) & 255u) * ksc;
+                    kv[3] = EV((cv.x >> 24) & 255u) * ksc;
+                    kv[4] = EV(cv.y & 255u) * ksc;
+                    kv[5] = EV((cv.y >> 8) & 255u) * ksc;
+                    kv[6] = EV((cv.y >> 16) & 255u) * ksc;
+                    kv[7] = EV((cv.y >> 24) & 255u) * ksc;
+                    kv[8] = EV(cv.z & 255u) * ksc;
+                    kv[9] = EV((cv.z >> 8) & 255u) * ksc;
+                    kv[10] = EV((cv.z >> 16) & 255u) * ksc;
+                    kv[11] = EV((cv.z >> 24) & 255u) * ksc;
+                    kv[12] = EV(cv.w & 255u) * ksc;
+                    kv[13] = EV((cv.w >> 8) & 255u) * ksc;
+                    kv[14] = EV((cv.w >> 16) & 255u) * ksc;
+                    kv[15] = EV((cv.w >> 24) & 255u) * ksc;
 #pragma unroll
                     for (int h = 0; h < HG; ++h) {
-                        const uint4 q0 = qv[h * 64 + 2 * g];
-                        const uint4 q1 = qv[h * 64 + 2 * g + 1];
-                        d[h] = fma(ds_bf_lo(q0.x), kv[0], d[h]);
-                        d[h] = fma(ds_bf_hi(q0.x), kv[1], d[h]);
-                        d[h] = fma(ds_bf_lo(q0.y), kv[2], d[h]);
-                        d[h] = fma(ds_bf_hi(q0.y), kv[3], d[h]);
-                        d[h] = fma(ds_bf_lo(q0.z), kv[4], d[h]);
-                        d[h] = fma(ds_bf_hi(q0.z), kv[5], d[h]);
-                        d[h] = fma(ds_bf_lo(q0.w), kv[6], d[h]);
-                        d[h] = fma(ds_bf_hi(q0.w), kv[7], d[h]);
-                        d[h] = fma(ds_bf_lo(q1.x), kv[8], d[h]);
-                        d[h] = fma(ds_bf_hi(q1.x), kv[9], d[h]);
-                        d[h] = fma(ds_bf_lo(q1.y), kv[10], d[h]);
-                        d[h] = fma(ds_bf_hi(q1.y), kv[11], d[h]);
-                        d[h] = fma(ds_bf_lo(q1.z), kv[12], d[h]);
-                        d[h] = fma(ds_bf_hi(q1.z), kv[13], d[h]);
-                        d[h] = fma(ds_bf_lo(q1.w), kv[14], d[h]);
-                        d[h] = fma(ds_bf_hi(q1.w), kv[15], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 0), kv[0], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 1), kv[1], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 2), kv[2], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 3), kv[3], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 4), kv[4], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 5), kv[5], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 6), kv[6], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 7), kv[7], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 8), kv[8], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 9), kv[9], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 10), kv[10], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 11), kv[11], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 12), kv[12], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 13), kv[13], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 14), kv[14], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 15), kv[15], d[h]);
                     }
                 }
             } else {
 #pragma unroll 1
                 for (int d0 = 0; d0 < 512; ++d0) {
-                    const float kv = e4[cc8[off + d0]] * e4[cc8[off + 512 + (d0 >> 4)]];
+                    const float kv = EV(cc8[off + d0]) * EV(cc8[off + 512 + (d0 >> 4)]);
 #pragma unroll
                     for (int h = 0; h < HG; ++h)
-                        d[h] = fma(ds_bf(qs[h * 512 + d0]), kv, d[h]);
+                        d[h] = fma(QV(h, d0), kv, d[h]);
                 }
             }
         } else {
@@ -1959,19 +1962,18 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
                 const float k6 = ds_bf_lo(kv.w), k7 = ds_bf_hi(kv.w);
 #pragma unroll
                 for (int h = 0; h < HG; ++h) {
-                    const uint4 qq = qv[h * 64 + (d0 >> 3)];
-                    d[h] = fma(ds_bf_lo(qq.x), k0, d[h]);
-                    d[h] = fma(ds_bf_hi(qq.x), k1, d[h]);
-                    d[h] = fma(ds_bf_lo(qq.y), k2, d[h]);
-                    d[h] = fma(ds_bf_hi(qq.y), k3, d[h]);
-                    d[h] = fma(ds_bf_lo(qq.z), k4, d[h]);
-                    d[h] = fma(ds_bf_hi(qq.z), k5, d[h]);
-                    d[h] = fma(ds_bf_lo(qq.w), k6, d[h]);
-                    d[h] = fma(ds_bf_hi(qq.w), k7, d[h]);
+                    d[h] = fma(QV(h, d0 + 0), k0, d[h]);
+                    d[h] = fma(QV(h, d0 + 1), k1, d[h]);
+                    d[h] = fma(QV(h, d0 + 2), k2, d[h]);
+                    d[h] = fma(QV(h, d0 + 3), k3, d[h]);
+                    d[h] = fma(QV(h, d0 + 4), k4, d[h]);
+                    d[h] = fma(QV(h, d0 + 5), k5, d[h]);
+                    d[h] = fma(QV(h, d0 + 6), k6, d[h]);
+                    d[h] = fma(QV(h, d0 + 7), k7, d[h]);
                 }
             }
         }
-        for (int h = 0; h < HG; ++h) sp[h * NKMAX + k] = d[h] * a->scale;
+        for (int h = 0; h < HG; ++h) sp[k * HG + h] = d[h] * a->scale;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     /* max over scores per head, floored at -1e30 (a NaN never wins) */
@@ -1979,7 +1981,7 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
     for (int h = 0; h < HG; ++h) mx[h] = -1e30f;
     for (int k = (int)tid; k < nk; k += NT) {
         for (int h = 0; h < HG; ++h) {
-            const float v = sp[h * NKMAX + k];
+            const float v = sp[k * HG + h];
             if (mx[h] < v) mx[h] = v;
         }
     }
@@ -2002,13 +2004,13 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int k = (int)tid; k < nk; k += NT) {
         for (int h = 0; h < HG; ++h)
-            sp[h * NKMAX + k] = (koff[k] != DS_ATTN_INVALID) ? precise::exp(sp[h * NKMAX + k] - smx[h]) : 0.0f;
+            sp[k * HG + h] = (koff[k] != DS_ATTN_INVALID) ? precise::exp(sp[k * HG + h] - smx[h]) : 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if ((int)tid < HG) {
         const int h = (int)tid;
         float sum = 0.0f;
-        for (int k = 0; k < nk; ++k) sum = sum + sp[h * NKMAX + k];
+        for (int k = 0; k < nk; ++k) sum = sum + sp[k * HG + h];
         sum = sum + precise::exp(sink[(long)(hh0 + (uint)h) * a->sks] - smx[h]);
         sden[h] = sum;
     }
@@ -2023,7 +2025,7 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
             if (off == DS_ATTN_INVALID) continue;
             const float kv = ds_bf(wc[off + tid]);
             for (int h = 0; h < HG; ++h) {
-                const float pk = sp[h * NKMAX + k];
+                const float pk = sp[k * HG + h];
                 if (pk != 0.0f) {
                     const float prod = pk * kv;
                     acc[h] = acc[h] + prod;
@@ -2035,11 +2037,11 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
                 const u32 off = koff[k];
                 if (off == DS_ATTN_INVALID) continue;
                 bool any = false;
-                for (int h = 0; h < HG; ++h) if (sp[h * NKMAX + k] != 0.0f) any = true;
+                for (int h = 0; h < HG; ++h) if (sp[k * HG + h] != 0.0f) any = true;
                 if (!any) continue;
-                const float kv = e4[cc8[off + tid]] * e4[cc8[off + 512 + (tid >> 4)]];
+                const float kv = EV(cc8[off + tid]) * EV(cc8[off + 512 + (tid >> 4)]);
                 for (int h = 0; h < HG; ++h) {
-                    const float pk = sp[h * NKMAX + k];
+                    const float pk = sp[k * HG + h];
                     if (pk != 0.0f) {
                         const float prod = pk * kv;
                         acc[h] = acc[h] + prod;
@@ -2051,11 +2053,11 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
                 const u32 off = koff[k];
                 if (off == DS_ATTN_INVALID) continue;
                 bool any = false;
-                for (int h = 0; h < HG; ++h) if (sp[h * NKMAX + k] != 0.0f) any = true;
+                for (int h = 0; h < HG; ++h) if (sp[k * HG + h] != 0.0f) any = true;
                 if (!any) continue;
                 const float kv = ds_bf(cc16[off + tid]);
                 for (int h = 0; h < HG; ++h) {
-                    const float pk = sp[h * NKMAX + k];
+                    const float pk = sp[k * HG + h];
                     if (pk != 0.0f) {
                         const float prod = pk * kv;
                         acc[h] = acc[h] + prod;
@@ -2068,6 +2070,9 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
             out[lm * a->outr + (long)(hh0 + (uint)h) * 512L + tid] = ds_bf16(acc[h] / sden[h]);
     }
 }
+
+#undef QV
+#undef EV
 
 #define DS_ATTN_MH_KERNEL(NAME, HG, NKMAX, NT)                                                 \
 [[kernel]] void NAME(device const ushort* q [[buffer(0)]], device const ushort* wc [[buffer(1)]], \
@@ -2082,10 +2087,304 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
     threadgroup u32 koff[(NKMAX)];                                                                 \
     threadgroup float red[(HG) * ((NT) / 32)];                                                     \
     threadgroup float e4[256];                                                                     \
-    threadgroup uint4 qv[(HG) * 64];                                                               \
+    threadgroup float qf[(HG) * 512];                                                               \
     threadgroup float smx[(HG)];                                                                   \
     threadgroup float sden[(HG)];                                                                  \
-    ds_attn_mh_body<HG, NKMAX, NT>(q, wc, wbt, wused, cc, cbt, sel, pos, cu, sink, out, a, grp, tid, \
-                                   sp, koff, red, qv, e4, smx, sden);                              \
+    ds_attn_mh_body<HG, NKMAX, NT, false>(q, wc, wbt, wused, cc, cbt, sel, pos, cu, sink, out, a, grp, tid, \
+                                   sp, koff, red, (threadgroup void*)qf, (threadgroup void*)e4, smx, sden);                              \
 }
 DS_ATTN_MH_KERNEL(ds_attn_sparse_sink_mh4_768, 4, 768, 640)
+
+#define DS_ATTN_MH8_KERNEL(NAME, NT)                                                           \
+[[kernel]] void NAME(device const ushort* q [[buffer(0)]], device const ushort* wc [[buffer(1)]], \
+                     device const int* wbt [[buffer(2)]], device const int* wused [[buffer(3)]],  \
+                     device const ushort* cc [[buffer(4)]], device const int* cbt [[buffer(5)]],  \
+                     device const int* sel [[buffer(6)]], device const int* pos [[buffer(7)]],     \
+                     device const int* cu [[buffer(8)]], device const float* sink [[buffer(9)]],   \
+                     device ushort* out [[buffer(10)]], constant DsAttnA* a [[buffer(11)]],        \
+                     uint grp [[threadgroup_position_in_grid]],                                    \
+                     uint tid [[thread_index_in_threadgroup]]) {                                   \
+    threadgroup float sp[8 * 640];                                                                 \
+    threadgroup u32 koff[640];                                                                     \
+    threadgroup float red[8 * ((NT) / 32)];                                                        \
+    threadgroup half e4[256];                                                                      \
+    threadgroup half qh[8 * 512];                                                                  \
+    threadgroup float smx[8];                                                                      \
+    threadgroup float sden[8];                                                                     \
+    ds_attn_mh_body<8, 640, NT, true>(q, wc, wbt, wused, cc, cbt, sel, pos, cu, sink, out, a, grp, tid, \
+                                      sp, koff, red, (threadgroup void*)qh, (threadgroup void*)e4, smx, sden); \
+}
+DS_ATTN_MH8_KERNEL(ds_attn_sparse_sink_mh8_640, 640)
+
+/* ==== nax ==== */
+/* ================================ slice 93: Metal 4 matmul2d sparse attention ================================ */
+#if __METAL_VERSION__ >= 400
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+namespace ds_nax {
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+#define DSNX_UNROLL _Pragma("clang loop unroll(full)")
+
+template <typename T>
+using frag = vec<T, 8>;
+
+inline short2 frag_home(ushort l) {
+    return short2(short((l & 8) + ((l & 1) << 2)), short(((l & 16) >> 2) | ((l >> 1) & 3)));
+}
+
+template <typename T>
+inline void frag_get_q(thread frag<T>& f, const device T* p, int ld, int c, short2 home) {
+    const device T* q = p + (ulong)home.y * ld + (c + home.x);
+    DSNX_UNROLL for (short e = 0; e < 8; ++e) f[e] = q[(e >> 2) * 8 * ld + (e & 3)];
+}
+
+inline void frag_put_out(thread const frag<float>& f, device bfloat* p, int ld, int c, short2 home) {
+    device bfloat* q = p + (ulong)home.y * ld + (c + home.x);
+    DSNX_UNROLL for (short e = 0; e < 8; ++e) q[(e >> 2) * 8 * ld + (e & 3)] = bfloat(f[e]);
+}
+
+template <bool TA, bool TB>
+inline void mma_16x32(thread frag<float>& lo, thread frag<float>& hi,
+                      thread const frag<bfloat>& a, thread const frag<bfloat>& b0,
+                      thread const frag<bfloat>& b1) {
+    constexpr auto shape = matmul2d_descriptor(
+        16, 32, 16, TA, TB, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<shape, execution_simdgroup> op;
+    auto left = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto right = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto acc = op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(left)>,
+        metal::remove_addrspace_t<decltype(right)>, float>();
+    DSNX_UNROLL for (short e = 0; e < 8; ++e) {
+        left[e] = a[e];
+        right[e] = b0[e];
+        right[8 + e] = b1[e];
+        acc[e] = lo[e];
+        acc[8 + e] = hi[e];
+    }
+    op.run(left, right, acc);
+    DSNX_UNROLL for (short e = 0; e < 8; ++e) {
+        lo[e] = acc[e];
+        hi[e] = acc[8 + e];
+    }
+}
+
+inline float row_max(float v) {
+    v = max(v, simd_shuffle_xor(v, ushort(1)));
+    return max(v, simd_shuffle_xor(v, ushort(8)));
+}
+inline float row_sum(float v) {
+    v += simd_shuffle_xor(v, ushort(1));
+    return v + simd_shuffle_xor(v, ushort(8));
+}
+
+template <bool LF8>
+inline bfloat4 load_key4(const device bfloat* wc_bf, const device uchar* cc8,
+                         const device bfloat* cc_bf, uint koff, int kmode, int dim,
+                         threadgroup float* e4) {
+    if (kmode < 0) return bfloat4(bfloat(0.0f), bfloat(0.0f), bfloat(0.0f), bfloat(0.0f));
+    if (kmode == 0) {
+        return *reinterpret_cast<const device bfloat4*>(wc_bf + koff + dim);
+    }
+    if (LF8) {
+        const float ksc = e4[cc8[koff + 512 + (dim >> 4)]];
+        const device uchar* p = cc8 + koff + dim;
+        return bfloat4(bfloat(e4[p[0]] * ksc), bfloat(e4[p[1]] * ksc),
+                       bfloat(e4[p[2]] * ksc), bfloat(e4[p[3]] * ksc));
+    }
+    return *reinterpret_cast<const device bfloat4*>(cc_bf + koff + dim);
+}
+
+template <bool LF8>
+inline void ds_attn_sparse_sink_nax_impl(device const ushort* q, device const ushort* wc,
+    device const int* wbt, device const int* wused, device const ushort* cc,
+    device const int* cbt, device const int* sel, device const int* pos,
+    device const int* cu, device const float* sink, device ushort* out,
+    constant DsAttnA* a, uint2 tg, uint s, uint lane,
+    threadgroup float* partial, threadgroup int* kmode, threadgroup uint* koff,
+    threadgroup float* e4) {
+    using namespace ds_nax;
+    const uint mrow = tg.y;
+    const uint h0 = tg.x * 16u;
+    if (mrow >= (uint)a->M) return;
+    const long lm = (long)mrow;
+    const int sq = ds_seq_of_row(cu, a->cs, a->S, lm);
+    const long p = pos[lm * a->ps];
+    long lr = (long)cu[(long)(sq + 1) * a->cs] - 1;
+    lr = lr < 0 ? 0 : (lr >= a->M ? a->M - 1 : lr);
+    const long first = pos[lr * a->ps] + 1 - (long)wused[(long)sq * a->wus];
+    frag<float> acc[4][2];
+    float m[2], l[2];
+    for (int i = (int)(s * 32u + lane); i < 256; i += 128) e4[i] = ds_e4m3(i);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const device bfloat* qb = reinterpret_cast<const device bfloat*>(q);
+    const device bfloat* wb = reinterpret_cast<const device bfloat*>(wc);
+    const device uchar* cc8 = reinterpret_cast<const device uchar*>(cc);
+    const device bfloat* cb = reinterpret_cast<const device bfloat*>(cc);
+    // Q pointer per sgroup: lm row, h0 heads, s-group dim slice.
+    const device bfloat* qbase = qb + (ulong)lm * a->qr + (long)h0 * 512ul + (int)s * 128;
+    const short2 home = frag_home(ushort(lane));
+    frag<bfloat> qf[8];
+    DSNX_UNROLL for (short t = 0; t < 8; ++t) {
+        frag_get_q(qf[t], qbase, 512, 16 * t, home);
+    }
+    DSNX_UNROLL for (short c = 0; c < 4; ++c) acc[c][0] = acc[c][1] = frag<float>(0.0f);
+    m[0] = m[1] = -3.4028234663852886e38f;
+    l[0] = l[1] = 0.0f;
+    const int nk = a->nk, win = a->win;
+    const int d0 = int(s) * 128;
+    for (int j0 = 0; j0 < nk; j0 += 32) {
+        if (s == 0u) {
+            const int j = j0 + int(lane);
+            int mode = -1;
+            uint o = 0;
+            if (j < nk) {
+                if (j < win) {
+                    const long jj = p - win + 1 + j;
+                    const long r = jj - first;
+                    if (jj >= 0 && r >= 0 && r / a->bs < a->nwbt) {
+                        const long blk = wbt[(long)sq * a->wbtr + (r / a->bs) * a->wbtc];
+                        if (blk >= 0 && blk < a->nwblk) {
+                            mode = 0; o = (uint)((blk * a->bs + r % a->bs) * 512L);
+                        }
+                    }
+                } else if (a->comp) {
+                    const long c = sel[lm * a->selr + (long)(j - win) * a->selc];
+                    if (c >= 0) {
+                        const long col = (c * a->ratio) / a->cbs;
+                        if (col < a->ncbt) {
+                            const long blk = cbt[(long)sq * a->cbtr + col * a->cbtc];
+                            if (blk >= 0 && blk < a->ncblk) {
+                                mode = 1;
+                                o = (uint)((blk * a->cbs + (c * a->ratio) % a->cbs) * (long)a->cslot);
+                            }
+                        }
+                    }
+                }
+            }
+            kmode[lane] = mode;
+            koff[lane] = o;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        frag<float> lo_s = frag<float>(0.0f), hi_s = frag<float>(0.0f);
+        DSNX_UNROLL for (short t = 0; t < 8; ++t) {
+            const int dim = d0 + int(home.x) + 16 * t;
+            const int k0 = int(home.y), k1 = 8 + int(home.y), k2 = 16 + int(home.y), k3 = 24 + int(home.y);
+            const bfloat4 a0 = load_key4<LF8>(wb, cc8, cb, koff[k0], kmode[k0], dim, e4);
+            const bfloat4 a1 = load_key4<LF8>(wb, cc8, cb, koff[k1], kmode[k1], dim, e4);
+            const bfloat4 a2 = load_key4<LF8>(wb, cc8, cb, koff[k2], kmode[k2], dim, e4);
+            const bfloat4 a3 = load_key4<LF8>(wb, cc8, cb, koff[k3], kmode[k3], dim, e4);
+            const frag<bfloat> b0 = frag<bfloat>(a0, a1);
+            const frag<bfloat> b1 = frag<bfloat>(a2, a3);
+            mma_16x32<false, true>(lo_s, hi_s, qf[t], b0, b1);
+        }
+        DSNX_UNROLL for (short e = 0; e < 8; ++e) {
+            partial[((int)s * 32 + (int)lane) * 16 + (int)e] = lo_s[e];
+            partial[((int)s * 32 + (int)lane) * 16 + 8 + (int)e] = hi_s[e];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sc[16];
+        DSNX_UNROLL for (short i = 0; i < 16; ++i) {
+            const int li = (int)lane * 16 + (int)i;
+            const float v = ((partial[li] + partial[32 * 16 + li]) +
+                             partial[64 * 16 + li]) + partial[96 * 16 + li];
+            const int col = (i < 8 ? 0 : 16) + int(home.x) + (i & 3);
+            sc[i] = (kmode[col] >= 0) ? (v * a->scale) : -3.4028234663852886e38f;
+        }
+        float factor[2];
+        DSNX_UNROLL for (short h = 0; h < 2; ++h) {
+            float bmax = -3.4028234663852886e38f;
+            DSNX_UNROLL for (short i = 0; i < 4; ++i) bmax = max(bmax, max(sc[4 * h + i], sc[8 + 4 * h + i]));
+            const float new_max = max(m[h], row_max(bmax));
+            factor[h] = (m[h] > -3.4028234663852886e38f) ? precise::exp(m[h] - new_max) : 0.0f;
+            m[h] = new_max;
+        }
+        frag<bfloat> p1[2], p2[2];
+        float bsum[2] = {0.0f, 0.0f};
+        DSNX_UNROLL for (short i = 0; i < 16; ++i) {
+            const short e = i & 7, h = e >> 2, kb = (i < 8) ? 0 : 1;
+            const float pv = (sc[i] > -3.4028234663852886e38f) ? precise::exp(sc[i] - m[h]) : 0.0f;
+            bsum[h] += pv;
+            const bfloat b1 = bfloat(pv);
+            p1[kb][e] = b1;
+            p2[kb][e] = bfloat(pv - float(b1));
+        }
+        DSNX_UNROLL for (short h = 0; h < 2; ++h) l[h] = l[h] * factor[h] + row_sum(bsum[h]);
+        if (!simd_all(factor[0] == 1.0f && factor[1] == 1.0f)) {
+            DSNX_UNROLL for (short c = 0; c < 4; ++c) {
+                DSNX_UNROLL for (short e = 0; e < 8; ++e) {
+                    acc[c][0][e] *= factor[e >> 2];
+                    acc[c][1][e] *= factor[e >> 2];
+                }
+            }
+        }
+        DSNX_UNROLL for (short kb = 0; kb < 2; ++kb) {
+            const int kA = 16 * kb + int(home.y);
+            const int kB = 16 * kb + int(home.y) + 8;
+            DSNX_UNROLL for (short c = 0; c < 4; ++c) {
+                const int dim0 = d0 + 32 * c + int(home.x);
+                const int dim1 = dim0 + 16;
+                const bfloat4 va0 = load_key4<LF8>(wb, cc8, cb, koff[kA], kmode[kA], dim0, e4);
+                const bfloat4 vb0 = load_key4<LF8>(wb, cc8, cb, koff[kB], kmode[kB], dim0, e4);
+                const bfloat4 va1 = load_key4<LF8>(wb, cc8, cb, koff[kA], kmode[kA], dim1, e4);
+                const bfloat4 vb1 = load_key4<LF8>(wb, cc8, cb, koff[kB], kmode[kB], dim1, e4);
+                const frag<bfloat> v0 = frag<bfloat>(va0, vb0);
+                const frag<bfloat> v1 = frag<bfloat>(va1, vb1);
+                mma_16x32<false, false>(acc[c][0], acc[c][1], p1[kb], v0, v1);
+                mma_16x32<false, false>(acc[c][0], acc[c][1], p2[kb], v0, v1);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const device float* sinkp = sink;
+    device bfloat* outb = reinterpret_cast<device bfloat*>(out);
+    float scale_out[2];
+    DSNX_UNROLL for (short h = 0; h < 2; ++h) {
+        const float sk = sinkp[(long)(h0 + (uint)home.y + 8u * (uint)h) * a->sks];
+        const float top = (sk > m[h]) ? sk : m[h];
+        const float af = (m[h] > -3.4028234663852886e38f) ? precise::exp(m[h] - top) : 0.0f;
+        const float es = precise::exp(sk - top);
+        scale_out[h] = af / fma(l[h], af, es);
+    }
+    device bfloat* obase = outb + (ulong)lm * a->outr + (long)h0 * 512ul + d0;
+    DSNX_UNROLL for (short c = 0; c < 4; ++c) {
+        DSNX_UNROLL for (short j = 0; j < 2; ++j) {
+            frag<float> o = acc[c][j];
+            DSNX_UNROLL for (short e = 0; e < 8; ++e) o[e] *= scale_out[e >> 2];
+            frag_put_out(o, obase, 512, 32 * c + 16 * j, home);
+        }
+    }
+}
+
+}  // namespace ds_nax
+
+#define DSNX_KARGS \
+    device const ushort* q [[buffer(0)]], device const ushort* wc [[buffer(1)]], \
+    device const int* wbt [[buffer(2)]], device const int* wused [[buffer(3)]], \
+    device const ushort* cc [[buffer(4)]], device const int* cbt [[buffer(5)]], \
+    device const int* sel [[buffer(6)]], device const int* pos [[buffer(7)]], \
+    device const int* cu [[buffer(8)]], device const float* sink [[buffer(9)]], \
+    device ushort* out [[buffer(10)]], constant DsAttnA* a [[buffer(11)]], \
+    uint2 tg [[threadgroup_position_in_grid]], uint s [[simdgroup_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]]
+[[kernel, max_total_threads_per_threadgroup(128)]] void ds_attn_sparse_sink_nax_lf8(DSNX_KARGS) {
+    threadgroup float partial[4][32][16];
+    threadgroup int kmode[32];
+    threadgroup uint koff[32];
+    threadgroup float e4[256];
+    ds_nax::ds_attn_sparse_sink_nax_impl<true>(q, wc, wbt, wused, cc, cbt, sel, pos, cu, sink, out, a, tg, s, lane,
+                                               &partial[0][0][0], kmode, koff, e4);
+}
+[[kernel, max_total_threads_per_threadgroup(128)]] void ds_attn_sparse_sink_nax_bf(DSNX_KARGS) {
+    threadgroup float partial[4][32][16];
+    threadgroup int kmode[32];
+    threadgroup uint koff[32];
+    threadgroup float e4[256];
+    ds_nax::ds_attn_sparse_sink_nax_impl<false>(q, wc, wbt, wused, cc, cbt, sel, pos, cu, sink, out, a, tg, s, lane,
+                                                &partial[0][0][0], kmode, koff, e4);
+}
+#undef DSNX_KARGS
+#endif
