@@ -1,6 +1,6 @@
 # 96 — Decode ≥ 40, II: glue fusion, MoE decode GEMV, host embed
 
-**Status:** done — floors met (quiet `bat96u`: prefill 589.62 / decode 38.98 / code 52.33; stretch 40/54 missed); not merged
+**Status:** merged — review **merge** (`2026-12-22T22-55-49-692Z-night-96-decode-40-2-1797978905385.json`); `mac/metal` fast-forward to `3ed0e4ad`; tip gate `5dd4561352faa697` PASS (on `3ed0e4ad`); quiet `bat96u`: prefill 589.62 / decode 38.98 / code 52.33 (floors met; stretch 40/54 missed).
 **Size:** M–L · **Base:** `mac/metal` @ `86361ca0` (95 merged: `b5b3e673`, tip gate `45255581a15d530e` PASS; base tree gated — no new pre-gate) · **Branch:** `night/96-decode-40-2` · **Do NOT merge into `mac/metal`**.
 
 ## Where we stand (merged, quiet)
