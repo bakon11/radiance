@@ -57,7 +57,8 @@ was taken before the final attention choice; the 91d baseline quiet prefill is 2
   the MoE occupancy win here.
 - Attention (`attn_sparse_sink`): Metal 4 tensor attention (descriptor 16/32, bf16, online softmax)
   was **2.4× faster in the row bench** (`m93/test_attn_nax`) and cut this row to 427 ms, but its
-  reduction order changed the doc-2337 battery text; reverted for exactness. Scalar `mh4` was
+  reduction order changed the doc-2337 battery text; its kernels and pipeline were removed from
+  the tree in 93b (no compiled dead code). Scalar `mh4` was
   specialised to float q with the same arithmetic (`1265 ms`), then an `mh8` kernel (8 heads/TG,
   half q/e4, NKMAX 640, 32,448 B shared) brought it to 875 ms without changing outputs.
 - `embed_lookup_planes`: DeepSeek Engram table is 103 GiB mapped (`u4` codes, `f16` scale,
@@ -89,3 +90,24 @@ was taken before the final attention choice; the 91d baseline quiet prefill is 2
   3.261e-09 / 2.831e-05 / 4.184e-05 / 2.490e-05; 70/70 on `rec91c_attn`).
 - `rec74.rkb --all-rows --max-cases 1`: 30 checked, 29 passed, 1 failed (pre-existing libref
   host `mhc_mix` hc=8 mismatch; unchanged).
+- `data/kbench_rows/rec93b_prefill.rkb --all-rows -v` (93b, 8 cases, 16 checked / 16 passed / 0
+  failed, worst rel_l2 1.008e-03): dense `gemm_nt_ggml` q5_K/q6_K/q8_0 and `logits_gemm_ggml`
+  q6_K at M=68 N=200 K=512/288 (encoded native blocks; M=68 = 64+4 and N=200 = 128+72 exercise
+  partial M/N tiles of the Metal 4 matmul2d kernels); MoE `moe_gemm_ggml` iq2_xxs token and
+  iq3_xxs sorted at M=65 N=200 K=512 n_expert=24 top_k=24 (T=1560 >= 24*ne -> prefill
+  expert-grid matmul2d); `attn_sparse_sink` M=65 H=64 window=16 ratio0 and ratio2 topk16 with
+  `latent_format=e4m3_e4m3_16` (mh8 path, nk=16/32 <=640). MoE weights are native U8 blocks
+  drawn from bytes 0..63 so their f16 scales stay finite (arbitrary bytes include inf/NaN f16).
+
+## Risks / limits
+
+- `mh8` (`ds_attn_sparse_sink_mh8_640`) stages q and the E4M3 table in half (`QH=true`):
+  E4M3 (3 mantissa bits, exp -9..8) is exact in half; bf16 q is exact only inside half's normal
+  range `[2^-14, 65504]` (zero too). The six battery contents stay within that range; models or
+  inputs with q outside it can round differently and need `QH=false` (f32 q).
+- `r4d_host_embed_planes` now zero-fills token ids outside `[voff, voff+V)` (including `>= V` on
+  the whole vocabulary), matching the generic Metal/HIP plane kernels; libref's host reference
+  still pre-scans `>= V` as a caller error, so an exact kbench replay of that edge uses the host
+  harness, not the reference row.
+- The profile ms are synchronized per-op (`profile-ops: true`) and inflated; shares, not
+  absolute timings, are comparable with an unprofiled run.
