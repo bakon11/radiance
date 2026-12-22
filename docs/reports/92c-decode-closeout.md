@@ -3,7 +3,7 @@
 **Branch:** `night/92c-decode-closeout` (base `night/92b-decode-verify-step-fixes` @ `a6c4e037`; not merged into `mac/metal`).
 **Code commits:** `e1b03556` (extent + grid guard, Metal trace naming `ds_mhc_mix_part_q`, host boundary check); `aca6a3fe` (slim guard: `__int128` extent/grid math, grid check before buffer sizing).
 **Baseline gate:** `gate92c-pre.json` PASS digest `88a557b248ced157` (`2026-12-22T11:55:04.186Z`, 176.8 s; `build-host`/`build-mac`/`smoke-mac` passed) — read before first edit/Mac build; waited for `mac_free_93b`.
-**Final Harbor gate:** `gate92c-final.json` PASS digest `e12c95f1d919dc43` (`2026-12-22T12:53:22.308Z`, 31.5 s; `build-host`/`build-mac`/`smoke-mac` passed) on commit `5b8c0631` (code + report/Result/MEMORY).
+**Final Harbor gate:** `gate92c-final.json` PASS digest `e12c95f1d919dc43` (`2026-12-22T12:53:22.308Z`, 31.5 s; `build-host`/`build-mac`/`smoke-mac` passed) on commit `5b8c0631` (code + report/Result/MEMORY). Re-run on docs-only commit `da2f9d9f`: PASS digest `3be47f380543fa1d` (`2026-12-22T12:54:41.073Z`, 26.3 s; `gate92c-final2.json`).
 
 ## Outcome
 

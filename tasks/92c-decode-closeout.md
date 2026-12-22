@@ -1,6 +1,6 @@
 # 92c — Decode verify close-out: guard the gg_xf_convert edge, prove the qsplit kernel ran, move ≥40 on
 
-**Status:** done — close-out branch `night/92c-decode-closeout`, Harbor gate PASS digest `e12c95f1d919dc43` on `5b8c0631`; awaiting merge review (no merge into `mac/metal`).
+**Status:** done — close-out branch `night/92c-decode-closeout`, Harbor gate PASS digest `3be47f380543fa1d` on docs commit `da2f9d9f` (prior PASS `e12c95f1d919dc43` on code+docs `5b8c0631`); awaiting merge review (no merge into `mac/metal`).
 **Size:** M · **Base:** `night/92b-decode-verify-step-fixes` @ `0a02abd1` · **Branch:** `night/92c-decode-closeout` · **Do NOT merge into `mac/metal`**.
 
 ## Why
@@ -50,7 +50,7 @@ The reviewer's points, quoted:
 
 - **Baseline gate:** `/home/don/.hermes/cache/scratch/gate92c-pre.json` verdict `pass`, digest `88a557b248ced157` (`2026-12-22T11:55:04.186Z`, `build-host`/`build-mac`/`smoke-mac` passed); read before first edit/Mac build; waited for `mac_free_93b`.
 - **Code commits:** `e1b03556` (extent/grid guard, Metal trace naming `ds_mhc_mix_part_q`, host boundary check), `aca6a3fe` (slim `__int128` guard, grid check before buffer sizing).
-- **Final Harbor gate:** `gate92c-final.json` PASS digest `e12c95f1d919dc43` (`2026-12-22T12:53:22.308Z`, 31.5 s; `build-host`/`build-mac`/`smoke-mac` passed) on commit `5b8c0631` (code+report/Result/MEMORY); no merge into `mac/metal`.
+- **Final Harbor gate:** `gate92c-final.json` PASS digest `e12c95f1d919dc43` (`2026-12-22T12:53:22.308Z`, 31.5 s; `build-host`/`build-mac`/`smoke-mac` passed) on commit `5b8c0631` (code+report/Result/MEMORY); re-run on docs commit `da2f9d9f` PASS digest `3be47f380543fa1d` (`2026-12-22T12:54:41.073Z`, 26.3 s; `gate92c-final2.json`); no merge into `mac/metal`.
 - **Close-out result (no perf target; convention column A = `predicted_n/predicted_ms × 1000` primary, field `predicted_per_second` second):**
   - doc 2337 spec-ON quiet decode **36.413 n/ms** (`128 / 3515.229 ms`; field 36.1285) — **≥40 NOT met — moved to slice 94** (no regression vs 92b 36.40).
   - prefill **257.7695 n/ms** (`2337 / 9066.2397 ms`) — ≥257.2 met.
