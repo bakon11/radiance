@@ -70,7 +70,7 @@ was taken before the final attention choice; the 91d baseline quiet prefill is 2
 - MSL4 strictness: explicit `thread`/`device` qualifiers added to existing ggml/attn helper params
   so the same source compiles under `MTLLanguageVersion4_0`; no arithmetic change.
 
-## Quiet measurements on the final tree (all `:8020`, TF `requests_running` 0 pre/post; TF token counters unchanged)
+## Quiet measurements on the slice-93 tree (`:8020`, TF `requests_running` 0 pre/post; TF token counters unchanged)
 
 - Battery `bat_mh8.json`: `START 2026-12-22T11:28:51Z` / `END 11:29:04Z`. Six contents
   byte-identical to `m90_battery.json`. doc prefill `2337 / 4413.2 ms = 529.5 tok/s`; doc decode
@@ -83,6 +83,30 @@ was taken before the final attention choice; the 91d baseline quiet prefill is 2
   91d, not 3.9×; remaining dominant costs are still MoE 1.41 s, dense 0.89 s and scalar attention
   0.88 s, and compensated dense + scalar attention were needed for the byte-identical battery.
 
+### 93c quiet re-measure on the 93b tree (same six contents; no kernel changes)
+
+Same `mac_battery.py`, same six contents, `:8020` up only for each run and killed after; TF
+`:8000` never stopped/restarted. Quiet rule: `tensorfold:requests_running` == 0 at pre / start /
+end (sampled every 0.2 s during the run, max observed 0; TF's authenticated `/v1/models` polls
+from 192.168.1.215 continue but no inference request is running). Six contents byte-identical to
+`m90_battery.json` in all four rows (`cache_n=0` for doc).
+
+| run | warmups | quiet window UTC | doc 2337 prefill | doc decode A | code 128 A |
+|---|---|---:|---:|---:|---|
+| `bat93c2` | none | `15:57:18Z` → `15:57:34Z` | `2337/7488.0 ms = 312.10 tok/s` | `128/3569.6 ms = 35.86 n/ms` | `128/2627.8 ms = 48.71 n/ms` |
+| `bat93c3` | 2 doc rows same serve | `16:00:07Z` → `16:00:28Z` | `2337/4332.8 ms = 539.37 tok/s` | `128/3567.0 ms = 35.88 n/ms` | `128/2645.1 ms = 48.39 n/ms` |
+| `bat93c4` | 2 doc rows same serve | `16:03:26Z` → `16:03:47Z` | `2337/4330.8 ms = 539.62 tok/s` | `128/3618.2 ms = 35.38 n/ms` | `128/2671.4 ms = 47.92 n/ms` |
+| `bat93c5` | 2 doc rows same serve | `16:07:13Z` → `16:07:34Z` | `2337/4334.1 ms = 539.22 tok/s` | `128/3625.7 ms = 35.30 n/ms` | `128/2673.1 ms = 47.88 n/ms` |
+
+The no-warmup fresh-serve row is cold post-reboot (`312.10` tok/s, matching the 93b 300–330
+observation); the two-doc-row warmups (a leading-space 2338-token prompt so the measured
+2337-token row does not hit prefix cache) bring prefill to 539.22–539.62 tok/s, meeting the
+≥529.4 floor. **Decode floors are still missed in every quiet row**: doc decode 35.30–35.88
+(floor 36.4) and code 128 47.88–48.71 (floor 49.4); the 93 rows 36.50 / 49.48 remain the last
+to meet them. No "no regression" claim is made here for 93b/93c; JSONs: host
+`~/.hermes/cache/scratch/m93b/bat93c{2,3,4,5}.json` (+ `.quiet.json`, `.tfmon`), Mac
+`~/m93b/bat93c{2,3,4,5}.json`.
+
 ## kbench (Mac, libref oracle)
 
 - `rows_ggml.rkb --all-rows --max-cases 1`: 22 checked, 22 passed, worst rel_l2 1.824e-06.
@@ -90,14 +114,22 @@ was taken before the final attention choice; the 91d baseline quiet prefill is 2
   3.261e-09 / 2.831e-05 / 4.184e-05 / 2.490e-05; 70/70 on `rec91c_attn`).
 - `rec74.rkb --all-rows --max-cases 1`: 30 checked, 29 passed, 1 failed (pre-existing libref
   host `mhc_mix` hc=8 mismatch; unchanged).
-- `data/kbench_rows/rec93b_prefill.rkb --all-rows -v` (93b, 8 cases, 16 checked / 16 passed / 0
-  failed, worst rel_l2 1.008e-03): dense `gemm_nt_ggml` q5_K/q6_K/q8_0 and `logits_gemm_ggml`
-  q6_K at M=68 N=200 K=512/288 (encoded native blocks; M=68 = 64+4 and N=200 = 128+72 exercise
-  partial M/N tiles of the Metal 4 matmul2d kernels); MoE `moe_gemm_ggml` iq2_xxs token and
-  iq3_xxs sorted at M=65 N=200 K=512 n_expert=24 top_k=24 (T=1560 >= 24*ne -> prefill
-  expert-grid matmul2d); `attn_sparse_sink` M=65 H=64 window=16 ratio0 and ratio2 topk16 with
-  `latent_format=e4m3_e4m3_16` (mh8 path, nk=16/32 <=640). MoE weights are native U8 blocks
-  drawn from bytes 0..63 so their f16 scales stay finite (arbitrary bytes include inf/NaN f16).
+- `data/kbench_rows/rec93b_prefill.rkb` — `--all-rows -v` (93b, 8 cases, 16 checked / 16 passed / 0
+  failed, worst rel_l2 1.008e-03 on the 93c rebuilt Mac; rerun `~/m93b/kbench93c.log`): dense
+  `gemm_nt_ggml` q5_K/q6_K/q8_0 and `logits_gemm_ggml` q6_K at M=68 N=200 K=512/288 (encoded
+  native blocks; M=68 = 64+4 and N=200 = 128+72 exercise partial M/N tiles of the Metal 4
+  matmul2d kernels); MoE `moe_gemm_ggml` iq2_xxs token and iq3_xxs sorted at M=65 N=200 K=512
+  n_expert=24 top_k=24 (T=1560 >= 24*ne -> prefill expert-grid matmul2d); `attn_sparse_sink`
+  M=65 H=64 window=16 ratio0 and ratio2 topk16 with `latent_format=e4m3_e4m3_16` (mh8 path,
+  nk=16/32 <=640). MoE weights are native U8 blocks drawn from bytes 0..63 so their f16 scales
+  stay finite (arbitrary bytes include inf/NaN f16). The checked-in manifest
+  `data/kbench_rows/rec93b_prefill.md` lists all 8 cases (op, M/N/K, types, T/n_expert/top_k,
+  attention window/ratio/topk/latent_format, operand shapes/dtypes, encodings, seeds).
+  Re-record check on the rebuilt Mac: `rad-kbench --home build/radiance_home --kernels
+  libr4d,libref --fixture data/kbench_rows/rec93b_prefill.rkb --ref libref --rerecord
+  ~/m93b/rec93c_rerec.rkb` prints `recorded 8 case(s) ... (0 dropped)`; `cmp -s` is 0 and both
+  files sha256 `17b3a95649c638161ddde1cc4ad12a71d385cf1c9afe5a0a8b2030c2c0a929b1`
+  (`~/m93b/rerec93c.log`).
 
 ## Risks / limits
 

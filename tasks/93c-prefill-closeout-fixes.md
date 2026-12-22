@@ -1,6 +1,6 @@
 # 93c — Prefill close-out fixes: re-measure the floors quietly, make the rec93b fixture re-derivable
 
-**Status:** in progress
+**Status:** done — quiet re-measure: doc prefill floor met with 2 doc-row warmups (539.22–539.62), decode floors still missed (35.30–35.88 / 47.88–48.71); manifest + byte-identical rerecord added.
 **Size:** S · **Base:** `night/93b-prefill-closeout` @ `278f119b` (gate `998485c38d084acb` on `d2c95997`) · **Branch:** `night/93c-prefill-closeout-fixes` · **Do NOT merge into `mac/metal`**.
 
 ## Why
@@ -39,3 +39,25 @@ No perf chase (≥ 1000 prefill stays with slice 94); no change to prefill/decod
 - `tasks/93b-prefill-closeout.md` (status: reject → superseded by 93c)
 - `docs/reports/93-prefill-profile.md` (new quiet battery row + wording)
 - `data/kbench_rows/rec93b_prefill.*` (generator or manifest)
+- `MEMORY.md`
+
+## Result
+
+- **Baseline gate:** `gate93c-pre.json` verdict **PASS**, digest **`421d8b0854d68016`** on `865dc839` (build-host 177/177, 799.0 s cold build; build-mac 54.4 s; smoke-mac 0.5 s; 854 s total, started 15:39:51Z).
+- **Rebuilt Mac tree:** `scripts/mac/mac-build.sh` rc 0 (93c diff is docs/manifest only; no kernel or code change vs 93b). All kbench/battery commands below ran on `~/ai/src/radiance-mac` after this rebuild.
+- **kbench (`rec93b_prefill.rkb`):** `cd ~/ai/src/radiance-mac && ./build/bin/rad-kbench --home build/radiance_home --kernels libr4d,libref --fixture data/kbench_rows/rec93b_prefill.rkb --all-rows` → **`16 checked, 16 passed, 0 failed, 0 skipped, 0 diverged, 0 capped. worst rel_l2 = 1.008e-03`** (Mac `~/m93b/kbench93c.log`, host `~/.hermes/cache/scratch/m93b/kbench93c.log`).
+- **Fixture re-derivable:** `data/kbench_rows/rec93b_prefill.md` is the checked-in manifest for the 8 cases (name, op, M/N/K, `type`/`dtype`, T/n_expert/top_k, attention window/ratio/topk/latent_format, operand shapes/dtypes, encodings, seeds, sha256). Re-record check on the rebuilt Mac: `./build/bin/rad-kbench --home build/radiance_home --kernels libr4d,libref --fixture data/kbench_rows/rec93b_prefill.rkb --ref libref --rerecord ~/m93b/rec93c_rerec.rkb` → `recorded 8 case(s) to .../rec93c_rerec.rkb with libref's answers (0 dropped)`; `cmp -s` against the fixture returns **0**; both files sha256 **`17b3a95649c638161ddde1cc4ad12a71d385cf1c9afe5a0a8b2030c2c0a929b1`** (`~/m93b/rerec93c.log`).
+- **Battery (Mac, `:8020` per run killed after; TF `:8000` never stopped/restarted; six contents byte-identical to `m90_battery.json` in every row, doc `cache_n=0`):**
+
+| run | quiet window UTC (`requests_running` pre/start/end; sampled max) | warmups | doc 2337 prefill | doc decode A | code 128 A |
+|---|---|---:|---:|---:|---:|
+| `bat93c2` | `15:57:18Z` → `15:57:34Z` (0/0/0; pre+mid+post) | none | `2337/7488.0 ms = 312.10 tok/s` | `128/3569.6 ms = 35.86 n/ms` | `128/2627.8 ms = 48.71 n/ms` |
+| `bat93c3` | `16:00:07Z` → `16:00:28Z` (0/0/0; max 0) | 2 doc rows | `2337/4332.8 ms = 539.37 tok/s` | `128/3567.0 ms = 35.88 n/ms` | `128/2645.1 ms = 48.39 n/ms` |
+| `bat93c4` | `16:03:26Z` → `16:03:47Z` (0/0/0; max 0) | 2 doc rows | `2337/4330.8 ms = 539.62 tok/s` | `128/3618.2 ms = 35.38 n/ms` | `128/2671.4 ms = 47.92 n/ms` |
+| `bat93c5` | `16:07:13Z` → `16:07:34Z` (0/0/0; max 0) | 2 doc rows | `2337/4334.1 ms = 539.22 tok/s` | `128/3625.7 ms = 35.30 n/ms` | `128/2673.1 ms = 47.88 n/ms` |
+
+  Quiet rule (`curl -s http://127.0.0.1:8000/metrics | grep '^tensorfold:requests_running '` == 0 at start and end) held in every row; `bat93c3`–`bat93c5` also sampled every 0.2 s across the whole window (max 0). TF's only authenticated traffic during these windows was `GET /v1/models` polls from 192.168.1.215 (no inference request; TF logs). The two doc-row warmups are same-serve requests with a leading-space 2338-token prompt (the measured doc row is 2337 tokens, so no prefix-cache hit).
+- **Floors — honest result (no "no regression" claim):** doc prefill **≥529.4 met** on the two-doc-warmup rows (`bat93c3`–`bat93c5`, 539.22–539.62); the no-warmup fresh-serve post-reboot row `bat93c2` was cold at **312.10** (miss, in line with 93b's 300–330 post-reboot observation). Decode floors **still missed in every genuinely quiet row**: doc decode 35.30–35.88 vs **36.4** floor and code 128 47.88–48.71 vs **49.4** floor (best decode row is also `bat93c2` at 35.86 / 48.71, which misses); 93's 36.50 / 49.48 remain the last rows meeting them. No kernel/decode code changed between 93 and 93b/93c.
+- **JSON paths:** host `~/.hermes/cache/scratch/m93b/bat93c{2,3,4,5}.json` (+ `.quiet.json`, `.tfmon`), Mac `~/m93b/bat93c{2,3,4,5}.json`; logs `~/m93b/kbench93c.log`, `~/m93b/rerec93c.log`.
+- **Wording fixed:** `tasks/93b-prefill-closeout.md` status/Result state the miss and point at the 93c rows; `docs/reports/93-prefill-profile.md` adds the 93c re-measure table + manifest/rerecord check.
+- **Final Harbor gate:** pending (recorded after this commit; see follow-up pointer commit).
