@@ -1,6 +1,6 @@
 # 91c — Decode step cost: close the review, hit ≥40, prove every new symbol
 
-**Status:** done — gate `c21737c5cedddb0f` PASS (see Result; branch pushed, NOT merged)
+**Status:** blocked — merge review verdict **reject** (2026-12-22, `00-42-31-216Z-night-91c-…json`, see `91d-decode-closeout`); gate `c21737c5cedddb0f` PASS.
 **Size:** L · **Base:** `night/91b-decode-step-cost-fixes` @ `2eff4203` · **Branch:** `night/91c-decode-step-cost-final` · **Do NOT merge into `mac/metal`**.
 
 ## Why
