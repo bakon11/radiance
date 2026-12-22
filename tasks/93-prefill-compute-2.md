@@ -34,7 +34,7 @@ What exists already: dense tile `gg_tile_dense64` (BM=64×128-col threadgroup, M
 
 - `libr4d/r4d_ds41_*.metal`, `libr4d/r4d_ds41_*_metal.mm`, `libr4d/r4d_ds41_ggml_metal_rows.cpp`, `libr4d/r4d_plugin.h`, `libr4d/r4d_selftest.cpp`
 - `core/**` only if a host-side prefill path needs it (name it in Result)
-- `data/kbench_rows/*`, `docs/reports/93-prefill-profile.md`, `tasks/93-prefill-compute-2.md`, `MEMORY.md`
+- `data/kbench_rows/*`, `docs/reports/93-prefill-profile.md`, `docs/reports/tf-metal-kernel-notes.md`, `tasks/93-prefill-compute-2.md`, `MEMORY.md`
 
 ## Ops notes
 

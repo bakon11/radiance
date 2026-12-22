@@ -104,8 +104,6 @@ static const char* const kPipeNames[P_COUNT] = {
 
 static id<MTLLibrary> g_lib = nil;
 static id<MTLComputePipelineState> g_pipes[P_COUNT];
-static id<MTLComputePipelineState> g_pipe_nax_lf8 = nil;
-static id<MTLComputePipelineState> g_pipe_nax_bf = nil;
 static std::once_flag g_init_once;
 static bool g_init_ok = false;
 
@@ -145,20 +143,6 @@ static void metal_init() {
                 if (!g_pipes[i]) { mlog_err(e2); ok = false; }
             }
             g_init_ok = ok;
-            if (ok) {
-                NSError* e3 = nil;
-                id<MTLFunction> fl = [g_lib newFunctionWithName:@"ds_attn_sparse_sink_nax_lf8"];
-                if (fl) {
-                    g_pipe_nax_lf8 = [dev newComputePipelineStateWithFunction:fl error:&e3];
-                    if (!g_pipe_nax_lf8) mlog_err(e3);
-                }
-                e3 = nil;
-                id<MTLFunction> fb = [g_lib newFunctionWithName:@"ds_attn_sparse_sink_nax_bf"];
-                if (fb) {
-                    g_pipe_nax_bf = [dev newComputePipelineStateWithFunction:fb error:&e3];
-                    if (!g_pipe_nax_bf) mlog_err(e3);
-                }
-            }
         }
     });
 }
@@ -486,17 +470,6 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
     args.cslot = comp ? (int32_t)(cslots / ratio) : 0;
     args.lf8 = lf8 ? 1 : 0; args.comp = comp ? 1 : 0; args.scale = scale;
     const bool small = args.nk <= 768;
-    /* Prefill rows (M >= 64): 16 heads per threadgroup on Metal 4 tensor units (slice 93). */
-    if (!g_init_ok) metal_init();
-    id<MTLComputePipelineState> pn = lf8 ? g_pipe_nax_lf8 : g_pipe_nax_bf;
-    if (small && pn && q->shape[0] >= 64 && (H % 16) == 0 && false) {
-        const int rc = rad_metal_dispatch(s, (__bridge void*)pn, bufs, offs, 11, &args,
-                                          sizeof args, (uint32_t)(H / 16),
-                                          (uint32_t)q->shape[0], 128, 1);
-        if (rc < 0) std::fprintf(stderr, "[libr4d metal] attn_sparse_sink: launch %s",
-                                 rad_strerror(rc));
-        return rc;
-    }
     /* Prefill rows (M >= 64): 8 heads per threadgroup share one KV read per key (slice 93). */
     if (small && q->shape[0] >= 64 && (H % 8) == 0 && args.nk <= 640) {
         const uint64_t g8 = (uint64_t)q->shape[0] * (uint64_t)(H / 8);

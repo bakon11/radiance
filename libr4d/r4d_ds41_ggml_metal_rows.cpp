@@ -114,12 +114,9 @@ static int r4d_host_embed_planes(const RadArgs* a, RadStream) {
     if (!bits) return RAD_E_DTYPE;
     if (tab && (cdt == RAD_I4 || cdt == RAD_I8 || rad_tensor_numel(tb) < (int64_t)1 << bits))
         return RAD_E_DTYPE;
-    const int64_t rb = rad_dtype_bytes(cdt, E), M = rad_tensor_numel(x) / E;
-    if (rb <= 0 || M <= 0 || rad_tensor_numel(tok) < M) return RAD_E_SHAPE;
-    if (voff == 0 && a->world_size <= 1)
-        for (int64_t m = 0; m < M; ++m)
-            if (rad_host::ld_int(tok->dtype, tok->data, rad_host::offlin(tok, m)) >= V)
-                return RAD_E_INVAL;
+    const int64_t rb = rad_dtype_bytes(cdt, E), nx = rad_tensor_numel(x), M = nx / E;
+    if (rb <= 0 || M <= 0 || nx % E || rad_tensor_numel(tok) < M) return RAD_E_SHAPE;
+    /* Out-of-range ids are zero rows, as the generic Metal and HIP kernels do (no pre-scan error). */
 
     const int64_t ss = rad_host::laststride(sc);
     const bool fast = cdt == RAD_U4 && sc->dtype == RAD_F16 && (!tab || tb->dtype == RAD_I8) &&

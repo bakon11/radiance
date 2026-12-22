@@ -8,10 +8,11 @@ Method: config copy of `deploy/mac/mac-daily.yaml` with `profile-ops: true`, `RA
 single `doc_prompt.txt` request `max_tokens=1` on `:8020`; first dump taken after the prefill step.
 `--profile-ops` restores per-op synchronisations (transcript line: "not comparable with an
 unprofiled run"); absolute ms are inflated, shares and the three dominant families are the signal.
-The profile table also sums small negative `dev` event-pair rows (sub-resolution pairs); the family
-sum is `total` 4157.8 ms in `prof_final.log`.
+The profile table also sums small negative `dev` event-pair rows (sub-resolution pairs); the
+dump's own `total` is 4157.817 ms (`prof_final.log`), and the 35 rounded family rows in
+`prof_final_fams.txt` sum to 4157.9 ms (0.1 ms rounding).
 
-## Final tree family totals (doc 2337 prefill step, profiled sum 4157.8 ms)
+## Final tree family totals (doc 2337 prefill step; dump total 4157.817 ms, rounded rows 4157.9 ms)
 
 | family | ms | calls | note |
 |---|---:|---:|---|
@@ -29,7 +30,8 @@ sum is `total` 4157.8 ms in `prof_final.log`.
 | `rope_rows_roundtrip` | 28.0 | 104 | |
 | `mhc_post_collapse_rmsnorm` | 23.7 | 156 | |
 | `moe_gather` | 22.6 | 80 | |
-| other (< 25 ms each) | 130.0 | — | stream_gate_add, index_candidates, swiglu_clamped, mhc_post, cast, ... |
+| other (remaining 21 families, < 25 ms each) | 4.2 | — | stream_gate_add, index_candidates, swiglu_clamped, mhc_post, cast, ... (raw rows; includes the small negative event-pair rows) |
+| **total** | **4157.9** | | sum of all 35 rounded family rows; dump `total` 4157.817 (±0.1 rounding) |
 
 Top individual rows (same dump): `gemm_nt N=5120 K=15360` 103.6 ms; `embed_lookup_ggml token_embd`
 72.3 ms; `embed_lookup_planes` 39.7 + 35.4 ms; `moe_gemm_ggml N=4608 K=5120 iq3_xxs` 34.6 ms;

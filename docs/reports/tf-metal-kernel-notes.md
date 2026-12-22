@@ -32,8 +32,7 @@ Borrow ideas, not code; credit TensorFold in any Result.
 
 ## Why this matters for Radiance
 
-- Our `libr4d/r4d_ds41_ggml.metal` has **zero** `simdgroup_matrix` / `matmul2d` hits: every
-  GEMM/GEMV is thread-level FMA. TF's prefill is built on the M5 tensor path end to end.
+- **Pre-93 baseline:** our `libr4d/r4d_ds41_ggml.metal` had **zero** `simdgroup_matrix` / `matmul2d` hits: every GEMM/GEMV was thread-level FMA. Slice 93 added Metal 4 `matmul2d` 64x128x32 prefill kernels for dense `gemm_nt_ggml` (half decode, dense hi+lo compensation) and MoE `moe_gemm_ggml` (expert grid); every decode-band row above M=16 stays thread-level FMA. TF's prefill is built on the M5 tensor path end to end.
 - The TF recipe is: (1) decode weights on the fly into an int8 threadgroup tile, (2) quantize
   activations to int8 per **128-column** block with a per-row float scale, (3) `matmul2d`
   int8×int8→int32 with 8 simdgroups, (4) apply per-block weight scale + `su` vectors + routing
