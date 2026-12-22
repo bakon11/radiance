@@ -47,3 +47,49 @@
 - `libr4d/r4d_plugin.h` (if new helper signatures)
 - `data/kbench_rows/` (fixture + manifest if a new kernel path is entered)
 - `docs/reports/95-decode-profile.md` or `docs/reports/96-decode-profile-2.md`, `tasks/96-decode-40-2.md`, `MEMORY.md`
+
+## Result
+
+Kept, exact (six battery contents byte-identical to `m90_battery.json`):
+
+- `libr4d/r4d_ds41_ggml_metal_rows.cpp` — decode-side host embed (`M < 512`) runs
+  `min(M, 8)` threads instead of 1, overlapping the per-row mapped page faults (93 did the
+  same for `M ≥ 512`).
+- `core/runtime/rowprefetch.cpp` — inline `row_prefetch()` (≤ 1024 hints) collects its
+  merged page runs and issues `MADV_WILLNEED` from 4 threads when there are ≥ 64 runs;
+  Darwin madvise ~3 µs a run, 240-run verify gather 0.69 → 0.29–0.34 ms (standalone
+  `madvtest3`, 285 GB container).
+
+Profile (q=6 verify step, 1593 calls, `prof_before`/`prof_after`/`prof_final`): host
+`embed_lookup_planes` 3.03 → 2.63 → 1.92 ms; other op rows and the op-sum
+(28.98 / 28.14 / 28.53 ms) within profile sync noise ±0.3–0.5 ms. Table and method:
+`docs/reports/96-decode-profile-2.md`.
+
+Tried, not shipped: MoE iq2/iq3 decode GEMV with the grid table staged in threadgroup
+memory (`tpt 256`; `diff=0` everywhere; iq2 gate_up 0.310 vs 0.318 ms, iq3 0.316 vs
+0.330 ms, slower on down K=2304) — a new Metal kernel name would need a kbench fixture for
+~0.2 ms/step. 95's reverted attempts not repeated. Host launch cost measured
+(`lbench.mm`): 8.2 µs a launch in one command buffer (CPU encode 0.16 µs), so glue/launch
+count (~1,300 launches/step) is the remaining lever and needs real op fusion.
+
+Quiet acceptance row `bat96u` (Mac `~/m96/bat96u.json`, host `m96/`; TF `requests_running`
+0 pre/mid/post and sampled max 0; UTC 2026-12-22T22:19:09Z→22:19:22Z; `:8020` killed after;
+no warmup): serve log `already held 338.29 GiB` / `elastic 146.53 GiB` (TF's own pinned
+residency, `pinned_memory_bytes 322631465800`; `inactive_pages=10619003` ≈ 170 GiB page
+cache warm). Column A (`predicted_n/predicted_ms`): doc prefill
+`2337 / 3963.5381 ms = 589.62 tok/s` (≥ 589.0 ✅), doc decode
+`128 / 3284.0419 ms = 38.98 n/ms` (≥ 38.9 ✅; 40.0 ✗), code
+`128 / 2445.8031 ms = 52.33 n/ms` (≥ 52.3 ✅; 54.0 ✗); draft doc 205/88 = 94 baseline;
+six contents byte-identical to `m90_battery.json`. Low-held rows in the same session
+(held 179.1–179.4 GiB, elastic 305.4–305.7) read prefill 587.1–588.5 / decode
+38.94–39.05 / code 52.27–52.42; a base-tree A/B at the same state (`base96a`, held 179.36)
+read 589.30 / 38.96 / 52.32, so prefill is ±0.3 % run noise and its path is untouched.
+
+kbench unchanged: `rows_ggml` 22/22 (1.824e-6), `rec78` 40/40 (4.418e-5),
+`rec91c_attn_m3` 56/56 (3.261e-9), `rec91c_attn` 144/144 (4.507e-5), `rec74` 29/30
+(2.520e-3, pre-existing `mhc_mix` hc=8), `rec74 --op index` 10/10, `rec93b_prefill` 16/16
+(1.008e-3); no new kernel name.
+
+Harbor: code/report commit `2ce96f10` gate **`70d9cc3bb5d43abf` PASS** (build-host,
+build-mac, smoke-mac all passed, `m96/gateA.json`); the final tip gate (on this doc commit)
+is recorded by the parent's merge record. No merge into `mac/metal`.
