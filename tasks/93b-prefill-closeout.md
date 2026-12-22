@@ -52,6 +52,7 @@ The reviewer's points, quoted:
 
 ## Result
 
+- **Final Harbor gate:** `radiance-mac` **PASS** digest **`0f9c80496e2d0ea2`** (build-host 177/177, build-mac, smoke-mac `radiance-on-mac-ok`; 28.4 s, evidence `2026-12-22T15-15-21-928Z-radiance-mac-0f9c80496e2d0ea2.json`), branch `night/93b-prefill-closeout` pushed to `fork` (not merged).
 - **Baseline gate:** `gate93b-pre.json` verdict **PASS**, digest **`277e0fae02fa03cd`** (build-host 177/177 33.3 s, build-mac, smoke-mac `radiance-on-mac-ok`; 42.9 s total).
 - **kbench coverage (`data/kbench_rows/rec93b_prefill.rkb`, committed synthetic 8-case fixture, libref oracle):** `rad-kbench --home build/radiance_home --kernels libr4d,libref --fixture ~/m93b/rec93b_prefill.rkb --all-rows` → **`16 checked, 16 passed, 0 failed, 0 skipped, 0 diverged, 0 capped. worst rel_l2 = 1.008e-03`**. Cases enter the new paths: `gemm_nt_ggml` q5_K/q6_K/q8_0 M=68 N=200 K=512/288 (M=68=64+4 and N=200=128+72 partial matmul2d M/N tiles, `logits` q6_K too), `moe_gemm_ggml` iq2_xxs token and iq3_xxs sorted M=65 N=200 K=512 n_expert=24 top_k=24 (T=1560 >= 24*ne expert-grid matmul2d), `attn_sparse_sink` M=65 H=64 window=16 ratio0 and ratio2 topk16 `latent_format=e4m3_e4m3_16` (mh8, nk=16/32 <=640). MoE weights are native U8 blocks from bytes 0..63 so their f16 scales stay finite.
 - **kbench exact (quoted):**
