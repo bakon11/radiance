@@ -3,7 +3,7 @@
 **Branch:** `night/92b-decode-verify-step-fixes` (base `night/92-decode-verify-step` @ `ef0a4702`; not merged into `mac/metal`).
 **Code commit:** `cede6c08` (MoE float-x preconvert + rec78 qsplit kbench fixture); `2c816e95` (deleted callerless Metal advance).
 **Baseline gate:** `gate92b-pre.json` PASS digest `a0c2a33af210ed32` (read before first edit/Mac build).
-**Final Harbor gate:** `gate92b-final.json` PASS digest `481dc67c05701f23`, started `2026-12-22T10:01:31.128Z`, 26.6 s, steps `build-host`, `build-mac`, `smoke-mac`.
+**Final Harbor gate:** `gate92b-final.json` PASS digest `481dc67c05701f23` on code commit `cede6c08` (`2026-12-22T10:01:31.128Z`, 26.6 s, `build-host`/`build-mac`/`smoke-mac`). Re-run on the docs commit `9b9d9334` after committing this report/Result/MEMORY: PASS digest `c881428ba75f37d1` (`2026-12-22T10:07:25.633Z`, 26.2 s; a first retry `5e70b832d9e09599` failed on a flaky `sched_test`, passed standalone and on rerun). Docs-only commit follows.
 
 ## Outcome
 
