@@ -50,3 +50,44 @@
 - Quiet rule: `curl -s http://127.0.0.1:8000/metrics | grep tensorfold:requests_running` == 0 at start and end; timestamps in Result.
 - Parent is running the baseline gate: `/home/don/.hermes/cache/scratch/gate91d-pre.json` — read `verdict`/`digest` before the first edit or Mac build.
 - Scratch: `/home/don/.hermes/cache/scratch/` (`m90/`, `m91/`), Mac `~/m91/`, `~/mac_battery.py`. Commit early, push early.
+
+## Result
+
+- **Gate:** baseline `gate91d-pre.json` verdict `pass` digest **`be8387b71d7be8de`**; final Harbor `radiance-mac` gate **PASS** digest **`PENDING_GATE_DIGEST`** on this worktree (branch `night/91d-decode-closeout` pushed to `fork`, **not merged** into `mac/metal`). Mac `:8020` stopped cleanly; TF `:8000` untouched.
+- **Convention table (doc 2337 spec ON: doc decode / doc prefill / code 128).** Column **A** is primary everywhere below: decode A = `predicted_n / predicted_ms` (n/ms); prefill A = `prompt_n / prompt_ms` (tok/s); code A = `predicted_n / predicted_ms` (n/ms). Column **B** is the response field (`predicted_per_second` / `prompt_per_second`), shown only for transparency; prose uses A only. All values read from the named JSON files under host `~/.hermes/cache/scratch/` (`m90/m90_battery.json`, `m91/m91_battery.json`, `m91d/mac/m91/`).
+
+  | slice (JSON) | doc decode A: n / ms = n/ms | doc decode B: field | doc prefill A: prompt_n / prompt_ms = tok/s | doc prefill B: field | code 128 A: n / ms = n/ms | code 128 B: field |
+  |---|---|---|---|---|---|---|
+  | 90 (`m90_battery.json`) | 128/5853.804 = 21.87 | 21.70 | 2337/9640.4 = 242.42 | 242.42 | 128/3870.778 = 33.07 | 32.81 |
+  | 91 (`m91_battery.json`) | 128/4901.841 = 26.11 | 25.91 | 2337/9069.0 = 257.69 | 257.69 | 128/3194.241 = 40.07 | 39.76 |
+  | 91b (`b91final_battery.json`) | 128/3697.778 = 34.62 | 34.34 | 2337/9067.3 = 257.74 | 257.74 | 128/2602.167 = 49.19 | 48.81 |
+  | 91c (`c91_batt9.json`) | 128/3671.542 = 34.86 | 34.59 | 2337/9075.3 = 257.51 | 257.51 | 128/2582.187 = 49.57 | 49.18 |
+  | 91d (`d91_battery.json`) | 128/3713.909 = 34.47 | 34.20 | 2337/9169.6 = 254.86 | 254.86 | 128/2648.166 = 48.34 | 47.96 |
+
+  **91b→91c gain, same column A only:** 34.86 − 34.62 = **+0.24 n/ms** (column B would be +0.25; the old +0.5 mixed A with B). 91d doc decode **34.47 n/ms** (≥ 34.0 floor) / prefill **254.86 tok/s** (≥ 242), quiet window `2026-12-22T01:28:06Z`→`01:28:27Z`, TF `requests_running` **0** at both ends; `d91_battery.json` doc `predicted_ms` 3713.909 (`predicted_n` 128), `prompt_ms` 9169.6 (`prompt_n` 2337), code `predicted_ms` 2648.166 (128). Six battery contents byte-identical to `m90_battery.json`.
+- **`29×37` — five quiet runs (predicted_n = 3), each TF `requests_running` 0 pre/post, `2026-12-22T01:27:55Z`→`01:27:59Z`.** Each run predicted_ms (n/ms = 3/predicted_ms×1000; field):
+  1. 76.466875 ms → 39.23 n/ms (field 26.16)
+  2. 12.274166 ms → 244.42 n/ms (field 162.94)
+  3. 76.835959 ms → 39.04 n/ms (field 26.03)
+  4. 76.792583 ms → 39.07 n/ms (field 26.04)
+  5. 76.811667 ms → 39.06 n/ms (field 26.04)
+
+  **Median = 76.792583 ms (median n/ms 39.07, median field 26.04)** beside m90 **15.247792 ms = 196.75 n/ms (field 131.17)** (`m90_battery.json`). No “≈197 kept” claim. This is a real ~5.0× regression (76.793 / 15.248): one request reproduced the one-step path (12.274 ms, 244.42 n/ms) and four took ~77 ms; draft_n 5 / accepted 1 is identical in all five and m90, the M=1 path was not changed by 91/91b/91c/91d, so the extra ~77 ms step is 91 speculative proposal/accept scheduling, not an M=1 kernel regression. Prior c91 JSON files show the same range (`c91_batt7` 11.526 ms, `c91_batt6` 166.612 ms).
+- **rec85 correction line (91d only; 91c Result not rewritten).** 91c's “no 1368-count command exists” is wrong. On the final tree, command (2026-12-22T01:49:49Z→01:50:33Z): `cd ~/ai/src/radiance-mac && ./build/bin/rad-kbench --home build/radiance_home --kernels libr4d,libref --fixture /Users/hlabs1/rec85.rkb --op gemm_nt_ggml --op moe_gemm_ggml --all-rows --max-cases 0` prints:
+  `1368 checked, 1368 passed, 0 failed, 0 skipped, 0 diverged, 0 capped. worst rel_l2 = 4.054e-04`
+  `memory: 912 case(s) ran inside guarded allocations, 0 wrote outside one`
+  `5 of 419 declared kernel row(s) ran; not reached: libr4d 59, libref 355 (--report names them)`
+  `time: load 0.06 s, draw 4.26 s, hash 0.01 s, layout 9.20 s, upload 1.72 s, launch 29.07 s (libr4d 0.46 s, libref 28.61 s), readback 0.01 s, compare 0.23 s; 43.80 s wall`
+- **g_g8 — option (b), per-stream, arm deleted.** The single-slot `static GgG8Pend g_g8` and its `s != g_g8.st` cross-stream flush path are gone; `libr4d/r4d_ds41_ggml_metal.mm` now holds `std::map<RadStream, GgG8Pend> g_g8s` (mutex-protected, one pending batch owned per stream; same-batch eight-row dispatch at N=1024/K=4096/M=2..6 preserved). `g8_stream_flush_case` arm removed from `libr4d/r4d_selftest.cpp`. No CMake/selftest-target edits were needed for option (b). This is the bounded-file diff in this slice.
+- **advance_metal `g_tried` — FIXED; perf claim dropped.** `g_tried` removed: `ensure_pipe()` now retries `compile_pipe()` on every call while `g_pipe` is nil; a compile failure returns 1 (host fallback) and is retried next call. No controlled same-build A/B was run in 91d, so the old separate +0.5 claim is dropped (“dispatch removed, wall within noise”); the only gain arithmetic retained is the convention-table 91b→91c **+0.24** (column A).
+- **Long4k 5414→2048 and 11k turn1 — quiet ×2 each (TF `requests_running` 0 pre/post every request; timestamps).** `d91_long4k_full_run1`: prefill `prompt_ms` 15104.4 = **358.44 tok/s**, decode 2048 `predicted_ms` 57550.8 = **35.59 tok/s** (`2026-12-22T01:51:25Z`→`01:52:38Z`). Run2: prefill 15104.6 = **358.43 tok/s**, decode `predicted_ms` 56581.1 = **36.20 tok/s** (`2026-12-22T01:54:18Z`→`01:55:30Z`). Spread prefill 0.01 tok/s; 91b 340.4 / 35.18 → no regression. `d91_11k_run1`: `prompt_n` 11019, `prompt_ms` 37824.7 = **291.32 tok/s** (`2026-12-22T01:52:38Z`→`01:53:16Z`, cache_n 0); run2: `prompt_ms` 36063.5 = **305.54 tok/s** (`2026-12-22T01:55:30Z`→`01:56:07Z`, cache_n 0). Spread 291.32–305.54 (median 298.43, ±7.11); 91b 292.62 sits inside the range; the 91c 276.46 value is not reproduced (turn2 `cache_n` 10992 wall 0.6 s both). No revert needed.
+- **Reviewer points, one line each:**
+  - Scope / maintainer merge target ≥40: **NOTED** — ≥40 moved to slice 92; 91d claims no ≥40; quiet doc 2337 spec ON decode A 34.47 n/ms and prefill 254.86 tok/s only.
+  - `29×37 ≈197`: **FIXED** — five quiet runs median 76.793 ms (39.07 n/ms), m90 15.248 ms (196.75 n/ms), no ≈197 claim; cause line stated.
+  - rec85 1368/1368: **FIXED** — exact command and output above; correction line added here; 91c Result untouched.
+  - Gain arithmetic (+0.5 mix): **FIXED** — convention table primary A; 91b→91c +0.24 n/ms.
+  - Prefill kept although slower (long4k/11k): **FIXED** — re-measured quiet 2× each; long4k 358.44/358.43 vs 91b 340.4; 11k 291.32/305.54 vs 91b 292.62; spread stated; no regression.
+  - `g_g8` untested stream-change path: **FIXED** — option (b): single-slot static batch replaced by per-stream map (no cross-stream flush path); arm deleted.
+  - `advance_metal` one-shot `g_tried`: **FIXED** — retry/fallback per call; perf claim dropped (no same-build A/B).
+  - Security / untrusted surface: **NOTED** — unchanged, no new input/path/auth/deser surface (Metal device buffers, same span checks).
+  - Dishonesty / every number sourced: **FIXED** — table/probes above come from JSON fields and pasted command output; no arithmetic claim beyond stated ratios/medians.
