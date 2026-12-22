@@ -5,25 +5,14 @@
 
 namespace rad {
 
-#if defined(RAD_WITH_METAL) && RAD_WITH_METAL
-extern "C" int rad_step_advance_metal(const rad::AdvanceArgs* args, RadStream s);
-#endif
-
 int step_advance(const AdvanceArgs& a, RadStream s) {
     if (a.n_seq <= 0) return RAD_OK;
     /* Host backend streams are queues run by worker threads (device/host.cpp), and device memory
      * is host memory. Drain the stream first so the rows run where the kernel would in stream
      * order; otherwise they can read a sampled token or staged row whose copy is still queued.
-     * Unified memory (Metal) runs the kernel in stream order with the pass it patches; the host
-     * loop stays for the modes the Metal kernel leaves to it (tree/CAST/serial). */
+     * Unified memory (Metal) runs the host rows here: the Metal advance kernel syncs inside the
+     * op and measured slower on the verify step (A/B doc 3617 -> 3551 ms, slice 92). */
     if (device_is_host() || device_unified()) {
-#if defined(RAD_WITH_METAL) && RAD_WITH_METAL
-        if (device_unified()) {
-            const int rc = rad_step_advance_metal(&a, s);
-            if (rc == 0) return RAD_OK;
-            if (rc < 0) return rc;
-        }
-#endif
         RAD_TRY(rad_stream_sync(s));
         for (int i = 0; i < a.n_seq; ++i) adv_row(a, i);
         return RAD_OK;

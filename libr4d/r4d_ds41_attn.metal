@@ -974,6 +974,47 @@ static inline void ds_mix_part_body(device const ushort* h, device const float* 
         if (lane == 0) part[j] = s;
     }
 }
+/* Decode rows: one 32-lane threadgroup per (mix j, sg, row) so the grid has rows*8*(MIX+1) warps
+ * instead of rows*8; same lane chains and wave sum, so parts and bits match ds_mhc_mix_part. */
+template <int HC>
+static inline void ds_mix_part_q_body(device const ushort* h, device const float* fn,
+                                      device float* scratch, DsMixA a, long row, uint sg, uint q, uint lane) {
+    constexpr int MIX = HC * (HC + 2);
+    constexpr int Q = MIX + 1;
+    float acc = 0.0f;
+    const uint tid = sg * 32u + lane;
+    for (long i = (long)tid; i < (long)a.width; i += 256) {
+        const float v = ds_bf(h[row * a.hp + i]);
+        const float w = q < (uint)MIX ? fn[(long)q * a.fp + i] : v;
+        acc = acc + v * w;
+    }
+    const float s = ds_wave_sum(acc);
+    if (lane == 0) {
+        const long chunks = ((long)a.width + 1023) / 1024;
+        scratch[row * chunks * Q + (long)sg * Q + (long)q] = s;
+    }
+}
+[[kernel]] void ds_mhc_mix_part_q(device const ushort* h [[buffer(0)]], device const float* fn [[buffer(1)]],
+                                  device float* scratch [[buffer(2)]], constant DsMixA* a [[buffer(3)]],
+                                  uint grp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint lane = tid & 31u;
+    switch (a->hc) {
+        case 2: { constexpr int Q = 2 * 4 + 1; const uint q = grp % Q; const uint g1 = grp / Q;
+            ds_mix_part_q_body<2>(h, fn, scratch, *a, (long)(g1 >> 3), g1 & 7u, q, lane); break; }
+        case 3: { constexpr int Q = 3 * 5 + 1; const uint q = grp % Q; const uint g1 = grp / Q;
+            ds_mix_part_q_body<3>(h, fn, scratch, *a, (long)(g1 >> 3), g1 & 7u, q, lane); break; }
+        case 4: { constexpr int Q = 4 * 6 + 1; const uint q = grp % Q; const uint g1 = grp / Q;
+            ds_mix_part_q_body<4>(h, fn, scratch, *a, (long)(g1 >> 3), g1 & 7u, q, lane); break; }
+        case 5: { constexpr int Q = 5 * 7 + 1; const uint q = grp % Q; const uint g1 = grp / Q;
+            ds_mix_part_q_body<5>(h, fn, scratch, *a, (long)(g1 >> 3), g1 & 7u, q, lane); break; }
+        case 6: { constexpr int Q = 6 * 8 + 1; const uint q = grp % Q; const uint g1 = grp / Q;
+            ds_mix_part_q_body<6>(h, fn, scratch, *a, (long)(g1 >> 3), g1 & 7u, q, lane); break; }
+        case 7: { constexpr int Q = 7 * 9 + 1; const uint q = grp % Q; const uint g1 = grp / Q;
+            ds_mix_part_q_body<7>(h, fn, scratch, *a, (long)(g1 >> 3), g1 & 7u, q, lane); break; }
+        default: { constexpr int Q = 8 * 10 + 1; const uint q = grp % Q; const uint g1 = grp / Q;
+            ds_mix_part_q_body<8>(h, fn, scratch, *a, (long)(g1 >> 3), g1 & 7u, q, lane); break; }
+    }
+}
 [[kernel]] void ds_mhc_mix_part(device const ushort* h [[buffer(0)]], device const float* fn [[buffer(1)]],
                                 device float* scratch [[buffer(2)]], constant DsMixA* a [[buffer(3)]],
                                 uint rowg [[threadgroup_position_in_grid]],
