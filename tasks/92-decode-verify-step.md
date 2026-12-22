@@ -1,6 +1,6 @@
 # 92 — Decode verify step: reach ≥ 40 tok/s, and the short-prompt step regression
 
-**Status:** ready
+**Status:** blocked — merge review verdict **reject** (2026-12-22, `2026-12-22T07-05-36-254Z-night-92-decode-verify-step-1797922750707.json`, see `92b-decode-verify-step-fixes`); gate `feb6e514bbd0c286` PASS.
 **Size:** L · **Base:** `mac/metal` @ `9312eea9` (91→91d merged) · **Branch:** `night/92-decode-verify-step` · **Do NOT merge into `mac/metal`**.
 
 ## Where the merged stack stands (quiet, TF `requests_running 0`)
