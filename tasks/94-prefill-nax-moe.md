@@ -1,6 +1,6 @@
 # 94 — Prefill compute III: NAX int8/bf16 matmul2d MoE (target ≥ 1000 tok/s doc prefill)
 
-**Status:** complete (see Result; no merge)
+**Status:** merged — review **merge** (`2026-12-22T19-18-47-075Z-night-94-prefill-nax-moe-1797966255630.json`), `mac/metal` fast-forward to `1a6b79bc`; merge gate `e34ea3a42d8ee3be` PASS; tip gate `cf93a06ef39dec2c` PASS on `1a6b79bc`; quiet row doc prefill 563.5 / decode 38.27 / code 52.07 (floors met; targets ≥1000 / ≥1100 missed — prefill bar carries forward).
 **Size:** L · **Base:** `mac/metal` @ `c026183d` (93→93c merged; merge commit `fdc32e59`, gate `a16de376b0c71280`) · **Branch:** `night/94-prefill-nax-moe` · **Do NOT merge into `mac/metal`**.
 
 ## Where we stand (merged, quiet)
