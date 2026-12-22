@@ -53,7 +53,7 @@
 
 ## Result
 
-- **Gate:** baseline `gate91d-pre.json` verdict `pass` digest **`be8387b71d7be8de`**; final Harbor `radiance-mac` gate **PASS** digest **`PENDING_GATE_DIGEST`** on this worktree (branch `night/91d-decode-closeout` pushed to `fork`, **not merged** into `mac/metal`). Mac `:8020` stopped cleanly; TF `:8000` untouched.
+- **Gate:** baseline `gate91d-pre.json` verdict `pass` digest **`be8387b71d7be8de`**; final Harbor `radiance-mac` gate **PASS** digest **`f0ba78d2bd85d297`** on this worktree (branch `night/91d-decode-closeout` pushed to `fork`, **not merged** into `mac/metal`). Mac `:8020` stopped cleanly; TF `:8000` untouched.
 - **Convention table (doc 2337 spec ON: doc decode / doc prefill / code 128).** Column **A** is primary everywhere below: decode A = `predicted_n / predicted_ms` (n/ms); prefill A = `prompt_n / prompt_ms` (tok/s); code A = `predicted_n / predicted_ms` (n/ms). Column **B** is the response field (`predicted_per_second` / `prompt_per_second`), shown only for transparency; prose uses A only. All values read from the named JSON files under host `~/.hermes/cache/scratch/` (`m90/m90_battery.json`, `m91/m91_battery.json`, `m91d/mac/m91/`).
 
   | slice (JSON) | doc decode A: n / ms = n/ms | doc decode B: field | doc prefill A: prompt_n / prompt_ms = tok/s | doc prefill B: field | code 128 A: n / ms = n/ms | code 128 B: field |
