@@ -1,6 +1,6 @@
 # 92b — Decode verify: hit ≥ 40 with a bit-exact order, prove the 29×37 cause, probe the new kernel
 
-**Status:** blocked — merge review verdict **reject** (2026-12-22, `2026-12-22T10-23-57-564Z-night-92b-decode-verify-step-fixes-1797934211491.json`); gate `a891689f229a700d` PASS; close-out in `92c-decode-closeout`.
+**Status:** merged — via close-out `92c` (review **merge** `2026-12-22T13-56-26-714Z-night-92c-decode-closeout-1797945774831.json`), `mac/metal` = `1331d134`; gate `a891689f229a700d` PASS.
 **Size:** L · **Base:** `night/92-decode-verify-step` @ `633c3280` · **Branch:** `night/92b-decode-verify-step-fixes` · **Do NOT merge into `mac/metal`**.
 
 ## Why

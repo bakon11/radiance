@@ -1,6 +1,6 @@
 # 92c — Decode verify close-out: guard the gg_xf_convert edge, prove the qsplit kernel ran, move ≥40 on
 
-**Status:** done — close-out branch `night/92c-decode-closeout`, Harbor gate PASS digest `e2eb636ed730e20b` on docs commit `215cd791` (prior PASS `e12c95f1d919dc43` on code+docs `5b8c0631`, `3be47f380543fa1d` on docs `da2f9d9f`); awaiting merge review (no merge into `mac/metal`).
+**Status:** merged — review **merge** (`2026-12-22T13-56-26-714Z-night-92c-decode-closeout-1797945774831.json`), `mac/metal` = `1331d134`; Harbor gate PASS digest `e2eb636ed730e20b` on docs commit `215cd791` (prior PASS `e12c95f1d919dc43` on code+docs `5b8c0631`, `3be47f380543fa1d` on docs `da2f9d9f`).
 **Size:** M · **Base:** `night/92b-decode-verify-step-fixes` @ `0a02abd1` · **Branch:** `night/92c-decode-closeout` · **Do NOT merge into `mac/metal`**.
 
 ## Why
