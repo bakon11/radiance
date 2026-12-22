@@ -97,15 +97,17 @@ from 192.168.1.215 continue but no inference request is running). Six contents b
 | `bat93c3` | 2 doc rows same serve | `16:00:07Z` → `16:00:28Z` | `2337/4332.8 ms = 539.37 tok/s` | `128/3567.0 ms = 35.88 n/ms` | `128/2645.1 ms = 48.39 n/ms` |
 | `bat93c4` | 2 doc rows same serve | `16:03:26Z` → `16:03:47Z` | `2337/4330.8 ms = 539.62 tok/s` | `128/3618.2 ms = 35.38 n/ms` | `128/2671.4 ms = 47.92 n/ms` |
 | `bat93c5` | 2 doc rows same serve | `16:07:13Z` → `16:07:34Z` | `2337/4334.1 ms = 539.22 tok/s` | `128/3625.7 ms = 35.30 n/ms` | `128/2673.1 ms = 47.88 n/ms` |
+| `bat93c6` | 2 doc rows same serve | `16:24:21Z` → `16:24:45Z` | `2337/4334.4 ms = 539.21 tok/s` | `128/3605.6 ms = 35.49 n/ms` | `128/2671.0 ms = 47.92 n/ms` |
 
 The no-warmup fresh-serve row is cold post-reboot (`312.10` tok/s, matching the 93b 300–330
-observation); the two-doc-row warmups (a leading-space 2338-token prompt so the measured
-2337-token row does not hit prefix cache) bring prefill to 539.22–539.62 tok/s, meeting the
-≥529.4 floor. **Decode floors are still missed in every quiet row**: doc decode 35.30–35.88
+observation); the two same-serve doc-length warmups (`max_tokens=1`; the serve log shows
+prompt=2337, first cold 7.4 s, second prefix-hit 0.21 s) bring prefill to 539.21–539.62 tok/s,
+meeting the ≥529.4 floor and the measured battery doc row still logs `cache_n=0` (2337 tokens).
+**Decode floors are still missed in every quiet row**: doc decode 35.30–35.88
 (floor 36.4) and code 128 47.88–48.71 (floor 49.4); the 93 rows 36.50 / 49.48 remain the last
 to meet them. No "no regression" claim is made here for 93b/93c; JSONs: host
-`~/.hermes/cache/scratch/m93b/bat93c{2,3,4,5}.json` (+ `.quiet.json`, `.tfmon`), Mac
-`~/m93b/bat93c{2,3,4,5}.json`.
+`~/.hermes/cache/scratch/m93b/bat93c{2,3,4,5,6}.json` (+ `.quiet.json`, `.tfmon`), Mac
+`~/m93b/bat93c{2,3,4,5,6}.json`.
 
 ## kbench (Mac, libref oracle)
 
