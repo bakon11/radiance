@@ -66,5 +66,7 @@ kbench on the final Mac build (`~/m95/kbench_fast.log`, `kbench_full.log`, `kben
 change; standalone old-vs-new `row_topk` kernel check on 5 rows × 129280 columns (ties, ±inf,
 NaN) = 0 differing (value,id) pairs.
 
-Harbor: pre-gate `gate95-pre` PASS `fb32831cc010ba40`; final gate digest filled in the
-follow-up doc commit (this commit's gate is recorded there). No merge into `mac/metal`.
+Harbor: pre-gate `gate95-pre` PASS `fb32831cc010ba40`; code/report commit `437cbe4e` gate
+**`6a2dd1bbcec5298f` PASS** (build-host, build-mac, smoke-mac all passed, `m95/gateA.json`);
+the final tip gate (on this doc commit) is recorded by the parent's merge record. No merge
+into `mac/metal`.
