@@ -12,6 +12,20 @@
 
 #include "r4d_args.h"
 
+/* ================================================================== gg_xf_convert extent guard
+ *
+ * The MoE float-x preconvert needs ((AR - 1)*x_ld + K) f32 elements (4 bytes each) and an
+ * AR*K-thread dispatch grid. AR and K are capped at 0x7fffffff by the row and x_ld is an
+ * unchecked stride, so both products can wrap; each guard answers 0 when it would.
+ */
+static inline long long r4d_gg_xf_elems(long long AR, long long K, long long x_ld) {
+    if (AR < 1 || K < 1 || x_ld < 0) return 0;
+    if (AR > 1 && x_ld > (0x7fffffffffffffffLL / 4 - K) / (AR - 1)) return 0;
+    return (AR - 1) * x_ld + K;
+}
+static inline long long r4d_gg_xf_grid(long long AR, long long K) {
+    return AR >= 1 && K >= 1 && AR <= 0x7fffffffLL / K ? AR * K : 0;
+}
 
 extern "C" {
 int r4d_rad_embed_attn(const RadArgs*, RadStream);

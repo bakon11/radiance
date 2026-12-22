@@ -414,11 +414,14 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
         return RAD_E_DTYPE;
     }
     const long long x_ld = AR > 1 ? A_->stride[0] : K, y_ld = T > 1 ? Y->stride[0] : N;
+    /* 64-bit x extent for gg_xf_convert's f32 buffer and the A slice: AR, K cap at 0x7fffffff. */
+    const long long xf_elems = r4d_gg_xf_elems(AR, K, x_ld);
+    if (!xf_elems) return RAD_E_SHAPE;
 
     void* bufs[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     int64_t offs[6] = {0, 0, 0, 0, 0, 0};
     const long long wrb = ty == 7 ? K * 4 : rb;
-    const long long xbytes = ((AR - 1) * x_ld + K) * 2;
+    const long long xbytes = xf_elems * 2;
     const long long ybytes = ((T - 1) * y_ld + N) * 2;
     if (metal_slice(A_->data, xbytes, &bufs[0], &offs[0], "moe_gemm_ggml a") != RAD_OK ||
         metal_slice(so->data, T * 4, &bufs[3], &offs[3], "moe_gemm_ggml sorted") != RAD_OK ||
@@ -447,7 +450,9 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
             return metal_launch("moe_gemm_ggml", metal_pipe(28 + mt), s, bufs, offs, 6, &ma,
                                 sizeof ma, (int)(ma.nslots * nb), 1, true, 256);
     }
-    const long need = ((AR - 1) * x_ld + K) * 4;
+    const long long xf_grid = r4d_gg_xf_grid(AR, K);
+    if (!xf_grid) return RAD_E_SHAPE;   /* AR*K overruns the int dispatch grid */
+    const long long need = xf_elems * 4;
     id<MTLBuffer> xfb = nil;
     {
         std::lock_guard<std::mutex> lk(g_xfs_mu);
@@ -465,7 +470,7 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
     void* xbufs[2] = { bufs[0], (__bridge void*)xfb };
     int64_t xoffs[2] = { offs[0], 0 };
     const int trc = metal_launch("gg_xf_convert", g_pipe_xf, s, xbufs, xoffs, 2, &ga, sizeof ga,
-                                 (int)(AR * K), 1, false, 32);
+                                 (int)xf_grid, 1, false, 32);
     if (trc != RAD_OK) return trc;
     void* mbufs[6] = { (__bridge void*)xfb, bufs[1], bufs[2], bufs[3], bufs[4], bufs[5] };
     int64_t moffs[6] = { 0, offs[1], offs[2], offs[3], offs[4], offs[5] };

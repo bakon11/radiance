@@ -156,6 +156,9 @@ static int mrun(int which, const char* who, RadStream s, void** bufs, const int6
         std::fprintf(stderr, "[libr4d metal] %s: Metal pipelines unavailable\n", who);
         return RAD_E_DEVICE;
     }
+    if (r4d_trace_on())
+        std::fprintf(stderr, "[libr4d metal] %s: %s grid=%u x %u tg=%u\n", who, kPipeNames[which],
+                     gx, gy, tg);
     const int rc = rad_metal_dispatch(s, (__bridge void*)pipe, bufs, offs, nb, args, args_sz,
                                       gx, gy, tg, groups ? 1 : 0);
     if (rc < 0) std::fprintf(stderr, "[libr4d metal] %s: launch %s\n", who, rad_strerror(rc));
