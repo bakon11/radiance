@@ -317,12 +317,13 @@ struct DsTopkA { long ld; int M, N, R, off, has_pairs; };
                                constant DsTopkA* a [[buffer(4)]],
                                uint row [[threadgroup_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int NT = 1024;
     if ((long)row >= (long)a->M) return;
     const long m = (long)row;
     const int N = a->N, R = a->R;
     const device float* x = X + m * a->ld;
-    threadgroup float cv[256];
-    threadgroup int ci[256];
+    threadgroup float cv[NT / 32];
+    threadgroup int ci[NT / 32];
     threadgroup float pv;
     threadgroup int pi;
     if (tid == 0) { pv = INFINITY; pi = -1; }
@@ -332,19 +333,24 @@ struct DsTopkA { long ld; int M, N, R, off, has_pairs; };
         const int pii = pi;
         float bv = 0.0f;
         int bi = -1;
-        for (int i = (int)tid; i < N; i += 256) {
+        for (int i = (int)tid; i < N; i += NT) {
             const float v = x[i];
             if (isnan(v)) continue;
             if (v > pvv) continue;
             if (v == pvv && i <= pii) continue;
             if (bi < 0 || v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
         }
-        cv[tid] = bv; ci[tid] = bi;
+        for (uint o = 16; o > 0; o >>= 1) {
+            const float ov = simd_shuffle_xor(bv, o);
+            const int oi = simd_shuffle_xor(bi, o);
+            if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) { bv = ov; bi = oi; }
+        }
+        if ((tid & 31u) == 0) { cv[tid >> 5] = bv; ci[tid >> 5] = bi; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0) {
             float rv = 0.0f;
             int ri = -1;
-            for (int t = 0; t < 256; ++t) {
+            for (int t = 0; t < NT / 32; ++t) {
                 const int ti = ci[t];
                 if (ti < 0) continue;
                 const float tv = cv[t];

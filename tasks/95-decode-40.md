@@ -1,6 +1,6 @@
 # 95 — Decode ≥ 40 (spec-ON verify step: MoE GEMV, dense GEMV, host embed, glue)
 
-**Status:** in progress
+**Status:** in review (not merged) — branch `night/95-decode-40`; quiet row doc prefill 589.2 / decode 39.0 / code 52.3 (floors met; targets 40/54 missed)
 **Size:** M–L · **Base:** `mac/metal` @ `1f585310` (94 merged: `1a6b79bc`, gates `cf93a06ef39dec2c` / `e34ea3a42d8ee3be`) · **Branch:** `night/95-decode-40` · **Do NOT merge into `mac/metal`**.
 
 ## Where we stand (merged, quiet)
@@ -37,3 +37,34 @@
 - `libr4d/r4d_plugin.h` (if new helper signatures)
 - `data/kbench_rows/` (fixture + manifest if a new kernel path is entered)
 - `docs/reports/95-decode-profile.md`, `tasks/95-decode-40.md`, `MEMORY.md`
+
+## Result
+
+Kept exact changes (six battery contents byte-identical to `m90_battery.json`):
+`libr4d/r4d_ds41_ggml.metal` + `_metal.mm` drop the 92b f32 scratch pass and run the existing
+`gg_moe_bf16` on the bf16 activation directly (−90 lines; no new kernel name/row);
+`libr4d/r4d_ds41_moe.metal` + `_metal.mm` `row_topk` 1024-thread warp/threadgroup reduce
+(profile 1.28→0.31 ms); `libr4d/r4d_ds41_attn.metal` mh4 output-pass fold + aligned `float4`
+`sp` reads (profile 6.85→5.72 ms); `libr4d/r4d_ds41_ggml_metal_rows.cpp` host embed fast loop.
+Tried/reverted (exact-only): MoE iq2 hoisted-scale kernel (33/165888 outputs differed → doc
+text drift), MoE iq3 typed kernel (same), attention mh2 (slower), paired-row dense GEMV
+(inexact), `num-speculative-tokens: 7` (drafter block_size 5 refuses). Profile table and
+details: `docs/reports/95-decode-profile.md`.
+
+Quiet row `bat95` (Mac `~/m95/b9.json`, host `m95/b9.json`; TF `requests_running` 0 at
+start/mid/end and sampled max 0; UTC 2026-12-22T20:49:38Z→20:49:50Z; `:8020` killed after;
+no warmup): serve log `already held 179.56 GiB` / `elastic 305.26 GiB`; six contents
+byte-identical to `m90_battery.json`. Column A (`predicted_n/predicted_ms`): doc prefill
+`2337 / 3966.5676 ms = 589.18 tok/s` (≥563.5 ✅), doc decode `128 / 3285.3603 ms = 38.96 n/ms`
+(≥38.2 ✅; target 40.0 ❌), code `128 / 2445.6329 ms = 52.34 n/ms` (≥52.0 ✅; target 54.0 ❌).
+Draft counts equal the 94 baseline (doc 205/88, code 160/96). Floors met; targets missed.
+
+kbench on the final Mac build (`~/m95/kbench_fast.log`, `kbench_full.log`, `kbench_attn.log`):
+`rows_ggml` 22/22 (1.824e-6), `rec78` 40/40 (4.418e-5), `rec91c_attn_m3` 56/56 (3.261e-9),
+`rec91c_attn` 144/144 (4.507e-5), `rec74` 29/30 (2.520e-3, pre-existing `mhc_mix` hc=8),
+`rec74 --op index` 10/10, `rec93b_prefill` 16/16 (1.008e-3). No new kernel name → no fixture
+change; standalone old-vs-new `row_topk` kernel check on 5 rows × 129280 columns (ties, ±inf,
+NaN) = 0 differing (value,id) pairs.
+
+Harbor: pre-gate `gate95-pre` PASS `fb32831cc010ba40`; final gate digest filled in the
+follow-up doc commit (this commit's gate is recorded there). No merge into `mac/metal`.

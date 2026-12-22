@@ -440,8 +440,9 @@ extern "C" int r4d_rad_quant_act_fp8(const RadArgs* a, RadStream s) {
 
 /* ---- row_topk f32 (slice 83): exact per-row top-R, descending, ties to the lower column.
  * The reference's selection is replayed in parallel: every thread scans its strided columns for the
- * best candidate under the previous pick, then thread 0 reduces the 256 candidates with the lower-id
- * tie rule; values are copied bitwise from the row, so any result is the reference's. */
+ * best candidate under the previous pick, then a warp tree and thread 0 (the 32 warp winners) reduce
+ * with the lower-id tie rule; values are copied bitwise from the row, so any result is the
+ * reference's. max under (value, -column) is a total order, so the tree is exact. */
 extern "C" int r4d_rad_rowtopk_f32(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
     const RadTensor *x = r4d_opt(a, 0), *idx = r4d_opt(a, 1), *val = r4d_opt(a, 2);
@@ -475,7 +476,7 @@ extern "C" int r4d_rad_rowtopk_f32(const RadArgs* a, RadStream s) {
     args.off = (int32_t)r4d_geti_or(a, "vocab_off", 0);
     args.has_pairs = pairs ? 1 : 0;
     return mrun(P_TOPK, "row_topk", s, bufs, offs, 4, &args, sizeof args,
-                (uint32_t)M * 256u, 1, 256);
+                (uint32_t)M * 1024u, 1, 1024);
 }
 
 /* Slice 87: compile the MoE MSL library at plugin open (load) rather than on the first prefill. */

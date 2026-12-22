@@ -2065,25 +2065,32 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
             const u32 off = koff[k];
             if (off == DS_ATTN_INVALID) continue;
             const float kv = ds_bf(wc[off + tid]);
-            for (int h = 0; h < HG; ++h) {
-                const float pk = sp[k * HG + h];
-                if (pk != 0.0f) {
+            if (HG == 4) {
+                const float4 p4 = *(threadgroup const float4*)(sp + k * 4);
+                const float p0 = p4.x * kv, p1 = p4.y * kv, p2 = p4.z * kv, p3 = p4.w * kv;
+                acc[0] = acc[0] + p0; acc[1] = acc[1] + p1; acc[2] = acc[2] + p2; acc[3] = acc[3] + p3;
+            } else {
+                for (int h = 0; h < HG; ++h) {
+                    const float pk = sp[k * HG + h];
                     const float prod = pk * kv;
                     acc[h] = acc[h] + prod;
                 }
             }
         }
+        /* Zero weights contribute +-0 to a finite sum; KV bytes are finite (ds_to_e4m3 caps at 0x7e),
+         * so the all-zero-key skip and per-head zero test of the reference fold into the plain sum. */
         if (a->lf8) {
             for (int k = wn; k < nk; ++k) {
                 const u32 off = koff[k];
                 if (off == DS_ATTN_INVALID) continue;
-                bool any = false;
-                for (int h = 0; h < HG; ++h) if (sp[k * HG + h] != 0.0f) any = true;
-                if (!any) continue;
                 const float kv = EV(cc8[off + tid]) * EV(cc8[off + 512 + (tid >> 4)]);
-                for (int h = 0; h < HG; ++h) {
-                    const float pk = sp[k * HG + h];
-                    if (pk != 0.0f) {
+                if (HG == 4) {
+                    const float4 p4 = *(threadgroup const float4*)(sp + k * 4);
+                    const float p0 = p4.x * kv, p1 = p4.y * kv, p2 = p4.z * kv, p3 = p4.w * kv;
+                    acc[0] = acc[0] + p0; acc[1] = acc[1] + p1; acc[2] = acc[2] + p2; acc[3] = acc[3] + p3;
+                } else {
+                    for (int h = 0; h < HG; ++h) {
+                        const float pk = sp[k * HG + h];
                         const float prod = pk * kv;
                         acc[h] = acc[h] + prod;
                     }
@@ -2093,13 +2100,14 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
             for (int k = wn; k < nk; ++k) {
                 const u32 off = koff[k];
                 if (off == DS_ATTN_INVALID) continue;
-                bool any = false;
-                for (int h = 0; h < HG; ++h) if (sp[k * HG + h] != 0.0f) any = true;
-                if (!any) continue;
                 const float kv = ds_bf(cc16[off + tid]);
-                for (int h = 0; h < HG; ++h) {
-                    const float pk = sp[k * HG + h];
-                    if (pk != 0.0f) {
+                if (HG == 4) {
+                    const float4 p4 = *(threadgroup const float4*)(sp + k * 4);
+                    const float p0 = p4.x * kv, p1 = p4.y * kv, p2 = p4.z * kv, p3 = p4.w * kv;
+                    acc[0] = acc[0] + p0; acc[1] = acc[1] + p1; acc[2] = acc[2] + p2; acc[3] = acc[3] + p3;
+                } else {
+                    for (int h = 0; h < HG; ++h) {
+                        const float pk = sp[k * HG + h];
                         const float prod = pk * kv;
                         acc[h] = acc[h] + prod;
                     }
@@ -2124,7 +2132,8 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
                      device ushort* out [[buffer(10)]], constant DsAttnA* a [[buffer(11)]],        \
                      uint grp [[threadgroup_position_in_grid]],                                    \
                      uint tid [[thread_index_in_threadgroup]]) {                                   \
-    threadgroup float sp[(HG) * (NKMAX)];                                                          \
+    threadgroup float4 sp4[(HG) * (NKMAX) / 4];                                                    \
+    threadgroup float* sp = (threadgroup float*)sp4;                                               \
     threadgroup u32 koff[(NKMAX)];                                                                 \
     threadgroup float red[(HG) * ((NT) / 32)];                                                     \
     threadgroup float e4[256];                                                                     \

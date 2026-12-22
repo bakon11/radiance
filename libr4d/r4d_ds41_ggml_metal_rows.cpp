@@ -142,14 +142,22 @@ static int r4d_host_embed_planes(const RadArgs* a, RadStream) {
                 }
                 const uint8_t* row = (const uint8_t*)cd->data + id * rb;
                 const int64_t sb = rad_host::rowoff(sc, id, E / G);
-                float sv[64];
-                for (int g = 0; g < ng; ++g)
-                    sv[g] = rad_f16_to_f32(((const uint16_t*)sc->data)[sb + (int64_t)g * ss]);
-                for (int64_t i = 0; i < E; ++i) {
-                    const int code = (row[i >> 1] >> ((i & 1) * 4)) & 15;
-                    const float v = tab ? lut[code] : (float)code;
-                    const float y = (v * sv[i / G]) * mult;
-                    dst[i] = rad_f32_to_bf16(y);
+                if (tab) {
+                    for (int64_t g = 0, i0 = 0; g < ng; ++g, i0 += G) {
+                        const float sg = rad_f16_to_f32(((const uint16_t*)sc->data)[sb + (int64_t)g * ss]);
+                        for (int64_t i = i0; i < i0 + G; ++i) {
+                            const int code = (row[i >> 1] >> ((i & 1) * 4)) & 15;
+                            dst[i] = rad_f32_to_bf16((lut[code] * sg) * mult);
+                        }
+                    }
+                } else {
+                    for (int64_t g = 0, i0 = 0; g < ng; ++g, i0 += G) {
+                        const float sg = rad_f16_to_f32(((const uint16_t*)sc->data)[sb + (int64_t)g * ss]);
+                        for (int64_t i = i0; i < i0 + G; ++i) {
+                            const int code = (row[i >> 1] >> ((i & 1) * 4)) & 15;
+                            dst[i] = rad_f32_to_bf16(((float)code * sg) * mult);
+                        }
+                    }
                 }
             }
         };

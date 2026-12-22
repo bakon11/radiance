@@ -1369,52 +1369,6 @@ static inline float gg_dot_type(int type, const device uchar* wr, const device u
     }
 }
 
-template <int T, int G>
-static inline float gg_dot_group_f(const device float* xr, int kb, int u, thread const uint* raw) {
-    using Q = Gg<T>;
-    float wv[8];
-    Q::template dec<G>(raw, u, wv);
-    const int base = kb + Q::goff(u, G);
-    float a = 0.0f;
-#pragma unroll
-    for (int t = 0; t < 8; ++t) a += wv[t] * xr[base + t];
-    return a;
-}
-
-template <int T>
-static inline float gg_dot_f(const device uchar* wr, const device float* xr, int K) {
-    using Q = Gg<T>;
-    float acc = 0.0f;
-    const int nb = K / Q::QK;
-    for (int b = 0; b < nb; ++b) {
-        const device uchar* blk = wr + b * Q::BB;
-        const int kb = b * Q::QK;
-        for (int u = 0; u < Q::UPB; ++u) {
-            uint raw[Q::NR];
-            Q::load(blk, u, raw);
-            acc += gg_dot_group_f<T, 0>(xr, kb, u, raw);
-            acc += gg_dot_group_f<T, 1>(xr, kb, u, raw);
-            acc += gg_dot_group_f<T, 2>(xr, kb, u, raw);
-            acc += gg_dot_group_f<T, 3>(xr, kb, u, raw);
-        }
-    }
-    return acc;
-}
-
-static inline float gg_dot_type_f(int type, const device uchar* wr, const device float* xr, int K) {
-    switch (type) {
-        case 0: return gg_dot_f<0>(wr, xr, K);
-        case 1: return gg_dot_f<1>(wr, xr, K);
-        case 2: return gg_dot_f<2>(wr, xr, K);
-        case 3: return gg_dot_f<3>(wr, xr, K);
-        case 4: return gg_dot_f<4>(wr, xr, K);
-        case 5: return gg_dot_f<5>(wr, xr, K);
-        case 6: return gg_dot_f<6>(wr, xr, K);
-        case 7: return gg_dot_f<7>(wr, xr, K);
-        default: return 0.0f;
-    }
-}
-
 /* Decode band (M=1, bf16 out): R rows share a threadgroup, one 32-lane warp a row. The lanes
  * decode the row's units in parallel and write every 8-value group sum to threadgroup memory in
  * the scalar kernel's (block, unit, group) order; then R lanes add the rows' sums in that order
@@ -1689,35 +1643,6 @@ kernel void gg_moe_bf16(device const ushort* x [[buffer(0)]],
                                       : w + lo * a->w_es;
     const float v = gg_dot_type((int)a->type, ew + n * a->w_ld,
                                 x + tok * a->x_ld, (int)a->K);
-    yrow[n] = gg_bf16(v);
-}
-
-kernel void gg_moe_f_bf16(device const float* x [[buffer(0)]],
-                          device const uchar* w [[buffer(1)]],
-                          device const ulong* wtab [[buffer(2)]],
-                          device const int* sorted [[buffer(3)]],
-                          device const int* off [[buffer(4)]],
-                          device ushort* y [[buffer(5)]],
-                          constant GgMoeArgs* a [[buffer(6)]],
-                          uint2 gid [[thread_position_in_grid]]) {
-    const long i = (long)gid.y, n = (long)gid.x;
-    if (i >= a->M || n >= a->N) return;
-    device ushort* yrow = y + i * a->y_ld;
-    const long flat = sorted[i];
-    if (flat < 0) { yrow[n] = 0; return; }
-    if (i < off[0] || i >= off[a->ne]) return;
-    long lo = 0, hi = a->ne;
-    while (lo + 1 < hi) {
-        const long mid = (lo + hi) / 2;
-        if (off[mid] <= i) lo = mid;
-        else hi = mid;
-    }
-    const long tok = a->a_sorted ? i : flat / a->top_k;
-    if (tok >= a->AR) { yrow[n] = 0; return; }
-    const device uchar* ew = a->table ? (const device uchar*)(ulong)wtab[lo]
-                                      : w + lo * a->w_es;
-    const float v = gg_dot_type_f((int)a->type, ew + n * a->w_ld,
-                                  x + tok * a->x_ld, (int)a->K);
     yrow[n] = gg_bf16(v);
 }
 
@@ -2123,16 +2048,6 @@ GG_TILE_KERNEL(gg_tile_q6_bf16, 2, false)
 GG_TILE_KERNEL(gg_tile_q6_f32,  2, true)
 GG_MOE_TILE_KERNEL(gg_moe_tile_iq2_bf16, 4)
 GG_MOE_TILE_KERNEL(gg_moe_tile_iq3_bf16, 6)
-
-kernel void gg_xf_convert(device const ushort* x [[buffer(0)]],
-                          device float* xf [[buffer(1)]],
-                          constant GgMatArgs* a [[buffer(2)]],
-                          uint i [[thread_position_in_grid]]) {
-    const int k = (int)(i % (uint)a->K), m = (int)(i / (uint)a->K);
-    if (m >= (int)a->M) return;
-    const long off = (long)m * a->x_ld + k;
-    xf[off] = gg_bf2f(x[off]);
-}
 
 /* ================================ slice 93: Metal 4 matmul2d prefill GEMM ================================ */
 #if __METAL_VERSION__ >= 400

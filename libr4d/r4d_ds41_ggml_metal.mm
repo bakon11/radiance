@@ -48,8 +48,6 @@ static id<MTLComputePipelineState> g_pipe_dense_bf16 = nil;
 static id<MTLComputePipelineState> g_pipe_dense_f32 = nil;
 static id<MTLComputePipelineState> g_pipe_moe = nil;
 static id<MTLComputePipelineState> g_pipe_embed = nil;
-static id<MTLComputePipelineState> g_pipe_moe_f = nil;
-static id<MTLComputePipelineState> g_pipe_xf = nil;
 static id<MTLComputePipelineState> g_pipe_mv[5] = {nil, nil, nil, nil, nil};
 static id<MTLComputePipelineState> g_pipe_mvb[5] = {nil, nil, nil, nil, nil};
 static id<MTLComputePipelineState> g_pipe_mv_f32[5] = {nil, nil, nil, nil, nil};
@@ -101,8 +99,6 @@ static void metal_init() {
             g_pipe_dense_f32  = make_pipe(dev, @"gg_dense_f32");
             g_pipe_moe        = make_pipe(dev, @"gg_moe_bf16");
             g_pipe_embed      = make_pipe(dev, @"gg_embed_bf16");
-            g_pipe_moe_f      = make_pipe(dev, @"gg_moe_f_bf16");
-            g_pipe_xf         = make_pipe(dev, @"gg_xf_convert");
             g_pipe_mv[0]      = make_pipe(dev, @"gg_mv32_256_bf16");
             g_pipe_mv[1]      = make_pipe(dev, @"gg_mv16_512_bf16");
             g_pipe_mv[2]      = make_pipe(dev, @"gg_mv12_640_bf16");
@@ -140,7 +136,7 @@ static void metal_init() {
                 g_pipe_warr[m - 2][1] = make_pipe(dev, [NSString stringWithFormat:@"gg_warr_m%d_f32", m]);
                 g_pipe_g8[m - 2] = make_pipe(dev, [NSString stringWithFormat:@"gg_g8_m%d_bf16", m]);
             }
-            g_init_ok = g_pipe_dense_bf16 && g_pipe_dense_f32 && g_pipe_moe && g_pipe_embed && g_pipe_moe_f && g_pipe_xf &&
+            g_init_ok = g_pipe_dense_bf16 && g_pipe_dense_f32 && g_pipe_moe && g_pipe_embed &&
                         g_pipe_mv[0] && g_pipe_mv[1] && g_pipe_mv[2] && g_pipe_mv[3] && g_pipe_mv[4] &&
                         g_pipe_mvb[0] && g_pipe_mvb[1] && g_pipe_mvb[2] && g_pipe_mvb[3] && g_pipe_mvb[4] &&
                         g_pipe_mv_f32[0] && g_pipe_mv_f32[1] && g_pipe_mv_f32[2] && g_pipe_mv_f32[3] &&
@@ -266,9 +262,6 @@ struct GgG8Pend {
  * batch drops it, upgrade if callers ever issue fewer than 8 same-shape rows before a stream switch. */
 static std::map<RadStream, GgG8Pend> g_g8s;
 static std::mutex g_g8s_mu;
-struct GgXfBuf { id<MTLBuffer> b = nil; size_t cap = 0; };
-static std::map<RadStream, GgXfBuf> g_xfs;
-static std::mutex g_xfs_mu;
 static int gg_g8_flush(GgG8Pend& p, RadStream s) {
     if (p.n == 0) return RAD_OK;
     int rc = RAD_OK;
@@ -440,7 +433,7 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
         return RAD_E_DTYPE;
     }
     const long long x_ld = AR > 1 ? A_->stride[0] : K, y_ld = T > 1 ? Y->stride[0] : N;
-    /* 64-bit x extent for gg_xf_convert's f32 buffer and the A slice: AR, K cap at 0x7fffffff. */
+    /* 64-bit x extent of the A slice: AR, K cap at 0x7fffffff. */
     const long long xf_elems = r4d_gg_xf_elems(AR, K, x_ld);
     if (!xf_elems) return RAD_E_SHAPE;
     const long long xf_grid = r4d_gg_xf_grid(AR, K);
@@ -482,30 +475,8 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
             return metal_launch("moe_gemm_ggml", metal_pipe(28 + mt), s, bufs, offs, 6, &ma,
                                 sizeof ma, (int)(ma.nslots * nb), 1, true, 256);
     }
-    const long long need = xf_elems * 4;
-    id<MTLBuffer> xfb = nil;
-    {
-        std::lock_guard<std::mutex> lk(g_xfs_mu);
-        GgXfBuf& xf = g_xfs[s];
-        if (!xf.b || (long)xf.cap < need) {
-            id<MTLDevice> dev = (__bridge id<MTLDevice>)rad_metal_device();
-            if (!dev) return RAD_E_DEVICE;
-            xf.b = [dev newBufferWithLength:(NSUInteger)need options:MTLResourceStorageModeShared];
-            xf.cap = (size_t)need;
-            if (!xf.b) return RAD_E_DEVICE;
-        }
-        xfb = xf.b;
-    }
-    GgMatArgsM ga{(long)x_ld, 0, 0, (long)AR, (long)N, (long)K, (long)ty};
-    void* xbufs[2] = { bufs[0], (__bridge void*)xfb };
-    int64_t xoffs[2] = { offs[0], 0 };
-    const int trc = metal_launch("gg_xf_convert", g_pipe_xf, s, xbufs, xoffs, 2, &ga, sizeof ga,
-                                 (int)xf_grid, 1, false, 32);
-    if (trc != RAD_OK) return trc;
-    void* mbufs[6] = { (__bridge void*)xfb, bufs[1], bufs[2], bufs[3], bufs[4], bufs[5] };
-    int64_t moffs[6] = { 0, offs[1], offs[2], offs[3], offs[4], offs[5] };
-    return metal_launch("moe_gemm_ggml", g_pipe_moe_f, s, mbufs, moffs, 6, &ma,
-                        sizeof ma, (int)N, (int)T);
+    /* Decode band: the bf16 activation goes straight into the kernel (no f32 scratch pass). */
+    return metal_launch("moe_gemm_ggml", g_pipe_moe, s, bufs, offs, 6, &ma, sizeof ma, (int)N, (int)T);
 }
 
 int gg_embed_m(const RadArgs* a, RadStream s) {
