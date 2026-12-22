@@ -56,6 +56,7 @@ static id<MTLComputePipelineState> g_pipe_tile[4] = {nil, nil, nil, nil};
 static id<MTLComputePipelineState> g_pipe_moe_tile[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_nax_tile[4] = {nil, nil, nil, nil};
 static id<MTLComputePipelineState> g_pipe_nax_moe[2] = {nil, nil};
+static id<MTLComputePipelineState> g_pipe_nax_moe_i8[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_warr[5][2] = {};
 static id<MTLComputePipelineState> g_pipe_g8[5] = {};
 static std::once_flag g_init_once;
@@ -131,6 +132,8 @@ static void metal_init() {
             g_pipe_nax_tile[3] = make_pipe(dev, @"gg_nax_dense_q6_f32");
             g_pipe_nax_moe[0] = make_pipe(dev, @"gg_nax_moe_iq2_bf16");
             g_pipe_nax_moe[1] = make_pipe(dev, @"gg_nax_moe_iq3_bf16");
+            g_pipe_nax_moe_i8[0] = make_pipe(dev, @"gg_nax_moe_i8_iq2");
+            g_pipe_nax_moe_i8[1] = make_pipe(dev, @"gg_nax_moe_i8_iq3");
             for (int m = 2; m <= 6; ++m) {
                 g_pipe_warr[m - 2][0] = make_pipe(dev, [NSString stringWithFormat:@"gg_warr_m%d_bf16", m]);
                 g_pipe_warr[m - 2][1] = make_pipe(dev, [NSString stringWithFormat:@"gg_warr_m%d_f32", m]);
@@ -188,6 +191,8 @@ static id<MTLComputePipelineState> metal_pipe(int which) {
         case 48: return g_pipe_nax_tile[3];
         case 49: return g_pipe_nax_moe[0];
         case 50: return g_pipe_nax_moe[1];
+        case 51: return g_pipe_nax_moe_i8[0];
+        case 52: return g_pipe_nax_moe_i8[1];
         case 30: case 31: case 32: case 33: case 34: return g_pipe_warr[which - 30][0];
         case 35: case 36: case 37: case 38: case 39: return g_pipe_warr[which - 35][1];
         case 40: case 41: case 42: case 43: case 44: return g_pipe_g8[which - 40];
@@ -467,6 +472,10 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
     const int mt = ty == 4 ? 0 : ty == 6 ? 1 : -1;
     if (mt >= 0 && T >= 24 * ne) {
         const long long nb = (N + 127) / 128;
+        id<MTLComputePipelineState> pi8 = metal_pipe(51 + mt);
+        if (pi8 && (K % 256) == 0 && nb <= 0x7fffffffLL && ne <= 0x7fffffffLL)
+            return metal_launch("moe_gemm_ggml", pi8, s, bufs, offs, 6, &ma, sizeof ma,
+                                (int)nb, (int)ne, true, 256);
         id<MTLComputePipelineState> pn = metal_pipe(49 + mt);
         if (pn && (K % 32) == 0 && nb <= 0x7fffffffLL && ne <= 0x7fffffffLL)
             return metal_launch("moe_gemm_ggml", pn, s, bufs, offs, 6, &ma, sizeof ma,

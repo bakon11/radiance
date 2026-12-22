@@ -1,4 +1,5 @@
 #include <metal_stdlib>
+#include <metal_simdgroup>
 using namespace metal;
 
 /* ggml-common.h grids, as uint32 words */
@@ -2259,4 +2260,301 @@ GG_NAX_DENSE_KERNEL(gg_nax_dense_q6_bf16, 2, false)
 GG_NAX_DENSE_KERNEL(gg_nax_dense_q6_f32,  2, true)
 GG_NAX_MOE_KERNEL(gg_nax_moe_iq2_bf16, 4)
 GG_NAX_MOE_KERNEL(gg_nax_moe_iq3_bf16, 6)
+
+/* Slice 97: int8xint8->int32 NAX MoE prefill (TF tfq6_pf_nax tile, per-128 activation quant,
+ * K=32 MMA slices per GGUF per-32 block scale, register scale apply, bf16 epilogue once). */
+constant uint2 kSign8[256] = {
+    {0x00000000u, 0x00000000u}, {0x000000ffu, 0x00000000u}, {0x0000ff00u, 0x00000000u}, {0x0000ffffu, 0x00000000u},
+    {0x00ff0000u, 0x00000000u}, {0x00ff00ffu, 0x00000000u}, {0x00ffff00u, 0x00000000u}, {0x00ffffffu, 0x00000000u},
+    {0xff000000u, 0x00000000u}, {0xff0000ffu, 0x00000000u}, {0xff00ff00u, 0x00000000u}, {0xff00ffffu, 0x00000000u},
+    {0xffff0000u, 0x00000000u}, {0xffff00ffu, 0x00000000u}, {0xffffff00u, 0x00000000u}, {0xffffffffu, 0x00000000u},
+    {0x00000000u, 0x000000ffu}, {0x000000ffu, 0x000000ffu}, {0x0000ff00u, 0x000000ffu}, {0x0000ffffu, 0x000000ffu},
+    {0x00ff0000u, 0x000000ffu}, {0x00ff00ffu, 0x000000ffu}, {0x00ffff00u, 0x000000ffu}, {0x00ffffffu, 0x000000ffu},
+    {0xff000000u, 0x000000ffu}, {0xff0000ffu, 0x000000ffu}, {0xff00ff00u, 0x000000ffu}, {0xff00ffffu, 0x000000ffu},
+    {0xffff0000u, 0x000000ffu}, {0xffff00ffu, 0x000000ffu}, {0xffffff00u, 0x000000ffu}, {0xffffffffu, 0x000000ffu},
+    {0x00000000u, 0x0000ff00u}, {0x000000ffu, 0x0000ff00u}, {0x0000ff00u, 0x0000ff00u}, {0x0000ffffu, 0x0000ff00u},
+    {0x00ff0000u, 0x0000ff00u}, {0x00ff00ffu, 0x0000ff00u}, {0x00ffff00u, 0x0000ff00u}, {0x00ffffffu, 0x0000ff00u},
+    {0xff000000u, 0x0000ff00u}, {0xff0000ffu, 0x0000ff00u}, {0xff00ff00u, 0x0000ff00u}, {0xff00ffffu, 0x0000ff00u},
+    {0xffff0000u, 0x0000ff00u}, {0xffff00ffu, 0x0000ff00u}, {0xffffff00u, 0x0000ff00u}, {0xffffffffu, 0x0000ff00u},
+    {0x00000000u, 0x0000ffffu}, {0x000000ffu, 0x0000ffffu}, {0x0000ff00u, 0x0000ffffu}, {0x0000ffffu, 0x0000ffffu},
+    {0x00ff0000u, 0x0000ffffu}, {0x00ff00ffu, 0x0000ffffu}, {0x00ffff00u, 0x0000ffffu}, {0x00ffffffu, 0x0000ffffu},
+    {0xff000000u, 0x0000ffffu}, {0xff0000ffu, 0x0000ffffu}, {0xff00ff00u, 0x0000ffffu}, {0xff00ffffu, 0x0000ffffu},
+    {0xffff0000u, 0x0000ffffu}, {0xffff00ffu, 0x0000ffffu}, {0xffffff00u, 0x0000ffffu}, {0xffffffffu, 0x0000ffffu},
+    {0x00000000u, 0x00ff0000u}, {0x000000ffu, 0x00ff0000u}, {0x0000ff00u, 0x00ff0000u}, {0x0000ffffu, 0x00ff0000u},
+    {0x00ff0000u, 0x00ff0000u}, {0x00ff00ffu, 0x00ff0000u}, {0x00ffff00u, 0x00ff0000u}, {0x00ffffffu, 0x00ff0000u},
+    {0xff000000u, 0x00ff0000u}, {0xff0000ffu, 0x00ff0000u}, {0xff00ff00u, 0x00ff0000u}, {0xff00ffffu, 0x00ff0000u},
+    {0xffff0000u, 0x00ff0000u}, {0xffff00ffu, 0x00ff0000u}, {0xffffff00u, 0x00ff0000u}, {0xffffffffu, 0x00ff0000u},
+    {0x00000000u, 0x00ff00ffu}, {0x000000ffu, 0x00ff00ffu}, {0x0000ff00u, 0x00ff00ffu}, {0x0000ffffu, 0x00ff00ffu},
+    {0x00ff0000u, 0x00ff00ffu}, {0x00ff00ffu, 0x00ff00ffu}, {0x00ffff00u, 0x00ff00ffu}, {0x00ffffffu, 0x00ff00ffu},
+    {0xff000000u, 0x00ff00ffu}, {0xff0000ffu, 0x00ff00ffu}, {0xff00ff00u, 0x00ff00ffu}, {0xff00ffffu, 0x00ff00ffu},
+    {0xffff0000u, 0x00ff00ffu}, {0xffff00ffu, 0x00ff00ffu}, {0xffffff00u, 0x00ff00ffu}, {0xffffffffu, 0x00ff00ffu},
+    {0x00000000u, 0x00ffff00u}, {0x000000ffu, 0x00ffff00u}, {0x0000ff00u, 0x00ffff00u}, {0x0000ffffu, 0x00ffff00u},
+    {0x00ff0000u, 0x00ffff00u}, {0x00ff00ffu, 0x00ffff00u}, {0x00ffff00u, 0x00ffff00u}, {0x00ffffffu, 0x00ffff00u},
+    {0xff000000u, 0x00ffff00u}, {0xff0000ffu, 0x00ffff00u}, {0xff00ff00u, 0x00ffff00u}, {0xff00ffffu, 0x00ffff00u},
+    {0xffff0000u, 0x00ffff00u}, {0xffff00ffu, 0x00ffff00u}, {0xffffff00u, 0x00ffff00u}, {0xffffffffu, 0x00ffff00u},
+    {0x00000000u, 0x00ffffffu}, {0x000000ffu, 0x00ffffffu}, {0x0000ff00u, 0x00ffffffu}, {0x0000ffffu, 0x00ffffffu},
+    {0x00ff0000u, 0x00ffffffu}, {0x00ff00ffu, 0x00ffffffu}, {0x00ffff00u, 0x00ffffffu}, {0x00ffffffu, 0x00ffffffu},
+    {0xff000000u, 0x00ffffffu}, {0xff0000ffu, 0x00ffffffu}, {0xff00ff00u, 0x00ffffffu}, {0xff00ffffu, 0x00ffffffu},
+    {0xffff0000u, 0x00ffffffu}, {0xffff00ffu, 0x00ffffffu}, {0xffffff00u, 0x00ffffffu}, {0xffffffffu, 0x00ffffffu},
+    {0x00000000u, 0xff000000u}, {0x000000ffu, 0xff000000u}, {0x0000ff00u, 0xff000000u}, {0x0000ffffu, 0xff000000u},
+    {0x00ff0000u, 0xff000000u}, {0x00ff00ffu, 0xff000000u}, {0x00ffff00u, 0xff000000u}, {0x00ffffffu, 0xff000000u},
+    {0xff000000u, 0xff000000u}, {0xff0000ffu, 0xff000000u}, {0xff00ff00u, 0xff000000u}, {0xff00ffffu, 0xff000000u},
+    {0xffff0000u, 0xff000000u}, {0xffff00ffu, 0xff000000u}, {0xffffff00u, 0xff000000u}, {0xffffffffu, 0xff000000u},
+    {0x00000000u, 0xff0000ffu}, {0x000000ffu, 0xff0000ffu}, {0x0000ff00u, 0xff0000ffu}, {0x0000ffffu, 0xff0000ffu},
+    {0x00ff0000u, 0xff0000ffu}, {0x00ff00ffu, 0xff0000ffu}, {0x00ffff00u, 0xff0000ffu}, {0x00ffffffu, 0xff0000ffu},
+    {0xff000000u, 0xff0000ffu}, {0xff0000ffu, 0xff0000ffu}, {0xff00ff00u, 0xff0000ffu}, {0xff00ffffu, 0xff0000ffu},
+    {0xffff0000u, 0xff0000ffu}, {0xffff00ffu, 0xff0000ffu}, {0xffffff00u, 0xff0000ffu}, {0xffffffffu, 0xff0000ffu},
+    {0x00000000u, 0xff00ff00u}, {0x000000ffu, 0xff00ff00u}, {0x0000ff00u, 0xff00ff00u}, {0x0000ffffu, 0xff00ff00u},
+    {0x00ff0000u, 0xff00ff00u}, {0x00ff00ffu, 0xff00ff00u}, {0x00ffff00u, 0xff00ff00u}, {0x00ffffffu, 0xff00ff00u},
+    {0xff000000u, 0xff00ff00u}, {0xff0000ffu, 0xff00ff00u}, {0xff00ff00u, 0xff00ff00u}, {0xff00ffffu, 0xff00ff00u},
+    {0xffff0000u, 0xff00ff00u}, {0xffff00ffu, 0xff00ff00u}, {0xffffff00u, 0xff00ff00u}, {0xffffffffu, 0xff00ff00u},
+    {0x00000000u, 0xff00ffffu}, {0x000000ffu, 0xff00ffffu}, {0x0000ff00u, 0xff00ffffu}, {0x0000ffffu, 0xff00ffffu},
+    {0x00ff0000u, 0xff00ffffu}, {0x00ff00ffu, 0xff00ffffu}, {0x00ffff00u, 0xff00ffffu}, {0x00ffffffu, 0xff00ffffu},
+    {0xff000000u, 0xff00ffffu}, {0xff0000ffu, 0xff00ffffu}, {0xff00ff00u, 0xff00ffffu}, {0xff00ffffu, 0xff00ffffu},
+    {0xffff0000u, 0xff00ffffu}, {0xffff00ffu, 0xff00ffffu}, {0xffffff00u, 0xff00ffffu}, {0xffffffffu, 0xff00ffffu},
+    {0x00000000u, 0xffff0000u}, {0x000000ffu, 0xffff0000u}, {0x0000ff00u, 0xffff0000u}, {0x0000ffffu, 0xffff0000u},
+    {0x00ff0000u, 0xffff0000u}, {0x00ff00ffu, 0xffff0000u}, {0x00ffff00u, 0xffff0000u}, {0x00ffffffu, 0xffff0000u},
+    {0xff000000u, 0xffff0000u}, {0xff0000ffu, 0xffff0000u}, {0xff00ff00u, 0xffff0000u}, {0xff00ffffu, 0xffff0000u},
+    {0xffff0000u, 0xffff0000u}, {0xffff00ffu, 0xffff0000u}, {0xffffff00u, 0xffff0000u}, {0xffffffffu, 0xffff0000u},
+    {0x00000000u, 0xffff00ffu}, {0x000000ffu, 0xffff00ffu}, {0x0000ff00u, 0xffff00ffu}, {0x0000ffffu, 0xffff00ffu},
+    {0x00ff0000u, 0xffff00ffu}, {0x00ff00ffu, 0xffff00ffu}, {0x00ffff00u, 0xffff00ffu}, {0x00ffffffu, 0xffff00ffu},
+    {0xff000000u, 0xffff00ffu}, {0xff0000ffu, 0xffff00ffu}, {0xff00ff00u, 0xffff00ffu}, {0xff00ffffu, 0xffff00ffu},
+    {0xffff0000u, 0xffff00ffu}, {0xffff00ffu, 0xffff00ffu}, {0xffffff00u, 0xffff00ffu}, {0xffffffffu, 0xffff00ffu},
+    {0x00000000u, 0xffffff00u}, {0x000000ffu, 0xffffff00u}, {0x0000ff00u, 0xffffff00u}, {0x0000ffffu, 0xffffff00u},
+    {0x00ff0000u, 0xffffff00u}, {0x00ff00ffu, 0xffffff00u}, {0x00ffff00u, 0xffffff00u}, {0x00ffffffu, 0xffffff00u},
+    {0xff000000u, 0xffffff00u}, {0xff0000ffu, 0xffffff00u}, {0xff00ff00u, 0xffffff00u}, {0xff00ffffu, 0xffffff00u},
+    {0xffff0000u, 0xffffff00u}, {0xffff00ffu, 0xffffff00u}, {0xffffff00u, 0xffffff00u}, {0xffffffffu, 0xffffff00u},
+    {0x00000000u, 0xffffffffu}, {0x000000ffu, 0xffffffffu}, {0x0000ff00u, 0xffffffffu}, {0x0000ffffu, 0xffffffffu},
+    {0x00ff0000u, 0xffffffffu}, {0x00ff00ffu, 0xffffffffu}, {0x00ffff00u, 0xffffffffu}, {0x00ffffffu, 0xffffffffu},
+    {0xff000000u, 0xffffffffu}, {0xff0000ffu, 0xffffffffu}, {0xff00ff00u, 0xffffffffu}, {0xff00ffffu, 0xffffffffu},
+    {0xffff0000u, 0xffffffffu}, {0xffff00ffu, 0xffffffffu}, {0xffffff00u, 0xffffffffu}, {0xffffffffu, 0xffffffffu},
+
+};
+
+template <int T>
+static inline void gg_w_grp_i8(const thread uint* raw, threadgroup signed char* dst, int G) {
+    if constexpr (T == 4) {
+        const uint r1 = raw[1], r2 = raw[2];
+        const uint gi = gg_byte(r1, G);
+        const uint sx = (r2 >> (7 * G)) & 127u;
+        const uint sg = sx | (gg_parity(sx) << 7);
+        const uint2 gb = *(const constant uint2*)(kIq2xxsGrid + 2 * gi);
+        const uint2 m = kSign8[sg];
+        const uint2 v = { (gb.x ^ m.x) + (m.x & 0x01010101u),
+                          (gb.y ^ m.y) + (m.y & 0x01010101u) };
+        *(threadgroup uint2*)(dst + 8 * G) = v;
+    } else {
+        const uint aux = raw[3];
+        const uint cw = raw[1 + (G >> 1)];
+        const uint gi0 = gg_byte(cw, 2 * (G & 1)), gi1 = gg_byte(cw, 2 * (G & 1) + 1);
+        const uint sx = (aux >> (7 * G)) & 127u;
+        const uint sg = sx | (gg_parity(sx) << 7);
+        const uint2 gb = { kIq3xxsGrid[gi0], kIq3xxsGrid[gi1] };
+        const uint2 m = kSign8[sg];
+        const uint2 v = { (gb.x ^ m.x) + (m.x & 0x01010101u),
+                          (gb.y ^ m.y) + (m.y & 0x01010101u) };
+        *(threadgroup uint2*)(dst + 8 * G) = v;
+    }
+}
+
+/* One 32-K GGUF unit -> 32 signed int8 grid codes + per-row db. */
+template <int T>
+static inline void gg_w_tile_i8_1u(const device uchar* blk, int u, threadgroup signed char* dst,
+                                   threadgroup float* wsc) {
+    using Q = Gg<T>;
+    uint raw[Q::NR];
+    Q::load(blk, u, raw);
+    float db;
+    if constexpr (T == 4) db = gg_h2f(raw[0]) * (0.5f + (float)(raw[2] >> 28)) * 0.25f;
+    else db = gg_h2f(raw[0]) * (0.5f + (float)(raw[3] >> 28)) * 0.5f;
+    gg_w_grp_i8<T>(raw, dst, 0);
+    gg_w_grp_i8<T>(raw, dst, 1);
+    gg_w_grp_i8<T>(raw, dst, 2);
+    gg_w_grp_i8<T>(raw, dst, 3);
+    *wsc = db;
+}
+
+/* TF tile: 256 threads / 8 sg, M=64, N=128; K=32 MMA slices with per-32 db and per-128 xsc.
+ * Scale apply runs directly on the probed cooperative layout (no sm.c round-trip):
+ * 8 groups g of 4 cols, n = n0 + 64*((g>>1)&1) + j, m = m0 + 8*(g&1) + 32*(g>>2). */
+template <int T>
+static inline void gg_nax_moe_i8(const device ushort* x, const device uchar* w,
+                                 const device ulong* wtab, const device int* sorted,
+                                 const device int* off, device ushort* y, constant GgMoeArgs* a,
+                                 threadgroup signed char* sm_a, threadgroup signed char* sm_b,
+                                 threadgroup float* sm_xsc, threadgroup float* sm_wsc,
+                                 threadgroup int* tok_s, uint tid, uint sg, uint lane,
+                                 uint gn, uint e) {
+    using Q = Gg<T>;
+    const int ne = (int)a->ne;
+    if ((int)e >= ne) return;
+    const long o0 = off[e], o1 = off[e + 1];
+    if (o1 <= o0) return;
+    const int N = (int)a->N, K = (int)a->K;
+    const int n0 = (int)gn * 128, nv = gg_tile_min(128, N - n0);
+    const device uchar* wb = a->table ? (const device uchar*)(ulong)wtab[e]
+                                      : w + (long)e * a->w_es;
+    const int n_bc = K / 128;
+    const bool xaligned = ((a->x_ld & 7) == 0) && ((((ulong)x) & 15ul) == 0);
+    using namespace mpp::tensor_ops;
+    constexpr auto D = matmul2d_descriptor(64, 128, 32, false, true, false,
+                                           matmul2d_descriptor::mode::multiply);
+    matmul2d<D, execution_simdgroups<8>> op;
+    auto tAd = tensor(sm_a, dextents<int32_t, 2>(32, 64), array<int, 2>{1, 128});
+    auto tBd = tensor(sm_b, dextents<int32_t, 2>(32, 128), array<int, 2>{1, 128});
+    auto cgd = op.template get_destination_cooperative_tensor<decltype(tAd), decltype(tBd), int32_t>();
+    const short z0 = 0;
+    const auto co0 = cgd.get_multidimensional_index(z0);
+    const int nbase0 = (int)co0[0], mbase0 = (int)co0[1];
+#define GG_I8_APPLY(CG, ACC, G)                                                               \
+    do {                                                                                      \
+        const int _m = mbase0 + 8 * ((G) & 1) + 32 * ((G) >> 2);                              \
+        if (_m < rows) {                                                                      \
+            const float4 _wv = ((G) >> 1) & 1 ? wv1 : wv0;                                    \
+            const float4 _cv = float4((float)(CG)[4 * (G)], (float)(CG)[4 * (G) + 1],         \
+                                      (float)(CG)[4 * (G) + 2], (float)(CG)[4 * (G) + 3]);     \
+            (ACC) = fma(_cv, _wv * sm_xsc[_m], (ACC));                                        \
+        }                                                                                     \
+    } while (0)
+#define GG_I8_STORE(ACC, G)                                                                   \
+    do {                                                                                      \
+        const int _m = mbase0 + 8 * ((G) & 1) + 32 * ((G) >> 2);                              \
+        if (_m < rows) {                                                                      \
+            const int _nb = nbase0 + 64 * (((G) >> 1) & 1);                                   \
+            const long _row = (long)(m0 + _m) * a->y_ld + n0;                                 \
+            const float4 _av = (ACC);                                                         \
+            if (_nb + 0 < nv) yb[_row + _nb + 0] = bfloat(_av.x);                             \
+            if (_nb + 1 < nv) yb[_row + _nb + 1] = bfloat(_av.y);                             \
+            if (_nb + 2 < nv) yb[_row + _nb + 2] = bfloat(_av.z);                             \
+            if (_nb + 3 < nv) yb[_row + _nb + 3] = bfloat(_av.w);                             \
+        }                                                                                     \
+    } while (0)
+    for (long m0 = o0; m0 < o1; m0 += 64) {
+        const int rows = (int)gg_tile_min(64, o1 - m0);
+        if ((int)tid < rows) {
+            const int row = (int)m0 + (int)tid;
+            const int flat = sorted[row];
+            const long tok = a->a_sorted ? (long)row : (flat < 0 ? -1 : (long)flat / a->top_k);
+            tok_s[tid] = (tok >= 0 && tok < a->AR) ? (int)tok : -1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float4 acc[8];
+        acc[0] = float4(0.0f); acc[1] = float4(0.0f); acc[2] = float4(0.0f); acc[3] = float4(0.0f);
+        acc[4] = float4(0.0f); acc[5] = float4(0.0f); acc[6] = float4(0.0f); acc[7] = float4(0.0f);
+        for (int bc = 0; bc < n_bc; ++bc) {
+            const int c0 = bc * 128;
+            /* 16 lanes per row, 8 bf16 per lane: vec load, 16-lane amax, per-128 quant. */
+            const int hid = (int)(lane >> 4), l16 = (int)(lane & 15);
+            for (int it = 0; it < 4; ++it) {
+                const int m = (int)sg + 8 * (2 * it + hid);
+                threadgroup signed char* dst = sm_a + m * 128 + l16 * 8;
+                const int tok = (m < rows) ? tok_s[m] : -1;
+                if (tok >= 0) {
+                    const device ushort* xr = x + (long)tok * a->x_ld + c0 + l16 * 8;
+                    float v0, v1, v2, v3, v4, v5, v6, v7;
+                    if (xaligned) {
+                        const uint4 u = *(const device uint4*)xr;
+                        v0 = gg_bf2f((ushort)u.x); v1 = gg_bf2f((ushort)(u.x >> 16));
+                        v2 = gg_bf2f((ushort)u.y); v3 = gg_bf2f((ushort)(u.y >> 16));
+                        v4 = gg_bf2f((ushort)u.z); v5 = gg_bf2f((ushort)(u.z >> 16));
+                        v6 = gg_bf2f((ushort)u.w); v7 = gg_bf2f((ushort)(u.w >> 16));
+                    } else {
+                        v0 = gg_bf2f(xr[0]); v1 = gg_bf2f(xr[1]);
+                        v2 = gg_bf2f(xr[2]); v3 = gg_bf2f(xr[3]);
+                        v4 = gg_bf2f(xr[4]); v5 = gg_bf2f(xr[5]);
+                        v6 = gg_bf2f(xr[6]); v7 = gg_bf2f(xr[7]);
+                    }
+                    float amax = max(max(max(fabs(v0), fabs(v1)), max(fabs(v2), fabs(v3))),
+                                     max(max(fabs(v4), fabs(v5)), max(fabs(v6), fabs(v7))));
+                    amax = max(amax, simd_shuffle_xor(amax, (ushort)1));
+                    amax = max(amax, simd_shuffle_xor(amax, (ushort)2));
+                    amax = max(amax, simd_shuffle_xor(amax, (ushort)4));
+                    amax = max(amax, simd_shuffle_xor(amax, (ushort)8));
+                    const float xs = (amax > 0.0f) ? precise::divide(amax, 127.0f) : 0.0f;
+                    const float inv = (amax > 0.0f) ? precise::divide(1.0f, xs) : 0.0f;
+                    const float4 q0 = rint(float4(v0, v1, v2, v3) * inv);
+                    const float4 q1 = rint(float4(v4, v5, v6, v7) * inv);
+                    const char4 c0v = char4(q0), c1v = char4(q1);
+                    *(threadgroup uint2*)dst = uint2(as_type<uint>(c0v), as_type<uint>(c1v));
+                    if (l16 == 0) sm_xsc[m] = xs;
+                } else {
+                    *(threadgroup uint2*)dst = uint2(0u, 0u);
+                    if (l16 == 0) sm_xsc[m] = 0.0f;
+                }
+            }
+            {
+                const int rw = (int)tid >> 1, par = (int)tid & 1;
+                const int u0 = 2 * par;
+                threadgroup signed char* brow = sm_b + rw * 128;
+                if (rw < nv) {
+                    const long b = (long)(c0 / 256);
+                    const int bu = (c0 % 256) / 32 + u0;
+                    const device uchar* blk = wb + (long)(n0 + rw) * a->w_ld + b * Q::BB;
+                    gg_w_tile_i8_1u<T>(blk, bu, brow + 32 * u0, sm_wsc + u0 * 128 + rw);
+                    gg_w_tile_i8_1u<T>(blk, bu + 1, brow + 32 * (u0 + 1),
+                                       sm_wsc + (u0 + 1) * 128 + rw);
+                } else {
+                    for (int k = 0; k < 8; ++k) {
+                        ((threadgroup uint*)(brow + 32 * u0))[k] = 0u;
+                        ((threadgroup uint*)(brow + 32 * (u0 + 1)))[k] = 0u;
+                    }
+                    sm_wsc[u0 * 128 + rw] = 0.0f;
+                    sm_wsc[(u0 + 1) * 128 + rw] = 0.0f;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int u = 0; u < 4; ++u) {
+                const int wu = u * 128;
+                const float4 wv0 = *(threadgroup const float4*)(sm_wsc + wu + nbase0);
+                const float4 wv1 = *(threadgroup const float4*)(sm_wsc + wu + nbase0 + 64);
+                auto tB = tensor(sm_b + u * 32, dextents<int32_t, 2>(32, 128), array<int, 2>{1, 128});
+                auto tA = tensor(sm_a + u * 32, dextents<int32_t, 2>(32, 64), array<int, 2>{1, 128});
+                auto cg = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
+                op.run(tA, tB, cg);
+                GG_I8_APPLY(cg, acc[0], 0);
+                GG_I8_APPLY(cg, acc[1], 1);
+                GG_I8_APPLY(cg, acc[2], 2);
+                GG_I8_APPLY(cg, acc[3], 3);
+                GG_I8_APPLY(cg, acc[4], 4);
+                GG_I8_APPLY(cg, acc[5], 5);
+                GG_I8_APPLY(cg, acc[6], 6);
+                GG_I8_APPLY(cg, acc[7], 7);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        device bfloat* yb = (device bfloat*)y;
+        GG_I8_STORE(acc[0], 0);
+        GG_I8_STORE(acc[1], 1);
+        GG_I8_STORE(acc[2], 2);
+        GG_I8_STORE(acc[3], 3);
+        GG_I8_STORE(acc[4], 4);
+        GG_I8_STORE(acc[5], 5);
+        GG_I8_STORE(acc[6], 6);
+        GG_I8_STORE(acc[7], 7);
+    }
+#undef GG_I8_APPLY
+#undef GG_I8_STORE
+}
+
+#define GG_NAX_MOE_I8_KERNEL(NAME, T)                                                       \
+[[kernel]] void NAME(device const ushort* x [[buffer(0)]], device const uchar* w [[buffer(1)]], \
+                     device const ulong* wtab [[buffer(2)]],                                    \
+                     device const int* sorted [[buffer(3)]],                                    \
+                     device const int* off [[buffer(4)]], device ushort* y [[buffer(5)]],       \
+                     constant GgMoeArgs* a [[buffer(6)]],                                       \
+                     uint2 tg [[threadgroup_position_in_grid]],                                 \
+                     uint tid [[thread_index_in_threadgroup]],                                  \
+                     uint sg [[simdgroup_index_in_threadgroup]],                                \
+                     uint lane [[thread_index_in_simdgroup]]) {                                 \
+    threadgroup signed char sm_a[64 * 128];                                                     \
+    threadgroup signed char sm_b[128 * 128];                                                    \
+    threadgroup float sm_xsc[64];                                                               \
+    threadgroup float sm_wsc[4 * 128];                                                          \
+    threadgroup int tok_s[64];                                                                   \
+    gg_nax_moe_i8<T>(x, w, wtab, sorted, off, y, a, sm_a, sm_b, sm_xsc, sm_wsc, tok_s,          \
+                     tid, sg, lane, tg.x, tg.y);                                                \
+}
+GG_NAX_MOE_I8_KERNEL(gg_nax_moe_i8_iq2, 4)
+GG_NAX_MOE_I8_KERNEL(gg_nax_moe_i8_iq3, 6)
+
 #endif
