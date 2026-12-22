@@ -42,7 +42,7 @@ Levers (evidence-first, measure each): `moe_gemm_ggml` 19.9 ms / 80 calls (the l
 
 ## Result
 
-- **Gate:** baseline `gate92-pre.json` verdict `pass` digest **`ad76843fda477bf4`**; final Harbor `radiance-mac` gate **PASS** digest **`FINAL_GATE_DIGEST`** on this worktree (branch `night/92-decode-verify-step` pushed to `fork`, **not merged** into `mac/metal`). Mac `:8020` stopped cleanly; TF `:8000` untouched.
+- **Gate:** baseline `gate92-pre.json` verdict `pass` digest **`ad76843fda477bf4`**; final Harbor `radiance-mac` gate **PASS** digest **`bf28ec691d9b94b6`** on this worktree (branch `night/92-decode-verify-step` pushed to `fork`, **not merged** into `mac/metal`). Mac `:8020` stopped cleanly; TF `:8000` untouched.
 
 | slice (JSON) | doc decode A: n / ms = n/ms | doc decode B: field | doc prefill A: prompt_n / prompt_ms = tok/s | doc prefill B: field | code 128 A: n / ms = n/ms | code 128 B: field |
   |---|---|---|---|---|---|---|
