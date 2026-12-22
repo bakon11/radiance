@@ -91,5 +91,6 @@ kbench unchanged: `rows_ggml` 22/22 (1.824e-6), `rec78` 40/40 (4.418e-5),
 (1.008e-3); no new kernel name.
 
 Harbor: code/report commit `2ce96f10` gate **`70d9cc3bb5d43abf` PASS** (build-host,
-build-mac, smoke-mac all passed, `m96/gateA.json`); the final tip gate (on this doc commit)
-is recorded by the parent's merge record. No merge into `mac/metal`.
+build-mac, smoke-mac all passed, `m96/gateA.json`); doc commit `68c6b505` gate
+**`4723c3f69958731f` PASS** (`m96/gateB.json`; build-host, build-mac, smoke-mac all
+passed). No merge into `mac/metal`.
