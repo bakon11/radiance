@@ -1,4 +1,4 @@
-# 93 — Prefill compute II: doc 2337 prefill ≥ 400 tok/s
+# 93 — Prefill compute II: doc 2337 prefill ≥ 1,000 tok/s
 
 **Status:** ready
 **Size:** L · **Base:** `mac/metal` @ `9312eea9` (91→91d merged) · **Branch:** `night/93-prefill-compute-2` · **Do NOT merge into `mac/metal`**.
@@ -19,13 +19,13 @@ What exists already: dense tile `gg_tile_dense64` (BM=64×128-col threadgroup, M
 
 ## Objective
 
-- **doc 2337 prefill ≥ 400 tok/s** quiet (from 254.86, +57%); long4k ≥ 450; 11k turn 1 ≥ 400.
+- **doc 2337 prefill ≥ 1,000 tok/s** quiet (from 254.86, ×3.9); long4k ≥ 1,100; 11k turn 1 ≥ 1,000. Stretch: ≥ 2,000. Reference: TensorFold on this box measures **936 tok/s** on doc 2337 (`prefill_seconds` 2.4957, 2026-12-22 probe); Ash Hart's M5U TF claims **4,300 tps prefill** (X, 2026-12-21) — 400 was unambitious.
 - Keep decode: doc 2337 spec ON ≥ 34.0 n/ms and code 128 ≥ 33 n/ms.
 - First: `docs/reports/93-prefill-profile.md` — per-op tables for a doc-2337 prefill (and 11k if cheap), raw dump paths, negative-duration note — then attack the biggest items (moe prefill grouping/tiles, dense GEMM tiles, attention prefill, whatever the profile says).
 
 ## Acceptance
 
-- doc 2337 prefill ≥ 400 tok/s, long4k ≥ 450, 11k ≥ 400, all quiet (TF `requests_running 0` at start/end, timestamps); decode/code floors kept.
+- doc 2337 prefill ≥ 1,000 tok/s, long4k ≥ 1,100, 11k ≥ 1,000, all quiet (TF `requests_running 0` at start/end, timestamps); decode/code floors kept.
 - Battery six contents byte-identical to `m90_battery.json`; kbench exact (incl. `attn_sparse_sink` M=1..7 rows, rec74, rows_ggml).
 - Committed profile report with per-op tables + raw dump paths; every claim reproducible from a command output or JSON field (91d convention: prefill = `prompt_n / prompt_ms`).
 - Harbor gate PASS; branch pushed (`GIT_ASKPASS=$HOME/.config/codeberg/git-askpass.sh`); `## Result`; one `MEMORY.md` line; **no merge**.
