@@ -20,11 +20,13 @@
  */
 static inline long long r4d_gg_xf_elems(long long AR, long long K, long long x_ld) {
     if (AR < 1 || K < 1 || x_ld < 0) return 0;
-    if (AR > 1 && x_ld > (0x7fffffffffffffffLL / 4 - K) / (AR - 1)) return 0;
-    return (AR - 1) * x_ld + K;
+    const __int128 e = ((__int128)(AR - 1) * x_ld + K);
+    return e > 0x7fffffffffffffffLL / 4 ? 0 : (long long)e;
 }
 static inline long long r4d_gg_xf_grid(long long AR, long long K) {
-    return AR >= 1 && K >= 1 && AR <= 0x7fffffffLL / K ? AR * K : 0;
+    if (AR < 1 || K < 1) return 0;
+    const __int128 g = ((__int128)AR * K);
+    return g > 0x7fffffffLL ? 0 : (long long)g;
 }
 
 extern "C" {

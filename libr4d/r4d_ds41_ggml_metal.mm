@@ -417,6 +417,8 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
     /* 64-bit x extent for gg_xf_convert's f32 buffer and the A slice: AR, K cap at 0x7fffffff. */
     const long long xf_elems = r4d_gg_xf_elems(AR, K, x_ld);
     if (!xf_elems) return RAD_E_SHAPE;
+    const long long xf_grid = r4d_gg_xf_grid(AR, K);
+    if (!xf_grid) return RAD_E_SHAPE;   /* AR*K overruns the int dispatch grid */
 
     void* bufs[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     int64_t offs[6] = {0, 0, 0, 0, 0, 0};
@@ -450,8 +452,6 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
             return metal_launch("moe_gemm_ggml", metal_pipe(28 + mt), s, bufs, offs, 6, &ma,
                                 sizeof ma, (int)(ma.nslots * nb), 1, true, 256);
     }
-    const long long xf_grid = r4d_gg_xf_grid(AR, K);
-    if (!xf_grid) return RAD_E_SHAPE;   /* AR*K overruns the int dispatch grid */
     const long long need = xf_elems * 4;
     id<MTLBuffer> xfb = nil;
     {
