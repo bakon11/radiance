@@ -1,6 +1,6 @@
 # 91d — Decode stack close-out: honest numbers, real tests, no new perf chase
 
-**Status:** ready
+**Status:** merged — review verdict **merge** (`2026-12-22T02-31-59-301Z-night-91d-decode-closeout-1797905299867.json`); `mac/metal` fast-forwarded to `c9b18d3f` (stack 91→91d), pushed to `fork/mac/metal`.
 **Size:** M · **Base:** `night/91c-decode-step-cost-final` @ `99fc8c33` · **Branch:** `night/91d-decode-closeout` · **Do NOT merge into `mac/metal`**.
 
 ## Why
