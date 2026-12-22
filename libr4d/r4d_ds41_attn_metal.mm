@@ -89,12 +89,12 @@ struct WalkA {
 };
 
 /* ---------------------------------------------------------------- Metal pipelines */
-enum { P_SCORE, P_CAND, P_TOPK, P_ATTN, P_ATTN_S, P_ATTN_MH, P_ROPE, P_ROPE_RT, P_POOL, P_COLLAPSE, P_MIX,
+enum { P_SCORE, P_CAND, P_TOPK, P_ATTN, P_ATTN_S, P_ATTN_MH, P_ATTN_MH8, P_ROPE, P_ROPE_RT, P_POOL, P_COLLAPSE, P_MIX,
        P_NORM, P_QUANT, P_POST, P_POSTN, P_WALK, P_TOKMAP, P_GATE, P_QRT, P_ENTB, P_ENTF, P_RTR,
        P_VIT, P_PACK, P_SPAN, P_EMB, P_SWIGLU, P_MIX_PART, P_MIX_PART_Q, P_MIX_FIN, P_COUNT };
 static const char* const kPipeNames[P_COUNT] = {
     "ds_index_score", "ds_index_candidates", "ds_index_topk", "ds_attn_sparse_sink",
-    "ds_attn_sparse_sink_768", "ds_attn_sparse_sink_mh4_768", "ds_rope_rows", "ds_rope_rows_roundtrip", "ds_softmax_pool",
+    "ds_attn_sparse_sink_768", "ds_attn_sparse_sink_mh4_768", "ds_attn_sparse_sink_mh8_640", "ds_rope_rows", "ds_rope_rows_roundtrip", "ds_softmax_pool",
     "ds_mhc_collapse", "ds_mhc_mix", "ds_rmsnorm_row", "ds_quant_row", "ds_mhc_post",
     "ds_mhc_post_collapse_norm", "ds_walk_step", "ds_token_map", "ds_stream_gate_add",
     "ds_quant_roundtrip", "ds_entry_store_bf16", "ds_entry_store_fp8", "ds_router_scored",
@@ -122,7 +122,12 @@ static void metal_init() {
             }
             NSString* src = [NSString stringWithUTF8String:kAttnMslSource];
             NSError* err = nil;
-            g_lib = [dev newLibraryWithSource:src options:nil error:&err];
+            /* MPP tensor ops need MSL 4.0; fall back to the default version (no MPP kernels). */
+            MTLCompileOptions* opt = [[MTLCompileOptions alloc] init];
+            opt.languageVersion = (MTLLanguageVersion)(4 << 16);
+            g_lib = [dev newLibraryWithSource:src options:opt error:&err];
+            if (!g_lib) { mlog_err(err); err = nil;
+                g_lib = [dev newLibraryWithSource:src options:nil error:&err]; }
             if (!g_lib) { mlog_err(err); return; }
             bool ok = true;
             for (int i = 0; i < P_COUNT; ++i) {
@@ -468,6 +473,13 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
     args.cslot = comp ? (int32_t)(cslots / ratio) : 0;
     args.lf8 = lf8 ? 1 : 0; args.comp = comp ? 1 : 0; args.scale = scale;
     const bool small = args.nk <= 768;
+    /* Prefill rows (M >= 64): 8 heads per threadgroup share one KV read per key (slice 93). */
+    if (small && q->shape[0] >= 64 && (H % 8) == 0 && args.nk <= 640) {
+        const uint64_t g8 = (uint64_t)q->shape[0] * (uint64_t)(H / 8);
+        if (g8 <= UINT32_MAX)
+            return mrun(P_ATTN_MH8, "attn_sparse_sink", s, bufs, offs, 11, &args, sizeof args,
+                        true, (uint32_t)g8, 1, 640);
+    }
     /* Prefill rows (M >= 8): 4 heads per threadgroup share one KV read per key (slice 90). */
     const bool mh = small && (H % 4) == 0 && q->shape[0] >= 2;
     const uint64_t groups = (uint64_t)q->shape[0] * (uint64_t)(mh ? H / 4 : H);

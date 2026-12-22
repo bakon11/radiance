@@ -1145,12 +1145,12 @@ template <int T> struct Gg;
 /* Q8_0: d (f16), qs[32]. y = qs * d. */
 template <> struct Gg<0> {
     enum { QK = 32, BB = 34, UPB = 1, NR = 9 };
-    static inline void load(const device uchar* b, int u, uint* r) {
+    static inline void load(const device uchar* b, int u, thread uint* r) {
         r[0] = gg_ld16(b);
         for (int i = 0; i < 8; ++i) r[1 + i] = gg_ld32(b + 2 + 4 * i);
     }
     static inline int goff(int u, int g) { return 8 * g; }
-    template <int G> static inline void dec(const uint* r, int u, float* w) {
+    template <int G> static inline void dec(thread const uint* r, int u, thread float* w) {
         const float d = gg_h2f(r[0]);
         for (int t = 0; t < 8; ++t) w[t] = (float)gg_sbyte(r[1 + 2 * G + t / 4], t % 4) * d;
     }
@@ -1159,7 +1159,7 @@ template <> struct Gg<0> {
 /* Q5_K. */
 template <> struct Gg<1> {
     enum { QK = 256, BB = 176, UPB = 8, NR = 10 };
-    static inline void load(const device uchar* b, int u, uint* r) {
+    static inline void load(const device uchar* b, int u, thread uint* r) {
         const int jp = u >> 2, l0 = 8 * (u & 3);
         r[0] = gg_ld32(b);
         r[1] = gg_ld32(b + 4);
@@ -1175,7 +1175,7 @@ template <> struct Gg<1> {
     static inline int goff(int u, int g) {
         return 128 * (u >> 2) + 64 * (g >> 1) + 32 * (g & 1) + 8 * (u & 3);
     }
-    template <int G> static inline void dec(const uint* r, int u, float* w) {
+    template <int G> static inline void dec(thread const uint* r, int u, thread float* w) {
         constexpr int JL = G >> 1, HI = G & 1;
         const int jp = u >> 2;
         const float d = gg_h2f(r[0] & 0xffffu), dmin = gg_h2f(r[0] >> 16);
@@ -1196,7 +1196,7 @@ template <> struct Gg<1> {
 /* Q6_K. */
 template <> struct Gg<2> {
     enum { QK = 256, BB = 210, UPB = 8, NR = 9 };
-    static inline void load(const device uchar* b, int u, uint* r) {
+    static inline void load(const device uchar* b, int u, thread uint* r) {
         const int h = u >> 2, l0 = 8 * (u & 3);
         r[0] = gg_ld32(b + 64 * h + l0);
         r[1] = gg_ld32(b + 64 * h + l0 + 4);
@@ -1209,7 +1209,7 @@ template <> struct Gg<2> {
         r[8] = gg_ld16(b + 208);
     }
     static inline int goff(int u, int g) { return 128 * (u >> 2) + 32 * g + 8 * (u & 3); }
-    template <int G> static inline void dec(const uint* r, int u, float* w) {
+    template <int G> static inline void dec(thread const uint* r, int u, thread float* w) {
         const int is = (u & 3) >> 1;
         const int sc = gg_sbyte(G < 2 ? r[6] : r[7], 2 * (G & 1) + is);
         const float ds = gg_h2f(r[8]) * (float)sc;
@@ -1225,12 +1225,12 @@ template <> struct Gg<2> {
 /* IQ4_NL: kvalues table. */
 template <> struct Gg<3> {
     enum { QK = 32, BB = 18, UPB = 1, NR = 5 };
-    static inline void load(const device uchar* b, int u, uint* r) {
+    static inline void load(const device uchar* b, int u, thread uint* r) {
         r[0] = gg_ld16(b);
         for (int i = 0; i < 4; ++i) r[1 + i] = gg_ld32(b + 2 + 4 * i);
     }
     static inline int goff(int u, int g) { return 8 * g; }
-    template <int G> static inline void dec(const uint* r, int u, float* w) {
+    template <int G> static inline void dec(thread const uint* r, int u, thread float* w) {
         const float d = gg_h2f(r[0]);
         for (int t = 0; t < 8; ++t) {
             const uint by = gg_byte(r[1 + 2 * (G & 1) + t / 4], t % 4);
@@ -1242,13 +1242,13 @@ template <> struct Gg<3> {
 /* IQ2_XXS. */
 template <> struct Gg<4> {
     enum { QK = 256, BB = 66, UPB = 8, NR = 3 };
-    static inline void load(const device uchar* b, int u, uint* r) {
+    static inline void load(const device uchar* b, int u, thread uint* r) {
         r[0] = gg_ld16(b);
         r[1] = gg_ld32(b + 2 + 8 * u);
         r[2] = gg_ld32(b + 6 + 8 * u);
     }
     static inline int goff(int u, int g) { return 32 * u + 8 * g; }
-    template <int G> static inline void dec(const uint* r, int u, float* w) {
+    template <int G> static inline void dec(thread const uint* r, int u, thread float* w) {
         const float db = gg_h2f(r[0]) * (0.5f + (float)(r[2] >> 28)) * 0.25f;
         const uint gi = gg_byte(r[1], G);
         const float4 g0 = *(const constant float4*)(kIq2xxsF + 8 * gi);
@@ -1267,13 +1267,13 @@ template <> struct Gg<4> {
 /* IQ1_S. */
 template <> struct Gg<5> {
     enum { QK = 256, BB = 50, UPB = 8, NR = 3 };
-    static inline void load(const device uchar* b, int u, uint* r) {
+    static inline void load(const device uchar* b, int u, thread uint* r) {
         r[0] = gg_ld16(b);
         r[1] = gg_ld32(b + 2 + 4 * u);
         r[2] = gg_ld16(b + 34 + 2 * u);
     }
     static inline int goff(int u, int g) { return 32 * u + 8 * g; }
-    template <int G> static inline void dec(const uint* r, int u, float* w) {
+    template <int G> static inline void dec(thread const uint* r, int u, thread float* w) {
         const uint qh = r[2];
         const float dl = gg_h2f(r[0]) * (float)(int)(2 * ((qh >> 12) & 7u) + 1);
         const float c = (qh & 0x8000u) ? -1.125f : -0.875f;
@@ -1286,14 +1286,14 @@ template <> struct Gg<5> {
 /* IQ3_XXS. */
 template <> struct Gg<6> {
     enum { QK = 256, BB = 98, UPB = 8, NR = 4 };
-    static inline void load(const device uchar* b, int u, uint* r) {
+    static inline void load(const device uchar* b, int u, thread uint* r) {
         r[0] = gg_ld16(b);
         r[1] = gg_ld32(b + 2 + 8 * u);
         r[2] = gg_ld32(b + 6 + 8 * u);
         r[3] = gg_ld32(b + 66 + 4 * u);
     }
     static inline int goff(int u, int g) { return 32 * u + 8 * g; }
-    template <int G> static inline void dec(const uint* r, int u, float* w) {
+    template <int G> static inline void dec(thread const uint* r, int u, thread float* w) {
         const uint aux = r[3];
         const float db = gg_h2f(r[0]) * (0.5f + (float)(aux >> 28)) * 0.5f;
         const uint cw = r[1 + (G >> 1)];
@@ -1314,17 +1314,17 @@ template <> struct Gg<6> {
 /* The float logical form. */
 template <> struct Gg<7> {
     enum { QK = 32, BB = 128, UPB = 1, NR = 32 };
-    static inline void load(const device uchar* b, int u, uint* r) {
+    static inline void load(const device uchar* b, int u, thread uint* r) {
         for (int i = 0; i < 32; ++i) r[i] = gg_ld32(b + 4 * i);
     }
     static inline int goff(int u, int g) { return 8 * g; }
-    template <int G> static inline void dec(const uint* r, int u, float* w) {
+    template <int G> static inline void dec(thread const uint* r, int u, thread float* w) {
         for (int t = 0; t < 8; ++t) w[t] = as_type<float>(r[8 * G + t]);
     }
 };
 
 template <int T, int G>
-static inline float gg_dot_group(const device ushort* xr, int kb, int u, const uint* raw) {
+static inline float gg_dot_group(const device ushort* xr, int kb, int u, thread const uint* raw) {
     using Q = Gg<T>;
     float wv[8];
     Q::template dec<G>(raw, u, wv);
@@ -1576,7 +1576,7 @@ kernel void NAME(device const ushort* x [[buffer(0)]],                          
 }
 
 template <int T, int G>
-static inline int gg_embed_read(const device uchar* wr, int b, int u, float* wv) {
+static inline int gg_embed_read(const device uchar* wr, int b, int u, thread float* wv) {
     using Q = Gg<T>;
     uint raw[Q::NR];
     Q::load(wr + b * Q::BB, u, raw);
@@ -2133,3 +2133,198 @@ kernel void gg_xf_convert(device const ushort* x [[buffer(0)]],
     const long off = (long)m * a->x_ld + k;
     xf[off] = gg_bf2f(x[off]);
 }
+
+/* ================================ slice 93: Metal 4 matmul2d prefill GEMM ================================ */
+#if __METAL_VERSION__ >= 400
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+/* Half matmul2d rounds q6_K/q5_K weights to 11 bits and drifts the doc-2337 battery text;
+ * a second half MMA on the weight residual (hi + lo) restores the scalar bf16 output bits.
+ * Compensating dense alone is enough for six byte-identical contents; dense is the cheaper of
+ * the two to compensate (measured variant A vs B). */
+constant bool kCompDense = true;
+constant bool kCompMoe = false;
+
+template <int T>
+static inline void gg_nax_stage_w(const device uchar* blk, int u, threadgroup half* sw,
+                                  threadgroup half* sw2, int r) {
+    using Q = Gg<T>;
+    uint raw[Q::NR];
+    Q::load(blk, u, raw);
+    float wv[8];
+    for (int G = 0; G < 4; ++G) {
+        if (G == 0)      Q::template dec<0>(raw, u, wv);
+        else if (G == 1) Q::template dec<1>(raw, u, wv);
+        else if (G == 2) Q::template dec<2>(raw, u, wv);
+        else             Q::template dec<3>(raw, u, wv);
+        for (int t = 0; t < 8; ++t) {
+            const int i = r * 32 + 8 * G + t;
+            const half h = half(wv[t]);
+            sw[i] = h;
+            if (sw2) sw2[i] = half(wv[t] - float(h));
+        }
+    }
+}
+
+template <int T>
+static inline void gg_nax_stage_x(const device ushort* xr, int kb, int u, threadgroup half* sx,
+                                  int r, int G) {
+    using Q = Gg<T>;
+    const int off = kb + Q::goff(u, G);
+    for (int t = 0; t < 8; ++t) sx[r * 32 + 8 * G + t] = half(gg_bf2f(xr[off + t]));
+}
+
+template <int T, bool F32>
+static inline void gg_nax_dense64(const device ushort* x, const device uchar* w, device void* y,
+                                  constant GgMatArgs* a, threadgroup half* sw, threadgroup half* sw2,
+                                  threadgroup half* sx, uint gm, uint gn, uint tid) {
+    using Q = Gg<T>;
+    const int M = (int)a->M, N = (int)a->N, K = (int)a->K;
+    const int m0 = (int)gm * 64, n0 = (int)gn * 128;
+    const int mv = gg_tile_min(64, M - m0), nv = gg_tile_min(128, N - n0);
+    const int ns = K / 32;
+    using namespace mpp::tensor_ops;
+    constexpr auto D = matmul2d_descriptor(64, 128, 32, false, true, true,
+                                           matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<D, execution_simdgroups<4>> mm;
+    auto tW = tensor(sw, dextents<int32_t, 2>(32, 128), array<int, 2>{1, 32});
+    auto tW2 = tensor(sw2, dextents<int32_t, 2>(32, 128), array<int, 2>{1, 32});
+    auto tX = tensor(sx, dextents<int32_t, 2>(32, 64), array<int, 2>{1, 32});
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
+    for (int S = 0; S < ns; ++S) {
+        const int b = S / Q::UPB, u = S - b * Q::UPB;
+        const int rw = (int)tid;
+        if (rw < nv) {
+            const device uchar* blk = w + (long)(n0 + rw) * a->w_ld + (long)b * Q::BB;
+            gg_nax_stage_w<T>(blk, u, sw, sw2, rw);
+        } else {
+            for (int k = 0; k < 32; ++k) { sw[rw * 32 + k] = half(0); if (sw2) sw2[rw * 32 + k] = half(0); }
+        }
+        const int kb = b * Q::QK;
+        for (int idx = (int)tid; idx < 64 * 4; idx += 128) {
+            const int r = idx >> 2, G = idx & 3;
+            if (r < mv) {
+                const device ushort* xr = x + (long)(m0 + r) * a->x_ld;
+                gg_nax_stage_x<T>(xr, kb, u, sx, r, G);
+            } else {
+                for (int t = 0; t < 8; ++t) sx[r * 32 + 8 * G + t] = half(0);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mm.run(tX, tW, cT);
+        if (kCompDense) mm.run(tX, tW2, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (F32) {
+        auto tY = tensor((device float*)y + (long)m0 * a->y_ld + n0,
+                         dextents<int32_t, 2>(nv, mv), array<int, 2>{1, (int)a->y_ld});
+        cT.store(tY);
+    } else {
+        device bfloat* yb = (device bfloat*)y;
+        const short cap = cT.get_capacity();
+        for (short ii = 0; ii < cap; ++ii) {
+            if (!cT.is_valid_element(ii)) continue;
+            auto co = cT.get_multidimensional_index(ii);
+            const int n = (int)co[0], m = (int)co[1];
+            if (m < mv && n < nv)
+                yb[(long)(m0 + m) * a->y_ld + n0 + n] = bfloat(cT[ii]);
+        }
+    }
+}
+
+template <int T>
+static inline void gg_nax_moe64(const device ushort* x, const device uchar* w,
+                                const device ulong* wtab, const device int* sorted,
+                                const device int* off, device ushort* y, constant GgMoeArgs* a,
+                                threadgroup half* sw, threadgroup half* sw2, threadgroup half* sx,
+                                uint tid, uint gn, uint e) {
+    using Q = Gg<T>;
+    const int ne = (int)a->ne;
+    if ((int)e >= ne) return;
+    const long o0 = off[e], o1 = off[e + 1];
+    if (o1 <= o0) return;
+    const int N = (int)a->N, K = (int)a->K;
+    const int n0 = (int)gn * 128, nv = gg_tile_min(128, N - n0);
+    const device uchar* wb = a->table ? (const device uchar*)(ulong)wtab[e]
+                                      : w + (long)e * a->w_es;
+    const int ns = K / 32;
+    using namespace mpp::tensor_ops;
+    constexpr auto D = matmul2d_descriptor(64, 128, 32, false, true, true,
+                                           matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<D, execution_simdgroups<4>> mm;
+    auto tW = tensor(sw, dextents<int32_t, 2>(32, 128), array<int, 2>{1, 32});
+    auto tW2 = tensor(sw2, dextents<int32_t, 2>(32, 128), array<int, 2>{1, 32});
+    auto tX = tensor(sx, dextents<int32_t, 2>(32, 64), array<int, 2>{1, 32});
+    for (long m0 = o0; m0 < o1; m0 += 64) {
+        const int rows = (int)gg_tile_min(64, o1 - m0);
+        auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
+        for (int S = 0; S < ns; ++S) {
+            const int b = S / Q::UPB, u = S - b * Q::UPB;
+            const int rw = (int)tid;
+            if (rw < nv) {
+                const device uchar* blk = wb + (long)(n0 + rw) * a->w_ld + (long)b * Q::BB;
+                gg_nax_stage_w<T>(blk, u, sw, sw2, rw);
+            } else {
+                for (int k = 0; k < 32; ++k) { sw[rw * 32 + k] = half(0); if (sw2) sw2[rw * 32 + k] = half(0); }
+            }
+            const int kb = b * Q::QK;
+            for (int idx = (int)tid; idx < 64 * 4; idx += 128) {
+                const int r = idx >> 2, G = idx & 3;
+                bool zero = true;
+                const device ushort* xr = nullptr;
+                if (r < rows) {
+                    const int row = (int)m0 + r;
+                    const int flat = sorted[row];
+                    const long tok = a->a_sorted ? (long)row : (flat < 0 ? -1 : (long)flat / a->top_k);
+                    if (tok >= 0 && tok < a->AR) { zero = false; xr = x + tok * a->x_ld; }
+                }
+                if (!zero) gg_nax_stage_x<T>(xr, kb, u, sx, r, G);
+                else for (int t = 0; t < 8; ++t) sx[r * 32 + 8 * G + t] = half(0);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            mm.run(tX, tW, cT);
+            if (kCompMoe) mm.run(tX, tW2, cT);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        device bfloat* yb = (device bfloat*)y;
+        const short cap = cT.get_capacity();
+        for (short ii = 0; ii < cap; ++ii) {
+            if (!cT.is_valid_element(ii)) continue;
+            auto co = cT.get_multidimensional_index(ii);
+            const int n = (int)co[0], m = (int)co[1];
+            if (m < rows && n < nv)
+                yb[(long)(m0 + m) * a->y_ld + n0 + n] = bfloat(cT[ii]);
+        }
+    }
+}
+
+#define GG_NAX_DENSE_KERNEL(NAME, T, F32)                                                    \
+[[kernel]] void NAME(device const ushort* x [[buffer(0)]], device const uchar* w [[buffer(1)]], \
+                     device void* y [[buffer(2)]], constant GgMatArgs* a [[buffer(3)]],         \
+                     uint2 tg [[threadgroup_position_in_grid]],                                \
+                     uint tid [[thread_index_in_threadgroup]]) {                               \
+    threadgroup half sw[128 * 32 + (kCompDense ? 128 * 32 : 0)];                               \
+    threadgroup half sx[64 * 32];                                                              \
+    gg_nax_dense64<T, F32>(x, w, y, a, sw, kCompDense ? sw + 128 * 32 : nullptr, sx, tg.x, tg.y, tid);         \
+}
+
+#define GG_NAX_MOE_KERNEL(NAME, T)                                                          \
+[[kernel]] void NAME(device const ushort* x [[buffer(0)]], device const uchar* w [[buffer(1)]], \
+                     device const ulong* wtab [[buffer(2)]],                                    \
+                     device const int* sorted [[buffer(3)]],                                    \
+                     device const int* off [[buffer(4)]], device ushort* y [[buffer(5)]],       \
+                     constant GgMoeArgs* a [[buffer(6)]],                                       \
+                     uint2 tg [[threadgroup_position_in_grid]],                                 \
+                     uint tid [[thread_index_in_threadgroup]]) {                                \
+    threadgroup half sw[128 * 32 + (kCompMoe ? 128 * 32 : 0)];                                 \
+    threadgroup half sx[64 * 32];                                                              \
+    gg_nax_moe64<T>(x, w, wtab, sorted, off, y, a, sw, kCompMoe ? sw + 128 * 32 : nullptr, sx, tid, tg.x, tg.y); \
+}
+
+GG_NAX_DENSE_KERNEL(gg_nax_dense_q8_bf16, 0, false)
+GG_NAX_DENSE_KERNEL(gg_nax_dense_q5_bf16, 1, false)
+GG_NAX_DENSE_KERNEL(gg_nax_dense_q6_bf16, 2, false)
+GG_NAX_DENSE_KERNEL(gg_nax_dense_q6_f32,  2, true)
+GG_NAX_MOE_KERNEL(gg_nax_moe_iq2_bf16, 4)
+GG_NAX_MOE_KERNEL(gg_nax_moe_iq3_bf16, 6)
+#endif

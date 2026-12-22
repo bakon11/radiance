@@ -1496,7 +1496,7 @@ struct DsGateA { long hp, kp, vp, wst, op, mp; int n, hc, rows, has_mask; float 
         return;
     }
     const long rh = (long)r * a->hp + base, rk = (long)r * a->kp + base, rv = (long)r * a->vp;
-    const float* ws = w + (long)s * a->n * a->wst;
+    const device float* ws = w + (long)s * a->n * a->wst;
     if (tid == 0) {
         float sh = 0.0f, sk = 0.0f, dot = 0.0f;
         int i = 0;
@@ -1547,7 +1547,7 @@ struct DsQrtA { long xp, rows; int n, block, fmt, sc; };
     const long row = (long)(gid / (uint)nb);
     const int blk = (int)(gid % (uint)nb);
     if (row >= a->rows) return;
-    ushort* r = x + row * a->xp;
+    device ushort* r = x + row * a->xp;
     const int c0 = blk * a->block;
     float amax = 0.0f;
     for (int i = 0; i < a->block; ++i) {
@@ -1852,7 +1852,7 @@ struct DsEmbA { long ts, rb, sp, ss, xp, V, voff, M; u32 cdt, sdt, tdt; int E, G
  * the scalar key/dim order, so its arithmetic is the slice-81 kernel's. */
 #define DS_ATTN_INVALID 0xffffffffu
 
-template <int HG, int NKMAX, int NT>
+template <int HG, int NKMAX, int NT, bool QH>
 static inline void ds_attn_mh_body(device const ushort* q, device const ushort* wc,
                                    device const int* wbt, device const int* wused,
                                    device const ushort* cc, device const int* cbt,
@@ -1861,9 +1861,15 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
                                    device ushort* out, constant DsAttnA* a,
                                    uint grp, uint tid,
                                    threadgroup float* sp, threadgroup u32* koff,
-                                   threadgroup float* red, threadgroup uint4* qv,
-                                   threadgroup float* e4,
+                                   threadgroup float* red, threadgroup void* qraw,
+                                   threadgroup void* e4raw,
                                    threadgroup float* smx, threadgroup float* sden) {
+    threadgroup float* qf = (threadgroup float*)qraw;
+    threadgroup half* qh = (threadgroup half*)qraw;
+    threadgroup float* e4 = (threadgroup float*)e4raw;
+    threadgroup half* e4h = (threadgroup half*)e4raw;
+#define QV(h, d) (QH ? (float)qh[(h) * 512 + (d)] : qf[(h) * 512 + (d)])
+#define EV(idx) (QH ? (float)e4h[(idx)] : e4[(idx)])
     const uint nH = (uint)a->H / (uint)HG;
     const uint m = grp / nH, hg = grp % nH;
     if (m >= (uint)a->M) return;
@@ -1875,12 +1881,12 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
     lr = lr < 0 ? 0 : (lr >= a->M ? a->M - 1 : lr);
     const long first = pos[lr * a->ps] + 1 - (long)wused[(long)s * a->wus];
     const int nk = a->nk, win = a->win;
-    threadgroup ushort* qs = (threadgroup ushort*)qv;
     for (int j = (int)tid; j < HG * 512; j += NT) {
         const int h = j >> 9, d = j & 511;
-        qs[j] = q[lm * a->qr + (long)(hh0 + (uint)h) * 512L + d];
+        const float qv = ds_bf(q[lm * a->qr + (long)(hh0 + (uint)h) * 512L + d]);
+        if (QH) qh[j] = half(qv); else qf[j] = qv;
     }
-    if (tid < 256) e4[tid] = ds_e4m3(tid);
+    if (tid < 256) { const float ev = ds_e4m3(tid); if (QH) e4h[tid] = half(ev); else e4[tid] = ev; }
     const device uchar* cc8 = (const device uchar*)cc;
     const device ushort* cc16 = (const device ushort*)cc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1907,7 +1913,7 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
         koff[k] = off;
         float d[HG];
         if (off == DS_ATTN_INVALID) {
-            for (int h = 0; h < HG; ++h) sp[h * NKMAX + k] = -INFINITY;
+            for (int h = 0; h < HG; ++h) sp[k * HG + h] = -INFINITY;
             continue;
         }
 #pragma unroll
@@ -1923,15 +1929,14 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
                 const float k6 = ds_bf_lo(kv.w), k7 = ds_bf_hi(kv.w);
 #pragma unroll
                 for (int h = 0; h < HG; ++h) {
-                    const uint4 qq = qv[h * 64 + (d0 >> 3)];
-                    d[h] = fma(ds_bf_lo(qq.x), k0, d[h]);
-                    d[h] = fma(ds_bf_hi(qq.x), k1, d[h]);
-                    d[h] = fma(ds_bf_lo(qq.y), k2, d[h]);
-                    d[h] = fma(ds_bf_hi(qq.y), k3, d[h]);
-                    d[h] = fma(ds_bf_lo(qq.z), k4, d[h]);
-                    d[h] = fma(ds_bf_hi(qq.z), k5, d[h]);
-                    d[h] = fma(ds_bf_lo(qq.w), k6, d[h]);
-                    d[h] = fma(ds_bf_hi(qq.w), k7, d[h]);
+                    d[h] = fma(QV(h, d0 + 0), k0, d[h]);
+                    d[h] = fma(QV(h, d0 + 1), k1, d[h]);
+                    d[h] = fma(QV(h, d0 + 2), k2, d[h]);
+                    d[h] = fma(QV(h, d0 + 3), k3, d[h]);
+                    d[h] = fma(QV(h, d0 + 4), k4, d[h]);
+                    d[h] = fma(QV(h, d0 + 5), k5, d[h]);
+                    d[h] = fma(QV(h, d0 + 6), k6, d[h]);
+                    d[h] = fma(QV(h, d0 + 7), k7, d[h]);
                 }
             }
         } else if (a->lf8) {
@@ -1939,54 +1944,52 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
                 const device uint4* kp = (const device uint4*)(cc8 + off);
 #pragma unroll 1
                 for (int g = 0; g < 32; ++g) {
-                    const float ksc = e4[cc8[off + 512 + g]];
+                    const float ksc = EV(cc8[off + 512 + g]);
                     const uint4 cv = kp[g];
                     float kv[16];
-                    kv[0] = e4[cv.x & 255u] * ksc;
-                    kv[1] = e4[(cv.x >> 8) & 255u] * ksc;
-                    kv[2] = e4[(cv.x >> 16) & 255u] * ksc;
-                    kv[3] = e4[(cv.x >> 24) & 255u] * ksc;
-                    kv[4] = e4[cv.y & 255u] * ksc;
-                    kv[5] = e4[(cv.y >> 8) & 255u] * ksc;
-                    kv[6] = e4[(cv.y >> 16) & 255u] * ksc;
-                    kv[7] = e4[(cv.y >> 24) & 255u] * ksc;
-                    kv[8] = e4[cv.z & 255u] * ksc;
-                    kv[9] = e4[(cv.z >> 8) & 255u] * ksc;
-                    kv[10] = e4[(cv.z >> 16) & 255u] * ksc;
-                    kv[11] = e4[(cv.z >> 24) & 255u] * ksc;
-                    kv[12] = e4[cv.w & 255u] * ksc;
-                    kv[13] = e4[(cv.w >> 8) & 255u] * ksc;
-                    kv[14] = e4[(cv.w >> 16) & 255u] * ksc;
-                    kv[15] = e4[(cv.w >> 24) & 255u] * ksc;
+                    kv[0] = EV(cv.x & 255u) * ksc;
+                    kv[1] = EV((cv.x >> 8) & 255u) * ksc;
+                    kv[2] = EV((cv.x >> 16) & 255u) * ksc;
+                    kv[3] = EV((cv.x >> 24) & 255u) * ksc;
+                    kv[4] = EV(cv.y & 255u) * ksc;
+                    kv[5] = EV((cv.y >> 8) & 255u) * ksc;
+                    kv[6] = EV((cv.y >> 16) & 255u) * ksc;
+                    kv[7] = EV((cv.y >> 24) & 255u) * ksc;
+                    kv[8] = EV(cv.z & 255u) * ksc;
+                    kv[9] = EV((cv.z >> 8) & 255u) * ksc;
+                    kv[10] = EV((cv.z >> 16) & 255u) * ksc;
+                    kv[11] = EV((cv.z >> 24) & 255u) * ksc;
+                    kv[12] = EV(cv.w & 255u) * ksc;
+                    kv[13] = EV((cv.w >> 8) & 255u) * ksc;
+                    kv[14] = EV((cv.w >> 16) & 255u) * ksc;
+                    kv[15] = EV((cv.w >> 24) & 255u) * ksc;
 #pragma unroll
                     for (int h = 0; h < HG; ++h) {
-                        const uint4 q0 = qv[h * 64 + 2 * g];
-                        const uint4 q1 = qv[h * 64 + 2 * g + 1];
-                        d[h] = fma(ds_bf_lo(q0.x), kv[0], d[h]);
-                        d[h] = fma(ds_bf_hi(q0.x), kv[1], d[h]);
-                        d[h] = fma(ds_bf_lo(q0.y), kv[2], d[h]);
-                        d[h] = fma(ds_bf_hi(q0.y), kv[3], d[h]);
-                        d[h] = fma(ds_bf_lo(q0.z), kv[4], d[h]);
-                        d[h] = fma(ds_bf_hi(q0.z), kv[5], d[h]);
-                        d[h] = fma(ds_bf_lo(q0.w), kv[6], d[h]);
-                        d[h] = fma(ds_bf_hi(q0.w), kv[7], d[h]);
-                        d[h] = fma(ds_bf_lo(q1.x), kv[8], d[h]);
-                        d[h] = fma(ds_bf_hi(q1.x), kv[9], d[h]);
-                        d[h] = fma(ds_bf_lo(q1.y), kv[10], d[h]);
-                        d[h] = fma(ds_bf_hi(q1.y), kv[11], d[h]);
-                        d[h] = fma(ds_bf_lo(q1.z), kv[12], d[h]);
-                        d[h] = fma(ds_bf_hi(q1.z), kv[13], d[h]);
-                        d[h] = fma(ds_bf_lo(q1.w), kv[14], d[h]);
-                        d[h] = fma(ds_bf_hi(q1.w), kv[15], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 0), kv[0], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 1), kv[1], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 2), kv[2], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 3), kv[3], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 4), kv[4], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 5), kv[5], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 6), kv[6], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 7), kv[7], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 8), kv[8], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 9), kv[9], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 10), kv[10], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 11), kv[11], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 12), kv[12], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 13), kv[13], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 14), kv[14], d[h]);
+                        d[h] = fma(QV(h, 16 * g + 15), kv[15], d[h]);
                     }
                 }
             } else {
 #pragma unroll 1
                 for (int d0 = 0; d0 < 512; ++d0) {
-                    const float kv = e4[cc8[off + d0]] * e4[cc8[off + 512 + (d0 >> 4)]];
+                    const float kv = EV(cc8[off + d0]) * EV(cc8[off + 512 + (d0 >> 4)]);
 #pragma unroll
                     for (int h = 0; h < HG; ++h)
-                        d[h] = fma(ds_bf(qs[h * 512 + d0]), kv, d[h]);
+                        d[h] = fma(QV(h, d0), kv, d[h]);
                 }
             }
         } else {
@@ -2000,19 +2003,18 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
                 const float k6 = ds_bf_lo(kv.w), k7 = ds_bf_hi(kv.w);
 #pragma unroll
                 for (int h = 0; h < HG; ++h) {
-                    const uint4 qq = qv[h * 64 + (d0 >> 3)];
-                    d[h] = fma(ds_bf_lo(qq.x), k0, d[h]);
-                    d[h] = fma(ds_bf_hi(qq.x), k1, d[h]);
-                    d[h] = fma(ds_bf_lo(qq.y), k2, d[h]);
-                    d[h] = fma(ds_bf_hi(qq.y), k3, d[h]);
-                    d[h] = fma(ds_bf_lo(qq.z), k4, d[h]);
-                    d[h] = fma(ds_bf_hi(qq.z), k5, d[h]);
-                    d[h] = fma(ds_bf_lo(qq.w), k6, d[h]);
-                    d[h] = fma(ds_bf_hi(qq.w), k7, d[h]);
+                    d[h] = fma(QV(h, d0 + 0), k0, d[h]);
+                    d[h] = fma(QV(h, d0 + 1), k1, d[h]);
+                    d[h] = fma(QV(h, d0 + 2), k2, d[h]);
+                    d[h] = fma(QV(h, d0 + 3), k3, d[h]);
+                    d[h] = fma(QV(h, d0 + 4), k4, d[h]);
+                    d[h] = fma(QV(h, d0 + 5), k5, d[h]);
+                    d[h] = fma(QV(h, d0 + 6), k6, d[h]);
+                    d[h] = fma(QV(h, d0 + 7), k7, d[h]);
                 }
             }
         }
-        for (int h = 0; h < HG; ++h) sp[h * NKMAX + k] = d[h] * a->scale;
+        for (int h = 0; h < HG; ++h) sp[k * HG + h] = d[h] * a->scale;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     /* max over scores per head, floored at -1e30 (a NaN never wins) */
@@ -2020,7 +2022,7 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
     for (int h = 0; h < HG; ++h) mx[h] = -1e30f;
     for (int k = (int)tid; k < nk; k += NT) {
         for (int h = 0; h < HG; ++h) {
-            const float v = sp[h * NKMAX + k];
+            const float v = sp[k * HG + h];
             if (mx[h] < v) mx[h] = v;
         }
     }
@@ -2043,13 +2045,13 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int k = (int)tid; k < nk; k += NT) {
         for (int h = 0; h < HG; ++h)
-            sp[h * NKMAX + k] = (koff[k] != DS_ATTN_INVALID) ? precise::exp(sp[h * NKMAX + k] - smx[h]) : 0.0f;
+            sp[k * HG + h] = (koff[k] != DS_ATTN_INVALID) ? precise::exp(sp[k * HG + h] - smx[h]) : 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if ((int)tid < HG) {
         const int h = (int)tid;
         float sum = 0.0f;
-        for (int k = 0; k < nk; ++k) sum = sum + sp[h * NKMAX + k];
+        for (int k = 0; k < nk; ++k) sum = sum + sp[k * HG + h];
         sum = sum + precise::exp(sink[(long)(hh0 + (uint)h) * a->sks] - smx[h]);
         sden[h] = sum;
     }
@@ -2064,7 +2066,7 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
             if (off == DS_ATTN_INVALID) continue;
             const float kv = ds_bf(wc[off + tid]);
             for (int h = 0; h < HG; ++h) {
-                const float pk = sp[h * NKMAX + k];
+                const float pk = sp[k * HG + h];
                 if (pk != 0.0f) {
                     const float prod = pk * kv;
                     acc[h] = acc[h] + prod;
@@ -2076,11 +2078,11 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
                 const u32 off = koff[k];
                 if (off == DS_ATTN_INVALID) continue;
                 bool any = false;
-                for (int h = 0; h < HG; ++h) if (sp[h * NKMAX + k] != 0.0f) any = true;
+                for (int h = 0; h < HG; ++h) if (sp[k * HG + h] != 0.0f) any = true;
                 if (!any) continue;
-                const float kv = e4[cc8[off + tid]] * e4[cc8[off + 512 + (tid >> 4)]];
+                const float kv = EV(cc8[off + tid]) * EV(cc8[off + 512 + (tid >> 4)]);
                 for (int h = 0; h < HG; ++h) {
-                    const float pk = sp[h * NKMAX + k];
+                    const float pk = sp[k * HG + h];
                     if (pk != 0.0f) {
                         const float prod = pk * kv;
                         acc[h] = acc[h] + prod;
@@ -2092,11 +2094,11 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
                 const u32 off = koff[k];
                 if (off == DS_ATTN_INVALID) continue;
                 bool any = false;
-                for (int h = 0; h < HG; ++h) if (sp[h * NKMAX + k] != 0.0f) any = true;
+                for (int h = 0; h < HG; ++h) if (sp[k * HG + h] != 0.0f) any = true;
                 if (!any) continue;
                 const float kv = ds_bf(cc16[off + tid]);
                 for (int h = 0; h < HG; ++h) {
-                    const float pk = sp[h * NKMAX + k];
+                    const float pk = sp[k * HG + h];
                     if (pk != 0.0f) {
                         const float prod = pk * kv;
                         acc[h] = acc[h] + prod;
@@ -2109,6 +2111,9 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
             out[lm * a->outr + (long)(hh0 + (uint)h) * 512L + tid] = ds_bf16(acc[h] / sden[h]);
     }
 }
+
+#undef QV
+#undef EV
 
 #define DS_ATTN_MH_KERNEL(NAME, HG, NKMAX, NT)                                                 \
 [[kernel]] void NAME(device const ushort* q [[buffer(0)]], device const ushort* wc [[buffer(1)]], \
@@ -2123,10 +2128,34 @@ static inline void ds_attn_mh_body(device const ushort* q, device const ushort* 
     threadgroup u32 koff[(NKMAX)];                                                                 \
     threadgroup float red[(HG) * ((NT) / 32)];                                                     \
     threadgroup float e4[256];                                                                     \
-    threadgroup uint4 qv[(HG) * 64];                                                               \
+    threadgroup float qf[(HG) * 512];                                                               \
     threadgroup float smx[(HG)];                                                                   \
     threadgroup float sden[(HG)];                                                                  \
-    ds_attn_mh_body<HG, NKMAX, NT>(q, wc, wbt, wused, cc, cbt, sel, pos, cu, sink, out, a, grp, tid, \
-                                   sp, koff, red, qv, e4, smx, sden);                              \
+    ds_attn_mh_body<HG, NKMAX, NT, false>(q, wc, wbt, wused, cc, cbt, sel, pos, cu, sink, out, a, grp, tid, \
+                                   sp, koff, red, (threadgroup void*)qf, (threadgroup void*)e4, smx, sden);                              \
 }
 DS_ATTN_MH_KERNEL(ds_attn_sparse_sink_mh4_768, 4, 768, 640)
+
+/* mh8 stages q and the E4M3 table as half (QH=true). E4M3 (3 mantissa bits, exp -9..8) is exact
+ * in half; bf16 q is exact only while |q| is in half's normal range [2^-14, 65504] (zero too).
+ * The six battery contents meet that; a model with q outside it needs QH=false (f32 q). */
+#define DS_ATTN_MH8_KERNEL(NAME, NT)                                                           \
+[[kernel]] void NAME(device const ushort* q [[buffer(0)]], device const ushort* wc [[buffer(1)]], \
+                     device const int* wbt [[buffer(2)]], device const int* wused [[buffer(3)]],  \
+                     device const ushort* cc [[buffer(4)]], device const int* cbt [[buffer(5)]],  \
+                     device const int* sel [[buffer(6)]], device const int* pos [[buffer(7)]],     \
+                     device const int* cu [[buffer(8)]], device const float* sink [[buffer(9)]],   \
+                     device ushort* out [[buffer(10)]], constant DsAttnA* a [[buffer(11)]],        \
+                     uint grp [[threadgroup_position_in_grid]],                                    \
+                     uint tid [[thread_index_in_threadgroup]]) {                                   \
+    threadgroup float sp[8 * 640];                                                                 \
+    threadgroup u32 koff[640];                                                                     \
+    threadgroup float red[8 * ((NT) / 32)];                                                        \
+    threadgroup half e4[256];                                                                      \
+    threadgroup half qh[8 * 512];                                                                  \
+    threadgroup float smx[8];                                                                      \
+    threadgroup float sden[8];                                                                     \
+    ds_attn_mh_body<8, 640, NT, true>(q, wc, wbt, wused, cc, cbt, sel, pos, cu, sink, out, a, grp, tid, \
+                                      sp, koff, red, (threadgroup void*)qh, (threadgroup void*)e4, smx, sden); \
+}
+DS_ATTN_MH8_KERNEL(ds_attn_sparse_sink_mh8_640, 640)
