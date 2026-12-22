@@ -190,7 +190,6 @@ kernel void rad_step_advance(device char* slab [[buffer(0)]],
 )RADMSL";
 
 static id<MTLComputePipelineState> g_pipe = nil;
-static bool g_tried = false;
 
 static bool compile_pipe() {
     @autoreleasepool {
@@ -221,9 +220,7 @@ static bool compile_pipe() {
 
 static bool ensure_pipe() {
     if (g_pipe) return true;
-    if (g_tried) return g_pipe != nil;
-    g_tried = true;
-    return compile_pipe();
+    return compile_pipe();  /* retried every call until it succeeds; failure falls back to host */
 }
 
 }  /* namespace */

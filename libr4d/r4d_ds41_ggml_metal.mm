@@ -54,7 +54,6 @@ static id<MTLComputePipelineState> g_pipe_mvb_f32[5] = {nil, nil, nil, nil, nil}
 static id<MTLComputePipelineState> g_pipe_tile[4] = {nil, nil, nil, nil};
 static id<MTLComputePipelineState> g_pipe_moe_tile[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_warr[5][2] = {};
-static id<MTLComputePipelineState> g_pipe_g8[5] = {};
 static std::once_flag g_init_once;
 static bool g_init_ok = false;
 
@@ -120,7 +119,6 @@ static void metal_init() {
             for (int m = 2; m <= 6; ++m) {
                 g_pipe_warr[m - 2][0] = make_pipe(dev, [NSString stringWithFormat:@"gg_warr_m%d_bf16", m]);
                 g_pipe_warr[m - 2][1] = make_pipe(dev, [NSString stringWithFormat:@"gg_warr_m%d_f32", m]);
-                g_pipe_g8[m - 2] = make_pipe(dev, [NSString stringWithFormat:@"gg_g8_m%d_bf16", m]);
             }
             g_init_ok = g_pipe_dense_bf16 && g_pipe_dense_f32 && g_pipe_moe && g_pipe_embed &&
                         g_pipe_mv[0] && g_pipe_mv[1] && g_pipe_mv[2] && g_pipe_mv[3] && g_pipe_mv[4] &&
@@ -129,7 +127,7 @@ static void metal_init() {
                         g_pipe_mv_f32[4] && g_pipe_mvb_f32[0] && g_pipe_mvb_f32[1] && g_pipe_mvb_f32[2] &&
                         g_pipe_mvb_f32[3] && g_pipe_mvb_f32[4] && g_pipe_tile[0] && g_pipe_tile[1] &&
                         g_pipe_tile[2] && g_pipe_tile[3] && g_pipe_moe_tile[0] && g_pipe_moe_tile[1];
-            for (int m = 0; m < 5; ++m) g_init_ok = g_init_ok && g_pipe_warr[m][0] && g_pipe_warr[m][1] && g_pipe_g8[m];
+            for (int m = 0; m < 5; ++m) g_init_ok = g_init_ok && g_pipe_warr[m][0] && g_pipe_warr[m][1];
         }
     });
 }
@@ -170,7 +168,6 @@ static id<MTLComputePipelineState> metal_pipe(int which) {
         case 29: return g_pipe_moe_tile[1];
         case 30: case 31: case 32: case 33: case 34: return g_pipe_warr[which - 30][0];
         case 35: case 36: case 37: case 38: case 39: return g_pipe_warr[which - 35][1];
-        case 40: case 41: case 42: case 43: case 44: return g_pipe_g8[which - 40];
         default: return nil;
     }
 }
@@ -222,50 +219,6 @@ int gg_weight2_m(const RadTensor* w, const GgTypeM* gt, long long N, long long K
     return RAD_E_DTYPE;
 }
 
-/* Eight consecutive decode projection rows of the same shape (attn_output_a.g0..g7) are
- * dispatched as one 8-row kernel: pointers are GPU addresses of the caller's bindings. */
-struct GgG8ArgsM { long x_ld, w_ld, y_ld, M, N, K, type; unsigned long long xp[8], wp[8], yp[8]; };
-static uint64_t gg_gpu_addr(void* b, int64_t o) {
-    id<MTLBuffer> mb = (__bridge id<MTLBuffer>)b;
-    return (uint64_t)[mb gpuAddress] + (uint64_t)o;
-}
-struct GgG8Pend {
-    RadStream st = nullptr;
-    long x_ld = 0, w_ld = 0, y_ld = 0, M = 0, N = 0, K = 0;
-    int ty = 0, n = 0;
-    void* xb[8] = {};
-    void* wb[8] = {};
-    void* yb[8] = {};
-    int64_t xo[8] = {}, wo[8] = {}, yo[8] = {};
-};
-static GgG8Pend g_g8;
-static int gg_g8_flush(RadStream s) {
-    if (g_g8.n == 0) return RAD_OK;
-    int rc = RAD_OK;
-    if (g_g8.n == 8) {
-        GgG8ArgsM A{};
-        A.x_ld = g_g8.x_ld; A.w_ld = g_g8.w_ld; A.y_ld = g_g8.y_ld;
-        A.M = g_g8.M; A.N = g_g8.N; A.K = g_g8.K; A.type = g_g8.ty;
-        for (int i = 0; i < 8; ++i) {
-            A.xp[i] = gg_gpu_addr(g_g8.xb[i], g_g8.xo[i]);
-            A.wp[i] = gg_gpu_addr(g_g8.wb[i], g_g8.wo[i]);
-            A.yp[i] = gg_gpu_addr(g_g8.yb[i], g_g8.yo[i]);
-        }
-        rc = metal_launch("gemm_nt_ggml", g_pipe_g8[g_g8.M - 2], s, nullptr, nullptr, 0,
-                          &A, sizeof A, (int)(8 * g_g8.N), 1, true, 32);
-    } else {
-        for (int i = 0; i < g_g8.n && rc == RAD_OK; ++i) {
-            void* bufs[3] = {g_g8.xb[i], g_g8.wb[i], g_g8.yb[i]};
-            int64_t offs[3] = {g_g8.xo[i], g_g8.wo[i], g_g8.yo[i]};
-            GgMatArgsM ma{g_g8.x_ld, g_g8.w_ld, g_g8.y_ld, g_g8.M, g_g8.N, g_g8.K, g_g8.ty};
-            rc = metal_launch("gemm_nt_ggml", g_pipe_warr[g_g8.M - 2][0], s, bufs, offs, 3,
-                              &ma, sizeof ma, (int)g_g8.N, 1, true, 32);
-        }
-    }
-    g_g8.n = 0;
-    return rc;
-}
-
 int gg_gemm_m(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool logits) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
     const RadTensor *x = r4d_opt(a, 0), *w = r4d_opt(a, 1), *y = r4d_opt(a, 2);
@@ -297,28 +250,6 @@ int gg_gemm_m(const RadArgs* a, RadStream s, const char* nN, const char* nK, boo
         metal_slice(y->data, ybytes, &bufs[2], &offs[2], "gemm_nt_ggml y") != RAD_OK)
         return RAD_E_STRIDE;
     GgMatArgsM ma{(long)x_ld, (long)w_ld, (long)y_ld, (long)M, (long)N, (long)K, (long)ty};
-    /* Decode attn_output_a.g0..g7: eight same-shape projections on sliced rows; batch eight
-     * consecutive calls into one dispatch. Only sliced model tensors match (x_ld>K, y_ld>N). */
-    const bool g8ok = M >= 2 && M <= 6 && K <= 8192 && !logits && N == 1024 && K == 4096 &&
-                      x_ld > K && y_ld > N && ty >= 0 && ty <= 6;
-    if (g_g8.n > 0 &&
-        (s != g_g8.st || !g8ok || g_g8.x_ld != x_ld || g_g8.w_ld != w_ld || g_g8.y_ld != y_ld ||
-         g_g8.M != M || g_g8.N != N || g_g8.K != K || g_g8.ty != ty)) {
-        const int frc = gg_g8_flush(g_g8.st);
-        if (frc != RAD_OK) return frc;
-    }
-    if (g8ok) {
-        if (g_g8.n == 0) {
-            g_g8.st = s; g_g8.x_ld = x_ld; g_g8.w_ld = w_ld; g_g8.y_ld = y_ld;
-            g_g8.M = M; g_g8.N = N; g_g8.K = K; g_g8.ty = ty;
-        }
-        const int i = g_g8.n++;
-        g_g8.xb[i] = bufs[0]; g_g8.xo[i] = offs[0];
-        g_g8.wb[i] = bufs[1]; g_g8.wo[i] = offs[1];
-        g_g8.yb[i] = bufs[2]; g_g8.yo[i] = offs[2];
-        if (g_g8.n == 8) return gg_g8_flush(s);
-        return RAD_OK;
-    }
     /* M = 1: exact-order multi-row threadgroup kernel (see gg_mv_rows): R rows share one
      * threadgroup, one 32-lane warp a row, sized to the 32 KiB threadgroup-memory pool. Logits
      * write f32 (pipes +10), gemm_nt_ggml bf16. */
