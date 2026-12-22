@@ -68,5 +68,5 @@ NaN) = 0 differing (value,id) pairs.
 
 Harbor: pre-gate `gate95-pre` PASS `fb32831cc010ba40`; code/report commit `437cbe4e` gate
 **`6a2dd1bbcec5298f` PASS** (build-host, build-mac, smoke-mac all passed, `m95/gateA.json`);
-the final tip gate (on this doc commit) is recorded by the parent's merge record. No merge
-into `mac/metal`.
+doc commit `505a1f6f` gate **`a87b864f454c45fa` PASS** (`m95/gateB.json`; build-host,
+build-mac, smoke-mac all passed). No merge into `mac/metal`.
