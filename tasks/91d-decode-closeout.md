@@ -64,15 +64,20 @@
   | 91c (`c91_batt9.json`) | 128/3671.542 = 34.86 | 34.59 | 2337/9075.3 = 257.51 | 257.51 | 128/2582.187 = 49.57 | 49.18 |
   | 91d (`d91_battery.json`) | 128/3713.909 = 34.47 | 34.20 | 2337/9169.6 = 254.86 | 254.86 | 128/2648.166 = 48.34 | 47.96 |
 
-  **91b→91c gain, same column A only:** 34.86 − 34.62 = **+0.24 n/ms** (column B would be +0.25; the old +0.5 mixed A with B). 91d doc decode **34.47 n/ms** (≥ 34.0 floor) / prefill **254.86 tok/s** (≥ 242), quiet window `2026-12-22T01:28:06Z`→`01:28:27Z`, TF `requests_running` **0** at both ends; `d91_battery.json` doc `predicted_ms` 3713.909 (`predicted_n` 128), `prompt_ms` 9169.6 (`prompt_n` 2337), code `predicted_ms` 2648.166 (128). Six battery contents byte-identical to `m90_battery.json`.
-- **`29×37` — five quiet runs (predicted_n = 3), each TF `requests_running` 0 pre/post, `2026-12-22T01:27:55Z`→`01:27:59Z`.** Each run predicted_ms (n/ms = 3/predicted_ms×1000; field):
-  1. 76.466875 ms → 39.23 n/ms (field 26.16)
-  2. 12.274166 ms → 244.42 n/ms (field 162.94)
-  3. 76.835959 ms → 39.04 n/ms (field 26.03)
-  4. 76.792583 ms → 39.07 n/ms (field 26.04)
-  5. 76.811667 ms → 39.06 n/ms (field 26.04)
+  **91b→91c gain, same column A only:** 34.62 → 34.86 = **+0.24 n/ms** (the old +0.5 mixed column A with column B). 91d doc decode **34.47 n/ms** (≥ 34.0 floor) / prefill **254.86 tok/s** (≥ 242), quiet window `2026-12-22T01:28:06Z`→`01:28:27Z`, TF `requests_running` **0** at both ends; `d91_battery.json` doc `predicted_ms` 3713.909 (`predicted_n` 128), `prompt_ms` 9169.6 (`prompt_n` 2337), code `predicted_ms` 2648.166 (128). Six battery contents byte-identical to `m90_battery.json`.
+- **`29×37` — five quiet runs (predicted_n = 3), each TF `requests_running` 0 pre/post, `2026-12-22T01:27:55Z`→`01:27:59Z`.**
 
-  **Median = 76.792583 ms (median n/ms 39.07, median field 26.04)** beside m90 **15.247792 ms = 196.75 n/ms (field 131.17)** (`m90_battery.json`). No “≈197 kept” claim. This is a real ~5.0× regression (76.793 / 15.248): one request reproduced the one-step path (12.274 ms, 244.42 n/ms) and four took ~77 ms; draft_n 5 / accepted 1 is identical in all five and m90, the M=1 path was not changed by 91/91b/91c/91d, so the extra ~77 ms step is 91 speculative proposal/accept scheduling, not an M=1 kernel regression. Prior c91 JSON files show the same range (`c91_batt7` 11.526 ms, `c91_batt6` 166.612 ms).
+  | run | predicted_ms | A: n/ms = 3/predicted_ms×1000 | B: field |
+  |---|---|---|---|
+  | 1 | 76.466875 | 39.23 | 26.16 |
+  | 2 | 12.274166 | 244.42 | 162.94 |
+  | 3 | 76.835959 | 39.04 | 26.03 |
+  | 4 | 76.792583 | 39.07 | 26.04 |
+  | 5 | 76.811667 | 39.06 | 26.04 |
+  | **median** | **76.792583** | **39.07** | **26.04** |
+  | m90 (`m90_battery.json`) | 15.247792 | 196.75 | 131.17 |
+
+  No “≈197 kept” claim; prose uses A only: median **39.07 n/ms** vs m90 **196.75 n/ms**. This is a real ~5.0× regression (76.793 / 15.248): one request reproduced the one-step path (12.274 ms, A 244.42 n/ms) and four took ~77 ms; draft_n 5 / accepted 1 is identical in all five and m90, the M=1 path was not changed by 91/91b/91c/91d, so the extra ~77 ms step is 91 speculative proposal/accept scheduling, not an M=1 kernel regression. Prior c91 JSON files show the same range (`c91_batt7` 11.526 ms, `c91_batt6` 166.612 ms).
 - **rec85 correction line (91d only; 91c Result not rewritten).** 91c's “no 1368-count command exists” is wrong. On the final tree, command (2026-12-22T01:49:49Z→01:50:33Z): `cd ~/ai/src/radiance-mac && ./build/bin/rad-kbench --home build/radiance_home --kernels libr4d,libref --fixture /Users/hlabs1/rec85.rkb --op gemm_nt_ggml --op moe_gemm_ggml --all-rows --max-cases 0` prints:
   `1368 checked, 1368 passed, 0 failed, 0 skipped, 0 diverged, 0 capped. worst rel_l2 = 4.054e-04`
   `memory: 912 case(s) ran inside guarded allocations, 0 wrote outside one`
