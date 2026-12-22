@@ -217,3 +217,30 @@ systemctl --user is-active serve-watchdog.timer   -> active
 - `libr4d/r4d_ggml_wmma.hip`
 - `docs/reports/89b-moe-dx-kw-guard.md`
 - `MEMORY.md`
+
+## Phase 3b — e2e A/B and daily promotion (2026-12-22)
+
+- Candidate build: `night/89b-moe-dx-kw-guard` @ `41a38dc5`, cmake Release gfx1201,
+  binary sha256 `bc13688e2876f17e…` (25,801,368 B), `home/kernels/libr4d.so` from the same build.
+- A/B on spare port 8011 against the incumbent freeze `ds41-1214-s87-gemm-20261221`
+  (`d1e409f5e57a93cb…`), same config (daily-host.yaml with host/port only), daily-free
+  windows via `a5-exp/window-down.sh` + `boot-arm.sh`, restored by `restore-daily.sh`:
+  - bench 5 prompts x 2 reps, greedy: median 53.762 -> 54.082 tok/s (+0.60%); mean 52.07 -> 50.73 (noise).
+  - cold 19,218-token prefill x 3 reps (`max_tokens=1`): median 3854.6 -> 3874.8 ms (-0.52%);
+    reversed order (candidate first) 3863.7 -> 3880.3 ms (-0.43%). Prefill neutral.
+  - 48-token decode x 3 reps, identical request sha256 `8817ea7fc7a23b2d…`: median
+    50.42 -> 56.537 tok/s (+12.1%); reversed order 50.32 -> 56.644 (+12.6%).
+  - `long_gen.py` greedy 4096 x 2 cycles per arm: 63.8, 63.8 -> 70.5, 70.5 tok/s (+10.5%);
+    quarters [61.1, 63.3, 66.9, 64.5] -> [65.8, 68.1, 71.1, 79.0]; no 8-gram repeat.
+    Output text differs (13831 -> 14027 chars) — expected from the changed WMMA sum order;
+    quality was gated separately below.
+- Gauntlet on candidate (:8011): HE@164 **160/164** (0.976) vs incumbent 156/164 (4 up, 0 down);
+  GSM@200 **196/200** (0.980) vs 195 (1 up, 0 down); long4096 x4 conc: ok 4/4 err 0, wall 96.8 s,
+  agg 169.2 tok/s, per-stream median 52.5 / min 45.5, ttft median 8.721 s / max 10.083 s,
+  16384 tok, kv_peak 10.3%; tool_fire PASS; mempress PASS (`GATE g89b MES 4->4`, userptr 0->0,
+  swap steady); dmesg resets 8 -> 8.
+- Verdict: e2e decode +10.5% (long_gen) / +12.1% (48-token probe), both order-stable, above the
+  5% KEEP bar; prefill neutral; quality equal-or-better. **PROMOTED** to the daily.
+- New freeze `ds41-1214-s89b-moe-gemm-20261222`; rollback `ds41-1214-s87-gemm-20261221`.
+  Live checks: `/health` ok/resident, keyless `/v1/models` 200, chat -> `OK`, `/proc/<pid>/exe`
+  names the new freeze, `serve-watchdog.timer` active, `restore-radiance` READY in 25 s.
