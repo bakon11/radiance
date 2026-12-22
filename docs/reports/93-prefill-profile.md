@@ -89,7 +89,7 @@ Same `mac_battery.py`, same six contents, `:8020` up only for each run and kille
 `:8000` never stopped/restarted. Quiet rule: `tensorfold:requests_running` == 0 at pre / start /
 end (sampled every 0.2 s during the run, max observed 0; TF's authenticated `/v1/models` polls
 from 192.168.1.215 continue but no inference request is running). Six contents byte-identical to
-`m90_battery.json` in all four rows (`cache_n=0` for doc).
+`m90_battery.json` in all five rows (`cache_n=0` for doc).
 
 | run | warmups | quiet window UTC | doc 2337 prefill | doc decode A | code 128 A |
 |---|---|---:|---:|---:|---|
@@ -99,15 +99,45 @@ from 192.168.1.215 continue but no inference request is running). Six contents b
 | `bat93c5` | 2 doc rows same serve | `16:07:13Z` → `16:07:34Z` | `2337/4334.1 ms = 539.22 tok/s` | `128/3625.7 ms = 35.30 n/ms` | `128/2673.1 ms = 47.88 n/ms` |
 | `bat93c6` | 2 doc rows same serve | `16:24:21Z` → `16:24:45Z` | `2337/4334.4 ms = 539.21 tok/s` | `128/3605.6 ms = 35.49 n/ms` | `128/2671.0 ms = 47.92 n/ms` |
 
-The no-warmup fresh-serve row is cold post-reboot (`312.10` tok/s, matching the 93b 300–330
-observation); the two same-serve doc-length warmups (`max_tokens=1`; the serve log shows
-prompt=2337, first cold 7.4 s, second prefix-hit 0.21 s) bring prefill to 539.21–539.62 tok/s,
-meeting the ≥529.4 floor and the measured battery doc row still logs `cache_n=0` (2337 tokens).
-**Decode floors are still missed in every quiet row**: doc decode 35.30–35.88
-(floor 36.4) and code 128 47.88–48.71 (floor 49.4); the 93 rows 36.50 / 49.48 remain the last
-to meet them. No "no regression" claim is made here for 93b/93c; JSONs: host
-`~/.hermes/cache/scratch/m93b/bat93c{2,3,4,5,6}.json` (+ `.quiet.json`, `.tfmon`), Mac
-`~/m93b/bat93c{2,3,4,5,6}.json`.
+These five rows were taken in the post-reboot memory state (`already held` 324.35–327.10 GiB /
+`elastic` ~155–166 GiB) — the same BAD-budget state documented in
+`docs/reports/92c-decode-closeout.md` "Memory state" (`already held` 326.96 GiB / elastic ~155 GiB
+gave 16.3 s doc prefill; a transient 220 GiB anonymous touch demoted the cache to inactive, and
+the final serve started `already held` 152.88 GiB / elastic 331.94 GiB). In these pre-demote rows,
+no-warmup `bat93c2` was cold post-reboot (`312.10` tok/s, matching 93b's 300–330 observation);
+two same-serve doc-length warmups (`max_tokens=1`; serve log prompt=2337, first cold 7.4 s,
+second prefix-hit 0.21 s) bring prefill to 539.21–539.62 tok/s (≥529.4 floor), measured doc row
+`cache_n=0`. **Decode floors were missed in every pre-demote quiet row:** doc decode 35.30–35.88
+(floor 36.4) and code 128 47.88–48.71 (floor 49.4).
+
+### 93c follow-up — memory-state demote re-measure (same tree, no kernel changes)
+
+Same `mac_battery.py` and quiet rule (`requests_running` 0 at start/end, sampled max 0; TF
+`:8000` never stopped/restarted). With no `:8020` serve and TF quiet, the transient 220 GiB
+anonymous touch (`python3` mmap: map, touch every 16 KiB page once, release) was repeated because
+the first pass left `already held` 317.95 GiB (>300): second pass 171.30 GiB / elastic 313.51,
+third pass 154.79 GiB / elastic 330.03. The fourth serve (no new touch) started `already held`
+155.38 GiB / elastic 329.44 — matching 92c's good state (154.57 / 330.25). Serve-log state and
+rows:
+
+| run | warmups | serve `already held` / `elastic` | quiet window UTC (start → end; pre) | doc 2337 prefill | doc decode A | code 128 A |
+|---|---|---:|---|---:|---:|---:|
+| `bat93d1` | none | `317.95 GiB` / `166.86 GiB` | `16:46:40Z` → `16:47:04Z` (pre `16:46:08Z`) | `2337/13497.6 ms = 173.14 tok/s` | `128/3621.8 ms = 35.34 n/ms` | `128/2678.4 ms = 47.79 n/ms` |
+| `bat93d2` | none | `171.30 GiB` / `313.51 GiB` | `17:06:09Z` → `17:06:24Z` (pre `17:05:36Z`) | `2337/5313.2 ms = 439.85 tok/s` | `128/3551.2 ms = 36.04 n/ms` | `128/2625.6 ms = 48.75 n/ms` |
+| `bat93d3` | 2 doc rows same serve | `154.79 GiB` / `330.03 GiB` | `17:08:37Z` → `17:08:50Z` (pre `17:08:03Z`) | `2337/4330.0 ms = 539.72 tok/s` | `128/3484.5 ms = 36.73 n/ms` | `128/2566.2 ms = 49.88 n/ms` |
+| `bat93d4` | none | `155.38 GiB` / `329.44 GiB` | `17:10:13Z` → `17:10:27Z` (pre `17:10:03Z`) | `2337/4406.3 ms = 530.38 tok/s` | `128/3484.7 ms = 36.73 n/ms` | `128/2566.1 ms = 49.88 n/ms` |
+
+**All three floors MET in the no-warmup quiet row `bat93d4`:** doc prefill 530.38 ≥ 529.4, doc
+decode 36.73 ≥ 36.4, code 128 49.88 ≥ 49.4; six contents byte-identical to `m90_battery.json`,
+doc `cache_n=0`. The two-warmup row `bat93d3` also meets all three (539.72 / 36.73 / 49.88).
+No "no regression" claim is made for the pre-demote rows; it is supported by `bat93d4`, which
+meets all three floors. The memory-budget artifact is confirmed: same tree and `~/mac_battery.py`
+return to pre-reboot levels (93: 529.49 / 36.50 / 49.48; `bat93d4` exceeds all three). 93's
+pre-reboot 36.50 / 49.48 is reproducible/exceeded (36.73 / 49.88). JSONs: host
+`~/.hermes/cache/scratch/m93c/bat93d{1,2,3,4}.json` (+ `.quiet.json`, `.tfmon`;
+`serve93d_bat93d{1,2,3}.log`, `serve93c_bat93d4.log`), Mac `~/m93b/bat93d{1,2,3,4}.json`.
+JSONs for the pre-demote rows: host `~/.hermes/cache/scratch/m93b/bat93c{2,3,4,5,6}.json`
+(+ `.quiet.json`, `.tfmon`), Mac `~/m93b/bat93c{2,3,4,5,6}.json`.
 
 ## kbench (Mac, libref oracle)
 
