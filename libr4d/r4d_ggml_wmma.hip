@@ -535,8 +535,9 @@ __global__ __launch_bounds__(kGwDxMaxNb * 32) void iq2w_moe_dx_kernel(const uint
                 if (dead) a = v4f{0.f, 0.f, 0.f, 0.f};
                 dd = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, bf, s ? dd : zero);
             }
-            /* Store unconditionally across all 32 lanes (reduction reads lanes 0..15) so the
-             * compiler cannot sink the WMMA above into a half-wave branch. */
+            /* Only lanes 0..15 store: the reduction reads these 16 slots (one per column
+             * cc = lane & 15 of the pass row's dd[0] and its scale); lanes 16..31 are not
+             * written. */
             if (lane < 16) {
                 s_dd[(wave * 8 + u) * 16 + lane] = dd[0];
                 s_db[(wave * 8 + u) * 16 + lane] = db;
@@ -1212,7 +1213,7 @@ extern "C" int r4d_ggml_wmma_moe(const void* W, const void* const* Wtab, long lo
      * wave a block. iq2w_moe_sa_kernel takes rows of at least 4 blocks (3 measured slower) whose
      * passes fit its list (a pass's first row takes 10 bits). Both give the same bytes as the
      * walking kernel. */
-    const bool dx = nb > KW && nb <= kGwDxMaxNb && (T <= top_k || AR <= 2) && T <= kGwListMax;
+    const bool dx = iq2w_kw(K) == 8 && nb > KW && nb <= kGwDxMaxNb && (T <= top_k || AR <= 2) && T <= kGwListMax;
     const bool sa = nb >= 4 && T <= 1023 && L + (T + 15) / 16 + 1 <= kGwListMax;
     /* With fewer rows than experts (T < ne, a decode step) most of the L slots find no expert with
      * rows (one chat on a 156-expert rank of three: 2.2 of 6 live, the other slots' blocks a
