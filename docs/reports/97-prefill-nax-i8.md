@@ -10,7 +10,7 @@ missed; floors are in `## Battery`. The dispatch gate is **`T >= 64*ne`** (full 
 expert average): the 2337-token doc prompt is 36.5 rows/expert and stays on the proven half path,
 so its battery text stays byte-identical to m90; `rec93b`/`rec97` (65 rows/expert) and long
 prefill chunks (≥64 rows/expert) take the i8 path. Branch `night/97-prefill-nax-i8`, base
-`mac/metal` @ `ed0a4a91`; no merge. Final gate PASS: @@GATE@@.
+`mac/metal` @ `ed0a4a91`; no merge. Final gate PASS: 0f59d2d9f87cc744.
 
 ## What landed (diff)
 

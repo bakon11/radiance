@@ -80,7 +80,7 @@ mhc_mix hc=8; worst varies 2.5–3.2e-3 also on the base snapshot), rec74 --op i
 rec93b_prefill 16/16 (7.390e-3), rec97_nax_i8 4/4 (7.390e-3). Profile paired table
 `prof_before4`/`prof_after4` in `docs/reports/97-prefill-nax-i8.md` (external TF load, held
 ≈325 GiB / elastic ≈160 GiB both sides; `moe_gemm_ggml` 1423.1→1358.5 ms, doc band unchanged
-half path). Final gate **@@GATE@@ PASS** on final commit @@COMMIT@@.
+half path). Final gate **0f59d2d9f87cc744 PASS** on final commit c50a3820.
 
 Battery: final quiet row **not obtained** — after two macOS watchdog panics (00:58 and 01:06
 UTC, TF auto-restored by LaunchAgent) external clients (192.168.1.133 and this host's Hermes
