@@ -1,6 +1,6 @@
 # 102 — Prefill ≥ 1000: embed lookups + moe_scatter fast path
 
-**Status:** ready
+**Status:** merged — review **merge** (`2026-12-23T14-37-14-334Z-night-102-prefill-embed-scatter-1798035268119.json`); `mac/metal` fast-forward to `631b3fa8`; quiet `s1b`: prefill 792.59; bit-exact, doc text `45578d2c`; gate `bfba4c1791fa0206` PASS
 **Size:** L · **Base:** `night/101-prefill-indexer` @ `f4812141` (tree of gate `b0ceb7bf1aab9660` PASS) · **Branch:** `night/102-prefill-embed-scatter`
 
 ## Where we stand
