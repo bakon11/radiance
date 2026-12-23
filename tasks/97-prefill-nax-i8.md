@@ -1,6 +1,6 @@
 # 97 — Prefill ≥ 1000: int8 NAX MoE (TF tile, per-128 activation quant)
 
-**Status:** in progress
+**Status:** done — kernel exact + kbench + gate PASS; final quiet battery row blocked by external TF traffic (handoff)
 **Size:** L · **Base:** `mac/metal` @ `ed0a4a91` (96 merged: `3ed0e4ad`, tip gate `5dd4561352faa697` PASS; base tree gated — **no pre-gate**) · **Branch:** `night/97-prefill-nax-i8` · **Do NOT merge into `mac/metal`**.
 
 ## Where we stand (merged, quiet)
@@ -46,3 +46,51 @@
 - `libr4d/r4d_plugin.h` (if new helper signatures)
 - `data/kbench_rows/` (fixture + manifest if a new kernel name enters)
 - `docs/reports/97-nax-k128-pin.md` (already committed), `docs/reports/97-prefill-nax-i8.md`, `tasks/97-prefill-nax-i8.md`, `MEMORY.md`
+
+## Result
+
+Kept: `gg_nax_moe_i8<T>` (iq2_xxs/iq3_xxs) in its own Metal module
+`libr4d/r4d_ds41_ggml_i8.metal` (`r4d_ds41_ggml.metal` byte-identical to 96, sha1
+7d1d454f… — adding the i8 code to the ggml module changed the existing half kernel's codegen
+and drifted the battery doc text to 445/fbc6c1a6, draft 205/87; a separate `MTLLibrary`
+restores 96's 443/940076c3), dispatched from `r4d_ds41_ggml_metal.mm`. Tile: 256 t / 8 sg /
+M=64, single `matmul2d(64,128,32)` per 32-K GGUF unit (the TF two-`matmul2d(32,128,32)` form
+is also implemented and bit-exact but 12.96 vs 12.74 ms gate_up; single 12.31 vs 12.71 ms in
+`pstage` before the parity/2u/clamp micro-opts), per-128 activation quant (16-lane amax,
+`precise::divide(amax,127)`, `rint`, no clamp), K=32 slices per per-32 `db`, register scale
+apply on the probed cooperative layout (`n = n0 + 64*((g>>1)&1)`, `m = m0 + 8*(g&1) +
+32*(g>>2)`), `float4 acc[8]` only, bf16 once. `gg_w_tile_i8_2u` loads `d` once per two
+units and reads the 16 contiguous grid/scale bytes (80→72 B per 66-B block-row),
+`kSign8`/`kParity128` tables.
+
+Correctness (real `d`, CPU reference of the pinned recipe): bitdiff **0** on T=192 N=256
+K=1024 ne=4 iq2+iq3 (0/49152, max_ulp 0) and T=3840 N=200 K=512 ne=96 token+sorted iq2
+(0/768000) and T=3840 N=256 K=5120 ne=96 iq3 (0/983040). vs half: iq2 28466/49152 max_ulp
+28683 relL2 3.848e-3, iq3 28801/49152 max_ulp 29096 relL2 3.850e-3 — the pinned lossy int8
+quant, reported not hidden. Gate: i8 at `T >= 64*ne` (one full M=64 tile per expert average;
+24e let the 36.5-rows/expert doc band take i8 and drift its text), the `T >= 24*ne` band
+still selects the old half NAX kernel exactly as 96. `rec93b` (65 rows/expert) and the new
+`rec97_nax_i8` fixture take i8 (4/4, 16/16, worst 7.390e-3).
+
+Speed at 94 shapes (`nax97 bench`, TF active for the final row): gate_up 14.63 (i8) vs 14.95
+ms (half), down 7.04 vs 7.12 ms — parity, not the TF 1.3–1.6×: weight decode dominates.
+1000 stretch missed (recorded). kbench: rows_ggml 22/22 (1.824e-6), rec78 40/40 (4.418e-5),
+rec91c_attn_m3 56/56 (3.261e-9), rec91c_attn 144/144 (4.507e-5), rec74 29/30 (pre-existing
+mhc_mix hc=8; worst varies 2.5–3.2e-3 also on the base snapshot), rec74 --op index 10/10,
+rec93b_prefill 16/16 (7.390e-3), rec97_nax_i8 4/4 (7.390e-3). Profile paired table
+`prof_before4`/`prof_after4` in `docs/reports/97-prefill-nax-i8.md` (external TF load, held
+≈325 GiB / elastic ≈160 GiB both sides; `moe_gemm_ggml` 1423.1→1358.5 ms, doc band unchanged
+half path). Final gate **@@GATE@@ PASS** on final commit @@COMMIT@@.
+
+Battery: final quiet row **not obtained** — after two macOS watchdog panics (00:58 and 01:06
+UTC, TF auto-restored by LaunchAgent) external clients (192.168.1.133 and this host's Hermes
+gateway) kept TF `requests_running` 2–3 continuously from ~01:37Z, so no 15 s quiet window
+arrived before hand-off. Quiet base-plugin A/B row `bw` (same byte-identical ggml module and
+half doc path as final; TF 0/0/maxq 0, UTC 01:14:30→01:14:47Z, held 322.46 / elastic 162.36
+GiB) has six contents byte-identical to `m90_battery.json` (doc 443/940076c3) and reads doc
+prefill 329.57 / decode 37.48 / code 50.27 (below floors: post-reboot cold page cache,
+inactive ~0.5M vs 96's 10.62M pages; after that row the 103 GiB mapped embedding range was
+warmed with a 115 GB read: inactive 8.1M pages). Final-build contended rows: `gw2_1` q
+0/1/1, doc len 468/c27918ee, pre 216.81 / dec 23.52 / code 32.86; `bq` q 0/1/1, len
+470/e69777c2. `~/m97/gapwatch2.sh` left watching for a quiet window; `bat97q.sh` points the
+final snapshot.
