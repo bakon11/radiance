@@ -30,6 +30,7 @@ if(NOT RAD_HIP_FOUND)
   endif()
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_ggml.metal
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_ggml_i8.metal
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_attn.metal
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_moe.metal
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_dense.metal)
@@ -37,6 +38,12 @@ if(NOT RAD_HIP_FOUND)
   file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/r4d_ds41_ggml_metal_src.inc
 "static const char* const kGgMslSource = R\"RADMSL(
 ${R4D_METAL_SOURCE}
+)RADMSL\";
+")
+  file(READ ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_ggml_i8.metal R4D_GGML_I8_SOURCE)
+  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/r4d_ds41_ggml_i8_metal_src.inc
+"static const char* const kGgI8MslSource = R\"RADMSL(
+${R4D_GGML_I8_SOURCE}
 )RADMSL\";
 ")
   file(READ ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_attn.metal R4D_ATTN_SOURCE)

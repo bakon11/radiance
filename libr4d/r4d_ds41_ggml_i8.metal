@@ -1,0 +1,411 @@
+#include <metal_stdlib>
+#include <metal_simdgroup>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+
+constant uint kIq2xxsGrid[512] = {
+    0x08080808u, 0x08080808u, 0x0808082bu, 0x08080808u, 0x08081919u, 0x08080808u, 0x08082b08u, 0x08080808u, 0x08082b2bu, 0x08080808u, 0x08190819u, 0x08080808u, 0x08191908u, 0x08080808u, 0x082b0808u, 0x08080808u,
+    0x082b082bu, 0x08080808u, 0x082b2b08u, 0x08080808u, 0x082b2b2bu, 0x08080808u, 0x19080819u, 0x08080808u, 0x19081908u, 0x08080808u, 0x19190808u, 0x08080808u, 0x19192b08u, 0x08080808u, 0x192b0819u, 0x08080808u,
+    0x192b1908u, 0x08080808u, 0x2b080808u, 0x08080808u, 0x2b08082bu, 0x08080808u, 0x2b082b2bu, 0x08080808u, 0x2b2b082bu, 0x08080808u, 0x08080819u, 0x08080819u, 0x08081908u, 0x08080819u, 0x08190808u, 0x08080819u,
+    0x08191919u, 0x08080819u, 0x19080808u, 0x08080819u, 0x2b081908u, 0x08080819u, 0x2b192b08u, 0x08080819u, 0x08080808u, 0x0808082bu, 0x0808082bu, 0x0808082bu, 0x082b082bu, 0x0808082bu, 0x2b08082bu, 0x0808082bu,
+    0x08080819u, 0x08081908u, 0x08081908u, 0x08081908u, 0x08190808u, 0x08081908u, 0x082b0819u, 0x08081908u, 0x082b1908u, 0x08081908u, 0x19080808u, 0x08081908u, 0x1908082bu, 0x08081908u, 0x19082b08u, 0x08081908u,
+    0x192b0808u, 0x08081908u, 0x2b080819u, 0x08081908u, 0x2b081908u, 0x08081908u, 0x2b190808u, 0x08081908u, 0x2b2b1908u, 0x08081908u, 0x08080808u, 0x08081919u, 0x0808082bu, 0x08081919u, 0x08082b08u, 0x08081919u,
+    0x082b0808u, 0x08081919u, 0x1908192bu, 0x08081919u, 0x192b2b19u, 0x08081919u, 0x2b080808u, 0x08081919u, 0x2b190819u, 0x08081919u, 0x08082b19u, 0x0808192bu, 0x08190808u, 0x0808192bu, 0x19080808u, 0x0808192bu,
+    0x2b081908u, 0x0808192bu, 0x2b2b1908u, 0x0808192bu, 0x08080808u, 0x08082b08u, 0x08081919u, 0x08082b08u, 0x08082b08u, 0x08082b08u, 0x08191908u, 0x08082b08u, 0x082b2b08u, 0x08082b08u, 0x19080819u, 0x08082b08u,
+    0x19081908u, 0x08082b08u, 0x19190808u, 0x08082b08u, 0x1919082bu, 0x08082b08u, 0x2b082b08u, 0x08082b08u, 0x08081908u, 0x08082b19u, 0x19080808u, 0x08082b19u, 0x0808082bu, 0x08082b2bu, 0x08191908u, 0x08082b2bu,
+    0x08080819u, 0x08190808u, 0x08081908u, 0x08190808u, 0x08190808u, 0x08190808u, 0x082b0819u, 0x08190808u, 0x19080808u, 0x08190808u, 0x192b0808u, 0x08190808u, 0x2b081908u, 0x08190808u, 0x2b190808u, 0x08190808u,
+    0x2b191919u, 0x08190808u, 0x08080808u, 0x08190819u, 0x08082b08u, 0x08190819u, 0x082b0808u, 0x08190819u, 0x19190808u, 0x08190819u, 0x19192b2bu, 0x08190819u, 0x2b080808u, 0x08190819u, 0x082b1908u, 0x0819082bu,
+    0x19081919u, 0x0819082bu, 0x08080808u, 0x08191908u, 0x08082b08u, 0x08191908u, 0x082b0808u, 0x08191908u, 0x082b1919u, 0x08191908u, 0x19082b19u, 0x08191908u, 0x2b080808u, 0x08191908u, 0x08192b08u, 0x08191919u,
+    0x192b082bu, 0x08191919u, 0x08080808u, 0x0819192bu, 0x0819192bu, 0x0819192bu, 0x08080819u, 0x08192b08u, 0x08081908u, 0x08192b08u, 0x08190808u, 0x08192b08u, 0x19080808u, 0x08192b08u, 0x2b080819u, 0x08192b08u,
+    0x08080808u, 0x08192b19u, 0x08081919u, 0x08192b19u, 0x2b2b0808u, 0x08192b19u, 0x19190819u, 0x08192b2bu, 0x08080808u, 0x082b0808u, 0x0808082bu, 0x082b0808u, 0x08082b2bu, 0x082b0808u, 0x19081908u, 0x082b0808u,
+    0x192b0819u, 0x082b0808u, 0x2b080808u, 0x082b0808u, 0x2b08082bu, 0x082b0808u, 0x082b2b19u, 0x082b0819u, 0x19082b08u, 0x082b0819u, 0x08080808u, 0x082b082bu, 0x0808082bu, 0x082b082bu, 0x08080819u, 0x082b1908u,
+    0x08081908u, 0x082b1908u, 0x08190808u, 0x082b1908u, 0x19080808u, 0x082b1908u, 0x1919192bu, 0x082b1908u, 0x08080808u, 0x082b1919u, 0x19080819u, 0x082b1919u, 0x192b1908u, 0x082b1919u, 0x2b190808u, 0x082b192bu,
+    0x08082b08u, 0x082b2b08u, 0x082b0808u, 0x082b2b08u, 0x2b191908u, 0x082b2b08u, 0x19081908u, 0x082b2b2bu, 0x08080819u, 0x19080808u, 0x08081908u, 0x19080808u, 0x08190808u, 0x19080808u, 0x08192b08u, 0x19080808u,
+    0x082b0819u, 0x19080808u, 0x082b1908u, 0x19080808u, 0x19080808u, 0x19080808u, 0x19082b08u, 0x19080808u, 0x1919192bu, 0x19080808u, 0x192b0808u, 0x19080808u, 0x2b080819u, 0x19080808u, 0x2b081908u, 0x19080808u,
+    0x2b190808u, 0x19080808u, 0x08080808u, 0x19080819u, 0x082b0808u, 0x19080819u, 0x192b0819u, 0x19080819u, 0x2b080808u, 0x19080819u, 0x2b081919u, 0x19080819u, 0x08080819u, 0x1908082bu, 0x08190808u, 0x1908082bu,
+    0x19082b08u, 0x1908082bu, 0x1919192bu, 0x1908082bu, 0x192b2b08u, 0x1908082bu, 0x08080808u, 0x19081908u, 0x08082b08u, 0x19081908u, 0x082b0808u, 0x19081908u, 0x2b080808u, 0x19081908u, 0x2b192b19u, 0x19081908u,
+    0x0819082bu, 0x19081919u, 0x082b1908u, 0x19081919u, 0x08080808u, 0x1908192bu, 0x08080819u, 0x19082b08u, 0x08081908u, 0x19082b08u, 0x08190808u, 0x19082b08u, 0x19080808u, 0x19082b08u, 0x19081919u, 0x19082b08u,
+    0x08080808u, 0x19082b19u, 0x19192b08u, 0x19082b19u, 0x192b0819u, 0x19082b19u, 0x2b08082bu, 0x19082b19u, 0x19081919u, 0x19082b2bu, 0x2b190808u, 0x19082b2bu, 0x08080808u, 0x19190808u, 0x08082b08u, 0x19190808u,
+    0x08190819u, 0x19190808u, 0x08192b19u, 0x19190808u, 0x082b0808u, 0x19190808u, 0x2b080808u, 0x19190808u, 0x2b082b08u, 0x19190808u, 0x08081908u, 0x19190819u, 0x1908082bu, 0x19190819u, 0x2b2b1908u, 0x19190819u,
+    0x2b190819u, 0x1919082bu, 0x2b190808u, 0x19191908u, 0x2b19082bu, 0x19191908u, 0x08082b2bu, 0x19191919u, 0x08080819u, 0x1919192bu, 0x19191908u, 0x1919192bu, 0x08080808u, 0x19192b08u, 0x08190819u, 0x19192b08u,
+    0x08192b19u, 0x19192b08u, 0x192b1908u, 0x19192b08u, 0x19080808u, 0x19192b19u, 0x08082b08u, 0x19192b2bu, 0x08081908u, 0x192b0808u, 0x08190808u, 0x192b0808u, 0x19080808u, 0x192b0808u, 0x192b2b08u, 0x192b0808u,
+    0x08080808u, 0x192b0819u, 0x19191919u, 0x192b0819u, 0x08192b08u, 0x192b082bu, 0x192b0808u, 0x192b082bu, 0x08080808u, 0x192b1908u, 0x08081919u, 0x192b1908u, 0x08190808u, 0x192b1919u, 0x0819082bu, 0x192b1919u,
+    0x2b081908u, 0x192b1919u, 0x1908082bu, 0x192b2b08u, 0x08080808u, 0x2b080808u, 0x0808082bu, 0x2b080808u, 0x08082b2bu, 0x2b080808u, 0x19080819u, 0x2b080808u, 0x2b08082bu, 0x2b080808u, 0x08081908u, 0x2b080819u,
+    0x08192b08u, 0x2b080819u, 0x19080808u, 0x2b080819u, 0x08190819u, 0x2b08082bu, 0x08080819u, 0x2b081908u, 0x08081908u, 0x2b081908u, 0x08190808u, 0x2b081908u, 0x08191919u, 0x2b081908u, 0x19080808u, 0x2b081908u,
+    0x192b0808u, 0x2b081908u, 0x08080808u, 0x2b081919u, 0x1908192bu, 0x2b081919u, 0x2b191908u, 0x2b081919u, 0x08082b19u, 0x2b08192bu, 0x19080808u, 0x2b08192bu, 0x192b0808u, 0x2b08192bu, 0x0808082bu, 0x2b082b08u,
+    0x08081908u, 0x2b082b19u, 0x08190819u, 0x2b082b2bu, 0x08081908u, 0x2b190808u, 0x08190808u, 0x2b190808u, 0x082b1908u, 0x2b190808u, 0x19080808u, 0x2b190808u, 0x2b2b0819u, 0x2b190808u, 0x0819192bu, 0x2b190819u,
+    0x2b080808u, 0x2b190819u, 0x19081919u, 0x2b19082bu, 0x08080808u, 0x2b191908u, 0x082b082bu, 0x2b191908u, 0x19081908u, 0x2b191908u, 0x19190819u, 0x2b191919u, 0x2b080819u, 0x2b192b08u, 0x082b0808u, 0x2b192b19u,
+    0x0808082bu, 0x2b2b0808u, 0x19190808u, 0x2b2b0808u, 0x2b081919u, 0x2b2b0808u, 0x08082b19u, 0x2b2b0819u, 0x08080808u, 0x2b2b082bu, 0x08192b08u, 0x2b2b1908u, 0x19190808u, 0x2b2b2b08u, 0x08081908u, 0x2b2b2b19u,
+};
+constant uint kIq3xxsGrid[256] = {
+    0x04040404u, 0x04040414u, 0x04040424u, 0x04040c0cu, 0x04040c1cu, 0x04040c3eu, 0x04041404u, 0x04041414u, 0x04041c0cu, 0x04042414u, 0x04043e1cu, 0x04043e2cu, 0x040c040cu, 0x040c041cu, 0x040c0c04u, 0x040c0c14u,
+    0x040c140cu, 0x040c142cu, 0x040c1c04u, 0x040c1c14u, 0x040c240cu, 0x040c2c24u, 0x040c3e04u, 0x04140404u, 0x04140414u, 0x04140424u, 0x04140c0cu, 0x04141404u, 0x04141414u, 0x04141c0cu, 0x04141c1cu, 0x04141c3eu,
+    0x04142c0cu, 0x04142c3eu, 0x04143e2cu, 0x041c040cu, 0x041c043eu, 0x041c0c04u, 0x041c0c14u, 0x041c142cu, 0x041c3e04u, 0x04240c1cu, 0x04241c3eu, 0x04242424u, 0x04242c3eu, 0x04243e1cu, 0x04243e2cu, 0x042c040cu,
+    0x042c043eu, 0x042c1c14u, 0x042c2c14u, 0x04341c2cu, 0x04343424u, 0x043e0c04u, 0x043e0c24u, 0x043e0c34u, 0x043e241cu, 0x043e340cu, 0x0c04040cu, 0x0c04041cu, 0x0c040c04u, 0x0c040c14u, 0x0c04140cu, 0x0c04141cu,
+    0x0c041c04u, 0x0c041c14u, 0x0c041c24u, 0x0c04243eu, 0x0c042c04u, 0x0c0c0404u, 0x0c0c0414u, 0x0c0c0c0cu, 0x0c0c1404u, 0x0c0c1414u, 0x0c14040cu, 0x0c14041cu, 0x0c140c04u, 0x0c140c14u, 0x0c14140cu, 0x0c141c04u,
+    0x0c143e14u, 0x0c1c0404u, 0x0c1c0414u, 0x0c1c1404u, 0x0c1c1c0cu, 0x0c1c2434u, 0x0c1c3434u, 0x0c24040cu, 0x0c24042cu, 0x0c242c04u, 0x0c2c1404u, 0x0c2c1424u, 0x0c2c2434u, 0x0c2c3e0cu, 0x0c34042cu, 0x0c3e1414u,
+    0x0c3e2404u, 0x14040404u, 0x14040414u, 0x14040c0cu, 0x14040c1cu, 0x14041404u, 0x14041414u, 0x14041434u, 0x14041c0cu, 0x14042414u, 0x140c040cu, 0x140c041cu, 0x140c042cu, 0x140c0c04u, 0x140c0c14u, 0x140c140cu,
+    0x140c1c04u, 0x140c341cu, 0x140c343eu, 0x140c3e04u, 0x14140404u, 0x14140414u, 0x14140c0cu, 0x14140c3eu, 0x14141404u, 0x14141414u, 0x14141c3eu, 0x14142404u, 0x14142c2cu, 0x141c040cu, 0x141c0c04u, 0x141c0c24u,
+    0x141c3e04u, 0x141c3e24u, 0x14241c2cu, 0x14242c1cu, 0x142c041cu, 0x142c143eu, 0x142c240cu, 0x142c3e24u, 0x143e040cu, 0x143e041cu, 0x143e0c34u, 0x143e242cu, 0x1c04040cu, 0x1c040c04u, 0x1c040c14u, 0x1c04140cu,
+    0x1c04141cu, 0x1c042c04u, 0x1c04342cu, 0x1c043e14u, 0x1c0c0404u, 0x1c0c0414u, 0x1c0c1404u, 0x1c0c1c0cu, 0x1c0c2424u, 0x1c0c2434u, 0x1c14040cu, 0x1c14041cu, 0x1c140c04u, 0x1c14142cu, 0x1c142c14u, 0x1c143e14u,
+    0x1c1c0c0cu, 0x1c1c1c1cu, 0x1c241c04u, 0x1c24243eu, 0x1c243e14u, 0x1c2c0404u, 0x1c2c0434u, 0x1c2c1414u, 0x1c2c2c2cu, 0x1c340c24u, 0x1c341c34u, 0x1c34341cu, 0x1c3e1c1cu, 0x1c3e3404u, 0x24040424u, 0x24040c3eu,
+    0x24041c2cu, 0x24041c3eu, 0x24042c1cu, 0x24042c3eu, 0x240c3e24u, 0x24141404u, 0x24141c3eu, 0x24142404u, 0x24143404u, 0x24143434u, 0x241c043eu, 0x241c242cu, 0x24240424u, 0x24242c0cu, 0x24243424u, 0x242c142cu,
+    0x242c241cu, 0x242c3e04u, 0x243e042cu, 0x243e0c04u, 0x243e0c14u, 0x243e1c04u, 0x2c040c14u, 0x2c04240cu, 0x2c043e04u, 0x2c0c0404u, 0x2c0c0434u, 0x2c0c1434u, 0x2c0c2c2cu, 0x2c140c24u, 0x2c141c14u, 0x2c143e14u,
+    0x2c1c0414u, 0x2c1c2c1cu, 0x2c240c04u, 0x2c24141cu, 0x2c24143eu, 0x2c243e14u, 0x2c2c0414u, 0x2c2c1c0cu, 0x2c342c04u, 0x2c3e1424u, 0x2c3e2414u, 0x34041424u, 0x34042424u, 0x34042434u, 0x34043424u, 0x340c140cu,
+    0x340c340cu, 0x34140c3eu, 0x34143424u, 0x341c1c04u, 0x341c1c34u, 0x34242424u, 0x342c042cu, 0x342c2c14u, 0x34341c1cu, 0x343e041cu, 0x343e140cu, 0x3e04041cu, 0x3e04042cu, 0x3e04043eu, 0x3e040c04u, 0x3e041c14u,
+    0x3e042c14u, 0x3e0c1434u, 0x3e0c2404u, 0x3e140c14u, 0x3e14242cu, 0x3e142c14u, 0x3e1c0404u, 0x3e1c0c2cu, 0x3e1c1c1cu, 0x3e1c3404u, 0x3e24140cu, 0x3e24240cu, 0x3e2c0404u, 0x3e2c0414u, 0x3e2c1424u, 0x3e341c04u,
+};
+struct GgMoeArgs { long x_ld; long w_ld; long w_es; long y_ld; long M; long N; long K;
+                   long ne; long top_k; long a_sorted; long AR; long type; long table;
+                   long nslots; };
+struct GgEmbedArgs { long w_ld; long x_ld; long E; long V; long M; long voff; long type; long mult_bits; };
+
+/* Block and field offsets are 2-byte aligned: read 16 bits at a time, not bytes. */
+static inline uint gg_ld16(const device uchar* p) {
+    return (uint)*(const device ushort*)p;
+}
+static inline uint gg_ld32(const device uchar* p) {
+    const device ushort* q = (const device ushort*)p;
+    return (uint)q[0] | ((uint)q[1] << 16);
+}
+static inline uint gg_byte(uint w, int i) { return (w >> (8 * i)) & 0xffu; }
+static inline int gg_sbyte(uint w, int i) {
+    uint b = (w >> (8 * i)) & 0xffu;
+    return (b & 0x80u) ? (int)(b | 0xffffff00u) : (int)b;
+}
+
+/* IEEE half -> float exactly, as lq::ggml::f16_to_f32 (subnormals, infinities, NaN). */
+static inline float gg_h2f(uint h) {
+    const uint s = (h & 0x8000u) << 16;
+    const uint e = (h >> 10) & 0x1fu;
+    const uint m = h & 0x3ffu;
+    const float sub = as_type<float>(as_type<uint>((float)m * 0x1p-24f) | s);
+    const uint nb = e == 0x1fu ? (s | 0x7f800000u | (m << 13))
+                                : (s | ((e + 112u) << 23) | (m << 13));
+    return e == 0u ? sub : as_type<float>(nb);
+}
+
+/* Rounded once to bf16 as bf16_hi_rne_nan: RNE with NaN kept quiet. */
+static inline ushort gg_bf16(float v) {
+    const uint u = as_type<uint>(v);
+    const uint r = u + 0x7fffu + ((u >> 16) & 1u);
+    const uint is_nan = ((u & 0x7f800000u) == 0x7f800000u) && ((u & 0x7fffffu) != 0u);
+    return (ushort)((is_nan ? (u | 0x400000u) : r) >> 16);
+}
+static inline float gg_bf2f(ushort b) { return as_type<float>((uint)b << 16); }
+static inline int gg_tile_min(int a, int b) { return a < b ? a : b; }
+
+constant uint2 kSign8[256] = {
+    {0x00000000u, 0x00000000u}, {0x000000ffu, 0x00000000u}, {0x0000ff00u, 0x00000000u}, {0x0000ffffu, 0x00000000u},
+    {0x00ff0000u, 0x00000000u}, {0x00ff00ffu, 0x00000000u}, {0x00ffff00u, 0x00000000u}, {0x00ffffffu, 0x00000000u},
+    {0xff000000u, 0x00000000u}, {0xff0000ffu, 0x00000000u}, {0xff00ff00u, 0x00000000u}, {0xff00ffffu, 0x00000000u},
+    {0xffff0000u, 0x00000000u}, {0xffff00ffu, 0x00000000u}, {0xffffff00u, 0x00000000u}, {0xffffffffu, 0x00000000u},
+    {0x00000000u, 0x000000ffu}, {0x000000ffu, 0x000000ffu}, {0x0000ff00u, 0x000000ffu}, {0x0000ffffu, 0x000000ffu},
+    {0x00ff0000u, 0x000000ffu}, {0x00ff00ffu, 0x000000ffu}, {0x00ffff00u, 0x000000ffu}, {0x00ffffffu, 0x000000ffu},
+    {0xff000000u, 0x000000ffu}, {0xff0000ffu, 0x000000ffu}, {0xff00ff00u, 0x000000ffu}, {0xff00ffffu, 0x000000ffu},
+    {0xffff0000u, 0x000000ffu}, {0xffff00ffu, 0x000000ffu}, {0xffffff00u, 0x000000ffu}, {0xffffffffu, 0x000000ffu},
+    {0x00000000u, 0x0000ff00u}, {0x000000ffu, 0x0000ff00u}, {0x0000ff00u, 0x0000ff00u}, {0x0000ffffu, 0x0000ff00u},
+    {0x00ff0000u, 0x0000ff00u}, {0x00ff00ffu, 0x0000ff00u}, {0x00ffff00u, 0x0000ff00u}, {0x00ffffffu, 0x0000ff00u},
+    {0xff000000u, 0x0000ff00u}, {0xff0000ffu, 0x0000ff00u}, {0xff00ff00u, 0x0000ff00u}, {0xff00ffffu, 0x0000ff00u},
+    {0xffff0000u, 0x0000ff00u}, {0xffff00ffu, 0x0000ff00u}, {0xffffff00u, 0x0000ff00u}, {0xffffffffu, 0x0000ff00u},
+    {0x00000000u, 0x0000ffffu}, {0x000000ffu, 0x0000ffffu}, {0x0000ff00u, 0x0000ffffu}, {0x0000ffffu, 0x0000ffffu},
+    {0x00ff0000u, 0x0000ffffu}, {0x00ff00ffu, 0x0000ffffu}, {0x00ffff00u, 0x0000ffffu}, {0x00ffffffu, 0x0000ffffu},
+    {0xff000000u, 0x0000ffffu}, {0xff0000ffu, 0x0000ffffu}, {0xff00ff00u, 0x0000ffffu}, {0xff00ffffu, 0x0000ffffu},
+    {0xffff0000u, 0x0000ffffu}, {0xffff00ffu, 0x0000ffffu}, {0xffffff00u, 0x0000ffffu}, {0xffffffffu, 0x0000ffffu},
+    {0x00000000u, 0x00ff0000u}, {0x000000ffu, 0x00ff0000u}, {0x0000ff00u, 0x00ff0000u}, {0x0000ffffu, 0x00ff0000u},
+    {0x00ff0000u, 0x00ff0000u}, {0x00ff00ffu, 0x00ff0000u}, {0x00ffff00u, 0x00ff0000u}, {0x00ffffffu, 0x00ff0000u},
+    {0xff000000u, 0x00ff0000u}, {0xff0000ffu, 0x00ff0000u}, {0xff00ff00u, 0x00ff0000u}, {0xff00ffffu, 0x00ff0000u},
+    {0xffff0000u, 0x00ff0000u}, {0xffff00ffu, 0x00ff0000u}, {0xffffff00u, 0x00ff0000u}, {0xffffffffu, 0x00ff0000u},
+    {0x00000000u, 0x00ff00ffu}, {0x000000ffu, 0x00ff00ffu}, {0x0000ff00u, 0x00ff00ffu}, {0x0000ffffu, 0x00ff00ffu},
+    {0x00ff0000u, 0x00ff00ffu}, {0x00ff00ffu, 0x00ff00ffu}, {0x00ffff00u, 0x00ff00ffu}, {0x00ffffffu, 0x00ff00ffu},
+    {0xff000000u, 0x00ff00ffu}, {0xff0000ffu, 0x00ff00ffu}, {0xff00ff00u, 0x00ff00ffu}, {0xff00ffffu, 0x00ff00ffu},
+    {0xffff0000u, 0x00ff00ffu}, {0xffff00ffu, 0x00ff00ffu}, {0xffffff00u, 0x00ff00ffu}, {0xffffffffu, 0x00ff00ffu},
+    {0x00000000u, 0x00ffff00u}, {0x000000ffu, 0x00ffff00u}, {0x0000ff00u, 0x00ffff00u}, {0x0000ffffu, 0x00ffff00u},
+    {0x00ff0000u, 0x00ffff00u}, {0x00ff00ffu, 0x00ffff00u}, {0x00ffff00u, 0x00ffff00u}, {0x00ffffffu, 0x00ffff00u},
+    {0xff000000u, 0x00ffff00u}, {0xff0000ffu, 0x00ffff00u}, {0xff00ff00u, 0x00ffff00u}, {0xff00ffffu, 0x00ffff00u},
+    {0xffff0000u, 0x00ffff00u}, {0xffff00ffu, 0x00ffff00u}, {0xffffff00u, 0x00ffff00u}, {0xffffffffu, 0x00ffff00u},
+    {0x00000000u, 0x00ffffffu}, {0x000000ffu, 0x00ffffffu}, {0x0000ff00u, 0x00ffffffu}, {0x0000ffffu, 0x00ffffffu},
+    {0x00ff0000u, 0x00ffffffu}, {0x00ff00ffu, 0x00ffffffu}, {0x00ffff00u, 0x00ffffffu}, {0x00ffffffu, 0x00ffffffu},
+    {0xff000000u, 0x00ffffffu}, {0xff0000ffu, 0x00ffffffu}, {0xff00ff00u, 0x00ffffffu}, {0xff00ffffu, 0x00ffffffu},
+    {0xffff0000u, 0x00ffffffu}, {0xffff00ffu, 0x00ffffffu}, {0xffffff00u, 0x00ffffffu}, {0xffffffffu, 0x00ffffffu},
+    {0x00000000u, 0xff000000u}, {0x000000ffu, 0xff000000u}, {0x0000ff00u, 0xff000000u}, {0x0000ffffu, 0xff000000u},
+    {0x00ff0000u, 0xff000000u}, {0x00ff00ffu, 0xff000000u}, {0x00ffff00u, 0xff000000u}, {0x00ffffffu, 0xff000000u},
+    {0xff000000u, 0xff000000u}, {0xff0000ffu, 0xff000000u}, {0xff00ff00u, 0xff000000u}, {0xff00ffffu, 0xff000000u},
+    {0xffff0000u, 0xff000000u}, {0xffff00ffu, 0xff000000u}, {0xffffff00u, 0xff000000u}, {0xffffffffu, 0xff000000u},
+    {0x00000000u, 0xff0000ffu}, {0x000000ffu, 0xff0000ffu}, {0x0000ff00u, 0xff0000ffu}, {0x0000ffffu, 0xff0000ffu},
+    {0x00ff0000u, 0xff0000ffu}, {0x00ff00ffu, 0xff0000ffu}, {0x00ffff00u, 0xff0000ffu}, {0x00ffffffu, 0xff0000ffu},
+    {0xff000000u, 0xff0000ffu}, {0xff0000ffu, 0xff0000ffu}, {0xff00ff00u, 0xff0000ffu}, {0xff00ffffu, 0xff0000ffu},
+    {0xffff0000u, 0xff0000ffu}, {0xffff00ffu, 0xff0000ffu}, {0xffffff00u, 0xff0000ffu}, {0xffffffffu, 0xff0000ffu},
+    {0x00000000u, 0xff00ff00u}, {0x000000ffu, 0xff00ff00u}, {0x0000ff00u, 0xff00ff00u}, {0x0000ffffu, 0xff00ff00u},
+    {0x00ff0000u, 0xff00ff00u}, {0x00ff00ffu, 0xff00ff00u}, {0x00ffff00u, 0xff00ff00u}, {0x00ffffffu, 0xff00ff00u},
+    {0xff000000u, 0xff00ff00u}, {0xff0000ffu, 0xff00ff00u}, {0xff00ff00u, 0xff00ff00u}, {0xff00ffffu, 0xff00ff00u},
+    {0xffff0000u, 0xff00ff00u}, {0xffff00ffu, 0xff00ff00u}, {0xffffff00u, 0xff00ff00u}, {0xffffffffu, 0xff00ff00u},
+    {0x00000000u, 0xff00ffffu}, {0x000000ffu, 0xff00ffffu}, {0x0000ff00u, 0xff00ffffu}, {0x0000ffffu, 0xff00ffffu},
+    {0x00ff0000u, 0xff00ffffu}, {0x00ff00ffu, 0xff00ffffu}, {0x00ffff00u, 0xff00ffffu}, {0x00ffffffu, 0xff00ffffu},
+    {0xff000000u, 0xff00ffffu}, {0xff0000ffu, 0xff00ffffu}, {0xff00ff00u, 0xff00ffffu}, {0xff00ffffu, 0xff00ffffu},
+    {0xffff0000u, 0xff00ffffu}, {0xffff00ffu, 0xff00ffffu}, {0xffffff00u, 0xff00ffffu}, {0xffffffffu, 0xff00ffffu},
+    {0x00000000u, 0xffff0000u}, {0x000000ffu, 0xffff0000u}, {0x0000ff00u, 0xffff0000u}, {0x0000ffffu, 0xffff0000u},
+    {0x00ff0000u, 0xffff0000u}, {0x00ff00ffu, 0xffff0000u}, {0x00ffff00u, 0xffff0000u}, {0x00ffffffu, 0xffff0000u},
+    {0xff000000u, 0xffff0000u}, {0xff0000ffu, 0xffff0000u}, {0xff00ff00u, 0xffff0000u}, {0xff00ffffu, 0xffff0000u},
+    {0xffff0000u, 0xffff0000u}, {0xffff00ffu, 0xffff0000u}, {0xffffff00u, 0xffff0000u}, {0xffffffffu, 0xffff0000u},
+    {0x00000000u, 0xffff00ffu}, {0x000000ffu, 0xffff00ffu}, {0x0000ff00u, 0xffff00ffu}, {0x0000ffffu, 0xffff00ffu},
+    {0x00ff0000u, 0xffff00ffu}, {0x00ff00ffu, 0xffff00ffu}, {0x00ffff00u, 0xffff00ffu}, {0x00ffffffu, 0xffff00ffu},
+    {0xff000000u, 0xffff00ffu}, {0xff0000ffu, 0xffff00ffu}, {0xff00ff00u, 0xffff00ffu}, {0xff00ffffu, 0xffff00ffu},
+    {0xffff0000u, 0xffff00ffu}, {0xffff00ffu, 0xffff00ffu}, {0xffffff00u, 0xffff00ffu}, {0xffffffffu, 0xffff00ffu},
+    {0x00000000u, 0xffffff00u}, {0x000000ffu, 0xffffff00u}, {0x0000ff00u, 0xffffff00u}, {0x0000ffffu, 0xffffff00u},
+    {0x00ff0000u, 0xffffff00u}, {0x00ff00ffu, 0xffffff00u}, {0x00ffff00u, 0xffffff00u}, {0x00ffffffu, 0xffffff00u},
+    {0xff000000u, 0xffffff00u}, {0xff0000ffu, 0xffffff00u}, {0xff00ff00u, 0xffffff00u}, {0xff00ffffu, 0xffffff00u},
+    {0xffff0000u, 0xffffff00u}, {0xffff00ffu, 0xffffff00u}, {0xffffff00u, 0xffffff00u}, {0xffffffffu, 0xffffff00u},
+    {0x00000000u, 0xffffffffu}, {0x000000ffu, 0xffffffffu}, {0x0000ff00u, 0xffffffffu}, {0x0000ffffu, 0xffffffffu},
+    {0x00ff0000u, 0xffffffffu}, {0x00ff00ffu, 0xffffffffu}, {0x00ffff00u, 0xffffffffu}, {0x00ffffffu, 0xffffffffu},
+    {0xff000000u, 0xffffffffu}, {0xff0000ffu, 0xffffffffu}, {0xff00ff00u, 0xffffffffu}, {0xff00ffffu, 0xffffffffu},
+    {0xffff0000u, 0xffffffffu}, {0xffff00ffu, 0xffffffffu}, {0xffffff00u, 0xffffffffu}, {0xffffffffu, 0xffffffffu},
+
+};
+constant uchar kParity128[128] = {
+    0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0,
+    1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1,
+    1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1,
+    0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0,
+    1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1,
+    0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0,
+    0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0,
+    1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1,
+};
+
+template <int T>
+static inline void gg_w_grp_i8(const thread uint* raw, threadgroup signed char* dst, int G) {
+    if constexpr (T == 4) {
+        const uint r1 = raw[1], r2 = raw[2];
+        const uint gi = gg_byte(r1, G);
+        const uint sx = (r2 >> (7 * G)) & 127u;
+        const uint sg = sx | ((uint)kParity128[sx] << 7);
+        const uint2 gb = *(const constant uint2*)(kIq2xxsGrid + 2 * gi);
+        const uint2 m = kSign8[sg];
+        const uint2 v = { (gb.x ^ m.x) + (m.x & 0x01010101u),
+                          (gb.y ^ m.y) + (m.y & 0x01010101u) };
+        *(threadgroup uint2*)(dst + 8 * G) = v;
+    } else {
+        const uint aux = raw[3];
+        const uint cw = raw[1 + (G >> 1)];
+        const uint gi0 = gg_byte(cw, 2 * (G & 1)), gi1 = gg_byte(cw, 2 * (G & 1) + 1);
+        const uint sx = (aux >> (7 * G)) & 127u;
+        const uint sg = sx | ((uint)kParity128[sx] << 7);
+        const uint2 gb = { kIq3xxsGrid[gi0], kIq3xxsGrid[gi1] };
+        const uint2 m = kSign8[sg];
+        const uint2 v = { (gb.x ^ m.x) + (m.x & 0x01010101u),
+                          (gb.y ^ m.y) + (m.y & 0x01010101u) };
+        *(threadgroup uint2*)(dst + 8 * G) = v;
+    }
+}
+
+/* Two consecutive 32-K units of one GGUF block: load d once, 16 contiguous scale/grid bytes. */
+template <int T>
+static inline void gg_w_tile_i8_2u(const device uchar* blk, int u0, threadgroup signed char* dst,
+                                   threadgroup float* wsc) {
+    const uint d = gg_ld16(blk);
+    for (int du = 0; du < 2; ++du) {
+        const int u = u0 + du;
+        uint raw[4];
+        if constexpr (T == 4) {
+            raw[1] = gg_ld32(blk + 2 + 8 * u);
+            raw[2] = gg_ld32(blk + 6 + 8 * u);
+            raw[0] = d;
+        } else {
+            raw[1] = gg_ld32(blk + 2 + 8 * u);
+            raw[2] = gg_ld32(blk + 6 + 8 * u);
+            raw[3] = gg_ld32(blk + 66 + 4 * u);
+            raw[0] = d;
+        }
+        float db;
+        if constexpr (T == 4) db = gg_h2f(raw[0]) * (0.5f + (float)(raw[2] >> 28)) * 0.25f;
+        else db = gg_h2f(raw[0]) * (0.5f + (float)(raw[3] >> 28)) * 0.5f;
+        threadgroup signed char* d2 = dst + 32 * du;
+        gg_w_grp_i8<T>(raw, d2, 0);
+        gg_w_grp_i8<T>(raw, d2, 1);
+        gg_w_grp_i8<T>(raw, d2, 2);
+        gg_w_grp_i8<T>(raw, d2, 3);
+        wsc[du * 128] = db;
+    }
+}
+
+/* TF tile: 256 threads / 8 sg, M=64, N=128; K=32 MMA slices per GGUF per-32 db, per-128
+ * xsc; scale apply in registers on the probed cooperative layout (no sm.c round-trip):
+ * 8 groups g of 4 cols, n = n0 + 64*((g>>1)&1) + j, m = m0 + 8*(g&1) + 32*(g>>2). */
+template <int T>
+static inline void gg_nax_moe_i8(const device ushort* x, const device uchar* w,
+                                 const device ulong* wtab, const device int* sorted,
+                                 const device int* off, device ushort* y, constant GgMoeArgs* a,
+                                 threadgroup signed char* sm_a, threadgroup signed char* sm_b,
+                                 threadgroup float* sm_xsc, threadgroup float* sm_wsc,
+                                 threadgroup int* tok_s, uint tid, uint sg, uint lane,
+                                 uint gn, uint e) {
+    const int ne = (int)a->ne;
+    if ((int)e >= ne) return;
+    const long o0 = off[e], o1 = off[e + 1];
+    if (o1 <= o0) return;
+    const int N = (int)a->N, K = (int)a->K;
+    const int n0 = (int)gn * 128, nv = gg_tile_min(128, N - n0);
+    const device uchar* wb = a->table ? (const device uchar*)(ulong)wtab[e]
+                                      : w + (long)e * a->w_es;
+    const int n_bc = K / 128;
+    const bool xaligned = ((a->x_ld & 7) == 0) && ((((ulong)x) & 15ul) == 0);
+    using namespace mpp::tensor_ops;
+    constexpr auto D = matmul2d_descriptor(64, 128, 32, false, true, false,
+                                           matmul2d_descriptor::mode::multiply);
+    matmul2d<D, execution_simdgroups<8>> op;
+    auto tAd = tensor(sm_a, dextents<int32_t, 2>(32, 64), array<int, 2>{1, 128});
+    auto tBd = tensor(sm_b, dextents<int32_t, 2>(32, 128), array<int, 2>{1, 128});
+    auto cgd = op.template get_destination_cooperative_tensor<decltype(tAd), decltype(tBd), int32_t>();
+    const short z0 = 0;
+    const auto co0 = cgd.get_multidimensional_index(z0);
+    const int nbase0 = (int)co0[0], mbase0 = (int)co0[1];
+#define GG_I8_APPLY(CG, ACC, G)                                                               \
+    do {                                                                                      \
+        const int _m = ((G) >> 2) * 32 + mbase0 + 8 * ((G) & 1);                              \
+        if (_m < rows) {                                                                      \
+            const float4 _wv = ((G) >> 1) & 1 ? wv1 : wv0;                                    \
+            const float4 _cv = float4((float)(CG)[4 * (G)], (float)(CG)[4 * (G) + 1],         \
+                                      (float)(CG)[4 * (G) + 2], (float)(CG)[4 * (G) + 3]);     \
+            (ACC) = fma(_cv, _wv * sm_xsc[_m], (ACC));                                        \
+        }                                                                                     \
+    } while (0)
+#define GG_I8_STORE(ACC, G)                                                                   \
+    do {                                                                                      \
+        const int _m = ((G) >> 2) * 32 + mbase0 + 8 * ((G) & 1);                              \
+        if (_m < rows) {                                                                      \
+            const int _nb = nbase0 + 64 * (((G) >> 1) & 1);                                   \
+            const long _row = (long)(m0 + _m) * a->y_ld + n0;                                 \
+            const float4 _av = (ACC);                                                         \
+            if (_nb + 0 < nv) yb[_row + _nb + 0] = bfloat(_av.x);                             \
+            if (_nb + 1 < nv) yb[_row + _nb + 1] = bfloat(_av.y);                             \
+            if (_nb + 2 < nv) yb[_row + _nb + 2] = bfloat(_av.z);                             \
+            if (_nb + 3 < nv) yb[_row + _nb + 3] = bfloat(_av.w);                             \
+        }                                                                                     \
+    } while (0)
+    for (long m0 = o0; m0 < o1; m0 += 64) {
+        const int rows = (int)gg_tile_min(64, o1 - m0);
+        if ((int)tid < rows) {
+            const int row = (int)m0 + (int)tid;
+            const int flat = sorted[row];
+            const long tok = a->a_sorted ? (long)row : (flat < 0 ? -1 : (long)flat / a->top_k);
+            tok_s[tid] = (tok >= 0 && tok < a->AR) ? (int)tok : -1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float4 acc[8];
+        acc[0] = float4(0.0f); acc[1] = float4(0.0f); acc[2] = float4(0.0f); acc[3] = float4(0.0f);
+        acc[4] = float4(0.0f); acc[5] = float4(0.0f); acc[6] = float4(0.0f); acc[7] = float4(0.0f);
+        for (int bc = 0; bc < n_bc; ++bc) {
+            const int c0 = bc * 128;
+            /* 16 lanes per row, 8 bf16 per lane: vec load, 16-lane amax, per-128 quant. */
+            const int hid = (int)(lane >> 4), l16 = (int)(lane & 15);
+            for (int it = 0; it < 4; ++it) {
+                const int m = (int)sg + 8 * (2 * it + hid);
+                threadgroup signed char* dst = sm_a + m * 128 + l16 * 8;
+                const int tok = (m < rows) ? tok_s[m] : -1;
+                if (tok >= 0) {
+                    const device ushort* xr = x + (long)tok * a->x_ld + c0 + l16 * 8;
+                    float v0, v1, v2, v3, v4, v5, v6, v7;
+                    if (xaligned) {
+                        const uint4 u = *(const device uint4*)xr;
+                        v0 = gg_bf2f((ushort)u.x); v1 = gg_bf2f((ushort)(u.x >> 16));
+                        v2 = gg_bf2f((ushort)u.y); v3 = gg_bf2f((ushort)(u.y >> 16));
+                        v4 = gg_bf2f((ushort)u.z); v5 = gg_bf2f((ushort)(u.z >> 16));
+                        v6 = gg_bf2f((ushort)u.w); v7 = gg_bf2f((ushort)(u.w >> 16));
+                    } else {
+                        v0 = gg_bf2f(xr[0]); v1 = gg_bf2f(xr[1]);
+                        v2 = gg_bf2f(xr[2]); v3 = gg_bf2f(xr[3]);
+                        v4 = gg_bf2f(xr[4]); v5 = gg_bf2f(xr[5]);
+                        v6 = gg_bf2f(xr[6]); v7 = gg_bf2f(xr[7]);
+                    }
+                    float amax = max(max(max(fabs(v0), fabs(v1)), max(fabs(v2), fabs(v3))),
+                                     max(max(fabs(v4), fabs(v5)), max(fabs(v6), fabs(v7))));
+                    amax = max(amax, simd_shuffle_xor(amax, (ushort)1));
+                    amax = max(amax, simd_shuffle_xor(amax, (ushort)2));
+                    amax = max(amax, simd_shuffle_xor(amax, (ushort)4));
+                    amax = max(amax, simd_shuffle_xor(amax, (ushort)8));
+                    const float xs = (amax > 0.0f) ? precise::divide(amax, 127.0f) : 0.0f;
+                    const float inv = (amax > 0.0f) ? precise::divide(1.0f, xs) : 0.0f;
+                    const float4 q0 = rint(float4(v0, v1, v2, v3) * inv);
+                    const float4 q1 = rint(float4(v4, v5, v6, v7) * inv);
+                    const char4 c0v = char4(q0), c1v = char4(q1);
+                    *(threadgroup uint2*)dst = uint2(as_type<uint>(c0v), as_type<uint>(c1v));
+                    if (l16 == 0) sm_xsc[m] = xs;
+                } else {
+                    *(threadgroup uint2*)dst = uint2(0u, 0u);
+                    if (l16 == 0) sm_xsc[m] = 0.0f;
+                }
+            }
+            {
+                const int rw = (int)tid >> 1, par = (int)tid & 1;
+                const int u0 = 2 * par;
+                threadgroup signed char* brow = sm_b + rw * 128;
+                if (rw < nv) {
+                    const long b = (long)(c0 / 256);
+                    const int bu = (c0 % 256) / 32 + u0;
+                    const device uchar* blk = wb + (long)(n0 + rw) * a->w_ld + b * ((T == 4) ? 66 : 98);
+                    gg_w_tile_i8_2u<T>(blk, bu, brow + 32 * u0, sm_wsc + u0 * 128 + rw);
+                } else {
+                    for (int k = 0; k < 8; ++k) {
+                        ((threadgroup uint*)(brow + 32 * u0))[k] = 0u;
+                        ((threadgroup uint*)(brow + 32 * (u0 + 1)))[k] = 0u;
+                    }
+                    sm_wsc[u0 * 128 + rw] = 0.0f;
+                    sm_wsc[(u0 + 1) * 128 + rw] = 0.0f;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int u = 0; u < 4; ++u) {
+                const int wu = u * 128;
+                const float4 wv0 = *(threadgroup const float4*)(sm_wsc + wu + nbase0);
+                const float4 wv1 = *(threadgroup const float4*)(sm_wsc + wu + nbase0 + 64);
+                auto tB = tensor(sm_b + u * 32, dextents<int32_t, 2>(32, 128), array<int, 2>{1, 128});
+                auto tA = tensor(sm_a + u * 32, dextents<int32_t, 2>(32, 64), array<int, 2>{1, 128});
+                auto cg = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
+                op.run(tA, tB, cg);
+                GG_I8_APPLY(cg, acc[0], 0);
+                GG_I8_APPLY(cg, acc[1], 1);
+                GG_I8_APPLY(cg, acc[2], 2);
+                GG_I8_APPLY(cg, acc[3], 3);
+                GG_I8_APPLY(cg, acc[4], 4);
+                GG_I8_APPLY(cg, acc[5], 5);
+                GG_I8_APPLY(cg, acc[6], 6);
+                GG_I8_APPLY(cg, acc[7], 7);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        device bfloat* yb = (device bfloat*)y;
+        GG_I8_STORE(acc[0], 0);
+        GG_I8_STORE(acc[1], 1);
+        GG_I8_STORE(acc[2], 2);
+        GG_I8_STORE(acc[3], 3);
+        GG_I8_STORE(acc[4], 4);
+        GG_I8_STORE(acc[5], 5);
+        GG_I8_STORE(acc[6], 6);
+        GG_I8_STORE(acc[7], 7);
+    }
+#undef GG_I8_APPLY
+#undef GG_I8_STORE
+}
+
+#define GG_NAX_MOE_I8_KERNEL(NAME, T)                                                       \
+[[kernel]] void NAME(device const ushort* x [[buffer(0)]], device const uchar* w [[buffer(1)]], \
+                     device const ulong* wtab [[buffer(2)]],                                    \
+                     device const int* sorted [[buffer(3)]],                                    \
+                     device const int* off [[buffer(4)]], device ushort* y [[buffer(5)]],       \
+                     constant GgMoeArgs* a [[buffer(6)]],                                       \
+                     uint2 tg [[threadgroup_position_in_grid]],                                 \
+                     uint tid [[thread_index_in_threadgroup]],                                  \
+                     uint sg [[simdgroup_index_in_threadgroup]],                                \
+                     uint lane [[thread_index_in_simdgroup]]) {                                 \
+    threadgroup signed char sm_a[64 * 128];                                                     \
+    threadgroup signed char sm_b[128 * 128];                                                    \
+    threadgroup float sm_xsc[64];                                                               \
+    threadgroup float sm_wsc[4 * 128];                                                          \
+    threadgroup int tok_s[64];                                                                   \
+    gg_nax_moe_i8<T>(x, w, wtab, sorted, off, y, a, sm_a, sm_b, sm_xsc, sm_wsc, tok_s,          \
+                     tid, sg, lane, tg.x, tg.y);                                                \
+}
+GG_NAX_MOE_I8_KERNEL(gg_nax_moe_i8_iq2, 4)
+GG_NAX_MOE_I8_KERNEL(gg_nax_moe_i8_iq3, 6)
+

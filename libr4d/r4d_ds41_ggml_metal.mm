@@ -12,6 +12,7 @@
 #import <Metal/Metal.h>
 
 #include "r4d_ds41_ggml_metal_src.inc"
+#include "r4d_ds41_ggml_i8_metal_src.inc"
 
 #include <cstdint>
 #include <cstring>
@@ -44,6 +45,7 @@ struct GgMoeArgsM { long x_ld; long w_ld; long w_es; long y_ld; long M; long N; 
 struct GgEmbedArgsM { long w_ld; long x_ld; long E; long V; long M; long voff; long type; long mult_bits; };
 
 static id<MTLLibrary> g_lib = nil;
+static id<MTLLibrary> g_lib_i8 = nil;
 static id<MTLComputePipelineState> g_pipe_dense_bf16 = nil;
 static id<MTLComputePipelineState> g_pipe_dense_f32 = nil;
 static id<MTLComputePipelineState> g_pipe_moe = nil;
@@ -79,6 +81,16 @@ static id<MTLComputePipelineState> make_pipe(id<MTLDevice> dev, NSString* name) 
     return p;
 }
 
+static id<MTLComputePipelineState> make_pipe_i8(id<MTLDevice> dev, NSString* name) {
+    if (!g_lib_i8) return nil;
+    id<MTLFunction> fn = [g_lib_i8 newFunctionWithName:name];
+    if (!fn) return nil;
+    NSError* err = nil;
+    id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:fn error:&err];
+    if (!p) mlog_err(err);
+    return p;
+}
+
 static void metal_init() {
     std::call_once(g_init_once, [] {
         @autoreleasepool {
@@ -96,6 +108,14 @@ static void metal_init() {
             if (!g_lib) { mlog_err(err); err = nil;
                 g_lib = [dev newLibraryWithSource:src options:nil error:&err]; }
             if (!g_lib) { mlog_err(err); return; }
+            {
+                NSString* src8 = [NSString stringWithUTF8String:kGgI8MslSource];
+                NSError* e8 = nil;
+                g_lib_i8 = [dev newLibraryWithSource:src8 options:opt error:&e8];
+                if (!g_lib_i8) { mlog_err(e8); e8 = nil;
+                    g_lib_i8 = [dev newLibraryWithSource:src8 options:nil error:&e8]; }
+                if (!g_lib_i8) mlog_err(e8);
+            }
             g_pipe_dense_bf16 = make_pipe(dev, @"gg_dense_bf16");
             g_pipe_dense_f32  = make_pipe(dev, @"gg_dense_f32");
             g_pipe_moe        = make_pipe(dev, @"gg_moe_bf16");
@@ -132,8 +152,8 @@ static void metal_init() {
             g_pipe_nax_tile[3] = make_pipe(dev, @"gg_nax_dense_q6_f32");
             g_pipe_nax_moe[0] = make_pipe(dev, @"gg_nax_moe_iq2_bf16");
             g_pipe_nax_moe[1] = make_pipe(dev, @"gg_nax_moe_iq3_bf16");
-            g_pipe_nax_moe_i8[0] = make_pipe(dev, @"gg_nax_moe_i8_iq2");
-            g_pipe_nax_moe_i8[1] = make_pipe(dev, @"gg_nax_moe_i8_iq3");
+            g_pipe_nax_moe_i8[0] = make_pipe_i8(dev, @"gg_nax_moe_i8_iq2");
+            g_pipe_nax_moe_i8[1] = make_pipe_i8(dev, @"gg_nax_moe_i8_iq3");
             for (int m = 2; m <= 6; ++m) {
                 g_pipe_warr[m - 2][0] = make_pipe(dev, [NSString stringWithFormat:@"gg_warr_m%d_bf16", m]);
                 g_pipe_warr[m - 2][1] = make_pipe(dev, [NSString stringWithFormat:@"gg_warr_m%d_f32", m]);
@@ -478,6 +498,9 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
         if (pi8 && (K % 256) == 0 && nb <= 0x7fffffffLL && ne <= 0x7fffffffLL)
             return metal_launch("moe_gemm_ggml", pi8, s, bufs, offs, 6, &ma, sizeof ma,
                                 (int)nb, (int)ne, true, 256);
+    }
+    if (mt >= 0 && T >= 24 * ne) {
+        const long long nb = (N + 127) / 128;
         id<MTLComputePipelineState> pn = metal_pipe(49 + mt);
         if (pn && (K % 32) == 0 && nb <= 0x7fffffffLL && ne <= 0x7fffffffLL)
             return metal_launch("moe_gemm_ggml", pn, s, bufs, offs, 6, &ma, sizeof ma,
