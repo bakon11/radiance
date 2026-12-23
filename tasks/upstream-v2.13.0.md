@@ -82,6 +82,6 @@ b6 393/`1ac81e4f` vs s6 104/`31d35078` (28 tok early stop). Op-graph facts: trun
 `fill n=1 dtype=bf16 value=1` op (`fill_bf16`, shared_one gate) and 3× `gemm_nt_f32 … w_dtype=bf16`
 (same provider `gemm_nt_f32_bf16`); other diffs are DSpark fusions (`a_group=32` etc.). `gemm_nt_f32`
 Metal fix verified via op-oracle (host agrees; compressor shapes #311). **Doc drift root cause not
-isolated — follow-up slice.** Report `docs/reports/upstream-v2.13.0.md`; final docs commit gate digest
-in citation commit.
+isolated — follow-up slice.** Report `docs/reports/upstream-v2.13.0.md`; final docs commit `7863e660` gate
+**`5f58e12089cdf944` PASS** (code gate on `e6cbc735`: `1dbe203bd9891d72`).
 

@@ -126,5 +126,6 @@ spec-on is active (`num-speculative-tokens: 5`) and doc output varies across bas
   MoE or spec/DSpark acceptance numerical ordering; follow-up slice).
 - Warm ~149 GiB quiet window battery for final code (only ~320 GiB window available; TF auto-restore).
 - GLP steering and `ds41_vision.h` fusions not exercised by the text battery / Mac verification.
-- Code gate `1dbe203bd9891d72` PASS on `e6cbc735`; report/task/MEMORY commit gate digest recorded in
-  the citation commit / task Result (final gate on the docs commit).
+- Code gate `1dbe203bd9891d72` PASS on `e6cbc735`; report/task/MEMORY commit `7863e660` final gate
+  **`5f58e12089cdf944` PASS** (build-host 201 tests, build-mac, smoke-mac; evidence at
+  `.harbor/evidence/2026-12-23T21-45-05-505Z-radiance-mac-5f58e12089cdf944.json`).
