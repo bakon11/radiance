@@ -490,40 +490,26 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
     /* Prefill band (>=16 routed rows): BM=64 NAX MoE kernel for ~q2/~q3 experts; slots past the last
      * block only scan off[] and exit. Slice 98 lowered this from 24*ne so tail chunks take NAX. */
     const int mt = ty == 4 ? 0 : ty == 6 ? 1 : -1;
-    static const bool moe_dbg = std::getenv("RAD_MOE_DBG") && *std::getenv("RAD_MOE_DBG");
-    auto dbg = [&](const char* path) {
-        if (moe_dbg)
-            std::fprintf(stderr, "RAD_MOE_DBG %s AR=%lld T=%lld N=%lld K=%lld ne=%lld topk=%lld sorted=%d ty=%d\n",
-                         path, (long long)AR, (long long)T, (long long)N, (long long)K, (long long)ne,
-                         (long long)top_k, (int)a_sorted, ty);
-    };
     /* int8 pays its extra weight decode/scale when an expert averages >=16 rows; the doc main chunk
      * (36.5 rows/expert) takes it (slice 98 lowered this from 64*ne). */
     if (mt >= 0 && T >= 16LL * ne) {
         const long long nb = (N + 127) / 128;
         id<MTLComputePipelineState> pi8 = metal_pipe(51 + mt);
-        if (pi8 && (K % 256) == 0 && nb <= 0x7fffffffLL && ne <= 0x7fffffffLL) {
-            dbg("i8");
+        if (pi8 && (K % 256) == 0 && nb <= 0x7fffffffLL && ne <= 0x7fffffffLL)
             return metal_launch("moe_gemm_ggml", pi8, s, bufs, offs, 6, &ma, sizeof ma,
                                 (int)nb, (int)ne, true, 256);
-        }
     }
     if (mt >= 0 && T >= 16) {
         const long long nb = (N + 127) / 128;
         id<MTLComputePipelineState> pn = metal_pipe(49 + mt);
-        if (pn && (K % 32) == 0 && nb <= 0x7fffffffLL && ne <= 0x7fffffffLL) {
-            dbg("nax");
+        if (pn && (K % 32) == 0 && nb <= 0x7fffffffLL && ne <= 0x7fffffffLL)
             return metal_launch("moe_gemm_ggml", pn, s, bufs, offs, 6, &ma, sizeof ma,
                                 (int)nb, (int)ne, true, 128);
-        }
-        if (ma.nslots * nb <= 0x7fffffffLL) {
-            dbg("tile");
+        if (ma.nslots * nb <= 0x7fffffffLL)
             return metal_launch("moe_gemm_ggml", metal_pipe(28 + mt), s, bufs, offs, 6, &ma,
                                 sizeof ma, (int)(ma.nslots * nb), 1, true, 256);
-        }
     }
     /* Decode band: the bf16 activation goes straight into the kernel (no f32 scratch pass). */
-    dbg("scalar");
     return metal_launch("moe_gemm_ggml", g_pipe_moe, s, bufs, offs, 6, &ma, sizeof ma, (int)N, (int)T);
 }
 
