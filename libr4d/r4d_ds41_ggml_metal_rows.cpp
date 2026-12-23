@@ -11,6 +11,72 @@
 
 #include <thread>
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+/* Exact RTNE f32 -> bf16 x8: the same rule as rad_f32_to_bf16 (NaN keeps its top bits with the
+ * quiet bit set), packed two float32x4 into eight bf16. */
+#if defined(__ARM_NEON) || defined(__aarch64__)
+static inline uint16x8_t host_bf16x8(float32x4_t a, float32x4_t b) {
+    uint32x4_t ua = vreinterpretq_u32_f32(a), ub = vreinterpretq_u32_f32(b);
+    const uint32x4_t rnd = vdupq_n_u32(0x7fffu), one = vdupq_n_u32(1u);
+    const uint32x4_t absthr = vdupq_n_u32(0x7f800000u), quiet = vdupq_n_u32(0x0040u);
+    uint32x4_t na = vcgtq_u32(vandq_u32(ua, vdupq_n_u32(0x7fffffffu)), absthr);
+    uint32x4_t nb = vcgtq_u32(vandq_u32(ub, vdupq_n_u32(0x7fffffffu)), absthr);
+    uint32x4_t ra = vaddq_u32(vaddq_u32(ua, rnd), vandq_u32(vshrq_n_u32(ua, 16), one));
+    uint32x4_t rb = vaddq_u32(vaddq_u32(ub, rnd), vandq_u32(vshrq_n_u32(ub, 16), one));
+    uint32x4_t ya = vbslq_u32(na, vorrq_u32(vshrq_n_u32(ua, 16), quiet), vshrq_n_u32(ra, 16));
+    uint32x4_t yb = vbslq_u32(nb, vorrq_u32(vshrq_n_u32(ub, 16), quiet), vshrq_n_u32(rb, 16));
+    return vcombine_u16(vmovn_u32(ya), vmovn_u32(yb));
+}
+
+template <bool TAB>
+static inline void host_embed_emit16(uint8x16_t p, float32x4_t vsg, float32x4_t vmult,
+                                     int8x16_t vtbl, uint16_t* dst) {
+    float32x4_t f0, f1, f2, f3;
+    if (TAB) {
+        const int8x16_t g = vqtbl1q_s8(vtbl, p);
+        const int16x8_t l16 = vmovl_s8(vget_low_s8(g));
+        const int16x8_t h16 = vmovl_s8(vget_high_s8(g));
+        f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(l16)));
+        f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(l16)));
+        f2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(h16)));
+        f3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(h16)));
+    } else {
+        const uint16x8_t l16 = vmovl_u8(vget_low_u8(p));
+        const uint16x8_t h16 = vmovl_u8(vget_high_u8(p));
+        f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(l16)));
+        f1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(l16)));
+        f2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(h16)));
+        f3 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(h16)));
+    }
+    f0 = vmulq_f32(vmulq_f32(f0, vsg), vmult);
+    f1 = vmulq_f32(vmulq_f32(f1, vsg), vmult);
+    f2 = vmulq_f32(vmulq_f32(f2, vsg), vmult);
+    f3 = vmulq_f32(vmulq_f32(f3, vsg), vmult);
+    vst1q_u16(dst, host_bf16x8(f0, f1));
+    vst1q_u16(dst + 8, host_bf16x8(f2, f3));
+}
+
+/* n_embd 256, group 32, contiguous row: eight 32-value groups, each 16 code bytes -> 32 bf16. */
+template <bool TAB>
+static inline void host_embed_row256(const uint8_t* row, const uint16_t* sc, uint16_t* dst,
+                                     int8x16_t vtbl, float mult) {
+    const float32x4_t vmult = vdupq_n_f32(mult);
+    for (int g = 0; g < 8; ++g) {
+        const float32x4_t vsg = vdupq_n_f32(rad_f16_to_f32(sc[g]));
+        const uint8x16_t b = vld1q_u8(row + g * 16);
+        const uint8x16_t lo = vandq_u8(b, vdupq_n_u8(15));
+        const uint8x16_t hi = vshrq_n_u8(b, 4);
+        const uint8x16_t p0 = vzip1q_u8(lo, hi);
+        const uint8x16_t p1 = vzip2q_u8(lo, hi);
+        host_embed_emit16<TAB>(p0, vsg, vmult, vtbl, dst + g * 32);
+        host_embed_emit16<TAB>(p1, vsg, vmult, vtbl, dst + g * 32 + 16);
+    }
+}
+#endif
+
 #define R4D_DS41_SPECS
 #include "r4d_ds41_ggml.inc"
 #include "r4d_ds41_sparse.inc"
@@ -130,6 +196,9 @@ static int r4d_host_embed_planes(const RadArgs* a, RadStream) {
         const bool tok_i32 = tok->dtype == RAD_I32 && rad_tensor_is_contiguous(tok);
         const int32_t* tok32 = tok_i32 ? (const int32_t*)tok->data : nullptr;
         const int ng = (int)(E / G);
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        const bool vneon = E == 256 && G == 32 && ss == 1;
+#endif
         auto rows = [&](int64_t lo, int64_t hi) {
             for (int64_t m = lo; m < hi; ++m) {
                 const int64_t id = (tok32 ? (int64_t)tok32[m]
@@ -142,6 +211,14 @@ static int r4d_host_embed_planes(const RadArgs* a, RadStream) {
                 }
                 const uint8_t* row = (const uint8_t*)cd->data + id * rb;
                 const int64_t sb = rad_host::rowoff(sc, id, E / G);
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                if (vneon) {
+                    const uint16_t* scp = (const uint16_t*)sc->data + sb;
+                    if (tab) host_embed_row256<true>(row, scp, dst, vld1q_s8((const int8_t*)tb->data), mult);
+                    else host_embed_row256<false>(row, scp, dst, vdupq_n_s8(0), mult);
+                    continue;
+                }
+#endif
                 if (tab) {
                     for (int64_t g = 0, i0 = 0; g < ng; ++g, i0 += G) {
                         const float sg = rad_f16_to_f32(((const uint16_t*)sc->data)[sb + (int64_t)g * ss]);

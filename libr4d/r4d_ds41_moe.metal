@@ -162,6 +162,116 @@ static inline int ds_sort_place(int e, int ne, int nprot, constant int* ep) {
     }
 }
 
+/* Block-parallel stable counting sort, bit-identical to the serial one above: a block of the
+ * slots gives its per-expert counts (count), one threadgroup makes the offsets and per-block
+ * bases (prefix), and each block then places its own slots in original order (place). One
+ * thread an expert inside each block; T/512 blocks run across the GPU. Scratch is
+ * B * ne ints for the counts followed by B * ne ints for the per-block bases. */
+struct DsScat2A { long T; int ne, base, has_inv, nprot, ep[8]; int B, C; };
+
+[[kernel]] void ds_moe_scatter_count(device const int* ids [[buffer(0)]], device int* sorted [[buffer(1)]],
+                                     device int* off [[buffer(2)]], device int* cnt [[buffer(3)]],
+                                     device int* inv [[buffer(4)]], device int* scratch [[buffer(5)]],
+                                     constant DsScat2A* a [[buffer(6)]],
+                                     uint tg [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_position_in_threadgroup]],
+                                     uint nt [[threads_per_threadgroup]]) {
+    const int e = (int)tid;
+    const long chunk = (long)a->C;
+    const long lo = (long)tg * chunk;
+    const long hi = min(a->T, lo + chunk);
+    int c = 0;
+    if (e < a->ne) {
+        long i = lo;
+        for (; i + 8 <= hi; i += 8) {
+            const int x0 = ids[i], x1 = ids[i+1], x2 = ids[i+2], x3 = ids[i+3];
+            const int x4 = ids[i+4], x5 = ids[i+5], x6 = ids[i+6], x7 = ids[i+7];
+#define SCAT_CNT(x, k) do { const int id = (x) - a->base; \
+    if (id >= 0 && id < a->ne && ds_sort_place(id, a->ne, a->nprot, a->ep) == e) ++c; \
+    else if (e == 0 && a->has_inv && (id < 0 || id >= a->ne)) inv[(k)] = -1; } while (0)
+            SCAT_CNT(x0, i); SCAT_CNT(x1, i+1); SCAT_CNT(x2, i+2); SCAT_CNT(x3, i+3);
+            SCAT_CNT(x4, i+4); SCAT_CNT(x5, i+5); SCAT_CNT(x6, i+6); SCAT_CNT(x7, i+7);
+#undef SCAT_CNT
+        }
+        for (; i < hi; ++i) {
+            const int id = ids[i] - a->base;
+            if (id >= 0 && id < a->ne) { if (ds_sort_place(id, a->ne, a->nprot, a->ep) == e) ++c; }
+            else if (e == 0 && a->has_inv) inv[i] = -1;
+        }
+        scratch[tg * a->ne + e] = c;
+    }
+}
+
+[[kernel]] void ds_moe_scatter_prefix(device const int* ids [[buffer(0)]], device int* sorted [[buffer(1)]],
+                                      device int* off [[buffer(2)]], device int* cnt [[buffer(3)]],
+                                      device int* inv [[buffer(4)]], device int* scratch [[buffer(5)]],
+                                      constant DsScat2A* a [[buffer(6)]],
+                                      uint tid [[thread_position_in_threadgroup]],
+                                      uint nt [[threads_per_threadgroup]]) {
+    threadgroup int sh_tot[512];
+    threadgroup int sh_off[513];
+    const int e = (int)tid;
+    const int ne = a->ne, B = a->B;
+    const int* hist = scratch;
+    int* boff = scratch + (long)B * ne;
+    if (e < ne) {
+        int c = 0;
+        for (int b = 0; b < B; ++b) c += hist[b * ne + e];
+        sh_tot[e] = c;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        int carry = 0;
+        for (int j = 0; j < ne; ++j) {
+            sh_off[j] = carry; off[j] = carry; cnt[j] = sh_tot[j]; carry += sh_tot[j];
+        }
+        sh_off[ne] = carry; off[ne] = carry;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (e < ne) {
+        int run = sh_off[e];
+        for (int b = 0; b < B; ++b) { boff[b * ne + e] = run; run += hist[b * ne + e]; }
+    }
+    const long carry = (long)sh_off[ne];
+    for (long i = carry + (long)tid; i < a->T; i += (long)nt) sorted[i] = -1;
+}
+
+[[kernel]] void ds_moe_scatter_place(device const int* ids [[buffer(0)]], device int* sorted [[buffer(1)]],
+                                     device int* off [[buffer(2)]], device int* cnt [[buffer(3)]],
+                                     device int* inv [[buffer(4)]], device int* scratch [[buffer(5)]],
+                                     constant DsScat2A* a [[buffer(6)]],
+                                     uint tg [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_position_in_threadgroup]],
+                                     uint nt [[threads_per_threadgroup]]) {
+    const int e = (int)tid;
+    const int ne = a->ne, B = a->B;
+    const int* boff = scratch + (long)B * ne;
+    const long chunk = (long)a->C;
+    const long lo = (long)tg * chunk;
+    const long hi = min(a->T, lo + chunk);
+    if (e < ne) {
+        int at = boff[tg * ne + e];
+        long i = lo;
+        for (; i + 8 <= hi; i += 8) {
+            const int x0 = ids[i], x1 = ids[i+1], x2 = ids[i+2], x3 = ids[i+3];
+            const int x4 = ids[i+4], x5 = ids[i+5], x6 = ids[i+6], x7 = ids[i+7];
+#define SCAT_PUT(x, k) do { const int id = (x) - a->base; \
+    if (id >= 0 && id < ne && ds_sort_place(id, ne, a->nprot, a->ep) == e) { \
+        sorted[at] = (int)(k); if (a->has_inv) inv[(k)] = at; ++at; } \
+    else if (e == 0 && a->has_inv && (id < 0 || id >= ne)) inv[(k)] = -1; } while (0)
+            SCAT_PUT(x0, i); SCAT_PUT(x1, i+1); SCAT_PUT(x2, i+2); SCAT_PUT(x3, i+3);
+            SCAT_PUT(x4, i+4); SCAT_PUT(x5, i+5); SCAT_PUT(x6, i+6); SCAT_PUT(x7, i+7);
+#undef SCAT_PUT
+        }
+        for (; i < hi; ++i) {
+            const int id = ids[i] - a->base;
+            if (id >= 0 && id < ne && ds_sort_place(id, ne, a->nprot, a->ep) == e) {
+                sorted[at] = (int)i; if (a->has_inv) inv[i] = at; ++at;
+            } else if (e == 0 && a->has_inv && (id < 0 || id >= ne)) inv[i] = -1;
+        }
+    }
+}
+
 /* ---------------- moe_gather / moe_gather_inv */
 struct DsGathA { long M, n, top_k, ye_ld, ew_ld, y_ld, sh_ld, sg_ld; int f32ew, has_sh, sig; };
 [[kernel]] void ds_gather_inv_clear(device int* inv [[buffer(0)]], constant DsGathA* a [[buffer(1)]],

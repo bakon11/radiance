@@ -20,6 +20,7 @@
 namespace {
 
 struct DsScatA { int64_t T; int32_t ne, base, has_inv, nprot, ep[8]; };
+struct DsScat2A { int64_t T; int32_t ne, base, has_inv, nprot, ep[8]; int32_t B, C; };
 struct DsGathA { int64_t M, n, top_k, ye_ld, ew_ld, y_ld, sh_ld, sg_ld;
                  int32_t f32ew, has_sh, sig; };
 struct DsMxMoeA {
@@ -30,10 +31,12 @@ struct DsMxMoeA {
 struct DsQActA { int64_t M, K, xld, qld, sld; int32_t grp, ue8m0, nkb; };
 struct DsTopkA { int64_t ld; int32_t M, N, R, off, has_pairs; };
 
-enum { P_SCAT, P_GCLR, P_GSCAT, P_GATH, P_MX, P_QACT, P_TOPK, P_COUNT };
+enum { P_SCAT, P_GCLR, P_GSCAT, P_GATH, P_MX, P_QACT, P_TOPK,
+       P_SCAT_CNT, P_SCAT_PRE, P_SCAT_PLACE, P_COUNT };
 static const char* const kPipeNames[P_COUNT] = {
     "ds_moe_scatter", "ds_gather_inv_clear", "ds_gather_inv_scatter", "ds_moe_gather",
     "ds_moe_gemm_mxfp4", "ds_quant_act_fp8", "ds_rowtopk_f32",
+    "ds_moe_scatter_count", "ds_moe_scatter_prefix", "ds_moe_scatter_place",
 };
 
 static id<MTLLibrary> g_lib = nil;
@@ -71,11 +74,12 @@ static void metal_init() {
 }
 
 static int mrun(int which, const char* who, RadStream s, void** bufs, const int64_t* offs, int nb,
-                const void* args, size_t args_sz, uint32_t gx, uint32_t gy, uint32_t tg) {
+                const void* args, size_t args_sz, uint32_t gx, uint32_t gy, uint32_t tg,
+                int groups = 0) {
     if (!g_ok) metal_init();
     if (!g_ok) return RAD_E_DEVICE;
     const int rc = rad_metal_dispatch(s, (__bridge void*)g_pipes[which], bufs, offs, nb, args,
-                                      args_sz, gx, gy, tg, 0);
+                                      args_sz, gx, gy, tg, groups);
     if (rc < 0) std::fprintf(stderr, "[libr4d metal moe] %s: launch %s\n", who, rad_strerror(rc));
     return rc;
 }
@@ -170,8 +174,8 @@ int moe_scatter_m(const RadArgs* a, RadStream s, bool want_inv) {
     args.T = T; args.ne = (int32_t)ne; args.base = (int32_t)base; args.has_inv = 0;
     const int prc = protect_of(a, ne, &args);
     if (prc != RAD_OK) return prc;
-    void* bufs[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
-    int64_t offs[5] = {0, 0, 0, 0, 0};
+    void* bufs[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    int64_t offs[6] = {0, 0, 0, 0, 0, 0};
     if (!mslice_t(ids, &bufs[0], &offs[0], "moe_scatter ids") ||
         !mslice_t(sorted, &bufs[1], &offs[1], "moe_scatter sorted") ||
         !mslice_t(off, &bufs[2], &offs[2], "moe_scatter off") ||
@@ -184,6 +188,27 @@ int moe_scatter_m(const RadArgs* a, RadStream s, bool want_inv) {
             return RAD_E_SHAPE;
         if (!mslice_t(inv, &bufs[4], &offs[4], "moe_scatter inv")) return RAD_E_STRIDE;
         args.has_inv = 1;
+    }
+    const int64_t C = 512, B = (T + C - 1) / C, need = B * ne * 2 * (int64_t)sizeof(int32_t);
+    void* sb = nullptr;
+    int64_t so = 0;
+    if (a->scratch && a->scratch_bytes >= need &&
+        mspan(a->scratch, need, &sb, &so, "moe_scatter scratch")) {
+        bufs[5] = sb; offs[5] = so;
+        DsScat2A a2{};
+        a2.T = T; a2.ne = args.ne; a2.base = args.base; a2.has_inv = args.has_inv;
+        a2.nprot = args.nprot;
+        for (int i = 0; i < args.nprot; ++i) a2.ep[i] = args.ep[i];
+        a2.B = (int32_t)B; a2.C = (int32_t)C;
+        uint32_t tpt = (uint32_t)(((ne + 31) / 32) * 32);
+        if (tpt > 512) tpt = 512;
+        int rc = mrun(P_SCAT_CNT, "moe_scatter count", s, bufs, offs, 6, &a2, sizeof a2,
+                      (uint32_t)B, 1, tpt, 1);
+        if (rc != RAD_OK) return rc;
+        rc = mrun(P_SCAT_PRE, "moe_scatter prefix", s, bufs, offs, 6, &a2, sizeof a2, 1, 1, tpt, 1);
+        if (rc != RAD_OK) return rc;
+        return mrun(P_SCAT_PLACE, "moe_scatter place", s, bufs, offs, 6, &a2, sizeof a2,
+                    (uint32_t)B, 1, tpt, 1);
     }
     return mrun(P_SCAT, "moe_scatter", s, bufs, offs, 5, &args, sizeof args, 1, 1, 1);
 }
@@ -275,8 +300,11 @@ extern "C" int r4d_rad_moe_scatter_inv(const RadArgs* a, RadStream s) {
     return moe_scatter_m(a, s, true);
 }
 extern "C" int64_t r4d_rad_moe_scatter_scratch(const RadArgs* a) {
-    (void)a;
-    return 0;
+    const int64_t M = r4d_geti_or(a, "M", 0), top = r4d_geti_or(a, "top_k", 0),
+                  ne = r4d_geti_or(a, "n_expert", 0);
+    if (M <= 0 || top <= 0 || ne <= 0) return 0;
+    const int64_t T = M * top, C = 512, B = (T + C - 1) / C;
+    return B * ne * 2 * (int64_t)sizeof(int32_t);
 }
 extern "C" int r4d_rad_moe_gather(const RadArgs* a, RadStream s) {
     return moe_gather_m(a, s, false);

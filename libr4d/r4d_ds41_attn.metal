@@ -1018,6 +1018,144 @@ static inline void ds_mix_body(device const ushort* h, device const float* fn,
     }
 }
 
+/* Two rows a threadgroup, fn loaded once and reused by both rows; each row keeps the same lane
+ * chain, wave sum and eight-partial order, so the outputs are bit-exact with ds_mhc_mix. */
+template <int HC>
+static inline void ds_mix_body2(device const ushort* h, device const float* fn,
+                                device const float* scale, device const float* base,
+                                device float* pre, device float* post, device float* comb,
+                                DsMixA a, long row0, uint tid, uint lane, threadgroup float* part) {
+    constexpr int MIX = HC * (HC + 2), NN = HC * HC, Q = MIX + 1;
+    float acc0[MIX + 1], acc1[MIX + 1];
+    long row1 = row0 + 1;
+    const bool v1 = row1 < a.rows;
+#pragma unroll
+    for (int j = 0; j < Q; ++j) { acc0[j] = 0.0f; acc1[j] = 0.0f; }
+    for (long i = (long)tid; i < (long)a.width; i += 256) {
+        const float x0 = ds_bf(h[row0 * a.hp + i]);
+        const float x1 = v1 ? ds_bf(h[row1 * a.hp + i]) : 0.0f;
+#pragma unroll
+        for (int j = 0; j < MIX; ++j) {
+            const float w = fn[(long)j * a.fp + i];
+            acc0[j] = acc0[j] + x0 * w;
+            if (v1) acc1[j] = acc1[j] + x1 * w;
+        }
+        acc0[MIX] = acc0[MIX] + x0 * x0;
+        if (v1) acc1[MIX] = acc1[MIX] + x1 * x1;
+    }
+    const uint sg = tid >> 5;
+#pragma unroll
+    for (int j = 0; j < Q; ++j) {
+        const float s0 = ds_wave_sum(acc0[j]);
+        if (lane == 0) part[(0 * 8 + sg) * Q + j] = s0;
+        if (v1) {
+            const float s1 = ds_wave_sum(acc1[j]);
+            if (lane == 0) part[(1 * 8 + sg) * Q + j] = s1;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid != 0) return;
+    float tot0[Q], tot1[Q];
+#pragma unroll
+    for (int j = 0; j < Q; ++j) {
+        float s = part[(0 * 8 + 0) * Q + j];
+        float t = part[(1 * 8 + 0) * Q + j];
+        for (uint u = 1; u < 8; ++u) {
+            s = s + part[(0 * 8 + u) * Q + j];
+            t = t + part[(1 * 8 + u) * Q + j];
+        }
+        tot0[j] = s; tot1[j] = t;
+    }
+    for (int rr = 0; rr < 2; ++rr) {
+        if (rr == 1 && !v1) break;
+        const long row = row0 + rr;
+        float tot[Q];
+#pragma unroll
+        for (int j = 0; j < Q; ++j) tot[j] = rr == 0 ? tot0[j] : tot1[j];
+        const float inv = 1.0f / sqrt(tot[MIX] / (float)a.width + a.eps);
+        float cf[Q];
+#pragma unroll
+        for (int j = 0; j < Q; ++j) cf[j] = tot[j] * inv;
+        const float sc0 = scale[0], sc1 = scale[a.sst], sc2 = scale[2 * a.sst];
+        for (int jl = 0; jl < HC; ++jl) {
+            const float bpre = base[(long)jl * a.bst];
+            const float zpre = -(cf[jl] * sc0 + bpre);
+            const float bpost = base[(long)(HC + jl) * a.bst];
+            const float zz = cf[HC + jl] * sc1 + bpost;
+            pre[row * a.prp + (long)jl * a.prs] = 1.0f / (1.0f + precise::exp(zpre)) + a.heps;
+            post[row * a.pop + (long)jl * a.pos] = 2.0f / (1.0f + precise::exp(-zz));
+        }
+        float cmat[NN];
+#pragma unroll
+        for (int e = 0; e < NN; ++e) {
+            const float bc = base[(long)(2 * HC + e) * a.bst];
+            cmat[e] = cf[2 * HC + e] * sc2 + bc;
+        }
+#pragma unroll
+        for (int r = 0; r < HC; ++r) {
+            float mxr = -INFINITY;
+#pragma unroll
+            for (int k = 0; k < HC; ++k) {
+                const float v = cmat[r * HC + k];
+                if (mxr < v) mxr = v;
+            }
+            float sum = 0.0f;
+#pragma unroll
+            for (int k = 0; k < HC; ++k) {
+                cmat[r * HC + k] = precise::exp(cmat[r * HC + k] - mxr);
+                sum = sum + cmat[r * HC + k];
+            }
+#pragma unroll
+            for (int k = 0; k < HC; ++k) cmat[r * HC + k] = cmat[r * HC + k] / sum + a.heps;
+        }
+        for (int it = 0; it < a.iters; ++it) {
+            if (it) {
+#pragma unroll
+                for (int r = 0; r < HC; ++r) {
+                    float sm = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < HC; ++k) sm = sm + cmat[r * HC + k];
+                    const float den = sm + a.heps;
+#pragma unroll
+                    for (int k = 0; k < HC; ++k) cmat[r * HC + k] = cmat[r * HC + k] / den;
+                }
+            }
+#pragma unroll
+            for (int col = 0; col < HC; ++col) {
+                float sm = 0.0f;
+#pragma unroll
+                for (int j = 0; j < HC; ++j) sm = sm + cmat[j * HC + col];
+                const float den = sm + a.heps;
+#pragma unroll
+                for (int j = 0; j < HC; ++j) cmat[j * HC + col] = cmat[j * HC + col] / den;
+            }
+        }
+#pragma unroll
+        for (int e = 0; e < NN; ++e) comb[row * a.cp + (long)e * a.cs] = cmat[e];
+    }
+}
+[[kernel]] void ds_mhc_mix_r2(device const ushort* h [[buffer(0)]], device const float* fn [[buffer(1)]],
+                              device const float* scale [[buffer(2)]], device const float* base [[buffer(3)]],
+                              device float* pre [[buffer(4)]], device float* post [[buffer(5)]],
+                              device float* comb [[buffer(6)]], constant DsMixA* a [[buffer(7)]],
+                              uint rowg [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]]) {
+    const long row0 = (long)rowg * 2;
+    if (row0 >= a->rows) return;
+    const uint lane = tid & 31u;
+    threadgroup float part[2 * 8 * 81];
+    switch (a->hc) {
+        case 2: ds_mix_body2<2>(h, fn, scale, base, pre, post, comb, *a, row0, tid, lane, part); break;
+        case 3: ds_mix_body2<3>(h, fn, scale, base, pre, post, comb, *a, row0, tid, lane, part); break;
+        case 4: ds_mix_body2<4>(h, fn, scale, base, pre, post, comb, *a, row0, tid, lane, part); break;
+        case 5: ds_mix_body2<5>(h, fn, scale, base, pre, post, comb, *a, row0, tid, lane, part); break;
+        case 6: ds_mix_body2<6>(h, fn, scale, base, pre, post, comb, *a, row0, tid, lane, part); break;
+        case 7: ds_mix_body2<7>(h, fn, scale, base, pre, post, comb, *a, row0, tid, lane, part); break;
+        case 8: ds_mix_body2<8>(h, fn, scale, base, pre, post, comb, *a, row0, tid, lane, part); break;
+        default: ds_mix_body2<8>(h, fn, scale, base, pre, post, comb, *a, row0, tid, lane, part); break;
+    }
+}
+
 /* Eight warp chunks per row in separate threadgroups (rows x 8 small groups fill the GPU), then a
  * one-threadgroup finish per row sums the eight partials in the original order. */
 template <int HC>

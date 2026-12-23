@@ -91,7 +91,7 @@ struct WalkA {
 /* ---------------------------------------------------------------- Metal pipelines */
 enum { P_SCORE, P_CAND, P_TOPK, P_ATTN, P_ATTN_S, P_ATTN_MH, P_ATTN_MH8, P_ROPE, P_ROPE_RT, P_POOL, P_COLLAPSE, P_MIX,
        P_NORM, P_QUANT, P_POST, P_POSTN, P_WALK, P_TOKMAP, P_GATE, P_QRT, P_ENTB, P_ENTF, P_RTR,
-       P_VIT, P_PACK, P_SPAN, P_EMB, P_SWIGLU, P_MIX_PART, P_MIX_PART_Q, P_MIX_FIN, P_COUNT };
+       P_VIT, P_PACK, P_SPAN, P_EMB, P_SWIGLU, P_MIX_PART, P_MIX_PART_Q, P_MIX_FIN, P_MIX2, P_COUNT };
 static const char* const kPipeNames[P_COUNT] = {
     "ds_index_score", "ds_index_candidates", "ds_index_topk", "ds_attn_sparse_sink",
     "ds_attn_sparse_sink_768", "ds_attn_sparse_sink_mh4_768", "ds_attn_sparse_sink_mh8_640", "ds_rope_rows", "ds_rope_rows_roundtrip", "ds_softmax_pool",
@@ -99,7 +99,7 @@ static const char* const kPipeNames[P_COUNT] = {
     "ds_mhc_post_collapse_norm", "ds_walk_step", "ds_token_map", "ds_stream_gate_add",
     "ds_quant_roundtrip", "ds_entry_store_bf16", "ds_entry_store_fp8", "ds_router_scored",
     "ds41_vit_rope2d", "ds41_pack3x3", "ds41_span_rows", "ds_embed_lookup_planes",
-    "ds_swiglu_clamped", "ds_mhc_mix_part", "ds_mhc_mix_part_q", "ds_mhc_mix_fin",
+    "ds_swiglu_clamped", "ds_mhc_mix_part", "ds_mhc_mix_part_q", "ds_mhc_mix_fin", "ds_mhc_mix_r2",
 };
 
 static id<MTLLibrary> g_lib = nil;
@@ -662,6 +662,9 @@ int mhc_mix_m(const RadArgs* a, RadStream s) {
         return mrun(P_MIX_FIN, "mhc_mix", s, fb, fo, 6, &args, sizeof args, true,
                     (uint32_t)rows, 1, 128);
     }
+    if (rows >= 2)
+        return mrun(P_MIX2, "mhc_mix", s, bufs, offs, 7, &args, sizeof args, true,
+                    (uint32_t)((rows + 1) / 2), 1, 256);
     return mrun(P_MIX, "mhc_mix", s, bufs, offs, 7, &args, sizeof args, true,
                 (uint32_t)rows, 1, 256);
 }
