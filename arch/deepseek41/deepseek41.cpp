@@ -2457,20 +2457,6 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     d.poff = decl_b(b, nm.f("dspark_pos_offset"), RAD_I32, { Q, 1 });
     d.apos = decl_b(b, nm.f("dspark_attn_pos"), RAD_I32, { Q, 1 });
     d.act.x = bf("dspark_ffn_normed", { Q, D });
-    /* MoeQ::declare validates the stage's activation pair when the experts are quantised (the
-     * device GEMM reads E4M3 codes plus their scales; a container's DSpark experts are OCP MXFP4),
-     * so declare them on the card and quantise into them. The pass issues dspark_ffn_q right
-     * before the MoE. A bf16 or GGUF-block drafter reads act.x alone. */
-    d.act.group = RAD_SCALE_GROUP;
-    d.act.q = decl_b(b, nm.f("dspark_ffn.q"), RAD_F8E4M3, { Q, D }, RAD_BUF_TRANSIENT);
-    d.act.s = decl_b(b, nm.f("dspark_ffn.s"), RAD_F32,
-                     { Q, (D + RAD_SCALE_GROUP - 1) / RAD_SCALE_GROUP }, RAD_BUF_TRANSIENT);
-    if (!d.act.q || !d.act.s) return RAD_E_INVAL;
-    d.ffn_q = op(b, "quant_act_fp8",
-                 { RAD_RANGE("M", 1, Q), RAD_INT("n", D), RAD_INT("group", RAD_SCALE_GROUP),
-                   RAD_STR("dtype", g.dtype) },
-                 {}, { d.act.x }, { d.act.q, d.act.s });
-    if (!d.ffn_q) return RAD_E_UNSUPPORTED;
     auto& mw = d.mw;
     mw.x = d.x;
     mw.h = d.act;
@@ -2483,14 +2469,6 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     mw.sorted = decl_b(b, nm.f("dspark_expert_sorted"), RAD_I32, { Q * d.top_k });
     mw.egu = bf("dspark_expert_gate_up", { Q * d.top_k, 2 * c.n_ff });
     mw.eff.x = bf("dspark_expert_ff", { Q * d.top_k, c.n_ff });
-    /* The down GEMM of a quantised expert reads the gated product's codes, so declare them; the
-     * block's gate quantiser writes them. A bf16 or GGUF-block drafter reads eff.x alone. */
-    mw.eff.group = RAD_SCALE_GROUP;
-    mw.eff.q = decl_b(b, nm.f("dspark_expert_ff.q"), RAD_F8E4M3, { Q * d.top_k, c.n_ff },
-                      RAD_BUF_TRANSIENT);
-    mw.eff.s = decl_b(b, nm.f("dspark_expert_ff.s"), RAD_F32,
-                      { Q * d.top_k, (c.n_ff + RAD_SCALE_GROUP - 1) / RAD_SCALE_GROUP },
-                      RAD_BUF_TRANSIENT);
     mw.edn = bf("dspark_expert_down", { Q * d.top_k, D });
     if (g.n_ff > 0) {
         mw.sgu = bf("dspark_shared_gate_up", { Q, 2 * g.n_ff });
