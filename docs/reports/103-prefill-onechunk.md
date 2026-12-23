@@ -165,8 +165,9 @@ memory-state inflated; per-step `moe_gemm_ggml` deltas are the profile evidence:
   (69 `text_test`, 84 `quant_test`, 86 `recipe_test`; 4 objects incl. `front_test`
   rebuilt with `CCACHE_DISABLE=1`, 177/177 pass, no repo change); rerun gate **PASS
   `90d0206cf6c23104`** (170.7 s, 3 steps, smoke-mac ok).
-- Report/task/MEMORY commit final gate digest cited in Result/report/MEMORY by the
-  following citation commit (pattern as 102). No merge.
+- Report/task/MEMORY commit `6fc3c5cc` final gate **`256f1371b73ebd60` PASS** (29.1 s,
+  3 steps, smoke-mac ok) — digest cited in Result/report/MEMORY by the following
+  citation commit (pattern as 102). No merge.
 
 ## Risks / limits
 

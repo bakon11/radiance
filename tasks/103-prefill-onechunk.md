@@ -89,6 +89,6 @@ the warm 149 window; weights-from-disk inflates absolute prompt_ms 16.64→11.72
 before 3 doc chunks main MoE 976.4 + tails ≈229 ms; after one chunk ≈976 ms, dumps 8→5.
 Code commit `144e6f97` gate **`90d0206cf6c23104` PASS** (first gate only ccache __FILE__
 tests 69 text/84 quant/86 recipe + front rebuilt CCACHE_DISABLE=1, 177/177 pass).
-Report `docs/reports/103-prefill-onechunk.md`. Final gate on the report/task/MEMORY
-commit: digest cited in this Result/report/MEMORY by the following citation commit.
-Stretch ≥850 met (899.14); ≥1000 missed. No merge.
+Report `docs/reports/103-prefill-onechunk.md`. Final gate **`256f1371b73ebd60` PASS**
+on the report/task/MEMORY commit `6fc3c5cc` — digest cited in this Result/report/MEMORY
+by the following citation commit. Stretch ≥850 met (899.14); ≥1000 missed. No merge.
