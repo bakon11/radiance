@@ -470,7 +470,9 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
     /* Prefill band (>=24 routed rows per expert): one BM=32 tile per ceil(cnt/32) block of the
      * ~q2/~q3 experts; slots past the last block only scan off[] and exit. */
     const int mt = ty == 4 ? 0 : ty == 6 ? 1 : -1;
-    if (mt >= 0 && T >= 24 * ne) {
+    /* int8 pays its extra weight decode/scale only when an expert averages a full M=64 tile (>=64 rows);
+     * below that the proven half path is kept (also the byte-identical battery/doc band: T/ne ~36.5). */
+    if (mt >= 0 && T >= 64LL * ne) {
         const long long nb = (N + 127) / 128;
         id<MTLComputePipelineState> pi8 = metal_pipe(51 + mt);
         if (pi8 && (K % 256) == 0 && nb <= 0x7fffffffLL && ne <= 0x7fffffffLL)
