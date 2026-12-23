@@ -77,10 +77,10 @@ diff --git a/core/rad_core.h b/core/rad_core.h
      bool  row_prefetch = true;
 
 diff --git a/tests/config_test.cpp b/tests/config_test.cpp
-@@ -689,7 +689,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
-         { "--tp-attn-split", { "rows" } }, { "--weight-prefetch", { "off" } },
-+        { "--prefill-staging", { "off" } },
-         { "--weight-prefetch", { "off" } },
+@@ -692,2 +692,3 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
+-        { "--tp-attn-split", { "rows" } }, { "--weight-prefetch", { "off" } },
++        { "--tp-attn-split", { "rows" } }, { "--prefill-staging", { "off" } },
++        { "--weight-prefetch", { "off" } },
 ```
 
 Note on scope: the task's `Files` lists the three core files, the report and
@@ -156,6 +156,22 @@ option parsed and reported as given.
 The gate is a HIP gfx1201 build only (`-DRAD_GPU_TARGETS=gfx1201`) and opens no card;
 host tests are CPU-only. The daily on `:8010` and `serve-watchdog.timer` were
 unchanged by the build.
+
+## Review
+
+`bun workflow/src/review.ts --repo <this worktree> --head night/95-pr-prefill-staging-switch
+--base 60883f88 --slice tasks/95-pr-prefill-staging-switch.md --json`:
+**verdict `merge`** (33.7 s, 12225-byte diff, not truncated), saved record
+`.harbor/reviews/2026-12-23T06-33-31-310Z-night-95-pr-prefill-staging-switch-1798007577669.json`.
+Reasons: scope is right — only `Config::prefill_staging`, the `opt_bool` beside
+`--weight-prefetch`, and the `cfg_.prefill_staging &&` guard in `Engine::start()`; no
+env var, no behavior change with default on; `tests/config_test.cpp` is required by the
+existing option-inventory test and the report/MEMORY say why; all four host tests pass
+and `--help` prints the option as quoted; with staging off the stager is never
+initialised so `r->stager.enabled()` stays false and the arena-loan edge at
+`engine_bringup.cpp:3768` falls back cleanly; comments and measurements are honest and
+labelled as daily-line figures. The one minor blemish (a duplicated context line in the
+pasted `config_test` hunk) was fixed in this report.
 
 ## PR scope
 
