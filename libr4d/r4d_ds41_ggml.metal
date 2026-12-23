@@ -2330,6 +2330,16 @@ constant uint2 kSign8[256] = {
     {0xffff0000u, 0xffffffffu}, {0xffff00ffu, 0xffffffffu}, {0xffffff00u, 0xffffffffu}, {0xffffffffu, 0xffffffffu},
 
 };
+constant uchar kParity128[128] = {
+    0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0,
+    1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1,
+    1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1,
+    0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0,
+    1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1,
+    0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0,
+    0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0,
+    1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1,
+};
 
 template <int T>
 static inline void gg_w_grp_i8(const thread uint* raw, threadgroup signed char* dst, int G) {
@@ -2337,7 +2347,7 @@ static inline void gg_w_grp_i8(const thread uint* raw, threadgroup signed char* 
         const uint r1 = raw[1], r2 = raw[2];
         const uint gi = gg_byte(r1, G);
         const uint sx = (r2 >> (7 * G)) & 127u;
-        const uint sg = sx | (gg_parity(sx) << 7);
+        const uint sg = sx | ((uint)kParity128[sx] << 7);
         const uint2 gb = *(const constant uint2*)(kIq2xxsGrid + 2 * gi);
         const uint2 m = kSign8[sg];
         const uint2 v = { (gb.x ^ m.x) + (m.x & 0x01010101u),
@@ -2348,7 +2358,7 @@ static inline void gg_w_grp_i8(const thread uint* raw, threadgroup signed char* 
         const uint cw = raw[1 + (G >> 1)];
         const uint gi0 = gg_byte(cw, 2 * (G & 1)), gi1 = gg_byte(cw, 2 * (G & 1) + 1);
         const uint sx = (aux >> (7 * G)) & 127u;
-        const uint sg = sx | (gg_parity(sx) << 7);
+        const uint sg = sx | ((uint)kParity128[sx] << 7);
         const uint2 gb = { kIq3xxsGrid[gi0], kIq3xxsGrid[gi1] };
         const uint2 m = kSign8[sg];
         const uint2 v = { (gb.x ^ m.x) + (m.x & 0x01010101u),
@@ -2374,8 +2384,39 @@ static inline void gg_w_tile_i8_1u(const device uchar* blk, int u, threadgroup s
     *wsc = db;
 }
 
-/* TF tile: 256 threads / 8 sg, M=64, N=128; K=32 MMA slices with per-32 db and per-128 xsc.
- * Scale apply runs directly on the probed cooperative layout (no sm.c round-trip):
+/* Two consecutive 32-K units of one GGUF block: load d once, 16 contiguous scale/grid bytes. */
+template <int T>
+static inline void gg_w_tile_i8_2u(const device uchar* blk, int u0, threadgroup signed char* dst,
+                                   threadgroup float* wsc) {
+    using Q = Gg<T>;
+    const uint d = gg_ld16(blk);
+    for (int du = 0; du < 2; ++du) {
+        const int u = u0 + du;
+        uint raw[Q::NR];
+        if constexpr (T == 4) {
+            raw[1] = gg_ld32(blk + 2 + 8 * u);
+            raw[2] = gg_ld32(blk + 6 + 8 * u);
+            raw[0] = d;
+        } else {
+            raw[1] = gg_ld32(blk + 2 + 8 * u);
+            raw[2] = gg_ld32(blk + 6 + 8 * u);
+            raw[3] = gg_ld32(blk + 66 + 4 * u);
+            raw[0] = d;
+        }
+        float db;
+        if constexpr (T == 4) db = gg_h2f(raw[0]) * (0.5f + (float)(raw[2] >> 28)) * 0.25f;
+        else db = gg_h2f(raw[0]) * (0.5f + (float)(raw[3] >> 28)) * 0.5f;
+        threadgroup signed char* d2 = dst + 32 * du;
+        gg_w_grp_i8<T>(raw, d2, 0);
+        gg_w_grp_i8<T>(raw, d2, 1);
+        gg_w_grp_i8<T>(raw, d2, 2);
+        gg_w_grp_i8<T>(raw, d2, 3);
+        wsc[du * 128] = db;
+    }
+}
+
+/* TF tile: 256 threads / 8 sg, M=64, N=128; K=32 MMA slices per GGUF per-32 db, per-128
+ * xsc; scale apply in registers on the probed cooperative layout (no sm.c round-trip):
  * 8 groups g of 4 cols, n = n0 + 64*((g>>1)&1) + j, m = m0 + 8*(g&1) + 32*(g>>2). */
 template <int T>
 static inline void gg_nax_moe_i8(const device ushort* x, const device uchar* w,
@@ -2408,7 +2449,7 @@ static inline void gg_nax_moe_i8(const device ushort* x, const device uchar* w,
     const int nbase0 = (int)co0[0], mbase0 = (int)co0[1];
 #define GG_I8_APPLY(CG, ACC, G)                                                               \
     do {                                                                                      \
-        const int _m = mbase0 + 8 * ((G) & 1) + 32 * ((G) >> 2);                              \
+        const int _m = ((G) >> 2) * 32 + mbase0 + 8 * ((G) & 1);                              \
         if (_m < rows) {                                                                      \
             const float4 _wv = ((G) >> 1) & 1 ? wv1 : wv0;                                    \
             const float4 _cv = float4((float)(CG)[4 * (G)], (float)(CG)[4 * (G) + 1],         \
@@ -2418,7 +2459,7 @@ static inline void gg_nax_moe_i8(const device ushort* x, const device uchar* w,
     } while (0)
 #define GG_I8_STORE(ACC, G)                                                                   \
     do {                                                                                      \
-        const int _m = mbase0 + 8 * ((G) & 1) + 32 * ((G) >> 2);                              \
+        const int _m = ((G) >> 2) * 32 + mbase0 + 8 * ((G) & 1);                              \
         if (_m < rows) {                                                                      \
             const int _nb = nbase0 + 64 * (((G) >> 1) & 1);                                   \
             const long _row = (long)(m0 + _m) * a->y_ld + n0;                                 \
@@ -2490,9 +2531,7 @@ static inline void gg_nax_moe_i8(const device ushort* x, const device uchar* w,
                     const long b = (long)(c0 / 256);
                     const int bu = (c0 % 256) / 32 + u0;
                     const device uchar* blk = wb + (long)(n0 + rw) * a->w_ld + b * Q::BB;
-                    gg_w_tile_i8_1u<T>(blk, bu, brow + 32 * u0, sm_wsc + u0 * 128 + rw);
-                    gg_w_tile_i8_1u<T>(blk, bu + 1, brow + 32 * (u0 + 1),
-                                       sm_wsc + (u0 + 1) * 128 + rw);
+                    gg_w_tile_i8_2u<T>(blk, bu, brow + 32 * u0, sm_wsc + u0 * 128 + rw);
                 } else {
                     for (int k = 0; k < 8; ++k) {
                         ((threadgroup uint*)(brow + 32 * u0))[k] = 0u;
