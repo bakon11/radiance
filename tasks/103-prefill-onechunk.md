@@ -1,6 +1,6 @@
 # 103 — Prefill ≥ 1000: one-chunk prompt (kill the 2304 + 16 + 17 split)
 
-**Status:** ready
+**Status:** merged — review **merge** (`2026-12-23T15-31-47-560Z-night-103-prefill-onechunk-1798039863679.json`); `mac/metal` fast-forward to `f9f5cffc`; quiet `s1`: prefill 899.14; doc text `394/45578d2c` → `393/1ac81e4f`; gate `256f1371b73ebd60` PASS
 **Size:** L · **Base:** `night/102-prefill-embed-scatter` @ `631b3fa8` (tree of gate `bfba4c1791fa0206` PASS) · **Branch:** `night/103-prefill-onechunk`
 
 ## Where we stand
