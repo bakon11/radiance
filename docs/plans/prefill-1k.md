@@ -1,6 +1,8 @@
 # Prefill ≥ 1000 — plan (2026-12-23, from 96/97 measurements + research)
 
 Goal: doc-2337 prefill from **589.62** (96 quiet) to **≥ 1000** tok/s on the M5 Ultra (TF on the same Mac: 981).
+**State after 98 (2026-12-23):** gates lowered → parity (i8 ≈ half at 36.5 rows/expert; NAX tail slower than 95's scalar). Best quiet row `t1`: 594.06 / 0.04010 / 0.05235; doc text re-baselined to 393 / `1ac81e4f`. After-98 profile: moe 1036, gemm_nt 894, attn 697, other ~1009 (table 0 3636 ms).
+
 Gap 1.6–1.7×. Measured quiet prefill profile (94 report, 3725 ms total, doc 2337):
 
 | family | ms | share | slice |
