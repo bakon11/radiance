@@ -24,8 +24,8 @@ Profile before/after: `index_score` **600.11 → 64.18 ms (−89.3 %)**, `index_
 **620.08 → 17.60 ms (−97.2 %)**, `gemm_nt_f32` **636.82 → 504.79 ms (−20.7 %)**,
 `gemm_nt` **917.04 → 728.89 ms (−20.5 %)**; `index_candidates` 21.18 → 21.62
 unchanged. Code commit `79155431` gate **`54f5f9143a46faa7` PASS**; report/task/MEMORY
-commit is the final gate commit (digest cited in Result by the following citation
-commit). Branch `night/101-prefill-indexer` (base `night/100-dense-uncomp` @ `45ed4cc2`);
+commit `63bdebf5` final gate **`b0ceb7bf1aab9660` PASS** (26.8 s, cited in Result by the
+following citation commit). Branch `night/101-prefill-indexer` (base `night/100-dense-uncomp` @ `45ed4cc2`);
 no merge.
 
 ## Code diff (the whole change)
@@ -166,8 +166,9 @@ battery cite their own JSON.
   (`build-host/tests/CMakeFiles/rad_suite_{text,format,server}.dir/{text,quant,recipe,
   front}_test.cpp.o`) rebuilt with `CCACHE_DISABLE=1` (no repo change); gate then PASS
   **`54f5f9143a46faa7`** (3 steps / 177 tests pass).
-- Report/task/MEMORY commit is the final gate commit; its digest is cited in Result after
-  the gate (citation commit follows, as in 98/99/100).
+- Report/task/MEMORY commit `63bdebf5`: gate PASS **`b0ceb7bf1aab9660`** (26.8 s,
+  3 steps; smoke-mac ok) — digest cited in Result/report/MEMORY by the following
+  citation commit (as in 98/99/100).
 
 ## Risks / limits
 

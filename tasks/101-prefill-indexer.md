@@ -93,6 +93,7 @@ prompt_ms 4972.43 vs 5402.6, total 25460.26→23392.61 = −8.1 %): `index_score
 3.483→0.369 ms/call. Report `docs/reports/101-prefill-indexer.md`. Code gate
 **`54f5f9143a46faa7` PASS** on `79155431` (first gate only the 4 ccache `__FILE__` tests
 text/quant/recipe/front failed; objects rebuilt with `CCACHE_DISABLE=1`, no repo change,
-177/177 pass). Final gate on the report/task/MEMORY commit PASS — digest cited in this
-Result/report/MEMORY by the following citation commit. Stretch ≥750 met (760.41); ≥1000
+177/177 pass). Final gate **`b0ceb7bf1aab9660` PASS** on the report/task/MEMORY commit
+`63bdebf5` — digest cited in this Result/report/MEMORY by the following citation
+commit. Stretch ≥750 met (760.41); ≥1000
 missed. No merge.
