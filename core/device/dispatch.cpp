@@ -16,6 +16,7 @@
 #endif
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -643,6 +644,11 @@ int dev_stream_trim(int device, int keep) {
     return dev()->stream_trim ? dev()->stream_trim(device, keep) : 0;
 }
 
+bool dev_trim_idle(int device) {
+    const auto trim = dev()->trim_idle;
+    return !trim || trim(device);
+}
+
 std::string dev_page_where(uintptr_t a);
 
 std::string dev_fault_where(const void* p) {
@@ -731,12 +737,27 @@ int HostCopy::alloc(int64_t n) {
 
 int HostCopy::spill(const std::string& dir, const std::function<int()>& gate) {
     if (on_disk || !host || bytes <= 0) return RAD_OK;
-    /* Not the page files' name: their counter is another one (paging.cpp). */
-    const std::string path = dir + "/radiance-vmem-" + std::to_string((long long)getpid()) + "-" +
-                             std::to_string((unsigned long long)g_copy_seq.fetch_add(1)) + ".bin";
+    /* Not the page files' name: their counter is another one (paging.cpp). Create exclusively
+     * (O_CREAT|O_EXCL|O_NOFOLLOW, mode 0600) with a monotonic timestamp + sequence suffix so a
+     * predictable filename in a shared directory cannot be pre-planted. */
+    std::string path;
     DirectFile f;
-    if (const int rc = f.open(path.c_str(), RAD_DIO_WRITE | RAD_DIO_CREATE | RAD_DIO_TRUNC); rc < 0)
-        return rc;
+    int open_rc = RAD_E_IO;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        path = dir + "/radiance-vmem-" + std::to_string((long long)getpid()) + "-" +
+               std::to_string((unsigned long long)rad_mono_ns()) + "-" +
+               std::to_string((unsigned long long)g_copy_seq.fetch_add(1)) + ".bin";
+        open_rc = f.open_named(path.c_str(), RAD_DIO_WRITE);
+        if (open_rc == RAD_OK) break;
+        if (errno != EEXIST) return open_rc;
+    }
+    if (open_rc < 0) return open_rc;
+    uint64_t dev = 0, ino = 0;
+    if (!f.is_owned_regular(&dev, &ino)) {
+        f.close();
+        ::unlink(path.c_str());
+        return RAD_E_IO;
+    }
     const int64_t n = align_up(bytes, DirectFile::alignment());
     int rc = RAD_OK;
     for (int64_t at = 0; at < n; at += kCopyPiece) {
@@ -754,6 +775,8 @@ int HostCopy::spill(const std::string& dir, const std::function<int()>& gate) {
         return rc;
     }
     file = path;
+    file_dev = dev;
+    file_ino = ino;
     on_disk = true;
     return RAD_OK;
 }
@@ -784,13 +807,23 @@ int HostCopy::load() {
         return rc;
     };
     DirectFile f;
-    if (const int rc = f.open(file.c_str(), RAD_DIO_READ); rc < 0) return fail(rc);
+    if (const int rc = f.open(file.c_str(), RAD_DIO_READ | RAD_DIO_NOFOLLOW); rc < 0) return fail(rc);
+    uint64_t dev = 0, ino = 0;
+    if (!f.is_owned_regular(&dev, &ino) || dev != file_dev || ino != file_ino) {
+        device_set_error("parking: %s changed owner, mode, or inode since spill", file.c_str());
+        return fail(RAD_E_IO);
+    }
     /* Four readers over the file: one stream of O_DIRECT reads leaves an NVMe drive half idle. */
     std::atomic<int64_t> next{0};
     std::atomic<int> err{RAD_OK};
     auto reader = [&] {
         DirectFile g;
-        if (g.open(file.c_str(), RAD_DIO_READ) < 0) { err.store(RAD_E_IO); return; }
+        uint64_t gdev = 0, gino = 0;
+        if (g.open(file.c_str(), RAD_DIO_READ | RAD_DIO_NOFOLLOW) < 0 ||
+            !g.is_owned_regular(&gdev, &gino) || gdev != file_dev || gino != file_ino) {
+            err.store(RAD_E_IO);
+            return;
+        }
         for (;;) {
             const int64_t at = next.fetch_add(kCopyPiece);
             if (at >= n || err.load() < 0) return;
@@ -812,6 +845,8 @@ void HostCopy::release() {
     host = nullptr;
     if (!file.empty()) ::unlink(file.c_str());
     file.clear();
+    file_dev = 0;
+    file_ino = 0;
     on_disk = false;
     bytes = 0;
 }
@@ -929,6 +964,10 @@ void*   dev_stored_ptr(void* p) { const auto f = dev()->stored_ptr; return (p &&
 int     dev_vram_used(int device, int64_t* out) {
     return dev()->vram_used ? dev()->vram_used(device, out) : RAD_E_UNSUPPORTED;
 }
+int     dev_process_vram(int device, int64_t* out) {
+    const auto read = dev()->process_vram;
+    return read ? read(device, out) : RAD_E_UNSUPPORTED;
+}
 int     tape_begin()           { return dev()->tape_begin ? dev()->tape_begin() : RAD_E_UNSUPPORTED; }
 int     tape_mark()            { return dev()->tape_mark ? dev()->tape_mark() : RAD_E_UNSUPPORTED; }
 void    tape_pause(bool on)    { if (dev()->tape_pause) dev()->tape_pause(on ? 1 : 0); }
@@ -972,6 +1011,13 @@ std::string dev_pci_address(int device) {
 std::atomic<int64_t> dev_stuck_exit_ms{60000};
 std::atomic<bool> dev_engine_ready{false};
 std::atomic<int> dev_pinned_numa_node{-1};
+std::atomic<bool> dev_pinned_numa_bind{false};
+PinnedNumaStats dev_pinned_numa_stats() {
+    PinnedNumaStats s;
+    aql::pinned_numa_stats(&s.target_node, &s.spilled_node, &s.total_bytes, &s.spilled_bytes,
+                           &s.mbind_errno);
+    return s;
+}
 int64_t dev_stuck_ms() {
     const auto f = dev()->stuck_ms;
     return f ? f() : 0;
@@ -1132,6 +1178,22 @@ int rad_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStre
     for (int i = 0; i < n; ++i) RAD_TRY(dev()->memcpy_async(segs[i].dst, segs[i].src, segs[i].bytes, s));
     return RAD_OK;
 }
+int rad_memcpy_list_event(const RadCopySeg* segs, int n, unsigned flags, const RadEvent* after,
+                          int n_after, const RadEvent* done, int n_done, RadStream s) {
+    if (const auto f = dev()->memcpy_list_event) {
+        const int rc = f(segs, n, flags, after, n_after, done, n_done, s);
+        if (rc != RAD_E_UNSUPPORTED) return rc;
+    }
+    int rc = RAD_OK;
+    for (int i = 0; rc >= 0 && i < n_after; ++i) rc = rad_event_wait(s, after[i]);
+    if (rc >= 0) rc = rad_memcpy_list_async(segs, n, flags, s);
+    /* Recorded after a failed wait or list too: a caller polling them must not be left waiting. */
+    for (int i = 0; i < n_done; ++i) {
+        const int er = rad_event_record(done[i], s);
+        if (rc >= 0) rc = er;
+    }
+    return rc;
+}
 int rad_link_hold(RadStream s, int on) {
     if (const auto f = dev()->link_hold) return f(s, on);
     return RAD_OK;
@@ -1176,6 +1238,10 @@ int rad_xp_list(int device, void* mark, int n, const uint64_t* src, const uint64
 int64_t rad_xp_behind(int device) {
     if (const auto f = dev()->xp_behind) return f(device);
     return 0;
+}
+int rad_xp_after(int device, RadEvent ev) {
+    if (const auto f = dev()->xp_after) return f(device, ev);
+    return RAD_E_UNSUPPORTED;
 }
 void* rad_dev_alloc_uncached(int64_t bytes) {
     if (const auto f = dev()->alloc_uncached) return f(bytes);

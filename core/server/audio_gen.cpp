@@ -25,7 +25,7 @@
  * clips, on a model that clones a voice and a request without references of its own, is that clip
  * and the transcript its `<name>|<transcript>` line of `prompt_text` gives, the request's one
  * reference; the model's own voice of that name is not asked for. GET /v1/audio/voices lists the
- * library's voices that have both.
+ * library's voices that have both, and the model's own apart.
  *
  * Pieces: a model that reads a passage best a few clauses at a time (RadAudioGenDecl::split_words)
  * has its input cut at its clauses, packed into pieces of at most that many words, each piece its
@@ -55,6 +55,8 @@
 #include "media_req.h"
 #include "oai.h"
 #include "text_split.h"
+#include "front.h"
+#include "speech_align.h"
 
 #include "gen/audio.h"
 #include "mm/media.h"
@@ -76,6 +78,9 @@ namespace rad {
 namespace server {
 
 namespace {
+
+/* The `response_format` values a response may take. */
+const std::vector<std::string> kSpeechFormats = { "wav", "pcm" };
 
 void put_le(std::string* s, uint32_t v, int bytes) {
     for (int i = 0; i < bytes; ++i) s->push_back((char)((v >> (8 * i)) & 0xff));
@@ -489,6 +494,11 @@ struct SpeechPlan {
     size_t next = 0;
     int64_t n_tok = 0;
     bool hold = false;
+    /* timestamp_granularities: the piece playing's samples, kept until it is aligned, and where
+     * it starts in the whole response, in seconds (the samples of the pieces before it). */
+    bool words = false;
+    std::vector<float> cur;
+    double offset = 0;
     std::vector<float> first;
     std::unique_ptr<SpeechRef> ref;
 };
@@ -507,9 +517,34 @@ std::string Server::library_voice(const json& body) const {
     return std::filesystem::is_regular_file(wav, ec) ? wav.string() : std::string();
 }
 
+/* An audio model's capabilities on /v1/models and /server_info: what it makes, the longest audio a
+ * request (each piece of a cut input) may ask for, whether instructions are taken or required, the
+ * voices a `voice` may name (the model's own, which it lists or takes by any name, or the
+ * library's that GET /v1/audio/voices lists),
+ * the references it clones a voice from and the formats a response comes in. Without `duration`
+ * the model ends the piece itself, at most the longest. */
+void Server::audio_caps(json& caps) const {
+    const AudioGenInfo& info = deps_.audio->info();
+    if (!info.kind.empty()) caps["audio_kind"] = info.kind;
+    caps["audio_max_seconds"] =
+        (double)info.max_frames * (double)info.frame_rate_den / (double)info.frame_rate_num;
+    caps["audio_instructions"] = !info.tmpl.empty();
+    caps["audio_instructions_required"] = info.tmpl_plain.empty();
+    bool voice = false;
+    for (const std::string* t : { &info.tmpl, &info.tmpl_plain, &info.tmpl_ref,
+                                  &info.tmpl_ref_instruct })
+        voice = voice || t->find("{voice}") != std::string::npos;
+    caps["audio_voice"] = voice;
+    caps["audio_voices"] = info.voices;
+    caps["audio_voice_free"] = info.voice_free;
+    caps["audio_voice_library"] = !opt_.voice_dir.empty() && !info.tmpl_ref.empty();
+    caps["audio_max_references"] = info.tmpl_ref.empty() ? 0 : info.ref_max;
+    caps["audio_response_formats"] = kSpeechFormats;
+}
+
 /* The library's voices, as audio.cpp lists its own: `{"voices": [names]}`, each a `<name>.wav`
- * with a transcript, sorted. A model's own voices are its names, not listed; a model that clones
- * no voice takes none from the library. */
+ * with a transcript, sorted; a model that clones no voice takes none from the library. Beside
+ * them, `"builtin"`: the model's own voices as it declares them (rad_audio_voices). */
 HttpResponse Server::handle_voices(const HttpRequest& req) {
     if (!deps_.audio)
         return error_response(err_not_implemented(
@@ -532,7 +567,8 @@ HttpResponse Server::handle_voices(const HttpRequest& req) {
         }
         std::sort(names.begin(), names.end());
     }
-    return HttpResponse::json_body(200, json{ { "voices", names } }.dump());
+    return HttpResponse::json_body(
+        200, json{ { "voices", names }, { "builtin", deps_.audio->info().voices } }.dump());
 }
 
 HttpResponse Server::handle_speech(const HttpRequest& req) {
@@ -554,7 +590,7 @@ HttpResponse Server::handle_speech(const HttpRequest& req) {
             "model", "input", "instructions", "voice", "language", "response_format", "speed",
             "stream", "stream_format", "seed", "max_new_tokens", "duration",
             "num_inference_steps", "guidance_scale", "user", "references",
-            "split_granularity" }, "/v1/audio/speech", &verr))
+            "split_granularity", "timestamp_granularities" }, "/v1/audio/speech", &verr))
         return error_response(verr, req.peer);
     auto str = [&](const char* k, std::string* out) -> int { return opt_media_str(body, k, out); };
     std::string text, fmt;
@@ -581,14 +617,41 @@ HttpResponse Server::handle_speech(const HttpRequest& req) {
     const bool sse = stream || sfmt == "sse", raw = sfmt == "audio";
     if (str("response_format", &fmt) < 0) fmt = "?";
     if (fmt.empty()) fmt = sse ? "pcm" : "wav";
-    if (fmt != "wav" && fmt != "pcm") {
+    if (std::find(kSpeechFormats.begin(), kSpeechFormats.end(), fmt) == kSpeechFormats.end()) {
         ApiError e = err_unsupported("response_format", "this server writes wav or pcm");
-        e.supported = { "wav", "pcm" };
+        e.supported = kSpeechFormats;
         return error_response(e, req.peer);
     }
     if (sse && fmt != "pcm")
         return error_response(err_unsupported("response_format", "an event carries raw PCM; set "
                                                                  "response_format pcm"), req.peer);
+    /* Word times: asked of the model the fleet names as this one's aligner, piece by piece. */
+    bool words = false;
+    if (body.contains("timestamp_granularities") && !body["timestamp_granularities"].is_null()) {
+        const json& g = body["timestamp_granularities"];
+        if (!g.is_array())
+            return error_response(err_bad("timestamp_granularities", "expected an array"),
+                                  req.peer);
+        for (const json& x : g) {
+            if (!x.is_string() || x.get<std::string>() != "word") {
+                ApiError e = err_unsupported("timestamp_granularities",
+                                             "speech is timed by the word");
+                e.supported = { "word" };
+                return error_response(e, req.peer);
+            }
+            words = true;
+        }
+    }
+    if (words && (opt_.aligner.empty() || !deps_.front))
+        return error_response(err_unsupported("timestamp_granularities",
+                                              "this model has no aligner: its fleet entry names "
+                                              "none (aligner:); POST /v1/audio/align times "
+                                              "audio against its text"), req.peer);
+    if (words && raw)
+        return error_response(err_bad("timestamp_granularities",
+                                      "stream_format audio sends the audio bytes alone; word "
+                                      "times come as events (stream_format sse) or with the "
+                                      "whole response"), req.peer);
     /* ---- the pieces: the input whole, or cut where the model or the request asks */
     TextSplit split = info.split_words > 0 ? TextSplit::Clause : TextSplit::None;
     {
@@ -604,6 +667,7 @@ HttpResponse Server::handle_speech(const HttpRequest& req) {
         if (g == "clause") split = TextSplit::Clause;
     }
     auto plan = std::make_shared<SpeechPlan>();
+    plan->words = words;
     if (split != TextSplit::None) {
         std::string pending = text;
         plan->pieces = pack_text_units(take_text_units(&pending, split, true), info.split_words);
@@ -700,6 +764,7 @@ HttpResponse Server::handle_speech(const HttpRequest& req) {
 
     /* ---- each piece's windows as they are played, in order, the pieces end to end */
     std::string pcm;
+    json word_times = json::array();
     int64_t frames = 0, windows = 0;
     bool model_ended = true;
     const int64_t t0 = ticket->t_submit_ns;
@@ -743,6 +808,7 @@ HttpResponse Server::handle_speech(const HttpRequest& req) {
             append_pcm16(c.samples, &pcm);
             if (plan->hold && piece == 0)
                 plan->first.insert(plan->first.end(), c.samples.begin(), c.samples.end());
+            if (plan->words) plan->cur.insert(plan->cur.end(), c.samples.begin(), c.samples.end());
         }
         frames += ticket->frames;
         windows += ticket->windows;
@@ -760,6 +826,19 @@ HttpResponse Server::handle_speech(const HttpRequest& req) {
             return error_response(e, req.peer);
         }
         if (s == 0) ticket.reset();
+        /* The piece just played, aligned while the next one is made. */
+        if (plan->words) {
+            std::string aw;
+            const int a = speech_words(*plan, piece, info.sample_rate, info.channels, req.closed,
+                                       &word_times, &aw);
+            if (a < 0) {
+                if (ticket) ticket->cancel.store(true);
+                release(1);
+                ApiError e = err_bad("timestamp_granularities", aw);
+                if (a != RAD_E_INVAL) { e.status = 503; e.type = "server_error"; }
+                return error_response(e, req.peer);
+            }
+        }
     }
     release(1);
     const double secs = (double)pcm.size() / 2.0 / (double)(info.channels * info.sample_rate);
@@ -777,6 +856,17 @@ HttpResponse Server::handle_speech(const HttpRequest& req) {
     } else {
         res.content_type = "audio/pcm";
         res.body = std::move(pcm);
+    }
+    if (plan->words) {
+        /* The audio cannot carry its words: both come in one JSON object. */
+        json out;
+        out["audio"] = encode_b64_output(res.body);
+        out["response_format"] = fmt;
+        out["sample_rate"] = info.sample_rate;
+        out["channels"] = info.channels;
+        out["words"] = std::move(word_times);
+        res.content_type = "application/json";
+        res.body = out.dump();
     }
     res.set_header("X-Audio-Sample-Rate", std::to_string(info.sample_rate));
     res.set_header("X-Audio-Channels", std::to_string(info.channels));
@@ -808,6 +898,55 @@ int Server::speech_next(SpeechPlan& p, std::shared_ptr<gen::AudioTicket>* t, std
     p.n_tok += (int64_t)r->tokens.size();
     const int s = deps_.audio->submit(std::move(r), why);
     return s < 0 ? s : 1;
+}
+
+/* timestamp_granularities: the words of the plan's piece `piece`, whose samples are p.cur, timed
+ * by the fleet's model opt_.aligner (its /v1/audio/align) and placed after the pieces before it.
+ * The samples are taken and the offset moves on whatever the outcome. A piece with no words to
+ * time (punctuation alone) asks nothing. 0, or < 0 with *why: RAD_E_INVAL when the aligner
+ * refused the piece (too long a clip, say), else the aligner could not be reached. */
+int Server::speech_words(SpeechPlan& p, size_t piece, int64_t rate, int64_t channels,
+                         const std::function<bool()>& closed, json* out, std::string* why) {
+    std::vector<float> samples = std::move(p.cur);
+    p.cur.clear();
+    const double at = p.offset;
+    p.offset += (double)(samples.size() / (size_t)std::max<int64_t>(channels, 1)) / (double)rate;
+    const std::string& text = p.pieces[piece];
+    if (align_words(text).empty()) return 0;
+    std::string pcm;
+    append_pcm16(samples, &pcm);
+    HttpRequest q;
+    q.method = "POST";
+    q.path = "/v1/audio/align";
+    q.closed = closed;
+    q.form.push_back(FormPart{ "model", "", "", opt_.aligner });
+    q.form.push_back(FormPart{ "text", "", "", text });
+    q.form.push_back(FormPart{ "file", "speech.wav", "audio/wav",
+                               wav_header((int64_t)pcm.size(), rate, channels) + pcm });
+    HttpResponse r = deps_.front->forward(std::move(q));
+    std::string body = std::move(r.body);
+    if (r.next)
+        for (std::string c; r.next(c); c.clear()) body += c;
+    if (r.on_close) r.on_close(true);
+    const json j = json::parse(body, nullptr, false);
+    const std::string pieces = p.pieces.size() > 1
+        ? rad::fmt(" (piece %zu of %zu)", piece + 1, p.pieces.size()) : std::string();
+    if (r.status != 200 || !j.is_object() || !j.contains("words") || !j["words"].is_array()) {
+        std::string m = rad::fmt("status %d", r.status);
+        if (j.is_object() && j.contains("error") && j["error"].is_object() &&
+            j["error"].contains("message") && j["error"]["message"].is_string())
+            m = j["error"]["message"].get<std::string>();
+        *why = "the aligner '" + opt_.aligner + "': " + m + pieces;
+        return r.status == 400 ? RAD_E_INVAL : RAD_E_STATE;
+    }
+    auto ms = [](double s) { return std::round(s * 1000.0) / 1000.0; };
+    for (const json& w : j["words"]) {
+        if (!w.is_object() || !w.contains("start") || !w.contains("end")) continue;
+        out->push_back(json{ { "word", w.value("word", std::string()) },
+                             { "start", ms(at + w["start"].get<double>()) },
+                             { "end", ms(at + w["end"].get<double>()) } });
+    }
+    return 0;
 }
 
 /* The pieces as they are played: each window's samples once every earlier window has gone (the
@@ -855,6 +994,8 @@ HttpResponse Server::stream_speech(std::shared_ptr<SpeechPlan> plan,
                 append_pcm16(it->second, &pcm);
                 if (plan->hold && st->piece == 0)
                     plan->first.insert(plan->first.end(), it->second.begin(), it->second.end());
+                if (plan->words)
+                    plan->cur.insert(plan->cur.end(), it->second.begin(), it->second.end());
                 st->held.erase(it);
                 ++st->next;
             }
@@ -890,6 +1031,26 @@ HttpResponse Server::stream_speech(std::shared_ptr<SpeechPlan> plan,
         if (status >= 0 && played) {
             std::string w;
             const int s = speech_next(*plan, &st->ticket, &w);
+            /* The piece that ended, aligned while the next one is made: its words as one event,
+             * their times in the whole response. */
+            if (s >= 0 && plan->words && sse) {
+                json words = json::array();
+                std::string aw;
+                const int a = speech_words(*plan, st->piece, rate, channels, nullptr, &words, &aw);
+                if (a < 0) {
+                    if (s > 0) st->ticket->cancel.store(true);
+                    st->finished = true;
+                    if (!st->released) { st->released = true; release(1); }
+                    chunk += sse_error_event("speech.audio.error", a, aw,
+                                             "the aligner failed");
+                    return true;
+                }
+                json ev;
+                ev["type"] = "speech.audio.words";
+                ev["piece"] = st->piece;
+                ev["words"] = std::move(words);
+                chunk += sse_named_event("speech.audio.words", ev);
+            }
             if (s > 0) {
                 ++st->piece;
                 st->next = 0;

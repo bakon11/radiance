@@ -220,6 +220,35 @@ TEST(a_concatenated_string_equals_its_text) {
     CHECK(p.prompt.find("eq eq 1 in") != std::string::npos);
 }
 
+/* Jinja2 tests may take an unparenthesized single argument (`d is not sameas false`, `x is eq 3`),
+ * and `sameas` follows Python `is` identity (booleans and None match by singleton identity, never
+ * equal-valued integers such as `0 is sameas false`). */
+TEST(sameas_and_unparenthesized_tests_follow_jinja2_semantics) {
+    ChatTemplate t;
+    REQUIRE(t.load(
+        "{% set f = false %}{% set t0 = true %}{% set z = 0 %}{% set n = none %}{% set o = {'defer_loading': false} %}"
+        "{{ '1' if f is sameas false else '0' }}"
+        "{{ '1' if f is not sameas false else '0' }}"
+        "{{ '1' if z is sameas false else '0' }}"
+        "{{ '1' if z is not sameas false else '0' }}"
+        "{{ '1' if n is sameas false else '0' }}"
+        "{{ '1' if n is sameas none else '0' }}"
+        "{{ '1' if t0 is sameas true else '0' }}"
+        "{{ '1' if undef_var is sameas false else '0' }}"
+        "{{ '1' if o.defer_loading is sameas false else '0' }}"
+        "{{ '1' if o.missing is sameas false else '0' }}"
+        "{{ '1' if 3 is eq 3 and 2 is not eq 3 else '0' }}"
+        "{{ '1' if f is defined and n is none else '0' }}"
+        "{{ '1' if f is sameas(false) and f is not sameas(true) else '0' }}"
+        "{{ '1' if f is sameas o.defer_loading and 2 is in [1, 2] and (0 - 1) is eq(0 - 1) else '0' }}"
+        "{% for m in messages %}{% endfor %}",
+        "", "") >= 0);
+    ChatPrompt p;
+    json msgs = json::array({ { { "role", "user" }, { "content", "hi" } } });
+    CHECK(t.apply(msgs, json(), ChatOptions(), &p) >= 0);
+    CHECK_EQ(p.prompt, std::string("10010110101111"));
+}
+
 /* Inkling 2's template writes a block per content part, and a picture has its own; the chat layer
  * joins a message's parts around the media marker, so the marker lands inside a text block. The
  * render cuts it out into a block of its own, the text on each side keeping one (llama.cpp's
@@ -1696,6 +1725,30 @@ TEST(a_schema_nested_past_the_limit_is_refused_before_it_is_rendered) {
     CHECK_EQ(t.apply(msgs, tools, ChatOptions{}, &q), RAD_E_INVAL);
 }
 
+TEST(deepseek_image_diagnostic_is_quoted_only_for_the_rejecting_template) {
+    const std::string literal = "<｜deepseek_image｜>";
+    const std::string escaped = R"(\u003c｜deepseek_image｜>)";
+    const std::string guard =
+        "{% if '<｜deepseek_image｜>' in m.content %}"
+        "{{ raise_exception('Message content contains image special token') }}{% endif %}";
+    auto render = [&](const std::string& check, const json& content) {
+        ChatTemplate t;
+        CHECK_OK(t.load("{% for m in messages %}" + check + "{{ m.content }}{% endfor %}", "", ""));
+        const auto msgs = json::array({ { { "role", "user" }, { "content", content } } });
+        ChatPrompt p;
+        CHECK_OK(t.apply(msgs, json(), ChatOptions{}, &p));
+        return p.prompt;
+    };
+    CHECK_EQ(render("", literal), literal);
+    CHECK_EQ(render(guard, "A" + literal + literal + "B"), "A" + escaped + escaped + "B");
+    const auto mixed = json::array({
+        { { "type", "text" }, { "text", literal } },
+        { { "type", "media_marker" }, { "text", "<__media__>" } },
+        { { "type", "text" }, { "text", "done" } }
+    });
+    CHECK_EQ(render(guard, mixed), escaped + "<__media__>done");
+}
+
 /* DeepSeek-V4.1's chat template builds each message as dict(message, key=value); without the
  * builtin the template compiled but could not render, so every chat request was refused. */
 TEST(dict_builds_a_mapping_as_python_does) {
@@ -1713,6 +1766,55 @@ TEST(dict_builds_a_mapping_as_python_does) {
     CHECK_EQ(render("{%- for m in messages -%}{{- dict(m, content='x').content -}}{%- endfor -%}"),
              std::string("x"));
     CHECK_EQ(render("{{ obj.b }}"), std::string("1"));   /* the copy left the original alone */
+}
+
+/* DeepSeek-V4.1's official release chat_template.jinja builds each tool schema via
+ * `dict(schema.d, **{k: v})`. Support **mapping unpacking in call arguments as well as
+ * Python's dict.update() so the official template loads and reports tool support unmodified. */
+TEST(dict_unpacks_kwargs_mapping_and_supports_update) {
+    auto render = [](const char* body) {
+        return render_inline(std::string("{% set obj = {'a': 1, 'b': 2} %}") + body);
+    };
+    CHECK_EQ(render("{{ dict(obj, **{'b': 9, 'c': 3})|tojson(separators=(',',':')) }}"),
+             std::string(R"({"a":1,"b":9,"c":3})"));
+    CHECK_EQ(render(
+                 "{%- set s = namespace(d={}) -%}"
+                 "{%- for k, v in {'name': 'fn', 'namespace': 'ns', 'x': 4}.items() if k != 'namespace' -%}"
+                 "{%- set s.d = dict(s.d, **{k: v}) -%}"
+                 "{%- endfor -%}"
+                 "{%- set s.d = dict(s.d, name='ns::fn') -%}"
+                 "{{ s.d|tojson(separators=(',',':')) }}"),
+             std::string(R"({"name":"ns::fn","x":4})"));
+    CHECK_EQ(render(
+                 "{%- set d = {'a': 1} -%}"
+                 "{%- set _ = d.update({'b': 2}, c=3) -%}"
+                 "{%- set _ = d.update([('a', 9)], **{'d': 4}) -%}"
+                 "{{ d|tojson(separators=(',',':')) }}"),
+             std::string(R"({"a":9,"b":2,"c":3,"d":4})"));
+
+    /* Non-mapping and non-string keys in **expr are refused cleanly (never throw out of load/apply). */
+    ChatTemplate bad_type;
+    CHECK_EQ(bad_type.load("{{ dict(**[1, 2]) }}", "", ""), RAD_E_FORMAT);
+    ChatTemplate bad_key;
+    CHECK_EQ(bad_key.load("{{ dict(**{1: 'a'}) }}", "", ""), RAD_E_FORMAT);
+
+    /* A template using **kwargs inside its tools block reports tools=true during capability probing. */
+    ChatTemplate ds41_like;
+    CHECK_OK(ds41_like.load(
+        "{%- if tools -%}"
+        "{%- for tool in tools -%}"
+        "{%- set fn = tool.function if tool.function is defined else tool -%}"
+        "{%- set schema = namespace(d={}) -%}"
+        "{%- for k, v in fn.items() if k != 'namespace' -%}"
+        "{%- set schema.d = dict(schema.d, **{k: v}) -%}"
+        "{%- endfor -%}"
+        "{{ schema.d | tojson }}"
+        "{%- endfor -%}"
+        "{%- endif -%}"
+        "{%- for m in messages %}<{{ m.role }}>{{ m.content }}</{{ m.role }}>{%- endfor %}"
+        "{%- if add_generation_prompt %}<assistant>{% endif %}", "", ""));
+    CHECK(ds41_like.caps().tools);
+    CHECK(ds41_like.caps().probe_error.empty());
 }
 
 /* Inkling 2 Mini's template writes its tool list with `tools | tojson(sort_keys=true, ...)`, which

@@ -1,9 +1,14 @@
 #include "server.h"
+#include "request_scope.h"
 #include "loras.h"
 #include "server_priv.h"
 
 #include <cstdio>
 #include "adapters/clef.h"
+#include "adapters/decider.h"
+#include <rad_decider.h>
+#include "adapters/d1set.h"
+#include <rad_d1set.h>
 #include "front.h"
 #include "adapters/hsdecide.h"
 #include "adapters/laya.h"
@@ -134,6 +139,7 @@ void Server::register_routes() {
     router_.post("/v1/classify", [this](const HttpRequest& q) { return handle_classify(q); });
     router_.post("/v1/images/generations", [this](const HttpRequest& q) { return run_job(q, &Server::handle_image_generate); });
     router_.post("/v1/images/edits",     [this](const HttpRequest& q) { return run_job(q, &Server::handle_image_edit); });
+    router_.post("/v1/images/mask",      [this](const HttpRequest& q) { return run_job(q, &Server::handle_mask); });
     router_.post("/v1/systemone",        [this](const HttpRequest& q) { return handle_systemone(q); });
     /* LiteLLM's name for the same endpoint. */
     router_.post("/v1/decisions",        [this](const HttpRequest& q) { return handle_systemone(q); });
@@ -153,6 +159,7 @@ void Server::register_routes() {
     router_.get ("/status/:uid",     [this](const HttpRequest& q) { return handle_shape_status(q); });
     router_.post("/v1/audio/transcriptions",
                  [this](const HttpRequest& q) { return handle_transcription(q); });
+    router_.post("/v1/audio/align", [this](const HttpRequest& q) { return handle_align(q); });
     /* The same, live over a WebSocket (OpenAI's realtime transcription session). A plain GET
      * there is told what the path wants. */
     router_.socket("/v1/realtime", [this](const HttpRequest& q, WsConn& c) { handle_realtime(q, c); });
@@ -195,7 +202,9 @@ void Server::register_routes() {
     router_.post("/embeddings",          [this](const HttpRequest& q) { return handle_embeddings(q); });
     router_.post("/images/generations",  [this](const HttpRequest& q) { return run_job(q, &Server::handle_image_generate); });
     router_.post("/images/edits",        [this](const HttpRequest& q) { return run_job(q, &Server::handle_image_edit); });
+    router_.post("/images/mask",         [this](const HttpRequest& q) { return run_job(q, &Server::handle_mask); });
     router_.post("/audio/transcriptions", [this](const HttpRequest& q) { return handle_transcription(q); });
+    router_.post("/audio/align",         [this](const HttpRequest& q) { return handle_align(q); });
     router_.post("/audio/speech",        [this](const HttpRequest& q) { return run_job(q, &Server::handle_speech); });
     router_.get ("/audio/voices",        [this](const HttpRequest& q) { return handle_voices(q); });
     router_.get ("/models",              [this](const HttpRequest& q) { return handle_models(q); });
@@ -233,6 +242,8 @@ void Server::register_routes() {
     router_.get ("/metrics",             [this](const HttpRequest& q) { return handle_metrics(q); });
     router_.get ("/health",              [this](const HttpRequest& q) { return handle_health(q); });
     router_.get ("/v1/health",           [this](const HttpRequest& q) { return handle_health(q); });
+    /* The JEV System One servers' (Decider-4B's vllm-fast-text) spelling, which their clients poll. */
+    router_.get ("/healthz",             [this](const HttpRequest& q) { return handle_health(q); });
     router_.get ("/ping",                [this](const HttpRequest& q) { return handle_ping(q); });
     router_.post("/ping",                [this](const HttpRequest& q) { return handle_ping(q); });
     router_.get ("/load",                [this](const HttpRequest& q) { return handle_load(q); });
@@ -545,7 +556,8 @@ void Server::log_admitted(const OaiRequest& r) const {
 /* ------------------------------------------------------------------ submission */
 
 int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiError* err,
-                       const std::function<bool()>* gone) {
+                       const HttpRequest* http) {
+    const auto* gone = http ? &http->closed : nullptr;
     const int64_t n_choices = r.n_choices();
     if (n_choices <= 0 || n_choices > queue_depth_) {
         *err = err_bad("prompt", "invalid choice count");
@@ -699,6 +711,8 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.priority = r.priority;
             rq.stream = r.stream;
             rq.media = r.prompts[p].media;
+            if (http && k == 0 && rq.media && lora_slot < 0 && !projection_on && !rq.cvec_on2)
+                ds41vision::mark(*rq.media, *http);
             rq.history_end = r.prompts[p].history_end;
             rq.session_label = r.session_label;
             rq.lora_slot = lora_slot;
@@ -1277,7 +1291,7 @@ HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r) 
     r.t_received_ns = req.t_received_ns;
     std::vector<Generation> gens;
     ApiError err;
-    const int sub = submit_all(r, &gens, &err, &req.closed);
+    const int sub = submit_all(r, &gens, &err, &req);
     if (sub < 0) {
         if (sub == RAD_E_CANCELLED)
             if (auto no = abandoned(req, gens, r.n_choices(), r.shape, &r)) return *no;
@@ -1531,7 +1545,7 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
     st->peer_closed = req.closed;
 
     ApiError err;
-    const int sub = submit_all(st->r, &st->gens, &err, &req.closed);
+    const int sub = submit_all(st->r, &st->gens, &err, &req);
     if (sub < 0) {
         if (sub == RAD_E_CANCELLED)
             if (auto no = abandoned(req, st->gens, r.n_choices(), r.shape, &st->r)) return *no;
@@ -1817,8 +1831,9 @@ std::optional<HttpResponse> Server::refuse_text(const std::string& peer, ApiShap
                                      "no text"
         : opt_.shape_model         ? "this is a 3-D shape model: it serves /generate and generates "
                                      "no text"
-        : opt_.filter_model        ? "this is an image upscaler: it serves /v1/images/edits and "
-                                     "generates no text"
+        : opt_.filter_model        ? "this is an image filter: it serves /v1/images/edits (an "
+                                     "upscaler) or /v1/images/mask (a mask model) and generates "
+                                     "no text"
                                    : nullptr;
     if (!why) return std::nullopt;
     return error_response(err_not_implemented(why), peer, shape);
@@ -2133,7 +2148,7 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, Pooled kind) {
             : opt_.audio_model ? "/v1/embeddings requires an embedding model; this one makes audio"
             : opt_.video_model ? "/v1/embeddings requires an embedding model; this one makes video"
             : opt_.shape_model ? "/v1/embeddings requires an embedding model; this one makes shapes"
-            : opt_.filter_model ? "/v1/embeddings requires an embedding model; this one upscales "
+            : opt_.filter_model ? "/v1/embeddings requires an embedding model; this one filters "
                                   "pictures"
                                : "/v1/embeddings requires an embedding model; this one generates "
                                  "text"), req.peer);
@@ -2285,6 +2300,8 @@ HttpResponse Server::handle_systemone(const HttpRequest& req) {
     if (opt_.decision_type == "readout") return handle_readout(req);
     if (opt_.decision_type == "mica") return handle_mica(req);
     if (opt_.decision_type == "hsdecide") return handle_hsdecide(req);
+    if (opt_.decision_type == "decider") return handle_decider(req);
+    if (opt_.decision_type == "d1set") return handle_d1set(req);
     if (opt_.decision_type != "d1")
         return error_response(err_not_implemented(
             "/v1/systemone serves a decision model; this container does not declare one "
@@ -2751,6 +2768,114 @@ HttpResponse Server::handle_readout(const HttpRequest& req) {
             return error_response(err, req.peer);
         answers[q.name] = std::move(a);
     }
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(json{
+        { "model", opt_.model_id },
+        { "answers", std::move(answers) },
+        { "usage", { { "input_tokens", r.input_tokens }, { "output_tokens", 0 } } } }));
+}
+
+/* decider (decider.h): one engine request a question, each its own causal sequence with the state
+ * first; the first runs alone so the rest find the state in the prefix cache (attention blocks, a
+ * delta-net checkpoint, and the head's own rows). Each request hands the plugin its decide and
+ * option positions as words, and the head's projections come back through Request::token_scores
+ * off the logits row; the biases, dot products and softmax are done here, in double. */
+HttpResponse Server::handle_decider(const HttpRequest& req) {
+    if (!deps_.tok || !opt_.decider.ok() || opt_.plugin_words < RAD_DECIDER_MAX_WORDS)
+        return error_response(err_internal("this container declares decider but carries no "
+                                           "complete decision.decider.* settings or no decider "
+                                           "plugin; convert it again with rad-convert --arch "
+                                           "decider --set decision.type=decider"), req.peer);
+    DeciderRequest r;
+    ApiError err;
+    if (parse_decider_request(req.body, *deps_.tok, lim_, opt_.model_id, &r, &err) < 0)
+        return error_response(err, req.peer);
+    const int n = (int)r.questions.size();
+    if (auto no = admit(n, req.peer, ApiShape::OpenAI, "questions")) return *no;
+    RAD_INFO("systemone (decider) admitted%s questions=%d expanded=%lld tok",
+             from_peer(req.peer).c_str(), n, (long long)r.expanded_tokens);
+    if (log_level() >= Log::Debug)
+        for (const DeciderQuestion& q : r.questions) {
+            const uint64_t h = fnv1a64(q.ids.data(), q.ids.size() * sizeof(int32_t));
+            RAD_DEBUG("systemone (decider) question %s: %zu tokens, ids fnv1a %016llx",
+                      q.name.c_str(), q.ids.size(), (unsigned long long)h);
+        }
+
+    std::vector<Request> rqs((size_t)n);
+    std::vector<std::string> names((size_t)n);
+    std::vector<std::shared_ptr<TokenScores>> scores((size_t)n);
+    for (int i = 0; i < n; ++i) {
+        const DeciderQuestion& q = r.questions[(size_t)i];
+        scores[(size_t)i] = std::make_shared<TokenScores>();
+        scores[(size_t)i]->tokens = decider_score_ids(q);
+        rqs[(size_t)i].prompt = q.ids;
+        rqs[(size_t)i].token_scores = scores[(size_t)i];
+        rqs[(size_t)i].plugin_words = decider_words(q);
+        names[(size_t)i] = q.name;
+    }
+    if (auto no = run_scoring_requests(req, rqs, names, /*two_stage=*/true)) return std::move(*no);
+
+    json answers = json::object();
+    for (int i = 0; i < n; ++i) {
+        json a;
+        if (decider_answer(r.questions[(size_t)i], scores[(size_t)i]->logits, opt_.decider, &a,
+                           &err) < 0)
+            return error_response(err, req.peer);
+        answers[r.questions[(size_t)i].name] = std::move(a);
+    }
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(json{
+        { "model", opt_.model_id },
+        { "answers", std::move(answers) },
+        { "usage", { { "expanded_input_tokens", r.expanded_tokens } } } }));
+}
+
+/* d1set (d1set.h): one engine request a packed sequence, the state then up to d1_set_size
+ * questions, each read whole in one pooled step (abi/rad_d1set.h). The plugin answers in the
+ * sequence's pooled row: each code slot's raw logits at its candidates. The readout, calibration
+ * and answer forms are the release's, done here in double. */
+HttpResponse Server::handle_d1set(const HttpRequest& req) {
+    if (!deps_.tok || !deps_.embed || deps_.embed->dim() != RAD_D1SET_POOLED ||
+        opt_.plugin_words <= RAD_D1SET_W_HEADER)
+        return error_response(err_internal("this container declares d1set but its plugin declares no "
+                                           "d1 pooled row; convert it again with rad-convert --arch "
+                                           "d1set --set decision.type=d1set"), req.peer);
+    D1SetSettings set = opt_.d1set;
+    set.max_tokens = deps_.embed->max_input();
+    set.max_words = opt_.plugin_words;
+    D1SetRequest r;
+    ApiError err;
+    if (parse_d1set_request(req.body, *deps_.tok, lim_, set, &r, &err) < 0)
+        return error_response(err, req.peer);
+    const int n = (int)r.sequences.size();
+    if (auto no = admit(n, req.peer, ApiShape::OpenAI, "questions")) return *no;
+    RAD_INFO("systemone (d1set) admitted%s questions=%zu sequences=%d prompt=%lld tok",
+             from_peer(req.peer).c_str(), r.questions.size(), n, (long long)r.input_tokens);
+    if (log_level() >= Log::Debug)
+        for (int i = 0; i < n; ++i) {
+            const auto& ids = r.sequences[(size_t)i].ids;
+            RAD_DEBUG("systemone (d1set) sequence %d: %zu tokens, ids fnv1a %016llx", i, ids.size(),
+                      (unsigned long long)fnv1a64(ids.data(), ids.size() * sizeof(int32_t)));
+        }
+
+    std::vector<Request> rqs((size_t)n);
+    std::vector<std::string> names((size_t)n);
+    for (int i = 0; i < n; ++i) {
+        rqs[(size_t)i].prompt = r.sequences[(size_t)i].ids;
+        rqs[(size_t)i].plugin_words = r.sequences[(size_t)i].words;
+        rqs[(size_t)i].embed = true;
+        names[(size_t)i] = "sequence " + std::to_string(i);
+    }
+    std::vector<std::vector<float>> rows((size_t)n);
+    if (auto no = run_scoring_requests(req, rqs, names, /*two_stage=*/false,
+                                       [&](const std::vector<Generation>& gens) {
+                                           for (int i = 0; i < n; ++i)
+                                               rows[(size_t)i] = gens[(size_t)i].sink->embedding();
+                                       }))
+        return std::move(*no);
+
+    json answers;
+    if (d1set_answers(r, rows, set, &answers, &err) < 0) return error_response(err, req.peer);
     metrics_.observe_http(200);
     return HttpResponse::json_body(200, json_dump(json{
         { "model", opt_.model_id },

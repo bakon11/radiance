@@ -91,6 +91,7 @@ int64_t carve_image(const Sizes& z, int64_t pixel_ch, int64_t (*bytes)[2], int n
         2 * z.S * 4,             /* R_SIZE */
         J * z.S * 4,             /* R_REF_BIAS */
         J * 3 * z.S * 4,         /* R_MODE_SIGMA */
+        z.S * 4,                 /* R_SIGP2 */
     };
     return carve_regions(want, bytes, n);
 }
@@ -122,7 +123,7 @@ int Driver::init(const Program& prog, IKVManager* kv, const std::vector<RankIO>&
     kv_     = kv;
     table_  = DiscreteTable{};
     if (decl_.cond_opts & ~(uint32_t)(RAD_GEN_COND_REBALANCE | RAD_GEN_COND_INPAINT |
-                                      RAD_GEN_COND_REBALANCE_PRESET)) {
+                                      RAD_GEN_COND_INIT | RAD_GEN_COND_REBALANCE_PRESET)) {
         RAD_ERR("image generator: '%s' declares conditioning options 0x%x, and this engine knows "
                 "only RAD_GEN_COND_REBALANCE (0x%x), RAD_GEN_COND_INPAINT (0x%x) and the rebalance "
                 "preset (0x%x)",
@@ -230,9 +231,17 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
                         (int64_t)r->outfill.x + r->outfill.w > r->width ||
                         (int64_t)r->outfill.y + r->outfill.h > r->height))
         return no("the outfill reference does not fit its destination");
+    /* The reference's tokenizer truncates a long prompt; every limit below reads what is left. */
+    if (decl_.max_text_tokens > 0)
+        for (Branch* b : { &r->pos, &r->neg }) {
+            const size_t most = (size_t)std::max(b->n_drop, 0) + (size_t)decl_.max_text_tokens;
+            if (b->tokens.size() > most) b->tokens.resize(most);
+        }
     int64_t ref_tok_sum = 0;
     int64_t px = 0;
     const int64_t max_ref_tok = ref_tokens_max(d);
+    /* The vision tower's copy of a picture is sized apart from the generator's. */
+    const bool vit_own = d.vit_ref_area > 0 || d.vit_short_max > 0;
     for (const Pixels& p : r->refs) {
         if (p.w <= 0 || p.h <= 0 || (int64_t)p.w > max_px_ / p.h ||
             (int64_t)p.bf16.size() != (int64_t)p.w * p.h * d.pixel_channels)
@@ -241,10 +250,14 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
         if (d.ref_latent_scale > 0 && (p.w % d.ref_latent_scale || p.h % d.ref_latent_scale))
             return no("a reference picture's sides must be whole multiples of " +
                       std::to_string(d.ref_latent_scale) + " pixels");
+        if (d.ref_short_max > 0 && (int64_t)p.w * p.h > d.ref_area)
+            return no("a reference picture of " + std::to_string(p.w) + "x" +
+                      std::to_string(p.h) + " is more than the model's " +
+                      std::to_string(d.ref_area) + " pixels");
         if (grounded_joint_ &&
             (p.w % d.latent_scale || p.h % d.latent_scale ||
-             (d.vit_ref_area <= 0 && (p.w > r->width || p.h > r->height)) ||
-             (d.vit_ref_area > 0 && ref_tok > max_ref_tok)))
+             (!vit_own && (p.w > r->width || p.h > r->height)) ||
+             (vit_own && ref_tok > max_ref_tok)))
             return no("the reference picture does not fit the latent grid");
         px += (int64_t)p.w * p.h;
         ref_tok_sum += ref_tok;
@@ -258,13 +271,16 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
         if (grounded_joint_) {
             const int64_t txt_tok = (int64_t)b->tokens.size() - b->n_drop;
             const int64_t txt_cap = decl_.cond_rows -
-                                    decl_.max_refs * (d.vit_ref_area > 0 ? max_ref_tok : decl_.max_tokens);
-            const bool over = d.vit_ref_area > 0
+                                    decl_.max_refs * (vit_own ? max_ref_tok : decl_.max_tokens);
+            const bool over = vit_own
                                   ? (txt_tok <= 0 || txt_tok + ref_tok_sum > decl_.cond_rows ||
                                      (txt_cap > 0 && txt_tok > txt_cap))
                                   : (txt_tok > txt_cap);
             if (over) return no("the prompt with its pictures exceeds the conditioning token limit");
         }
+        if (d.text_rows > 0 && (int64_t)b->tokens.size() - b->n_drop > d.text_rows)
+            return no("the prompt is " + std::to_string(b->tokens.size() - b->n_drop) +
+                      " tokens; this model conditions on at most " + std::to_string(d.text_rows));
         if ((int64_t)b->tokens.size() > max_tok_)
             return no("the prompt is " + std::to_string(b->tokens.size()) + " tokens with its "
                       "pictures; a conditioning pass carries " + std::to_string(max_tok_));
@@ -285,12 +301,27 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
     }
     if (px > max_px_) return no("the pictures are larger than the staging holds");
     if (r->previews < 0 || r->previews > 3) return no("partial_images must be 0..3");
+    /* `beta` is a flow-matching schedule (schedule_flow_beta), which schedule_discrete folds into
+     * its `normal` case: had a discrete model served it, a request that asked for beta would get a
+     * normal-schedule image and no error. Refused here, so the request 400s; a discrete model
+     * serves the rest of the table as it always has. */
     if (discrete() && (r->sampler < 0 || r->sampler >= RAD_GEN_SAMPLER_COUNT ||
                        !(decl_.samplers & (1u << r->sampler)) || r->scheduler < 0 ||
-                       r->scheduler >= RAD_GEN_SCHED_COUNT))
+                       r->scheduler >= RAD_GEN_SCHED_COUNT || r->scheduler == RAD_GEN_SCHED_BETA))
         return no("the sampler or scheduler is not one this model serves");
+    if (!discrete() && decl_.samplers != 0) {
+        /* A flow-matching model that declares samplers serves the request's on its flow schedule:
+         * any declared sampler, the `simple` or `beta` scheduler (gen.cpp's schedule_flow_beta). */
+        if (r->sampler < 0 || r->sampler >= RAD_GEN_SAMPLER_COUNT ||
+            !(decl_.samplers & (1u << r->sampler)) ||
+            (r->scheduler != RAD_GEN_SCHED_SIMPLE && r->scheduler != RAD_GEN_SCHED_BETA))
+            return no("the sampler or scheduler is not one this model serves");
+    }
     if ((uint32_t)r->cond_opts & ~decl_.cond_opts)
         return no("a conditioning option (rebalance or a mask) this model does not serve");
+    if (!(r->strength > 0.0 && r->strength <= 1.0) ||
+        (r->strength < 1.0 && (!r->inpaint || !(r->cond_opts & RAD_GEN_COND_INIT))))
+        return no("strength must be in (0, 1], below 1 with a picture to start from");
     r->ticket->t_submit_ns = (int64_t)rad_mono_ns();
     auto j = std::make_unique<Job>();
     j->n_branch = nb;
@@ -334,11 +365,19 @@ int Driver::admit_locked() {
             int64_t step_rows = 0;
             for (int b = 0; b < j.n_branch; ++b) {
                 std::string why;
+                const JointLayoutOpts jopt{
+                    .pad_multiple = decl_.pad_multiple,
+                    .hw_scale     = decl_.rope_hw_scale,
+                    .text_l       = decl_.rope_text_l != 0,
+                    .grounded     = grounded_joint_,
+                    .target_h     = j.h_lat,
+                    .target_w     = j.w_lat,
+                    .outfill      = r.outfill,
+                    .rope_scheme  = decl_.rope_scheme,
+                    .ref_t_stride = decl_.rope_ref_t_stride,
+                };
                 const int s = joint()
-                    ? build_joint_layout(b ? r.neg : r.pos, decl_.pad_multiple,
-                                         decl_.rope_hw_scale, decl_.rope_text_l != 0, j.ref_hw,
-                                         &j.cond[b].lay, &why, grounded_joint_, j.h_lat, j.w_lat,
-                                         r.outfill, decl_.rope_scheme)
+                    ? build_joint_layout(b ? r.neg : r.pos, jopt, j.ref_hw, &j.cond[b].lay, &why)
                     : build_layout(b ? r.neg : r.pos, decl_.slot_rows, j.ref_hw, &j.cond[b].lay,
                                    &why);
                 if (s < 0) { fail_locked(j, s, why); break; }
@@ -405,8 +444,14 @@ int Driver::admit_locked() {
                                         "that would free it; try a shorter prompt");
             continue;
         }
+        /* With strength below 1, a longer schedule whose end this image runs (gen.h). */
+        const bool fixed = !fixed_.empty() || decl_.n_sigmas > 0;
+        const int32_t steps = r.steps ? r.steps : (int32_t)decl_.default_steps;
+        const int32_t all = r.strength < 1.0 && !fixed && !r.outfill.w
+                                ? std::max(steps, (int32_t)((double)steps / r.strength))
+                                : r.steps;
         if (discrete()) {
-            j.sigmas = schedule_discrete(decl_, table_, r.scheduler, r.steps);
+            j.sigmas = schedule_discrete(decl_, table_, r.scheduler, all);
             j.tsteps.clear();
             for (float sg : j.sigmas) j.tsteps.push_back(sg > 0 ? (float)table_.timestep(sg) : 0.0f);
         } else if (r.outfill.w) {
@@ -415,13 +460,29 @@ int Driver::admit_locked() {
             sampling.sigma_grid = 10000;
             sampling.dyn_shift = 1;
             sampling.shift_exp = 1;
+            sampling.shift_empirical_mu = 0;
             sampling.base_shift = sampling.max_shift = 1.15;
             sampling.base_seq = 256;
             sampling.max_seq = 4096;
             sampling.shift_terminal = 0;
             j.sigmas = schedule(sampling, {}, r.steps ? r.steps : 8, j.tokens);
         } else {
-            j.sigmas = schedule(decl_, fixed_, r.steps, j.tokens);
+            j.sigmas = r.scheduler == RAD_GEN_SCHED_BETA
+                           ? schedule_flow_beta(decl_, all)
+                           : schedule(decl_, fixed_, all, j.tokens);
+            /* ComfyUI's er_sde offsets a schedule that starts at 1 the way its CONST models'
+             * offset_first_sigma_for_snr does (a flow model's model_sampling composes with
+             * CONST): percent_to_sigma(1e-4), in f64, then f32 -- the schedule's unit. */
+            if (r.sampler == RAD_GEN_SAMPLER_ER_SDE && !j.sigmas.empty() && j.sigmas[0] >= 1.0f)
+                j.sigmas[0] = flow_percent_to_sigma(decl_.shift, 1.0e-4);
+        }
+        if (r.strength < 1.0) {
+            const size_t n = j.sigmas.size() - 1;
+            const size_t keep = fixed ? std::max<size_t>(1, (size_t)((double)n * r.strength))
+                                      : std::min<size_t>(n, (size_t)steps);
+            j.sigmas.erase(j.sigmas.begin(), j.sigmas.end() - (ptrdiff_t)(keep + 1));
+            if (discrete())
+                j.tsteps.erase(j.tsteps.begin(), j.tsteps.end() - (ptrdiff_t)(keep + 1));
         }
         const int32_t n_steps = (int32_t)j.sigmas.size() - 1;
         for (int b = 0; b < j.n_branch; ++b) {
@@ -603,8 +664,9 @@ const RadBatch* Driver::build_cond(Job& j, int branch, int step) {
     const Request& r = *j.req;
     const Branch& br = branch ? r.neg : r.pos;
     const Cond& c = j.cond[branch];
-    /* The joint layout's padding tokens follow the prompt's; each sits at position 1 and sees
-     * only the prompt (`valid_cu`), as a masked padding token does in the reference. */
+    /* The joint layout's padding tokens follow the prompt's; each sits at position 1 (or, with
+     * `pad_positions`, at its own index) and sees only the prompt (`valid_cu`), as a masked
+     * padding token does in the reference. */
     const int64_t T_valid = (int64_t)br.tokens.size();
     const int64_t T = T_valid + (joint() ? c.lay.n_pad : 0), P = c.lay.rows;
 
@@ -613,7 +675,8 @@ const RadBatch* Driver::build_cond(Job& j, int branch, int step) {
     int32_t* rope = hptr<int32_t>(R_ROPE);
     std::memcpy(tok, br.tokens.data(), (size_t)T_valid * 4);
     for (int64_t i = T_valid; i < T; ++i) tok[i] = decl_.pad_token;
-    for (int64_t i = 0; i < T; ++i) pos[i] = i < T_valid ? (int32_t)i : 1;
+    for (int64_t i = 0; i < T; ++i)
+        pos[i] = i < T_valid || decl_.pad_positions ? (int32_t)i : 1;
     for (int64_t i = 0; i < T; ++i) {
         int32_t p3[3] = { pos[i], pos[i], pos[i] };
         if (br.media) br.media->rope.at(i, p3);
@@ -860,6 +923,7 @@ const RadBatch* Driver::build_denoise(const std::vector<int32_t>& take, int step
     int32_t* btab = hptr<int32_t>(R_BT);
     int32_t* used = hptr<int32_t>(R_USED);
     float* sigp = hptr<float>(R_SIGP);
+    float* sigp2 = hptr<float>(R_SIGP2);
     float* tstep = hptr<float>(R_TSTEP);
     int32_t* samp = hptr<int32_t>(R_SAMP);
     int32_t* stepi = hptr<int32_t>(R_STEPI);
@@ -918,6 +982,7 @@ const RadBatch* Driver::build_denoise(const std::vector<int32_t>& take, int step
         }
         sign[i] = j.sigmas[(size_t)ln.step + 1];
         sigp[i] = ln.step > 0 ? j.sigmas[(size_t)ln.step - 1] : 0.0f;
+        sigp2[i] = ln.step > 1 ? j.sigmas[(size_t)ln.step - 2] : 0.0f;
         tstep[i] = discrete() ? j.tsteps[(size_t)ln.step] : 0.0f;
         samp[i] = j.req->sampler;
         stepi[i] = ln.step;
@@ -935,6 +1000,7 @@ const RadBatch* Driver::build_denoise(const std::vector<int32_t>& take, int step
         bool mark = false;
         if (!neg) {
             if (ln.step == 0) f |= RAD_GEN_F_FIRST;
+            if (ln.step == 0 && j.req->strength < 1.0) f |= RAD_GEN_F_INIT;
             if (j.req->inpaint) f |= RAD_GEN_F_INPAINT;
             if (ln.previews_done < (int32_t)ln.preview_at.size() &&
                 ln.step + 1 == ln.preview_at[(size_t)ln.previews_done]) {
@@ -993,7 +1059,8 @@ const RadBatch* Driver::build_denoise(const std::vector<int32_t>& take, int step
         reg_[R_GROPE].used = 3 * n_tok * 4;
     }
     reg_[R_SIG].used = reg_[R_SIGN].used = reg_[R_CFG].used = S * 4;
-    reg_[R_SIGP].used = reg_[R_TSTEP].used = reg_[R_SAMP].used = reg_[R_STEPI].used = S * 4;
+    reg_[R_SIGP].used = reg_[R_SIGP2].used =
+        reg_[R_TSTEP].used = reg_[R_SAMP].used = reg_[R_STEPI].used = S * 4;
     reg_[R_SIZE].used = 2 * S * 4;
     reg_[R_PAIR].used = reg_[R_LANE].used = reg_[R_FLAGS].used = S * 4;
     reg_[R_SEED].used = 2 * S * 4;
@@ -1020,6 +1087,7 @@ const RadBatch* Driver::build_denoise(const std::vector<int32_t>& take, int step
         G.rope = joint() ? nullptr : dptr<int32_t>(ri, R_GROPE);
         G.lane_dh = hptr<int32_t>(R_LANE);
         G.sigma_prev = dptr<float>(ri, R_SIGP);
+        G.sigma_prev2 = dptr<float>(ri, R_SIGP2);
         G.timestep = dptr<float>(ri, R_TSTEP);
         G.sampler = dptr<int32_t>(ri, R_SAMP);
         G.step = dptr<int32_t>(ri, R_STEPI);

@@ -96,6 +96,10 @@ struct Request {
     bool                 inpaint = false;
     Pixels               inp_src;
     std::vector<float>   inp_mask;
+    /* Below 1, the image starts from the repainted picture (inpaint, mask all 1 without one)
+     * noised to the schedule's point at `strength`, as ComfyUI's denoise: `steps` steps over the
+     * end of a schedule of steps / strength; a fixed schedule's last strength part. */
+    double               strength = 1.0;
     /* The runtime LoRA slot every pass of the request runs with (Engine::gen_lora_acquire), -1
      * for none, and the hold that keeps the slot's adapters in it until the request is done. */
     int32_t              lora_slot = -1;
@@ -112,6 +116,22 @@ struct Request {
  * f32, matching the reference. */
 std::vector<float> schedule(const RadGeneratorDecl& d, const std::vector<double>& fixed,
                             int32_t steps, int64_t tokens);
+/* The mu of RadGeneratorDecl::shift_empirical_mu for an image of `tokens` latent tokens made in
+ * `steps` steps. */
+double empirical_mu(int64_t tokens, int32_t steps);
+
+/* ================================================================== the beta schedule */
+/* The n + 1 sigmas of a flow-matching model's `beta` scheduler, the last 0: ComfyUI's
+ * beta_scheduler over the decl's sigma_grid table (timestep k at time_snr_shift(shift, (k + 1) /
+ * sigma_grid), as ModelSamplingDiscreteFlow builds it): ts_i = rint(ppf_beta(1 - i / steps,
+ * 0.6, 0.6) * (sigma_grid - 1)) in f64, consecutive repeats dropped, the table read at each.
+ * `steps` 0 takes the decl's default. */
+std::vector<float> schedule_flow_beta(const RadGeneratorDecl& d, int32_t steps);
+/* ComfyUI's percent_to_sigma for a flow model: time_snr_shift(shift, 1 - percent) in f64, then
+ * f32, with ComfyUI's guards at percent <= 0 (1.0) and percent >= 1 (0.0) -- er_sde offsets its
+ * first sigma to percent_to_sigma(1e-4) when the schedule starts at 1
+ * (offset_first_sigma_for_snr; a flow model's model_sampling composes with CONST). */
+float flow_percent_to_sigma(double shift, double percent);
 
 /* ================================================================== a discrete-time schedule */
 /* The sigma table of a model trained on discrete timesteps (RadGeneratorDecl::train_steps), as
@@ -161,17 +181,28 @@ int build_layout(const Branch& b, int64_t slot_rows, const std::vector<std::pair
 /* The rotary positions of an h x w image at frame `pos`: [3, h * w] component-major. */
 void image_rope(int32_t pos, int32_t h, int32_t w, int32_t* planes, int64_t n_total);
 
+/* Options shaping a JOINT_STEP conditioning layout (from RadGeneratorDecl and the request). */
+struct JointLayoutOpts {
+    int32_t          pad_multiple = 0;
+    double           hw_scale     = 1.0;
+    bool             text_l       = false;
+    bool             grounded     = false;
+    int32_t          target_h     = 0;
+    int32_t          target_w     = 0;
+    Request::Outfill outfill      = {};
+    int32_t          rope_scheme  = RAD_GEN_ROPE_GRID;
+    double           ref_t_stride = 0.0;
+};
+
 /* A conditioning in the JOINT_STEP layout (RadGeneratorDecl): the prompt's rows after its drop
- * prefix, padding to a multiple of `pad_multiple` (0: none), then each reference picture's latent
- * tokens, positioned as `rope_scheme` says (RAD_GEN_ROPE_*). `src` is the prompt row behind a text row -- a padding row's is past the prompt's last,
- * where the COND pass appends the padding tokens -- or -(1 + i) for reference latent row i. One
- * text segment (causal) and a segment per picture (bidirectional). */
-int build_joint_layout(const Branch& b, int32_t pad_multiple, double hw_scale, bool text_l,
+ * prefix, padding to a multiple of `opt.pad_multiple` (0: none), then each reference picture's
+ * latent tokens, positioned as `opt.rope_scheme` says (RAD_GEN_ROPE_*). `src` is the prompt row
+ * behind a text row -- a padding row's is past the prompt's last, where the COND pass appends the
+ * padding tokens -- or -(1 + i) for reference latent row i. One text segment (causal) and a segment
+ * per picture (bidirectional). */
+int build_joint_layout(const Branch& b, const JointLayoutOpts& opt,
                        const std::vector<std::pair<int32_t, int32_t>>& ref_hw, Layout* out,
-                       std::string* why, bool grounded = false, int32_t target_h = 0,
-                       int32_t target_w = 0,
-                       const Request::Outfill& outfill = {},
-                       int32_t rope_scheme = RAD_GEN_ROPE_GRID);
+                       std::string* why);
 /* The f32 positions (0, s h, s w, l) of an h x w grid: [4, h * w] component-major. */
 void grid_rope_f(double hw_scale, float l, int32_t h, int32_t w, float* planes, int64_t n_total);
 /* Qwen-VL's positions of an h x w grid whose block starts at `base` (RAD_GEN_ROPE_QWEN):

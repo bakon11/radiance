@@ -39,7 +39,7 @@ struct ClipRestorationRequest {
  * through submit() as the filter's, run one at a time in tiles of RadRestorationDecl::tile_side
  * through the COND, DENOISE and DECODE passes, and out through their FilterTicket. A model that
  * declares clips also takes one through submit(ClipRestorationRequest), in windows of
- * RadRestorationDecl::clip_frames through the video passes. */
+ * RadRestorationDecl::clip_frames through the video passes, consecutive for a model that streams. */
 class RestorationDriver final : public IPassDriver {
 public:
     ~RestorationDriver() override;
@@ -65,6 +65,7 @@ private:
     void publish();
     const RadBatch* next_clip(int step);
     int done_clip();
+    void next_window();
 
     EncodeGeometry clip_geometry_ = nullptr;
     int64_t clip_capacity_ = 0;
@@ -73,7 +74,8 @@ private:
     size_t clip_window_ = 0;
     std::vector<uint8_t> clip_rgb_;
     std::array<int32_t, 25> clip_dims_{};
-    RadVideoGenBatch video_{};
+    VideoGenPass video_pass_{};   /* rad_video_gen_cont reads beside video_ */
+    RadVideoGenBatch& video_ = video_pass_.v;
     RadBatch clip_batch_{};
 
     int device_ = 0;

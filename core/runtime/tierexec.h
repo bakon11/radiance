@@ -79,6 +79,14 @@ public:
                            const std::vector<int32_t>& groups, SlotLayout* out);
     void close();
     bool enabled() const { return enabled_; }
+    // One chance to borrow a dedicated mover stream once compute binding
+    // has settled ownership. Never replace a live or preselected stream.
+    bool borrow_transfer_stream(RadStream stage, RadStream compute, RadStream lane1) {
+        if (!enabled_ || !entry_bytes_ || shared_ || stream_ || own_stream_ ||
+            !stage || !compute || stage == compute || stage == lane1) return false;
+        shared_ = stage;
+        return true;
+    }
     std::string report() const { return report_; }
 
     /* configure()'s sizes from one entry's bytes on this rank, the longest context and the block
@@ -251,8 +259,10 @@ private:
         Resolved gather, scatter;
     };
 
-    /* Builds the staging and index buffers, events and transfer stream lazily on the first pass
-     * with a job, never at bringup (see the definition for the cost). */
+    /* Pre-allocates staging and index buffers at configure() time (no extra hardware queue). */
+    int  alloc_buffers();
+    /* Builds the events and transfer stream lazily on the first pass with a job, never at bringup
+     * (creating an extra hardware queue eagerly slows decode even when nothing moves). */
     int  device_init();
     /* Frees what device_init() allocated; the stream is the caller's to drain first. */
     void release_device();

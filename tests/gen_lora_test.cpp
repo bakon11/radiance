@@ -327,9 +327,9 @@ Files make_files() {
         place(&f.d2, B1 + "attn.to_v", kQ, d, 2 * kQ, kQ, 0);
         ts.insert(ts.end(), { w1, w2a, w2b, scalar(k + "alpha", 8.0f) });
     }
-    {   /* bare keys, rank 8: qkv of block 0, stacked on file 1's */
-        TW a = tensor("blocks.0.attn.qkv.lora_A.weight", "BF16", { 8, kD }, 18);
-        TW b = tensor("blocks.0.attn.qkv.lora_B.weight", "BF16", { 3 * kQ, 8 }, 19);
+    {   /* bare keys without `.weight`, rank 8: qkv of block 0, stacked on file 1's */
+        TW a = tensor("blocks.0.attn.qkv.lora_A", "BF16", { 8, kD }, 18);
+        TW b = tensor("blocks.0.attn.qkv.lora_B", "BF16", { 3 * kQ, 8 }, 19);
         const Dense d = mul(b.v, a.v, 3 * kQ, 8, kD, 1.0);
         place(&f.d2, B0 + "attn.to_q", kQ, d, 0, kQ, 0);
         place(&f.d2, B0 + "attn.to_k", kQ, d, kQ, kQ, 0);
@@ -976,6 +976,106 @@ TEST(rotated_generators_pack_lora_in_the_activation_basis) {
     }
 }
 
+/* One checkpoint matrix cut by columns into two weights (FLUX.2's single-block to_out, whose
+ * columns are [attention | MLP]): an adapter on it, as wide as the whole matrix, packs each
+ * weight's own columns, split further by the rank of a column-sharded weight. */
+TEST(a_column_slice_of_a_checkpoint_matrix_reads_its_columns_of_the_adapter) {
+    const std::string path = new_dir("genlora-cols") + "/one.safetensors";
+    const std::string mod = "transformer.single_transformer_blocks.0.attn.to_out";
+    const TW a = tensor(mod + ".lora_A.weight", "BF16", { 1, kQ + kF }, 81);
+    const TW up = tensor(mod + ".lora_B.weight", "BF16", { kD, 1 }, 82);
+    write_st(path, { a, up });
+    auto adapter = std::make_shared<lora::AdapterFile>();
+    std::string err;
+    REQUIRE_EQ(adapter->open(path, &err), RAD_OK);
+    for (int rank : { 0, 1 }) {
+        const RadModelMeta meta = gen_meta();
+        const RadBuildCtx ctx = ctx_for(rank, 2);
+        AR::Geom g{};
+        REQUIRE_EQ(AR::geom_from(g, &meta, &ctx, "bf16", RAD_BF16), RAD_OK);
+        Builder b(empty_registry(), meta, ctx);
+        b.program().generator.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+        REQUIRE_EQ(AR::lora_names((RadBuilder*)&b, "transformer.", AR::kLoraDiffusionSpellings, {}),
+                   RAD_OK);
+        AR::Names nm("");
+        const char* src = nm.ckpt("%s.weight", mod.c_str());
+        REQUIRE_EQ(AR::map_cols((RadBuilder*)&b, "dit.o.weight", src, 0, kQ), RAD_OK);
+        REQUIRE_EQ(AR::map_cols((RadBuilder*)&b, "dit.ff.weight", src, (int)kQ, kF), RAD_OK);
+        REQUIRE_EQ(linear(b, nm, g, "dit.o", kD, kQ / 2, RAD_SHARD_COL, 0, { src }, {}, true),
+                   RAD_OK);
+        REQUIRE_EQ(linear(b, nm, g, "dit.ff", kD, kF / 2, RAD_SHARD_COL, 0, { src }, {}, true),
+                   RAD_OK);
+        Program program = std::move(b.program());
+        std::vector<lora::Site> sites;
+        REQUIRE_EQ(lora::build_sites(program, { "*" }, 16, &sites, &err), RAD_OK);
+        REQUIRE_EQ(sites.size(), (size_t)2);
+        const lora::KeyMap keys(program, sites);
+        std::map<std::string, lora::Composite> modules;
+        lora::ComposeReport report;
+        REQUIRE_EQ(lora::compose(keys, { { "one", adapter, 1.0 } }, 16, &modules, &report, &err),
+                   RAD_OK);
+        CHECK_EQ(report.exact, 1);
+        CHECK(report.unplaced.empty());
+        lora::AdapterInfo info;
+        std::vector<lora::PackedSite> packed;
+        REQUIRE_EQ(lora::pack_modules(sites, 16, lora::as_modules(modules, keys), &info, &packed,
+                                      &err, /*compact=*/true),
+                   RAD_OK);
+        for (const lora::Site& s : sites) {
+            const bool ff = s.weight == "dit.ff.weight";
+            CHECK(s.col_slice);
+            CHECK_EQ(s.col0, ff ? kQ : (int64_t)0);
+            const int64_t first = (ff ? kQ : 0) + rank * s.K_r;
+            const std::vector<double> got = slot_delta(s, packed[(size_t)s.pool]);
+            for (int64_t y = 0; y < kD; y += 17)
+                for (int64_t k = 0; k < s.K_r; ++k)
+                    CHECK_NEAR(got[(size_t)(y * s.K_r + k)],
+                               (double)up.v[(size_t)y] * a.v[(size_t)(first + k)], 0.01);
+        }
+    }
+}
+
+/* A rotated input's adapter is transformed in 128-column blocks counted from the slice's first
+ * column, so a column slice that starts inside a block of the checkpoint matrix gets no adapter. */
+TEST(a_rotated_column_slice_off_the_hadamard_blocks_carries_no_adapter) {
+    for (int64_t first : { (int64_t)128, (int64_t)64 }) {
+        const RadModelMeta meta = gen_meta();
+        const RadBuildCtx ctx = ctx_for(0, 1);
+        AR::Geom g{};
+        REQUIRE_EQ(AR::geom_from(g, &meta, &ctx, "bf16", RAD_BF16), RAD_OK);
+        Builder b(empty_registry(), meta, ctx);
+        b.program().generator.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+        REQUIRE_EQ(AR::lora_names((RadBuilder*)&b, "transformer.", AR::kLoraDiffusionSpellings, {}),
+                   RAD_OK);
+        AR::Names nm("");
+        const char* src = nm.ckpt("transformer.single_transformer_blocks.0.attn.to_out.weight");
+        REQUIRE_EQ(AR::map_cols((RadBuilder*)&b, "dit.ff.weight", src, (int)first, kF), RAD_OK);
+        REQUIRE_EQ(linear(b, nm, g, "dit.ff", kD, kF, RAD_SHARD_COL, 0, { src }, {}, true), RAD_OK);
+        Program program = std::move(b.program());
+        for (OpInfo& op : program.ops) {
+            if (op.op != "gemm_nt_q") continue;
+            WeightInfo& w = program.weights[op.weights[0]];
+            w.enc_known = true;
+            rad_enc_clear(&w.enc);
+            rad_enc_copy_str(w.enc.scheme, "affine");
+            rad_enc_copy_str(w.enc.transform, "fwht128");
+            rad_enc_add_plane(&w.enc, "codes", RAD_I8, 1, 1);
+            op.base.set_s("dtype", "i8a8h");
+            op.base.set_i("group", 128);
+        }
+        std::vector<lora::Site> sites;
+        std::string err;
+        REQUIRE_EQ(lora::build_sites(program, { "*" }, 16, &sites, &err), (int)RAD_OK);
+        if (first % 128 == 0) {
+            REQUIRE_EQ(sites.size(), (size_t)1);
+            CHECK(sites[0].fwht128_input);
+            CHECK_EQ(sites[0].col0, first);
+        } else {
+            CHECK_EQ(sites.size(), (size_t)0);
+        }
+    }
+}
+
 TEST(validation_detects_a_small_discarded_rank_even_when_retained_energy_rounds_to_exact) {
     const auto path = new_dir("genlora_rank") + "/two.safetensors";
     const std::string module = "transformer.transformer_blocks.0.attn.to_out.0";
@@ -1149,6 +1249,70 @@ TEST(direct_compose_and_lazy_lowrank_energy_match_reference) {
     CHECK_EQ(comp_svd.at("transformer.block0.proj").r, (int64_t)8);
 }
 
+TEST(a_module_split_over_row_ranges_of_one_base_module_counts_its_rank_once) {
+    /* Like H3's ComfyUI `mlp.fc1` on both halves of `ff.net.0.proj`, swapped: the halves share
+     * the file's down matrix, so the stacked delta keeps the file's rank. */
+    const int64_t N = 32, F = 16, K = 64, r = 4;
+    RadModelMeta meta{}; meta.n_layers = 1;
+    RadBuildCtx ctx{}; ctx.world_size = 1; ctx.rank = 0; ctx.max_tok = 64;
+    Builder b(empty_registry(), meta, ctx);
+    b.program().generator.layout = 1;
+    REQUIRE_EQ(rad_lora_root(&b, "transformer.", ""), RAD_OK);
+    REQUIRE_EQ(rad_lora_alias(&b, "transformer.", "block0.fc1", "block0.proj", 0, F, F), RAD_OK);
+    REQUIRE_EQ(rad_lora_alias(&b, "transformer.", "block0.fc1", "block0.proj", F, 2 * F, 0), RAD_OK);
+    AR::map_copy(&b, "w0", "transformer.block0.proj.weight");
+    RadWeightDecl wd{};
+    wd.dtype = RAD_BF16; wd.rank = 2; wd.shape[0] = N; wd.shape[1] = K;
+    wd.access = RAD_ACCESS_PER_TOKEN; wd.shard = RAD_SHARD_NONE;
+    const rad_weight w0 = rad_decl_weight(&b, "w0", &wd);
+    REQUIRE(w0);
+    push_op(b, gemm_op("gemm_nt", N, K, "bf16", 64, { w0 }, { 1 }));
+    std::vector<lora::Site> sites;
+    std::string err;
+    REQUIRE_EQ(lora::build_sites(b.program(), { "*" }, 16, &sites, &err), RAD_OK);
+    const lora::KeyMap km(b.program(), sites);
+
+    const std::string dir = new_dir("genlora-split");
+    const TW down = tensor("transformer.block0.fc1.lora_A.weight", "F32", { r, K }, 5u);
+    const TW up = tensor("transformer.block0.fc1.lora_B.weight", "F32", { N, r }, 6u);
+    write_st(dir + "/split.safetensors", { down, up });
+    write_st(dir + "/both.safetensors",
+             { down, up, tensor("transformer.block0.proj.lora_A.weight", "F32", { r, K }, 7u),
+               tensor("transformer.block0.proj.lora_B.weight", "F32", { N, r }, 8u) });
+    auto split = std::make_shared<lora::AdapterFile>(), both = std::make_shared<lora::AdapterFile>();
+    REQUIRE_EQ(split->open(dir + "/split.safetensors", &err), RAD_OK);
+    REQUIRE_EQ(both->open(dir + "/both.safetensors", &err), RAD_OK);
+
+    const std::vector<lora::Strength> one = { { "split", split, 1.0 } };
+    CHECK(lora::can_separate_scales(km, one, (int)r));
+    std::map<std::string, lora::Composite> comp;
+    lora::ComposeReport rep;
+    REQUIRE_EQ(lora::compose(km, one, (int)r, &comp, &rep, &err), RAD_OK);
+    CHECK(rep.over_rank.empty());
+    CHECK_EQ(rep.exact, rep.modules);
+    CHECK(rep.scale_separable);
+    const lora::Composite& c = comp.at("transformer.block0.proj");
+    REQUIRE_EQ(c.r, r);
+    REQUIRE_EQ(c.rank_adapter.size(), (size_t)r);
+    for (int16_t a : c.rank_adapter) CHECK_EQ(a, (int16_t)0);
+    for (size_t k = 0; k < down.v.size(); ++k) CHECK_EQ(c.A[k], down.v[k]);
+    for (int64_t n = 0; n < N; ++n)
+        for (int64_t j = 0; j < r; ++j)
+            CHECK_EQ(c.B[(size_t)(n * r + j)], up.v[(size_t)(((n + F) % N) * r + j)]);
+
+    /* Two modules on one base module still take a block each. */
+    const std::vector<lora::Strength> two = { { "both", both, 1.0 } };
+    CHECK(!lora::can_separate_scales(km, two, (int)r));
+    CHECK(lora::can_separate_scales(km, two, (int)(2 * r)));
+    REQUIRE_EQ(lora::compose(km, two, (int)(2 * r), &comp, &rep, &err), RAD_OK);
+    CHECK_EQ(rep.exact, rep.modules);
+    CHECK_EQ(comp.at("transformer.block0.proj").r, 2 * r);
+    REQUIRE_EQ(lora::compose(km, two, (int)r, &comp, &rep, &err), RAD_OK);
+    CHECK_EQ(rep.over_rank, std::string("transformer.block0.proj"));
+    CHECK_EQ(rep.exact, (int64_t)0);
+    CHECK(rep.worst_kept > 0.1 && rep.worst_kept < 0.999);
+}
+
 TEST(per_rank_r_scale_single_stacked_superset_and_fallback) {
     const int64_t N = 32, K = 64;
     const int R = 24;
@@ -1301,6 +1465,81 @@ TEST(slot_table_reclaim_idle_and_reserve_specific) {
     t.publish(0, "a*0.3@1", "");
     REQUIRE_EQ(t.acquire("a*0.3@1", &s, &uid, &hold), RAD_OK);
     CHECK_EQ(s, 0);
+}
+
+TEST(mossimage_fused_qkv_alias_splits_alongside_separate_qkv_keys) {
+    /* MOSS-Image exposes `layers.#.proj.{q,k,v}` natively and aliases fused `layers.#.proj.qkv`
+     * onto those three tensors so both adapter layouts place cleanly on the fused DiT QKV site. */
+    const int64_t D = 64, r = 4;
+    RadModelMeta meta{}; meta.n_layers = 1; meta.n_embd = D;
+    RadBuildCtx ctx{}; ctx.world_size = 1; ctx.rank = 0; ctx.max_tok = 64;
+    Builder b(empty_registry(), meta, ctx);
+    b.program().generator.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+    REQUIRE_EQ(AR::lora_names((RadBuilder*)&b, "transformer.", AR::kLoraDiffusionSpellings,
+                              { { "layers.#.proj.qkv", "layers.#.proj.q", 0, D, 0 },
+                                { "layers.#.proj.qkv", "layers.#.proj.k", D, 2 * D, 0 },
+                                { "layers.#.proj.qkv", "layers.#.proj.v", 2 * D, 3 * D, 0 } }),
+               RAD_OK);
+    REQUIRE_EQ(AR::map_concat((RadBuilder*)&b, "dit.blk.0.attn_qkv.weight",
+                              { "transformer.layers.0.proj.q.weight",
+                                "transformer.layers.0.proj.k.weight",
+                                "transformer.layers.0.proj.v.weight" }, 0),
+               RAD_OK);
+    RadWeightDecl wd{};
+    wd.dtype = RAD_BF16; wd.rank = 2; wd.shape[0] = 3 * D; wd.shape[1] = D;
+    wd.access = RAD_ACCESS_PER_TOKEN; wd.shard = RAD_SHARD_NONE;
+    wd.n_row_parts = 3; wd.row_parts[0] = D; wd.row_parts[1] = D; wd.row_parts[2] = D;
+    const rad_weight wqkv = rad_decl_weight((RadBuilder*)&b, "dit.blk.0.attn_qkv.weight", &wd);
+    REQUIRE(wqkv);
+    push_op(b, gemm_op("gemm_nt", 3 * D, D, "bf16", 64, { wqkv }, { 1 }));
+
+    std::vector<lora::Site> sites;
+    std::string err;
+    REQUIRE_EQ(lora::build_sites(b.program(), { "*" }, 16, &sites, &err), RAD_OK);
+    const lora::KeyMap km(b.program(), sites);
+
+    for (const std::string& key : { std::string("transformer.layers.0.proj.qkv"),
+                                    std::string("diffusion_model.layers.0.proj.qkv"),
+                                    std::string("lora_unet_layers_0_proj_qkv"),
+                                    std::string("layers.0.proj.qkv") }) {
+        std::string why;
+        const std::vector<lora::Target> ts = km.resolve(key, &why);
+        REQUIRE_EQ(ts.size(), (size_t)3);
+        CHECK_EQ(ts[0].module, std::string("transformer.layers.0.proj.q"));
+        CHECK_EQ(ts[0].from_lo, (int64_t)0); CHECK_EQ(ts[0].from_hi, D); CHECK_EQ(ts[0].to_lo, (int64_t)0);
+        CHECK_EQ(ts[1].module, std::string("transformer.layers.0.proj.k"));
+        CHECK_EQ(ts[1].from_lo, D); CHECK_EQ(ts[1].from_hi, 2 * D); CHECK_EQ(ts[1].to_lo, (int64_t)0);
+        CHECK_EQ(ts[2].module, std::string("transformer.layers.0.proj.v"));
+        CHECK_EQ(ts[2].from_lo, 2 * D); CHECK_EQ(ts[2].from_hi, 3 * D); CHECK_EQ(ts[2].to_lo, (int64_t)0);
+    }
+
+    const std::string dir = new_dir("genlora-moss-qkv");
+    const TW f_a = tensor("diffusion_model.layers.0.proj.qkv.lora_A.weight", "F32", { r, D }, 31u);
+    const TW f_b = tensor("diffusion_model.layers.0.proj.qkv.lora_B.weight", "F32", { 3 * D, r }, 32u);
+    write_st(dir + "/fused.safetensors", { f_a, f_b });
+    const TW s_a = tensor("transformer.layers.0.proj.k.lora_A.weight", "F32", { r, D }, 33u);
+    const TW s_b = tensor("transformer.layers.0.proj.k.lora_B.weight", "F32", { D, r }, 34u);
+    write_st(dir + "/separate.safetensors", { s_a, s_b });
+
+    auto fused = std::make_shared<lora::AdapterFile>();
+    auto sep = std::make_shared<lora::AdapterFile>();
+    REQUIRE_EQ(fused->open(dir + "/fused.safetensors", &err), RAD_OK);
+    REQUIRE_EQ(sep->open(dir + "/separate.safetensors", &err), RAD_OK);
+
+    std::map<std::string, lora::Composite> comp;
+    lora::ComposeReport rep;
+    REQUIRE_EQ(lora::compose(km, { { "fused", fused, 1.0 } }, 16, &comp, &rep, &err), RAD_OK);
+    CHECK(rep.unplaced.empty());
+    CHECK_EQ(rep.modules, (int64_t)3);
+    CHECK_EQ(comp.count("transformer.layers.0.proj.q"), (size_t)1);
+    CHECK_EQ(comp.count("transformer.layers.0.proj.k"), (size_t)1);
+    CHECK_EQ(comp.count("transformer.layers.0.proj.v"), (size_t)1);
+
+    comp.clear();
+    REQUIRE_EQ(lora::compose(km, { { "sep", sep, 1.0 } }, 16, &comp, &rep, &err), RAD_OK);
+    CHECK(rep.unplaced.empty());
+    CHECK_EQ(rep.modules, (int64_t)1);
+    CHECK_EQ(comp.count("transformer.layers.0.proj.k"), (size_t)1);
 }
 
 RAD_TEST_MAIN()

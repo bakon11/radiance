@@ -216,6 +216,17 @@ int Ctx::ensure_weight_table(uint64_t key, rad_weight first, int64_t n, size_t* 
         }
     }
     std::memset(t.host, 0, (size_t)n * sizeof(void*));
+    /* The device array is uploaded whole at the op's first issue. Until then it holds nulls, not
+     * what its block held before (rad_dev_alloc does not clear; after a reload that can be an
+     * earlier context's pointers into the same pools): the expert prefetch reads every table a
+     * weight is in, an op's that has not been issued included (xp_unit_slot). */
+    if (rad_memset_async(t.dev, 0, arr, cur_stream()) < 0) {
+        if (!t.carved) {
+            rad_dev_free(t.host, RAD_MEM_HOST_PINNED);
+            rad_dev_free(t.dev,  RAD_MEM_DEVICE);
+        }
+        return RAD_E_DEVICE;
+    }
     t.pend.reserve((size_t)n);
     *slot_out = wtabs_.size();
     if (wmemb_head_.size() < program_->weights.size())
@@ -340,8 +351,13 @@ int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n
     ce.slot = slot;
     WeightTable& t = wtabs_[slot];
     /* While recording, the refresh is host work: cut the tape and name the table, so a play
-     * refreshes it on this lane with whatever the mover has changed by then. */
-    if (rec_) {
+     * refreshes it on this lane with whatever the mover has changed by then. A table that can
+     * never move (no stager and no residency table, e.g. --placement all_vram) needs no named
+     * refresh point, but its first issue still uploads the pointer array; keep that host copy out
+     * of the recording, or the first pass carries dispatches a later pass does not and the audit
+     * refuses it. */
+    const bool tape_table = rec_ && (stager_ || residency_);
+    if (tape_table) {
         tape_cut();
         TapeStep st;
         st.kind = kTapeTable;
@@ -350,8 +366,8 @@ int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n
         st.a = (int32_t)slot;
         st.b = (int32_t)h;
         rec_->steps.push_back(st);
-        tape_pause(true);
     }
+    if (rec_) tape_pause(true);
     int rc = RAD_OK;
     if (!t.checked || t.full || !t.pend.empty()) rc = table_refresh(h, operand, t);
     if (rec_) tape_pause(false);
@@ -1512,13 +1528,28 @@ int Ctx::abort_step(rad_op h, int band, int dom, const IssuePlan& ip, int64_t n,
     const Resolved& r     = o.bands[(size_t)band].dom[dom];
     const char*     key   = o.ranged_key.empty() ? "n" : o.ranged_key.c_str();
 
-    /* Allocating is fine here: the step is already lost, and the diagnostic must be complete. */
+    /* Allocating is fine here: the step is already lost, and the diagnostic must be complete. The
+     * operands as issued say which one a dtype or shape refusal is about. */
+    std::string opds;
+    for (int i = 0; i < ip.args.n_t; ++i) {
+        const RadTensor& t = ip.args.t[i];
+        opds += i ? " " : "";
+        if (!t.data) {
+            opds += "null";
+            continue;
+        }
+        opds += rad_dtype_name(t.dtype);
+        opds += '[';
+        for (uint32_t d = 0; d < t.rank && d < RAD_MAX_RANK; ++d)
+            opds += (d ? "," : "") + std::to_string(t.shape[d]);
+        opds += ']';
+    }
     step_fail_ = fmt("kernel %s (%s, %s, %s domain) refused op '%s' at %s=%lld "
-                     "[band %s<=%lld] geometry {%s}: %s",
+                     "[band %s<=%lld] geometry {%s} operands {%s}: %s",
                      kname, pname, r.choice.empty() ? "no tunables" : r.choice.c_str(),
                      dom == RAD_DOMAIN_HOST ? "host" : "device",
                      o.op.c_str(), key, (long long)n, key,
-                     (long long)o.bands[(size_t)band].hi, r.geom.str().c_str(),
+                     (long long)o.bands[(size_t)band].hi, r.geom.str().c_str(), opds.c_str(),
                      rad_strerror(status));
 
     /* A kernel refusing at issue is a selection bug, not a runtime condition: the step fails
@@ -1595,6 +1626,11 @@ int rad_step_fail(RadCtx* c, const char* what) {
 }
 
 const RadBatch* rad_batch(RadCtx* c)      { return c ? static_cast<rad::Ctx*>(c)->batch() : nullptr; }
+
+const RadVideoGenCont* rad_video_gen_cont(RadCtx* c) {
+    const RadBatch* b = rad_batch(c);
+    return b && b->vgen_b ? &rad::VideoGenPass::of(b->vgen_b)->cont : nullptr;
+}
 
 int64_t rad::Ctx::kv_layer_index(rad_kvgroup g, int layer) const {
     if (g >= kv_.size() || !kv_[g].base || layer < 0) return -1;

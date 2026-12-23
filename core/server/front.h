@@ -107,12 +107,13 @@ public:
      * into a model passes empty members), in the same lock hold as the registration.
      * `cvec_names`: it has control-vector slots, so a request waking it may name one.
      * `max_model_len`: its configured context, which its card reports while no engine can
-     * (0: not configured, and the card says nothing until the model opens). */
+     * (0: not configured, and the card says nothing until the model opens).
+     * `request_defaults`: a JSON object of request fields (fill_defaults), or empty. */
     void add(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
              bool required, const std::vector<std::string>& members = {}, bool cvec_names = false,
              int64_t max_model_len = 0, bool balance = false,
              const std::string& declared_caps = {}, const LoraConfig& lora = {},
-             const std::string& metadata = {});
+             const std::string& metadata = {}, const std::string& request_defaults = {});
     /* True for a virtual name (which no fleet command -- load, park, unload, pin, unpin --
      * addresses). */
     bool is_virtual(const std::string& name) const;
@@ -129,6 +130,7 @@ public:
     struct Ask {
         int64_t width = 0, height = 0;   /* the output picture or frame */
         int64_t refs = 0;                /* pictures sent with it */
+        int64_t n = 0;                   /* images asked for */
         double  seconds = 0;             /* a video's length */
         bool    loras = false;
         bool    low = false;             /* `priority` below 0 */
@@ -142,6 +144,15 @@ public:
     /* A virtual id's card capabilities: the routed member's, with the limits fits() reads widened
      * to the widest among the members whose cards are known (`members`). */
     static std::string pool_caps(const std::string& routed, const std::vector<std::string>& members);
+    /* A name's request defaults (docs/MULTIMODEL.md, Request Defaults): each field of the JSON
+     * object `defaults` that an image or video request on `path` leaves out or null is set in
+     * place, in the JSON body or as a form field. A request through a virtual id is filled from
+     * the id, then from the member that serves it, so the id's fields win. Fields the endpoint
+     * does not take are skipped: size on an edit, which keeps its picture's size, and each API's
+     * own; a request that names its size, guidance or adapters in another of its fields keeps
+     * them (`width`, `true_cfg_scale`, `target`, <lora:...> tags), and `loras: []` asks for none.
+     * The recommended ranges are the card's alone. */
+    static void fill_defaults(HttpRequest* q, const std::string& path, const std::string& defaults);
     /* Forgets a model (hot reload removed it): requests for it are 404 from now on. Waits for its
      * leases like detach(). */
     void remove(const std::string& name, bool abort_waiters = false);
@@ -149,7 +160,8 @@ public:
     void update(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
                 bool required, bool cvec_names = false, int64_t max_model_len = 0,
                 const std::string& declared_caps = {}, bool reconfigured = false,
-                const LoraConfig& lora = {}, const std::string& metadata = {});
+                const LoraConfig& lora = {}, const std::string& metadata = {},
+                const std::string& request_defaults = {});
     /* Called when a request needs a Cold or Parked model, or a Failed one past its retry time, and
      * again on every wake-up while the request waits for it. It runs under the Front's lock, so it
      * must not block or call back into the Front; the fleet queues a load. */
@@ -182,9 +194,13 @@ public:
     void retry(const std::string& name);
     /* A Cold model is parked (its memory waits in host RAM), or no longer is. */
     void set_parked(const std::string& name, bool parked);
-    /* The load failed: requests waiting get `why` as a 503, and so do new ones until `retry_ms`
-     * from now; after that a request asks for a load again. */
-    void fail(const std::string& name, const std::string& why, int64_t retry_ms);
+    /* The load failed: requests waiting get `why` and `code` as their refusal, and so do new ones
+     * until `retry_ms` from now; after that a request asks for a load again. The code says what
+     * kind of failure it was: insufficient_memory or load_failed (503 with Retry-After: asking
+     * again may succeed), weights_unavailable or unsupported (500: it will not, until the
+     * operator acts). A request refused insufficient_memory that may wait past `retry_ms` waits
+     * instead, and asks for the load again then. */
+    void fail(const std::string& name, const std::string& why, const char* code, int64_t retry_ms);
     /* `s` serves the model `name` from now on. */
     void attach(const std::string& name, const std::vector<std::string>& aliases, Server* s);
     /* No new request reaches `name` (they wait for it to come back); returns once every response
@@ -264,6 +280,15 @@ public:
     /* GET /v1/loras for a generator that is not open, from its adapter files; none when the
      * model is open, takes no adapters, or is not yet known to be a generator. */
     std::optional<HttpResponse> cold_loras(const std::string& model);
+    /* A chat prompt's token count (the input_tokens and count_tokens routes) for a model that is
+     * not open and whose card says it chats, from `counter_`'s server; none when there is no such
+     * server or it refuses the request, which then loads the model as before. Not a use. */
+    std::optional<HttpResponse> cold_count(const HttpRequest& q, const std::string& model);
+    /* What counts a prompt's tokens for a model that is not open (Engine::prompt_server), by its
+     * name, or null. Called outside the Front's lock. */
+    void set_counter(std::function<std::shared_ptr<Server>(const std::string&)> f) {
+        counter_ = std::move(f);
+    }
     /* The per-model routes whose handlers answer the local operator keyless (the lora admin,
      * /diagnostics, /reset_prefix_cache, DELETE /sessions, /admin/control-vector). A refused
      * request that woke its model first churned the fleet for nothing -- wake, HF fetch,
@@ -284,6 +309,8 @@ public:
     bool caller_is_operator(const HttpRequest& q) const { return !operator_rule_ || operator_rule_(q); }
 
 private:
+    struct Entry;
+    static State shown(const Entry* e);
     struct Entry {
         std::string              name;
         std::vector<std::string> aliases;
@@ -297,14 +324,16 @@ private:
         int64_t                  spill = 0;         /* virtual: set_spill */
         bool                     room = false;      /* set_room */
         std::string              why;               /* State::Failed: the reason */
+        std::string              code;              /* State::Failed: its kind (fail) */
         std::string              caps;              /* what it does, from when it last opened */
         std::string              declared_caps;     /* capabilities configured before first load */
         std::string              cached_caps;       /* remembered from an earlier process */
-        const std::string& card_caps() const {
-            return !caps.empty() ? caps : !declared_caps.empty() ? declared_caps : cached_caps;
-        }
+        /* What its card says: the open engine's, else the cached ones with the declared ones
+         * over them. */
+        std::string card_caps() const;
         LoraConfig               lora;              /* --lora, --lora-dir: listed while not open */
         std::string              metadata;          /* add's metadata */
+        std::string              request_defaults;  /* add's request_defaults */
         uint64_t                 retry_ns = 0;      /* State::Failed: when a request may ask again */
         int64_t                  wait_ms = 0;
         bool                     required = false;
@@ -315,6 +344,7 @@ private:
         int64_t                  leases = 0;
         int64_t                  quiet_leases = 0;
         int64_t                  waiting = 0;
+        uint64_t                 wait_grace_ns = 0; /* bridges SSE keepalive slices between lease() calls */
         /* Leases taken under the name `name:adapter`, keyed by what the request put after the
          * colon. The Front knows no adapters -- it counts the name a request asked by, so the
          * suffix is just the name's tail. Only lease() fills this in; card reads, health reads
@@ -340,6 +370,9 @@ private:
      * `ask` (none: a request that asks nothing). Null when the pool names nothing the Front can
      * serve. `e` itself when ordinary. */
     Entry* routed_locked(Entry* e, const Ask* ask = nullptr) const;
+    /* fill_defaults from the member a request through a virtual id reached, after the id's own;
+     * not under mu_. */
+    void fill_member_defaults(HttpRequest* q, const std::string& model, const Entry* member);
     /* pool_caps() of a virtual id, from its members' cards as known now; under mu_. */
     std::string pool_caps_locked(const Entry* virt, const Entry* routed) const;
     /* Makes a leased request name the server it reached: `base:adapter` becomes the adapter's
@@ -389,6 +422,7 @@ private:
     std::function<bool(const HttpRequest&)>        operator_rule_;
     std::function<std::string(const std::string&)> describe_;
     std::function<std::string()>                   fleet_metrics_;
+    std::function<std::shared_ptr<Server>(const std::string&)> counter_;
 
     mutable std::mutex      mu_;
     /* Finished jobs, oldest first; their own lock, since one is answered without a model. */

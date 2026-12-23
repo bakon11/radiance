@@ -35,6 +35,7 @@ TEST(h3_probe_reports_deployment_bounds_and_rejects_impossible_canvases) {
     RadModelMeta meta{};
     RadArchProbe baseline{};
     REQUIRE_EQ(minimaxh3::probe(&meta, &baseline), RAD_OK);
+    CHECK_EQ(baseline.ar_slots_bounded, 1);
     CHECK_EQ(baseline.gen_video, 1);
     CHECK(baseline.gen_rows > 0);
     RadArchProbe capped{};
@@ -59,6 +60,7 @@ TEST(h3_probe_reports_deployment_bounds_and_rejects_impossible_canvases) {
 namespace {
 RadVideoGenDecl recorded_video{};
 int recorded_video_calls = 0;
+struct { int64_t max_long_chunks; int32_t long_overlap_chunks, keyframes_with_refs; } recorded_long{};
 
 std::string repeated_values(int count, int value) {
     std::string out = "[";
@@ -108,6 +110,11 @@ extern "C" int rad_declare_video_generator(RadBuilder*, const RadVideoGenDecl* d
     recorded_video.name = recorded_video.tmpl = nullptr;
     recorded_video.rungs = nullptr;
     ++recorded_video_calls;
+    return RAD_OK;
+}
+extern "C" int rad_video_long(RadBuilder*, int64_t max_long_chunks, int32_t long_overlap_chunks,
+                              int32_t keyframes_with_refs) {
+    recorded_long = { max_long_chunks, long_overlap_chunks, keyframes_with_refs };
     return RAD_OK;
 }
 
@@ -424,6 +431,51 @@ TEST(h3_rotated_w4a8_selects_matching_modulation_producers_or_refuses) {
         }
 }
 
+/* Rotated four-bit modulation projections (DenseQ w4a8i8_asym) and text encoder weights share the
+ * rotated int8 activation path and add their bias into the lane's modulation table. */
+TEST(h3_rotated_w4a8_conditioning_and_modulation_select_w4a8i8_asym) {
+    auto meta = h3_fixture();
+    auto encoding = rad_enc_affine(RAD_U4, RAD_F16, 1, 128);
+    rad_enc_copy_str(encoding.transform, "fwht128");
+    rad_enc_add_plane(&encoding, "zero", RAD_U8, 1, 128);
+    for (int world : {1, 2}) for (int rank = 0; rank < world; ++rank) {
+        RadBuilder builder;
+        for (const char* projection : {"attn_qkv", "attn_output", "ffn_gate_up", "ffn_down"}) {
+            for (int l = 0; l < 50; ++l)
+                builder.encs.push_back({"te.blk." + std::to_string(l) + "." + projection + ".weight",
+                                        encoding});
+            for (int l = 0; l < 2; ++l)
+                builder.encs.push_back({"ref.blk." + std::to_string(l) + "." + projection + ".weight",
+                                        encoding});
+        }
+        for (int md = 0; md < 3; ++md)
+            builder.encs.push_back({"dit.blk.0.ada" + std::to_string(md) + ".weight", encoding});
+        h3_encodings(builder);
+        auto ctx = build_ctx(rank, world);
+        ctx.max_tok = 1000000;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        const auto& model = minimaxh3::g_model[rad_build_slot(&ctx)];
+        CHECK(model.te_i8);
+        CHECK_EQ(model.te_g8, 128);
+        CHECK(model.ref_i8);
+        CHECK_EQ(model.ref_g8, 128);
+        CHECK(model.ada_i8);
+        CHECK_EQ(model.ada_g8, 128);
+        const auto* te_gemm = builder.op_of(model.te[0].qkv.op);
+        REQUIRE(te_gemm);
+        CHECK_EQ(pstr(te_gemm, "dtype"), std::string("w4a8i8_asym"));
+        const auto* ada_quant = builder.op_of(model.q_temb.op);
+        REQUIRE(ada_quant);
+        CHECK_EQ(ada_quant->op, std::string("had_quant_act_i8g"));
+        const auto* ada_gemm = builder.op_of(model.dit[0].op_ada[0]);
+        REQUIRE(ada_gemm);
+        CHECK_EQ(pstr(ada_gemm, "dtype"), std::string("w4a8i8_asym"));
+        const auto* ada_bias = builder.op_of(model.dit[0].op_ada_b[0]);
+        REQUIRE(ada_bias);
+        CHECK_EQ(ada_bias->op, std::string("table_add"));
+    }
+}
+
 /* Reference clips and pictures use the same device encoder graph on every rank. */
 TEST(h3_reference_encoder_issues_complete_device_geometry_on_each_rank) {
     for (bool same_final_width : {false, true}) {
@@ -526,6 +578,581 @@ TEST(h3_audio_decoder_declares_the_weight_names_baked_containers_hold) {
     CHECK(has("aud.s0.amp2.d2.conv2.bias"));
     /* The checkpoint module's name must not leak into the declared schema. */
     for (const auto& n : aud) CHECK(n.rfind("aud.activation_post", 0) != 0);
+}
+
+/* ---- MiniMax-H3-Image: the same container family, served as an image generator. */
+namespace {
+MetaKV h3_image_fixture() {
+    MetaKV meta = h3_fixture();
+    meta.set("pipeline._class_name", "MiniMaxH3ImageModularPipeline")
+        .set("pipeline.sample_sigmas", "[1.0,0.9675236940383911,0.8875485062599182,0.75,"
+                                       "0.5327739119529724,0.23200887441635132,0.0]")
+        .set("transformer.num_pdd_heads", "6").set("transformer.patch_size", "[1,2,2]")
+        .set("vae.decoder_num_attention_heads", "16").set("vae.decoder_rope_dim_ratio", "0.5")
+        .set("vision_start_token_id", "151652").set("vision_end_token_id", "151653");
+    return meta;
+}
+// Issues past their op's declared range, which the runtime aborts on (core/runtime/issue.cpp).
+size_t issues_past_range(const RadBuilder& builder, const RadCtx& c) {
+    size_t bad = 0;
+    for (const auto& issue : c.issues) {
+        const RecOp* op = builder.op_of(issue.op);
+        const int64_t n = issue.n == RAD_N_BATCH ? c.batch->n_tok : issue.n;
+        if (!op) continue;
+        for (const auto& p : op->p)
+            if (p.kind == RAD_P_RANGE && (n < p.ival || n > p.ihi)) {
+                std::fprintf(stderr, "  %s issued at %lld, declared %lld..%lld\n", op->op.c_str(),
+                             (long long)n, p.ival, p.ihi);
+                ++bad;
+            }
+    }
+    return bad;
+}
+// A missing buffer fails the check and reads as one of no shape.
+const RecBuf* image_buffer(const RadBuilder& builder, const char* name) {
+    static const RecBuf missing{};
+    const RecBuf* buffer = named_buffer(builder, name);
+    CHECK(buffer != nullptr);
+    return buffer ? buffer : &missing;
+}
+}
+
+TEST(h3_image_declares_a_six_step_generator_with_a_head_a_step) {
+    auto meta = h3_image_fixture();
+    RadBuilder builder;
+    h3_encodings(builder);
+    auto ctx = build_ctx(); ctx.max_tok = 1000000;
+    const int before = recorded_video_calls;
+    REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+    CHECK_EQ(recorded_video_calls, before);
+    const RadGeneratorDecl& d = builder.generator;
+    CHECK_EQ(builder.generator_name, std::string("minimax-h3-image"));
+    CHECK_EQ(d.layout, RAD_GEN_LAYOUT_JOINT_STEP);
+    CHECK_EQ(d.latent_scale, 32);
+    CHECK_EQ(d.latent_channels, 96);
+    CHECK_EQ(d.default_width, 2048);
+    CHECK_EQ(d.default_height, 2048);
+    CHECK_EQ(d.max_tokens, 5024 * 3360 / 1024);
+    CHECK_EQ(d.max_lanes, 1);
+    CHECK_EQ(d.default_cfg, 1.0);
+    /* The reference's canvas and short-edge sizing; 4:1 references at most. */
+    CHECK_EQ(d.min_gen_area, 2048 * 2048);
+    CHECK_EQ(d.ref_short_min, 1024);
+    CHECK_EQ(d.ref_short_max, 2048);
+    CHECK_EQ(d.ref_area, 2048 * 8192);
+    CHECK_EQ(d.ref_crop_top_left, 1);
+    CHECK_EQ(d.vit_short_min, 1024);
+    CHECK_EQ(d.vit_short_max, 1024);
+    /* The terminal 0 is the core's. */
+    REQUIRE_EQ(d.n_sigmas, 6);
+    CHECK_EQ(d.image_out, (rad_buf)(image_buffer(builder, "frames_out") - builder.bufs.data() + 1));
+    const auto& model = minimaxh3::g_model[rad_build_slot(&ctx)];
+    REQUIRE_EQ(model.sigmas.size(), (size_t)6);
+    CHECK_EQ(model.sigmas[3], 0.75);
+    CHECK_EQ(model.op_pdd.size(), (size_t)6);
+    /* Every step's row of the modulation tables, three cells a block. */
+    const int64_t L = model.gd.n_layer;
+    CHECK_EQ(image_buffer(builder, "lane.ada")->d.shape[0], 6);
+    CHECK_EQ(image_buffer(builder, "lane.ada")->d.shape[1], L * 3 * model.Ws);
+    CHECK_EQ(image_buffer(builder, "lane.nout")->d.shape[1], 3 * 2 * model.D);
+    /* The decoder: 1024 wide, a 2D rotary of two 8-frequency sections, 32 tiles a run. */
+    CHECK_EQ(model.vdim, 1024);
+    CHECK_EQ(image_buffer(builder, "vae.pos")->d.shape[1],
+             std::min<int64_t>(model.tpr, minimaxh3::kImgDecTiles) * minimaxh3::kImgPeriod);
+    CHECK_EQ(pstr(builder.op_of(model.vit[0].op_qkr), "sections"), std::string("8 8"));
+    CHECK_EQ(image_buffer(builder, "frames_out")->d.shape[0], 5024 * 3360);
+    /* No soundtrack, no video head. */
+    for (const auto& w : builder.weights) {
+        CHECK(w.name.rfind("aud.", 0) != 0);
+        CHECK(w.name != "dit.video_out.weight");
+    }
+    /* The blocks' adapter names land on the tensors the plugin maps, as MiniMax-H3's do. */
+    std::set<std::string> sources;
+    for (const RecMap& map : builder.maps) for (const std::string& x : map.src) sources.insert(x);
+    int block_aliases = 0;
+    for (const auto& alias : builder.lora_aliases) {
+        if (alias.from.rfind("blocks.#.", 0) != 0 || alias.to.find("gate_compress") != std::string::npos)
+            continue;
+        std::string to = alias.native + alias.to;
+        to.replace(to.find('#'), 1, "0");
+        CHECK(sources.count(to + ".weight"));
+        ++block_aliases;
+    }
+    CHECK_EQ(block_aliases, 8);
+}
+
+TEST(h3_image_packs_its_text_references_and_image) {
+    using namespace minimaxh3;
+    const int64_t S = 6;
+    /* t2i: the prompt, then the image's 2x2 patches on the time after it. */
+    ImgCond t2i;
+    t2i.n_text = 10;
+    Ref2VAPack p;
+    Ref2VAModGroups g;
+    REQUIRE(img_pack(t2i, 64, 48, S, &p, &g, true));
+    CHECK_EQ(p.rows, 10 + 32 * 24);
+    CHECK_EQ(p.segs.back().start, 10);
+    CHECK_EQ(p.pos[(size_t)p.rows - 1], 10.0f);
+    REQUIRE_EQ(g.md.size(), (size_t)2);
+    CHECK_EQ(g.md[0], 1);
+    CHECK_EQ(g.md[1], 0);
+    CHECK_EQ(g.r0[1], 0);
+    /* An edit: two pictures' vision tokens in the prompt read the image's cell, the references
+     * after it the pinned one, each a time of its own. */
+    ImgCond edit;
+    edit.n_text = 300;
+    edit.runs = { { 3, 100, 0 }, { 150, 250, 0 } };
+    edit.refs = { { kR2VRefImage, 16, 16, 1, 0 }, { kR2VRefImage, 32, 16, 1, 0 } };
+    REQUIRE(img_pack(edit, 32, 32, S, &p, &g, true));
+    CHECK_EQ(p.rows, 300 + 64 + 128 + 256);
+    CHECK_EQ(p.segs.back().start, 300 + 64 + 128);
+    REQUIRE_EQ(g.md.size(), (size_t)3);
+    CHECK_EQ(g.r0[2], 2 * S);
+    CHECK_EQ(g.col.back(), g.col[1]);
+    CHECK_EQ(p.pos[300], 300.0f);
+    CHECK_EQ(p.pos[300 + 64], 301.0f);
+    CHECK_EQ(p.pos[(size_t)p.rows - 1], 302.0f);
+}
+
+TEST(h3_image_passes_issue_on_every_rank_and_refuse_guidance_and_long_prompts) {
+    for (int world : {1, 2}) for (int rank = 0; rank < world; ++rank) {
+        auto meta = h3_image_fixture();
+        RadBuilder builder;
+        h3_encodings(builder);
+        auto ctx = build_ctx(rank, world); ctx.max_tok = 1000000;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        const auto& model = minimaxh3::g_model[rad_build_slot(&ctx)];
+
+        const int32_t T = 12, side = 512, nimg = (side / 32) * (side / 32), R = T + nimg;
+        std::vector<int32_t> tokens(T, 7), positions(T), cu = { 0, T }, step_cu = { 0, R };
+        for (int32_t i = 0; i < T; ++i) positions[(size_t)i] = i;
+        RadGenBatch cond{};
+        cond.rows = T;
+        cond.tokens_h = tokens.data();
+        RadBatch cb{};
+        cb.gen = RAD_GEN_PASS_COND; cb.gen_b = &cond;
+        cb.n_tok = T; cb.n_seq = 1;
+        cb.token_ids = tokens.data(); cb.positions = positions.data(); cb.cu_seqlens = cu.data();
+        RadCtx c0; c0.b = &builder; c0.batch = &cb; c0.rank = rank; c0.world = world;
+        minimaxh3::step(&c0, &cb);
+        CHECK(c0.step_fail.empty());
+
+        std::vector<int32_t> entry = { T, side, side, 0 }, lane = { 0 }, flags = { 1 }, step = { 2 };
+        std::vector<int32_t> img_cu = { 0, nimg };
+        std::vector<float> sigma = { 0.75f }, sigma_next = { 0.5327739f };
+        std::vector<uint32_t> seed = { 1, 0 };
+        RadGenBatch den{};
+        den.entry_h = entry.data(); den.lane = lane.data(); den.lane_dh = lane.data();
+        den.flags = flags.data(); den.step = step.data(); den.img_cu = img_cu.data();
+        den.sigma = sigma.data(); den.sigma_next = sigma_next.data(); den.seed = seed.data();
+        den.n_img = nimg;
+        RadBatch db{};
+        db.gen = RAD_GEN_PASS_DENOISE; db.gen_b = &den;
+        db.n_tok = R; db.n_seq = 1; db.cu_seqlens = step_cu.data();
+        RadCtx c1; c1.b = &builder; c1.batch = &db; c1.rank = rank; c1.world = world;
+        minimaxh3::step(&c1, &db);
+        CHECK(c1.step_fail.empty());
+        /* Every step's head runs; the step's is picked by the device's step index, and so are its
+         * table row and timestep, which the sampler reads. */
+        int heads = 0;
+        bool picked = false, sampled = false;
+        for (const auto& issue : c1.issues) {
+            for (rad_op op : model.op_pdd) heads += issue.op == op;
+            if (issue.op == model.op_gpdd) picked = issue.opd[1].raw == (const void*)step.data();
+            if (issue.op == model.op_ev) sampled = issue.opd[1].kind == RAD_OPK_BUF;
+        }
+        CHECK_EQ(heads, 6);
+        CHECK(picked);
+        CHECK(sampled);
+
+        RadGenBatch dec{};
+        dec.dec_height = side; dec.dec_width = side;
+        RadBatch xb{};
+        xb.gen = RAD_GEN_PASS_DECODE; xb.gen_b = &dec;
+        RadCtx c2; c2.b = &builder; c2.batch = &xb; c2.rank = rank; c2.world = world;
+        minimaxh3::step(&c2, &xb);
+        CHECK(c2.step_fail.empty());
+        CHECK_EQ(issue_of(builder, c2, "patch_unfold")->opd[0].handle, model.b_vstate);
+        CHECK_LINT(builder, &c0, &c1, &c2);
+        /* A preview decodes the step's clean estimate. */
+        dec.dec_preview = 1;
+        RadCtx c3; c3.b = &builder; c3.batch = &xb; c3.rank = rank; c3.world = world;
+        minimaxh3::step(&c3, &xb);
+        CHECK(c3.step_fail.empty());
+        CHECK_EQ(issue_of(builder, c3, "patch_unfold")->opd[0].handle, model.b_lprev);
+        CHECK_LINT(builder, &c0, &c1, &c3);
+        /* 1152 x 864's canvas: 108 tiles, more than one run of the decoder a rank. */
+        dec.dec_preview = 0;
+        dec.dec_height = 1760; dec.dec_width = 2368;
+        RadCtx c4; c4.b = &builder; c4.batch = &xb; c4.rank = rank; c4.world = world;
+        minimaxh3::step(&c4, &xb);
+        CHECK(c4.step_fail.empty());
+        CHECK_LINT(builder, &c4);
+
+        cond.branch = 1;
+        RadCtx guided; guided.b = &builder; guided.batch = &cb; guided.rank = rank; guided.world = world;
+        minimaxh3::step(&guided, &cb);
+        CHECK(!guided.step_fail.empty());
+        cond.branch = 0;
+        std::vector<int32_t> longer(4097, 7);
+        cond.rows = 4097; cond.tokens_h = longer.data();
+        cb.n_tok = 4097; cb.token_ids = longer.data();
+        RadCtx refused; refused.b = &builder; refused.batch = &cb;
+        refused.rank = rank; refused.world = world;
+        minimaxh3::step(&refused, &cb);
+        CHECK(refused.step_fail.find("4096 tokens") != std::string::npos);
+    }
+}
+
+/* An edit: two reference pictures, one larger than an encoder tile, through the VAE encoder at
+ * the conditioning pass, their latents read by every step after the prompt; and with images
+ * bounded to fewer rows than the references have. */
+TEST(h3_image_edit_encodes_its_references_and_steps_over_them) {
+    for (const int64_t max_px : { (int64_t)0, (int64_t)256 * 256 }) {
+        auto meta = h3_image_fixture();
+        meta.set("vision_config.depth", "3").set("vision_config.hidden_size", "128")
+            .set("vision_config.num_heads", "4").set("vision_config.intermediate_size", "256")
+            .set("vision_config.patch_size", "16").set("vision_config.temporal_patch_size", "2")
+            .set("vision_config.in_channels", "3").set("vision_config.spatial_merge_size", "2")
+            .set("vision_config.out_hidden_size", "256")
+            .set("vision_config.num_position_embeddings", "16")
+            .set("vision_config.deepstack_visual_indexes", "0 1 2");
+        RadBuilder builder;
+        h3_encodings(builder);
+        builder.encs.push_back({"v.patch.weight", rad_enc_plain(RAD_BF16)});
+        auto ctx = build_ctx(); ctx.max_tok = 1000000; ctx.max_enc_patches = 4 * 4505;
+        ctx.gen_max_pixels = max_px;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        const auto& model = minimaxh3::g_model[rad_build_slot(&ctx)];
+        REQUIRE(model.media);
+        REQUIRE(model.venc);
+        CHECK_EQ(builder.generator.max_refs, 4);
+
+        /* "Picture 1: " <start> pads <end>, twice, then the prompt. */
+        std::vector<int32_t> tokens;
+        for (int pic = 0; pic < 2; ++pic) {
+            tokens.insert(tokens.end(), 4, 7);
+            tokens.push_back(151652);
+            tokens.insert(tokens.end(), 6, 151655);
+            tokens.push_back(151653);
+        }
+        tokens.insert(tokens.end(), 5, 7);
+        const int32_t T = (int32_t)tokens.size();
+        const int32_t refs = (512 / 32) * (512 / 32) + (256 / 32) * (128 / 32);
+        std::vector<int32_t> positions(T), cu = { 0, T }, seg_h = { 0, T, T + refs };
+        for (int32_t i = 0; i < T; ++i) positions[(size_t)i] = i;
+        std::vector<int32_t> px_h = { 0, 512, 512, 512 * 512, 256, 128 };
+        std::vector<uint16_t> px((size_t)3 * (512 * 512 + 256 * 128));
+        RadGenBatch cond{};
+        cond.rows = T + refs; cond.n_seg = 2; cond.seg_h = seg_h.data();
+        cond.n_px = 2; cond.px = px.data(); cond.px_h = px_h.data();
+        cond.tokens_h = tokens.data();
+        RadBatch cb{};
+        cb.gen = RAD_GEN_PASS_COND; cb.gen_b = &cond;
+        cb.n_tok = T; cb.n_seq = 1;
+        cb.token_ids = tokens.data(); cb.positions = positions.data(); cb.cu_seqlens = cu.data();
+        RadCtx c0; c0.b = &builder; c0.batch = &cb;
+        minimaxh3::step(&c0, &cb);
+        REQUIRE(c0.step_fail.empty());
+        const auto& ic = model.icond;
+        REQUIRE_EQ(ic.runs.size(), (size_t)2);
+        CHECK_EQ(ic.runs[1].start, 16);
+        CHECK_EQ(ic.runs[1].end, 24);
+        REQUIRE_EQ(ic.refs.size(), (size_t)2);
+        CHECK_EQ(ic.refs[1].lat_h, 16);
+        CHECK_EQ(ic.refs[1].lat_w, 8);
+        int tiled = 0, folds = 0;
+        for (const auto& issue : c0.issues) {
+            tiled += issue.op == model.op_vt_join;
+            folds += issue.op == model.op_ve_fold;
+        }
+        CHECK_EQ(tiled, 1);
+        CHECK_EQ(folds, 2);
+
+        const int32_t side = 256, nimg = (side / 32) * (side / 32), R = T + refs + nimg;
+        std::vector<int32_t> entry = { T + refs, side, side, 0 }, lane = { 0 }, flags = { 0 };
+        std::vector<int32_t> step = { 5 }, img_cu = { 0, nimg }, step_cu = { 0, R };
+        std::vector<float> sigma = { 0.232f }, sigma_next = { 0.0f };
+        std::vector<uint32_t> seed = { 1, 0 };
+        RadGenBatch den{};
+        den.entry_h = entry.data(); den.lane = lane.data(); den.lane_dh = lane.data();
+        den.flags = flags.data(); den.step = step.data(); den.img_cu = img_cu.data();
+        den.sigma = sigma.data(); den.sigma_next = sigma_next.data(); den.seed = seed.data();
+        den.n_img = nimg;
+        RadBatch db{};
+        db.gen = RAD_GEN_PASS_DENOISE; db.gen_b = &den;
+        db.n_tok = R; db.n_seq = 1; db.cu_seqlens = step_cu.data();
+        RadCtx c1; c1.b = &builder; c1.batch = &db;
+        minimaxh3::step(&c1, &db);
+        CHECK(c1.step_fail.empty());
+        bool augmented = false;
+        for (const auto& issue : c1.issues)
+            if (issue.op == model.op_irefaug) augmented = issue.n == refs;
+        CHECK(augmented);
+        if (max_px) CHECK(model.maxV < refs);
+        CHECK_EQ(issues_past_range(builder, c0) + issues_past_range(builder, c1), (size_t)0);
+        CHECK_LINT(builder, &c0, &c1);
+    }
+}
+
+TEST(h3_image_probe_bounds_its_step_and_vision_patches) {
+    auto meta = h3_image_fixture();
+    RadArchProbe probe{};
+    REQUIRE_EQ(minimaxh3::probe(meta.meta(), &probe), RAD_OK);
+    CHECK_EQ(probe.ar_slots_bounded, 1);
+    CHECK_EQ(probe.gen_video, 0);
+    CHECK_EQ(probe.gen_rows, minimaxh3::img_step_rows(5024 * 3360, 4));
+    CHECK(probe.gen_patches >= 4 * 1024 * 1024 / 256);
+}
+
+TEST(h3_comfyui_and_transformer_ref_layouts_map_expected_sources) {
+    auto find_map = [](const RadBuilder& b, const char* decl) -> const RecMap* {
+        for (const RecMap& m : b.maps)
+            if (m.declared == decl) return &m;
+        return nullptr;
+    };
+
+    /* 1. Diffusers transformer_ref/ selection (even when transformer.* keys are absent). */
+    {
+        auto base = h3_fixture();
+        RadModelMeta raw = *base.meta();
+        raw.n_kv = 0; raw.kv_key = nullptr; raw.kv_val = nullptr;
+        MetaKV meta(raw);
+        for (int64_t i = 0; i < base.meta()->n_kv; ++i) {
+            std::string k = base.meta()->kv_key[i];
+            if (k.starts_with("transformer.")) k = "transformer_ref." + k.substr(12);
+            meta.set(k.c_str(), base.meta()->kv_val[i]);
+        }
+        meta.set("minimaxh3.transformer", "transformer_ref");
+        RadBuilder builder;
+        h3_encodings(builder);
+        RadBuildCtx ctx = build_ctx();
+        ctx.max_tok = 1000000;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        const RecMap* qkv = find_map(builder, "dit.blk.0.attn_qkv.weight");
+        const RecMap* ctxm = find_map(builder, "ref.ctx.weight");
+        REQUIRE(qkv && ctxm);
+        REQUIRE_EQ(qkv->src.size(), (size_t)3);
+        CHECK_EQ(qkv->src[0], std::string("transformer_ref.transformer_blocks.0.attn.to_q.weight"));
+        CHECK_EQ(ctxm->src[0], std::string("transformer_ref.context_embedder.weight"));
+        REQUIRE_EQ(builder.lora_roots.size(), (size_t)1);
+        CHECK_EQ(builder.lora_roots[0].first, std::string("transformer_ref."));
+        CHECK(!builder.lora_aliases.empty());
+    }
+
+    /* 2. ComfyUI layout, both full timestep MLP and pruned curve-form (adaln_t_table). */
+    for (bool curve : { false, true }) {
+        auto meta = h3_fixture();
+        meta.set("minimaxh3.transformer_layout", "comfy")
+            .set("minimaxh3.transformer_prefix", "model.diffusion_model.");
+        if (curve) {
+            meta.set("transformer.adaln_curve_grid", "1025")
+                .set("transformer.time_embed_dim", "8");
+        }
+        RadBuilder builder;
+        h3_encodings(builder);
+        RadBuildCtx ctx = build_ctx();
+        ctx.max_tok = 1000000;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        const RecMap* qkv = find_map(builder, "dit.blk.0.attn_qkv.weight");
+        const RecMap* ffn = find_map(builder, "dit.blk.0.ffn_gate_up.weight");
+        const RecMap* vout = find_map(builder, "dit.video_out.weight");
+        REQUIRE(qkv && ffn && vout);
+        CHECK_EQ(qkv->mode, (int)RAD_MAP_COPY);
+        CHECK_EQ(qkv->src[0], std::string("model.diffusion_model.blocks.0.attn.qkv_proj.weight"));
+        CHECK_EQ(ffn->mode, (int)RAD_MAP_COPY);   /* already [gate | value], no row swap */
+        CHECK_EQ(ffn->src[0], std::string("model.diffusion_model.blocks.0.mlp.fc1.weight"));
+        CHECK_EQ(vout->src[0], std::string("model.diffusion_model.final_layer.video_out.weight"));
+        if (curve) {
+            const RecMap* tab = find_map(builder, "tmb.table");
+            REQUIRE(tab);
+            CHECK_EQ(tab->src[0], std::string("model.diffusion_model.adaln_t_table"));
+        } else {
+            const RecMap* t1 = find_map(builder, "tmb.l1.weight");
+            REQUIRE(t1);
+            CHECK_EQ(t1->src[0], std::string("model.diffusion_model.time_embedder.proj_in.weight"));
+        }
+        REQUIRE_EQ(builder.lora_roots.size(), (size_t)1);
+        CHECK_EQ(builder.lora_roots[0].first, std::string("model.diffusion_model."));
+        CHECK(builder.lora_aliases.empty());
+    }
+}
+
+TEST(h3_declaration_advertises_long_video_and_keyframes_with_refs) {
+    auto meta = h3_fixture();
+    {
+        RadBuilder builder;
+        h3_encodings(builder);
+        auto ctx = build_ctx();
+        ctx.max_tok = 1000000;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        CHECK_EQ(recorded_video.max_chunks, minimaxh3::kMaxChunks);
+        CHECK_EQ(recorded_long.max_long_chunks, minimaxh3::kMaxLongChunks);
+        CHECK_EQ(recorded_long.long_overlap_chunks, minimaxh3::kLongOverlapChunks);
+        CHECK_EQ(recorded_long.keyframes_with_refs, 1);
+        CHECK_EQ(recorded_video.max_mod_cells, minimaxh3::kMaxSegs);
+    }
+    {
+        /* Without the video VAE encoder, keyframes_with_refs stays off. */
+        RadBuilder builder;
+        builder.encs.push_back({"dit.blk.", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128)});
+        auto ctx = build_ctx();
+        ctx.max_tok = 1000000;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        CHECK_EQ(recorded_long.keyframes_with_refs, 0);
+        CHECK_EQ(recorded_long.max_long_chunks, minimaxh3::kMaxLongChunks);
+    }
+}
+
+TEST(h3_keyframe_slots_do_not_alias_refs_and_support_continuation_parts) {
+    using namespace minimaxh3;
+    std::vector<int64_t> used;
+    for (int32_t s = 1; s <= 9; ++s) used.push_back(venc_slot_row(RAD_ENC_IMAGE, s));
+    for (int32_t s = 1; s <= 3; ++s) used.push_back(venc_slot_row(RAD_ENC_VIDEO, s));
+    for (int32_t s = 1; s <= 2; ++s) {
+        const int64_t r = venc_slot_row(RAD_ENC_KEYFRAME, s);
+        CHECK(r >= 0);
+        CHECK(r + kEncSlotRowsV <= (int64_t)kEncSlotsV * kEncSlotRowsV);
+        for (int64_t other : used) CHECK(r != other);
+        used.push_back(r);
+    }
+    CHECK_EQ(venc_slot_row(RAD_ENC_KEYFRAME, 3), (int64_t)-1);
+
+    /* Paired continuation keyframe + last_frame + guide_audio + ref_image_1. */
+    const RadVideoGeom g{ 32, 124, 37, 16, 16, 207 };
+    const std::vector<int32_t> tab = {
+        1, 3,
+        RAD_VREF_PICTURE, 1, 8, 8, 1, 0,
+        0, 12, 65,
+        123, 1, 0,
+        60, 0, 40,
+        0
+    };
+    Ref2VAPack p;
+    REQUIRE(ref_pack_of(&g, tab.data(), &p, false));
+    std::vector<RefPart> parts;
+    ref_parts(tab.data(), &parts, true);
+    REQUIRE_EQ(parts.size(), (size_t)5);
+    CHECK_EQ(parts[0].cont, 1);
+    CHECK_EQ(parts[0].audio, 0);
+    CHECK_EQ(parts[1].cont, 1);
+    CHECK_EQ(parts[1].audio, 1);
+    CHECK_EQ(parts[2].cont, 0);
+    CHECK_EQ(parts[2].audio, 0);
+    CHECK_EQ(parts[2].row, venc_slot_row(RAD_ENC_KEYFRAME, 1));
+    CHECK_EQ(parts[3].cont, 0);
+    CHECK_EQ(parts[3].audio, 1);
+    CHECK_EQ(parts[3].row, aenc_slot_row(RAD_ENC_GUIDE, 1));
+    CHECK_EQ(parts[4].cont, 0);
+    CHECK_EQ(parts[4].audio, 0);
+    CHECK_EQ(parts[4].row, venc_slot_row(RAD_ENC_IMAGE, 1));
+}
+
+TEST(h3_continuation_passes_issue_and_lint_cleanly) {
+    using namespace minimaxh3;
+    auto meta = h3_fixture();
+    meta.set("latent_upscaler._class_name", "LatentResizer3D")
+        .set("latent_upscaler.channels", "32")
+        .set("latent_upscaler.embed_dim", "16")
+        .set("latent_upscaler.norm_num_groups", "8")
+        .set("latent_upscaler.in_blocks", "1")
+        .set("latent_upscaler.out_blocks", "1")
+        .set("latent_upscaler.temporal_every", "1")
+        .set("latent_upscaler.temporal_kernel", "3")
+        .set("latent_upscaler.conv_kernel_size", "3")
+        .set("latent_upscaler.scale_range", "[1.0, 2.0]")
+        .set("latent_upscaler.latent_normalization.mean", repeated_values(24, 0).c_str())
+        .set("latent_upscaler.latent_normalization.std", repeated_values(24, 1).c_str());
+    RadBuilder builder;
+    h3_encodings(builder);
+    auto ctx = build_ctx();
+    ctx.max_tok = 1000000;
+    REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+    const auto& model = g_model[rad_build_slot(&ctx)];
+    REQUIRE(model.ups);
+
+    const int32_t n_text = 8, lat_frames = 12, lat_h = 8, lat_w = 8, n_audio = 60;
+    const int32_t ov_lat = 7, ov_aud = 35;
+    const RadVideoGeom geom{ n_text, 39, lat_frames, lat_h, lat_w, n_audio };
+    /* 1 ref image + 1 paired continuation keyframe. */
+    const std::vector<int32_t> tab = {
+        1, 1,
+        RAD_VREF_PICTURE, 1, 4, 4, 1, 0,
+        0, ov_lat, ov_aud,
+        0
+    };
+    Ref2VAPack pack;
+    REQUIRE(ref_pack_of(&geom, tab.data(), &pack, false));
+    Ref2VAModGroups grp;
+    ref2va_mod_groups(pack, 2, {}, &grp);
+    std::vector<int32_t> seg_cu, mod_cu;
+    for (const Ref2VASeg& s : pack.segs) seg_cu.push_back((int32_t)s.start);
+    seg_cu.push_back((int32_t)pack.rows);
+    for (int64_t x : grp.bound) mod_cu.push_back((int32_t)x);
+    for (int c : grp.col) mod_cu.push_back((int32_t)c);
+
+    const int64_t fpp = (lat_h / kPatch) * (lat_w / kPatch);
+    const int64_t vrows = (int64_t)lat_frames * fpp;
+    const int64_t arows = kAudioCh * n_audio;
+    std::vector<int32_t> lat_cu = { 0, (int32_t)vrows, 0, (int32_t)arows };
+    std::vector<int32_t> geom_d(RAD_VGEOM_N, 0), lane_d = { 0 }, first_y = { 1 }, first_n = { 0 };
+    std::vector<int32_t> cu_cond = { 0, n_text }, cu_step = { 0, (int32_t)pack.rows };
+    std::vector<int32_t> pos_tok(n_text);
+    for (int32_t i = 0; i < n_text; ++i) pos_tok[(size_t)i] = i;
+    std::vector<float> t_vid = { 1000.0f, 500.0f }, t_aud = { 1000.0f, 500.0f };
+    std::vector<float> sched(16, 0.5f);
+    sched[3] = 0.0f; sched[7] = 0.0f;
+    std::vector<uint32_t> seed = { 1, 0, 2, 0 };
+    std::vector<float> weights(256, 0.5f);
+
+    /* 1. Tables-only VCOND on continuation window (skips prompt LLM). */
+    RadVideoGenBatch vc{};
+    vc.lane = 0; vc.geom = geom; vc.geom_d = geom_d.data(); vc.lane_d = lane_d.data();
+    vc.n_steps = 2; vc.t_video = t_vid.data(); vc.t_audio = t_aud.data();
+    vc.ref_tab = tab.data();
+    RadVideoGenCont wc{};
+    wc.cond_tables_only = 1;
+    RadBatch b_cond{};
+    b_cond.gen = RAD_GEN_PASS_VCOND; b_cond.n_tok = n_text; b_cond.n_seq = 1;
+    b_cond.positions = pos_tok.data(); b_cond.cu_seqlens = cu_cond.data(); b_cond.vgen_b = &vc;
+    RadCtx r_cond{}; r_cond.b = &builder; r_cond.batch = &b_cond; r_cond.vgen_cont = &wc;
+    minimaxh3::step(&r_cond, &b_cond);
+    CHECK(r_cond.step_fail.empty());
+
+    /* 2. Continuation VSTEP at step 0 (copies clean tail + cond_aug, projects cont keyframe). */
+    RadVideoGenBatch vs0{};
+    vs0.lane = 0; vs0.geom = geom; vs0.geom_d = geom_d.data(); vs0.lane_d = lane_d.data();
+    vs0.first_d = first_y.data(); vs0.seg_cu = seg_cu.data(); vs0.lat_cu = lat_cu.data();
+    vs0.mod_cu = mod_cu.data(); vs0.ref_tab = tab.data(); vs0.step = 0; vs0.n_steps = 2;
+    vs0.sched = sched.data(); vs0.pos = pack.pos.data(); vs0.seed = seed.data();
+    RadVideoGenCont ws0{};
+    ws0.cont_has_cond = 1;
+    ws0.cont_src_v = (int32_t)(5 * fpp); ws0.cont_copy_v = (int32_t)(ov_lat * fpp);
+    ws0.cont_src_a = 25; ws0.cont_copy_a = ov_aud; ws0.cont_prev_audio = n_audio;
+    RadBatch b_s0{};
+    b_s0.gen = RAD_GEN_PASS_VSTEP; b_s0.n_tok = pack.rows; b_s0.n_seq = 1;
+    b_s0.cu_seqlens = cu_step.data(); b_s0.vgen_b = &vs0;
+    RadCtx r_s0{}; r_s0.b = &builder; r_s0.batch = &b_s0; r_s0.vgen_cont = &ws0;
+    minimaxh3::step(&r_s0, &b_s0);
+    CHECK(r_s0.step_fail.empty());
+
+    /* 3. Continuation VSTEP at final step (blends saved clean tail into denoised head). */
+    RadVideoGenBatch vs1 = vs0;
+    vs1.first_d = first_n.data(); vs1.step = 1;
+    RadVideoGenCont ws1 = ws0;
+    ws1.cont_copy_v = 0; ws1.cont_copy_a = 0;
+    ws1.cont_blend_v = ov_lat; ws1.cont_blend_a = ov_aud;
+    ws1.cont_blend_a_step = 4; ws1.cont_blend_a_total = ov_aud;
+    ws1.cont_weights = weights.data();
+    RadBatch b_s1 = b_s0;
+    b_s1.vgen_b = &vs1;
+    RadCtx r_s1{}; r_s1.b = &builder; r_s1.batch = &b_s1; r_s1.vgen_cont = &ws1;
+    minimaxh3::step(&r_s1, &b_s1);
+    CHECK(r_s1.step_fail.empty());
+
+    CHECK_EQ(issues_past_range(builder, r_cond) + issues_past_range(builder, r_s0) +
+             issues_past_range(builder, r_s1), (size_t)0);
+    CHECK_LINT(builder, &r_cond, &r_s0, &r_s1);
 }
 
 RAD_TEST_MAIN()

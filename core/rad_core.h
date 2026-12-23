@@ -9,10 +9,12 @@
 #include "lora/config.h"
 #include "plugin/options.h"
 
+#include <cstddef>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -186,6 +188,9 @@ struct WeightInfo {
     /* rad_weight_row_order: declared row i is the entry's row row_order[i]; empty is stored
      * order. */
     std::vector<int32_t> row_order;
+    /* A whole single-plane view declared with fewer rows than its source's plane: a row selection
+     * to come (rad_weight_row_order), and the plane's rows it chooses among. 0: none. */
+    int64_t        select_of = 0;
     /* rad_weight_alias: logical zero-copy slice of `alias_of` at `alias_row_off` along dim 0.
      * finish_layouts() verifies layout compatibility and sets `alias_byte_off`. */
     rad_weight     alias_of = 0;
@@ -390,6 +395,17 @@ struct LoraAlias {
     int64_t     from_lo = 0, from_hi = 0, to_lo = 0;
 };
 
+/* Every RadVideoGenBatch the core hands a plugin (RadBatch::vgen_b) is the first member of one of
+ * these, so rad_video_gen_cont finds the pass's continuation state beside it. */
+struct VideoGenPass {
+    RadVideoGenBatch v{};
+    RadVideoGenCont  cont{};
+    static const VideoGenPass* of(const RadVideoGenBatch* b) {
+        return reinterpret_cast<const VideoGenPass*>(b);
+    }
+};
+static_assert(std::is_standard_layout_v<VideoGenPass> && offsetof(VideoGenPass, v) == 0);
+
 /* Everything declare produced. The core owns it; the plugin only ever sees handles into it. */
 class Program {
 public:
@@ -499,8 +515,13 @@ public:
         /* "" for an absent template; tmpl_ref and ref_item RadAudioGenDecl's references */
         std::string name, tmpl, tmpl_plain, neg_tmpl, tmpl_ref, ref_item;
         std::string tmpl_ref_instruct, neg_tmpl_ref;
+        std::vector<std::string> voices;    /* rad_audio_voices */
     } agen_str;
     bool is_audio_generator() const { return audio_gen.max_lanes != 0; }
+    /* What it makes (rad_audio_kind): RAD_AUDIO_SPEECH or RAD_AUDIO_MUSIC, 0 when not stated. */
+    int32_t audio_kind = 0;
+    /* rad_audio_voices: 1 when names beyond agen_str.voices are taken too. */
+    int32_t audio_voice_free = 0;
     /* The declared video generator (rad_declare_video_generator); `max_lanes` 0 when none. */
     RadVideoGenDecl video_gen{};
     struct VideoGenStrings {
@@ -513,6 +534,18 @@ public:
         std::vector<int64_t>     decoder_max_area;
     } vgen_str;
     bool is_video_generator() const { return video_gen.max_lanes != 0; }
+    /* rad_video_long: all zero when not stated. */
+    struct VideoLong {
+        int64_t max_long_chunks = 0;
+        int32_t long_overlap_chunks = 0;
+        int32_t keyframes_with_refs = 0;
+    } video_long;
+    /* The image or video generator's recommended ranges (rad_gen_recommend): min_steps 0 when
+     * none were stated, the guidance pair negative when none was. */
+    struct GenRecommended {
+        int64_t min_steps = 0, max_steps = 0;
+        double  min_cfg = -1.0, max_cfg = -1.0;
+    } gen_recommended;
     /* The declared shape generator (rad_declare_shape_generator); `max_lanes` 0 when none. Its
      * name points at `sgen_name`. */
     RadShapeGenDecl shape_gen{};
@@ -657,21 +690,32 @@ enum class ReqState { Waiting, Running, Preempted, Finished, Failed, Cancelled }
 
 /* A chat reply's reasoning block by token id, so the engine can count and close it without
  * detokenising; the reply parser reads the same block as text (core/text/chatparse.h). It exists
- * only when both markers are single tokens (`<think>`/`</think>` are on every served model).
- * `close < 0` means no countable block: the reasoning is still split out as text, but is not
+ * when the parser's markers fit the token sequences below.
+ * Without a known close the reasoning is still split out as text, but is not
  * counted and cannot carry a budget.
  *
  * The block starts the reply: open from the first token when the generation prompt opened it
  * (`starts_open`), or opened by `open` as the first token; the first `close` ends it. A reply that
  * starts any other way has no block. */
 struct ReasoningSpan {
+    static constexpr int kMaxSeq = 8;
     int32_t open = -1;            /* the token a reply opens its own block with; -1 for none */
     int32_t close = -1;           /* the token that ends the block; -1: no countable block */
     bool    starts_open = false;  /* the generation prompt left the reply inside the block */
     /* A message header the reply writes before `open` (Inkling 2's <|message_model|>): passed
      * over, not counted, while the reply has not yet opened its block; -1 for none. */
     int32_t frame = -1;
-    bool known() const { return close >= 0; }
+    /* Optional multi-token BPE sequences (for tokenizers where <think>/</think> are multiple BPE
+     * tokens). When n_close > 1, open_seq/close_seq govern matching and sequential force-close;
+     * open_alt_last / close_alt_last match the newline-merged final token (e.g. ">\n"). */
+    int32_t open_seq[kMaxSeq]  = {};
+    int32_t close_seq[kMaxSeq] = {};
+    uint8_t n_open  = 0;
+    uint8_t n_close = 0;
+    int32_t open_alt_first = -1;  /* leading space merged into the first opener token */
+    int32_t open_alt_last  = -1;
+    int32_t close_alt_last = -1;
+    bool known() const { return close >= 0 || n_close > 0; }
 };
 
 /* Bounds on a reasoning block's body. A negative maximum is unbounded. */
@@ -687,23 +731,80 @@ struct ReasoningCount {
     State   st = Lead;
     int64_t tokens = 0;           /* reasoning tokens: the markers the reply wrote, and the body */
     int64_t body = 0;             /* the tokens between the markers, which a budget limits */
+    uint8_t open_pos = 0;
+    uint8_t close_pos = 0;
 
     void start(const ReasoningSpan& s) {
         st = !s.known() ? Done : s.starts_open ? Think : Lead;
         tokens = body = 0;
+        open_pos = close_pos = 0;
     }
     void push(const ReasoningSpan& s, int32_t tok) {
         if (st == Lead) {
-            if (s.open >= 0 && tok == s.open) { st = Think; ++tokens; }
-            else if (s.frame >= 0 && tok == s.frame) {}   /* the header before the opener */
-            else st = Done;
+            if (s.n_open > 1) {
+                if (open_pos == 0 && s.frame >= 0 && tok == s.frame) return;
+                const bool last = (open_pos + 1 == s.n_open);
+                const bool match = (tok == s.open_seq[open_pos]) ||
+                                   (open_pos == 0 && s.open_alt_first >= 0 && tok == s.open_alt_first) ||
+                                   (last && s.open_alt_last >= 0 && tok == s.open_alt_last);
+                if (match) {
+                    ++open_pos;
+                    if (open_pos == s.n_open) {
+                        tokens += s.n_open;
+                        st = Think;
+                    }
+                } else {
+                    open_pos = 0;
+                    st = Done;
+                }
+            } else {
+                if (s.open >= 0 && tok == s.open) { st = Think; ++tokens; }
+                else if (s.frame >= 0 && tok == s.frame) {}   /* the header before the opener */
+                else st = Done;
+            }
         } else if (st == Think) {
             ++tokens;
-            if (tok == s.close) st = Done;
-            else ++body;
+            if (s.n_close > 1) {
+                const bool last = (close_pos + 1 == s.n_close);
+                const bool match = (tok == s.close_seq[close_pos]) ||
+                                   (last && s.close_alt_last >= 0 && tok == s.close_alt_last);
+                if (match) {
+                    ++close_pos;
+                    if (close_pos == s.n_close) {
+                        st = Done;
+                    }
+                } else {
+                    uint8_t next_pos = 0;
+                    for (uint8_t len = close_pos; len >= 1; --len) {
+                        if (s.close_seq[len - 1] != tok) continue;
+                        bool prefix_ok = true;
+                        for (uint8_t j = 0; j + 1 < len; ++j) {
+                            if (s.close_seq[j] != s.close_seq[close_pos - len + 1 + j]) {
+                                prefix_ok = false;
+                                break;
+                            }
+                        }
+                        if (prefix_ok) { next_pos = len; break; }
+                    }
+                    body += (int64_t)(close_pos + 1) - (int64_t)next_pos;
+                    close_pos = next_pos;
+                }
+            } else {
+                if (tok == s.close) st = Done;
+                else ++body;
+            }
         }
     }
+    int32_t next_close(const ReasoningSpan& s) const {
+        if (s.n_close > 1) {
+            const uint8_t k = close_pos < s.n_close ? close_pos : 0;
+            if (k + 1 == s.n_close && s.close_alt_last >= 0) return s.close_alt_last;
+            return s.close_seq[k];
+        }
+        return s.close;
+    }
     bool inside() const { return st == Think; }
+    bool opening() const { return st == Lead && open_pos > 0; }
 };
 
 /* Most alternatives one token's logprobs may carry: OpenAI's top_logprobs bound; larger requests
@@ -1024,36 +1125,36 @@ struct Config {
      * the chunk at N tokens on such a step. See Scheduler::step, docs/GUIDE.md. */
     int64_t busy_prefill_chunk = -1;
     double  prefill_interleave_share = 0.25;   /* --prefill-interleave auto[:SHARE] */
-    /* Whether --prefill-interleave was given. Not given, engine bring-up serves auto:1 (decode-only
-     * steps for as long as a chunk step took) except under --deterministic, in KL mode and for a
-     * generator; the Config default 0 is what a Scheduler built directly (tests) gets. */
+    /* Whether --prefill-interleave was given. Not given, engine bring-up serves auto:0.25
+     * (decode-only steps for a quarter of a chunk step's time) except under --deterministic,
+     * in KL mode and for a generator; the Config default 0 is what a Scheduler built directly
+     * (tests) gets. */
     bool    prefill_interleave_set = false;
-    /* --long-prefill-token-threshold: cap a long prefill's chunk at N tokens while other
-     * requests exist. The effective cap is max(N, token budget / eligible requests), so a lone
-     * prefill still gets the whole budget. 0 (default) is off; this is the vLLM-style throttle
-     * that stops one long prompt from taking every token in a mixed step. */
+    /* Optional cap on a long prefill's chunk at N tokens while other requests exist. The
+     * effective cap is max(N, token budget / eligible requests), so a lone prefill still gets
+     * the whole budget. 0 is off; internal tuning only. */
     int64_t long_prefill_token_threshold = 0;
-    int64_t prefill_interleave = 0;    /* --prefill-interleave: decode-only steps between chunks;
+    int64_t prefill_interleave = 0;    /* decode-only steps between chunks;
                                         * -1 auto (Scheduler::interleave_steps) */
-    /* --mixed-step-target-ms: soft duration target for a mixed prefill/decode step. The scheduler
-     * learns an aggregate prefill-row cap from completed mixed steps; 0 keeps the fixed policy. */
+    /* Optional soft duration target for a mixed prefill/decode step. The scheduler learns an
+     * aggregate prefill-row cap from completed mixed steps; 0 keeps the fixed policy. Internal
+     * tuning only. */
     int64_t mixed_step_target_ms = 0;
-    /* --prefill-room-gate: a fresh prefill starts only when its whole prompt plus one decode
-     * position fits beside every runner. Off (the default) admits the first chunk alone, which
-     * can fill the pool and be preempted back to zero at the first decode step. */
+    /* Optional admission gate: a fresh prefill starts only when its whole prompt plus one
+     * decode position fits beside every runner. Off admits the first chunk alone, which can
+     * fill the pool and be preempted back to zero at the first decode step. Internal tuning. */
     bool prefill_room_gate = false;
     /* --preempt-wait-ms: how long a preempted prefill may wait for the whole-recompute gate
      * before the scheduler evicts cache blocks and preempts a lower-priority running request to
      * make room for it. 0 = fall back on the next step; default 5000 ms. */
     int64_t preempt_wait_ms = 5000;
-    /* --sched-policy: the order admission takes waiting requests in, within one request
-     * priority. Latency (the default) is arrival order. Throughput takes the request with the
-     * least prefill to do first (its prompt less what the prefix cache holds, a host-tier restore
-     * counted at a fraction of a prefill), so sessions whose context is cached go back to decoding
-     * before cold ones evict it. --sched-max-wait-ms bounds the wait: a request waiting that long
-     * goes ahead of every request of its priority. The wait restarts when it is preempted. */
+    /* Admission order within one request priority. Serving defaults to Throughput, which takes
+     * the request with the least prefill to do first (its prompt less what the prefix cache
+     * holds, a host-tier restore counted at a fraction of a prefill), so cached sessions keep
+     * decoding before cold ones evict them. Latency is arrival order (kept for Scheduler unit
+     * tests). --sched-max-wait-ms bounds every request's wait; the wait restarts on preemption. */
     enum class SchedPolicy : uint8_t { Latency, Throughput };
-    SchedPolicy sched_policy = SchedPolicy::Latency;
+    SchedPolicy sched_policy = SchedPolicy::Throughput;
     int64_t     sched_max_wait_ms = 120000;
     int64_t max_seqs = 256;
     int64_t max_ctx = 0;               /* 0 = the model's training context */
@@ -1152,6 +1253,11 @@ struct Config {
     int64_t        tower_host_mib  = 0;
     /* The pinned host pool one rank allocates: --host-pool-mib and the tables placed beside it. */
     int64_t host_pool_total_mib() const { return host_pool_mib + embedding_host_mib + tower_host_mib; }
+    /* The encoder tower is replicated across TP ranks and read-only, so rank 0 pins one shared
+     * copy in host memory and ranks 1..tp-1 reuse its device-mapped pointer. */
+    int64_t host_pool_total_mib_for_rank(int rank) const {
+        return host_pool_mib + embedding_host_mib + (rank == 0 ? tower_host_mib : 0);
+    }
     bool    deterministic = false;
     /* --control-vector off|on. Without the flag (`disabled`) no vector is loaded: the program
      * declares no projection op, an off request costs the stock model's launches, and a request
@@ -1192,7 +1298,7 @@ struct Config {
      * planes are then a step tall (on Qwen3.8-Flash-Next at a 4096 budget 165 MiB more arena a
      * rank), and the output differs from piece passes at tie level, as a spanned step's at one or
      * two ranks already does. Off (piece): a routed pass a piece. */
-    bool    prefill_span_step = false;
+    bool    prefill_span_step = true;
     /* --prefill-span-min auto|N: the shortest prompt, in tokens, a lone prefill spans for
      * (Scheduler::set_span_min). -1 is auto, which Engine::serve resolves: eight intervals where
      * routed experts are staged from host memory (a spanned step runs at the full plan, which lends
@@ -1210,29 +1316,20 @@ struct Config {
      * the tail snapshot at its own boundary. Output of a cold prompt differs only as another
      * chunking does. */
     bool    prefill_tail_snapshot = true;
-    /* --prefill-span-first on|off: whether a span may start at a prompt's first token (off, the
-     * default: from its second interval on, Scheduler::plan_chunk). On, the first interval is no
+    /* --prefill-tail-64: checkpoint linear state just before a short editable suffix. */
+    bool    prefill_tail_64 = false;
+    /* --prefill-span-first on|off: whether a span may start at a prompt's first token (on, the
+     * default: from its first token; off starts at its second interval, Scheduler::plan_chunk). On, the first interval is no
      * step of its own: its rows read the indexer's selection where the dense pass served them,
      * the same keys below QSA's exactness bound summed in another order, and on routed models the
      * first interval's experts are read once with the span's rows. */
-    bool    prefill_span_first = false;
+    bool    prefill_span_first = true;
     /* Cap on linear-state (or sliding-window) snapshots held at once, for the whole server. The
      * slots are pinned host memory, all allocated at startup and never on the card (spec §7.3).
      * A slot is a sizeable fraction of a gigabyte on a linear-attention model, so raising the cap
      * trades host RAM for retained checkpoints. -1 is `auto`, resolved by the engine when the
      * store is opened (checkpoint_slots_auto in core/mem/prefix.h). */
     int64_t checkpoint_slots = -1;
-    /* --checkpoint-dir DIR: back checkpoint slots with a named sparse file radiance-ckpt-PID-N.bin
-     * in DIR instead of holding every slot in pinned host RAM. Only a 2-slot pinned staging ring
-     * counts against host RAM; empty (default) keeps all slots in pinned host RAM. */
-    std::string checkpoint_dir;
-    /* --checkpoint-io direct|buffered: I/O mode for --checkpoint-dir. direct (default) uses
-     * O_DIRECT to bypass the page cache; buffered intentionally uses the Linux page cache. */
-    std::string checkpoint_io = "direct";
-    /* --checkpoint-staging-slots N: pinned staging ring depth for --checkpoint-dir (default 2,
-     * range 2..32). Larger rings avoid dropped disk checkpoints under fast prefill or concurrent
-     * requests when the background writer is busy. */
-    int64_t checkpoint_staging_slots = 2;
     /* --checkpoint-dtype f32|bf16|f16: the precision a snapshot stores an f32 recurrent state in.
      * f32 (the default) stores it as it is; bf16 and f16 halve a slot's bytes for that state, so
      * the same pinned memory holds about twice the snapshots, at one rounding of the state per
@@ -1278,6 +1375,11 @@ struct Config {
     /* Seconds an unused conversation is kept in any tier (VRAM, host memory, its snapshots). 0
      * keeps everything until the memory is needed. */
     int64_t prefix_cache_ttl = 3600;
+    /* Older expired conversations are discarded as usual; when the last cached conversation would
+     * be discarded by the prefix-cache TTL, the idle model is unloaded gracefully instead (draining
+     * it and saving with --prefix-cache-save), so the next request loads the cache back. Off by
+     * default. Needs --prefix-cache-save and a --prefix-cache-ttl above 0. */
+    bool    prefix_cache_ttl_stop = false;
     /* A file the host tier and the snapshot store are written to at a graceful stop and read back
      * from (then unlinked) at the next start, so a restart keeps the cache. Empty is off. Nothing
      * touches it while the server runs (PrefixCache::save). */
@@ -1353,10 +1455,10 @@ struct Config {
     bool    draft_depth0 = false;
     int     draft_probe = 16;
     int     draft_probe_backoff = 0;
-    /* --draft-hybrid: beside a chain draft head, a sequence whose prompt lookup matches at least
-     * --draft-hybrid-match tokens back verifies the lookup's proposal instead of the head's (the
-     * scheduler's hybrid_). Off by default. */
-    bool    draft_hybrid = false;
+    /* Beside a chain draft head, a sequence whose prompt lookup matches at least
+     * draft_hybrid_match tokens back verifies the lookup's proposal instead of the head's (the
+     * scheduler's hybrid_). On by default; a deployment without a chain head turns it off. */
+    bool    draft_hybrid = true;
     int     draft_hybrid_match = 8;
     /* --dspark-walk: DeepSeek-V4.1's DSpark drafter walks its Markov tables over the whole
      * vocabulary (RadBuildCtx::dspark_walk). Off by default: the walk re-ranks the head's top
@@ -1456,6 +1558,7 @@ struct Config {
     int32_t     calib_layer_hi = 0;
     bool calib() const { return !calib_corpus.empty(); }
     std::string kld_out;                /* --kld-out FILE: the report as JSON, rows beside it */
+    std::string kld_progress;           /* --kld-progress FILE: a line a document as it finishes */
     bool kld() const { return !kld_record.empty() || !kld_ref.empty(); }
 
     /* ---------------- DIAGNOSIS (core/diag/diagnose.h, core/engine_diagnose.cpp) ----------------
@@ -1580,6 +1683,10 @@ struct Config {
      * key -> JSON text (a string arrives still quoted, as the template context wants it). A key
      * the request's own chat_template_kwargs names is the request's. */
     std::map<std::string, std::string> chat_template_kwargs;
+    /* --keep-token, repeatable: control tokens a chat reply keeps as text instead of dropping
+     * them (HuggingFace's skip_special_tokens=False for just these). For a model whose output
+     * format is built from control tokens, e.g. Unlimited-OCR's <td>/<tr> table cells. */
+    std::vector<std::string> keep_tokens;
     /* --reasoning-format auto|none: `auto` returns a reasoning block as reasoning_content, `none`
      * leaves it inline in content for a client that reads it there. */
     std::string reasoning_format = "auto";
@@ -1630,6 +1737,10 @@ struct Config {
      * `prompt_text` file of `<name>|<transcript>` lines. A request's `voice` naming one clips the
      * voice from it (server/audio_gen.cpp). Empty: none. */
     std::string voice_dir;
+    /* --aligner: the fleet model that aligns this speech model's audio with its input
+     * (RadAudioFormat::align_prompt), asked through the Front when a request sets
+     * `timestamp_granularities` (server/audio_gen.cpp). Empty: such a request is refused. */
+    std::string aligner;
 
     bool    debug_graph = false;
     bool    debug_selection = false;
@@ -1646,8 +1757,13 @@ struct Config {
      * container's profile. */
     std::string expert_profile;
     /* --expert-split LIST: the routed experts a layer each rank holds, in rank order
-     * (RadBuildCtx::expert_split, arch/common/rad_expert_split.h); empty is the even split. */
+     * (RadBuildCtx::expert_split, rad_expert_split.h); empty is the even split. */
     std::string expert_split;
+    /* --per-card-budget on|off: under an uneven --expert-split on cards of different capacity,
+     * `on` sizes each card by its own memory, moving a larger card's surplus to its weights pool
+     * (core/mem/vram_budget.h, VramBudget::per_card); `off` (the default) keeps the smallest card's
+     * budget for every rank. Equal cards are unaffected either way. */
+    std::string per_card_budget = "off";
     /* --weight-sidecar FILE: a container whose entries replace the model container's of the same
      * name and logical shape in another encoding (Engine::open_weight_sidecar); empty is none. */
     std::string weight_sidecar;
@@ -1689,7 +1805,7 @@ struct Config {
 /* Declared here because config.cpp is owned by the engine, and every tool parses the same flags,
  * so `rad-info --model X` and `radiance --model X` agree on what a flag means. */
 namespace rad {
-int  config_parse(int argc, char** argv, Config* c);
+int  config_parse(int argc, char** argv, Config* c, bool dry_run = false);
 void config_usage(const char* argv0);
 
 /* One entry of the option table: the flag with its dashes, the argument's placeholder (null for a
@@ -1699,6 +1815,7 @@ struct ConfigFlag {
     const char* name;
     const char* arg;
     const char* help;
+    const char* alias = nullptr;
 };
 /* The table in order; *n is its length. */
 const ConfigFlag* config_flags(size_t* n);

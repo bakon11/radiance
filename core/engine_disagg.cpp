@@ -166,18 +166,21 @@ std::shared_ptr<KVParcel> Engine::parcel_take(int64_t first_token, int64_t n_tok
                          "Said once.");
             }
         } else if (!take_warned_.exchange(true)) {
+            std::string why;
+            (void)parcel_layout_.can_slice_to(want, &why);
             RAD_WARN("handoff: a decode end asked for a parcel of another layout than this "
                      "prefill end's (TP=%d %s a slot for %lld tokens and %s of state, here TP=%d "
                      "%s, %lld and %s): the two ends must match on architecture, vocabulary, "
                      "cache dtypes, rotary scaling and state layout (same --tp, or TP=1 prefill "
-                     "-> TP=N decode). Its prompts are computed on the decode end. Said once.",
+                     "-> TP=N decode). Refused: %s. Its prompts are computed on the decode end. "
+                     "Said once.",
                      (int)want.tp,
                      humanb(want.slot_bytes).c_str(), (long long)want.block_tokens,
                      humanb(want.snap_bytes).c_str(),
                      (int)parcel_layout_.tp,
                      humanb(parcel_layout_.slot_bytes).c_str(),
                      (long long)parcel_layout_.block_tokens,
-                     humanb(parcel_layout_.snap_bytes).c_str());
+                     humanb(parcel_layout_.snap_bytes).c_str(), why.c_str());
         }
         return nullptr;
     }
@@ -469,7 +472,17 @@ void Engine::export_run_one(Export& x) {
             const ParcelLayout& dec = x.parcel->p2p_target_layout;
             P2PParcelArena* pa = x.parcel->p2p_arena.get();
             p2p_push.resize(ranks_.size());
-            if (parcel_layout_.paged_exact_match(dec)) {
+            bool exact_push = parcel_layout_.paged_exact_match(dec);
+            if (exact_push) {
+                for (int32_t r = 0; r < dec.tp; ++r) {
+                    if ((size_t)r >= ranks_.size() ||
+                        pa->rank_entry_bytes(r) != ranks_[(size_t)r]->tierx.entry_bytes()) {
+                        exact_push = false;
+                        break;
+                    }
+                }
+            }
+            if (exact_push) {
                 for (size_t i = 0; i < ranks_.size(); ++i) {
                     TierExec::P2PPush::Target t;
                     t.arena = pa;
@@ -846,6 +859,10 @@ void Engine::drain_stream_imports_locked() {
             p.stream_failed.store(true, std::memory_order_release);
             continue;
         }
+        if (streams_drained && !streams_fenced) {
+            p.stream_failed.store(true, std::memory_order_release);
+            continue;
+        }
         bool failed = false;
         for (size_t r = 0; r < ranks_.size() && !failed; ++r) {
             for (size_t i = 0; i < lc.jobs.size(); ++i) {
@@ -1145,7 +1162,7 @@ void Engine::handoff_import(const Request& req) {
      * every entry in front of it no hit reaches it. */
     const uint64_t t_snap = rad_mono_ns();
     bool snapped = false;
-    if (want_snap && whole && !ck_store_.disk_mode()) {
+    if (want_snap && whole) {
         int32_t slot = -1;
         if (pc_iface_->reserve_checkpoint(req, p.n_tokens, &slot) == RAD_OK && slot >= 0) {
             if (!ck_store_.at(slot)) {

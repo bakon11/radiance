@@ -30,7 +30,6 @@ models:
     spec-ngram: 0
     draft-hybrid: on
     draft-expert-placement: auto   # Mac: drafter experts fit the card under expert_tiered; AMD daily pins them to host (host) for its full 4 cards
-    prefill-room-gate: off
     checkpoint-interval: 12288
     expert-profile: /Users/hlabs1/ai/models/radiance-ds41/xstats/expert-stats.json
     expert-pin-top: 0.20

@@ -120,12 +120,13 @@ static inline RAD_SPECHUB_HD void rad_mtp_couple_propose_row(const RadMtpCoupleP
     s.round = c.round;
     s.x = idx[0];
     for (int i = 0; i < 8; ++i) s.ids[i] = -1;
-    if (s.draw.mode == 1) {
+    if ((s.draw.mode & 0xFFu) == 1u) {
         s.status = -1;
         const float* val = c.val + row * c.ld_val;
+        const float eff_q = rad_mtp_couple_eff_temp(s.draw.mode, c.q_temp);
         float kv[8];
-        if (c.q_temp != 1.0f) {
-            for (int i = 0; i < 8; ++i) kv[i] = val[i] / c.q_temp;
+        if (eff_q != 1.0f) {
+            for (int i = 0; i < 8; ++i) kv[i] = val[i] / eff_q;
             val = kv;
         }
         if (s.draw.card == c.card[row] &&
@@ -135,6 +136,17 @@ static inline RAD_SPECHUB_HD void rad_mtp_couple_propose_row(const RadMtpCoupleP
             s.x = s.ids[rad_mtp_couple_pick(s, u)];
             s.status = 1;
             idx[0] = s.x;
+        } else {
+            s.count = 0;
+            for (int i = 0; i < 8; ++i) { s.ids[i] = -1; s.q[i] = 0; }
+        }
+    } else if ((s.draw.mode & 0xFFu) == 0u && s.draw.card == c.card[row]) {
+        /* Greedy row: keep argmax proposal untouched, attach T=1 shortlist confidence law
+         * (status 2) so --draft-depth adaptive can stop early while verify stays strictly greedy. */
+        const float* val = c.val + row * c.ld_val;
+        if (rad_mtp_couple_build_q(idx, val, c.vocab, &s)) {
+            s.x = idx[0];
+            s.status = 2;
         } else {
             s.count = 0;
             for (int i = 0; i < 8; ++i) { s.ids[i] = -1; s.q[i] = 0; }

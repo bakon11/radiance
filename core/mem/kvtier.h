@@ -108,6 +108,9 @@ public:
         /* Tokens one entry covers (the cache's block size), for the report and the warning when
          * the tier cannot hold a conversation. */
         int64_t block_tokens    = 0;
+        /* True when host_cap_bytes was zeroed specifically because the device has unified memory
+         * and neither --prefix-cache-save nor --handoff-pool-mib requested a host arena. */
+        bool    unified_off     = false;
     };
 
     int  configure(const Config& c);
@@ -252,6 +255,9 @@ public:
      * in slices and yields between them (YieldingMutex), so rows may describe moments a few
      * microseconds apart. */
     std::vector<SessionInfo> sessions(Occupancy* occ = nullptr) const;
+    /* Cheap counts for PrefixCache::expire(keep_last): rows stored, and rows at one root. */
+    int64_t session_count() const;
+    int64_t sessions_at_root(const BlockHash& root) const;
 
     /* ---------------- a release names a session ----------------
      *
@@ -336,6 +342,7 @@ private:
         bool     queued  = false;   /* in wb_q_: waiting for a copy */
         bool     clean_q = false;   /* in clean_q_: a drop the cache has not been asked about */
         bool     listed  = false;   /* on host_lru_; `it` is valid */
+        uint8_t  wb_fails = 0;      /* consecutive WriteBack failures (capped to avoid spin-storm) */
         std::vector<int32_t> blocks;
         std::vector<int32_t> reborn_blocks;
         uint64_t reborn_ns = 0;

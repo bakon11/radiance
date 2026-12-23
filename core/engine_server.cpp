@@ -22,11 +22,16 @@
 #include "text/tokenizer.h"
 #include "util/stallwatch.h"
 
+#include "rad_align.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -37,6 +42,100 @@
 
 namespace rad {
 
+
+/* The template loader warns on its own about a missing or broken template; this only decides
+ * whether the chat endpoint exists. The reply format is the architecture plugin's when it declares
+ * one, else derived from the template. */
+bool Engine::init_chat(server::ChatTemplateBridge* chat) {
+    if (!vocab_ || vocab_->chat_template().empty() ||
+        chat->init(*vocab_, rad_tools_chat_format(plugins_, meta_), plugins_.arch_plugin) < 0 ||
+        !chat->ready())
+        return false;
+    if (!cfg_.keep_tokens.empty()) chat->set_keep_tokens(*vocab_, cfg_.keep_tokens);
+    return true;
+}
+
+/* What a chat request is parsed under that the configuration and the container decide. */
+int Engine::chat_options(server::ServerOptions& o) {
+    o.model_id = !cfg_.served_model_name.empty() ? cfg_.served_model_name
+               : meta_.name && *meta_.name       ? meta_.name : "radiance";
+    if (cfg_.served_model_name.empty())
+        decide("--served-model-name", o.model_id,
+               meta_.name && *meta_.name ? "the name the container states"
+                                         : "the container states no name");
+    o.max_seqs = cfg_.max_seqs;
+    /* `n` fans one request out over the batch, so the default scales with --max-num-seqs; the
+     * floor of 8 keeps a small batch from refusing what it would queue. */
+    o.max_n    = cfg_.max_n > 0 ? (int)cfg_.max_n : (int)std::max<int64_t>(o.max_n, cfg_.max_seqs);
+    if (cfg_.max_n <= 0)
+        decide("--max-n", std::to_string(o.max_n), "the larger of 8 and --max-num-seqs");
+    o.max_ctx  = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
+    o.default_reasoning_effort = cfg_.reasoning_effort;
+    o.reasoning_effort_map = cfg_.reasoning_effort_map;
+    o.default_thinking_budget = cfg_.thinking_token_budget;
+    o.reasoning_effort_budgets = cfg_.reasoning_effort_budgets;
+    if (!gen_) {
+        /* The four sampler defaults a file can state: the served value and, per field, its
+         * source. A generator samples by its own rules and serves no text requests. */
+        GenSampling stated;
+        std::string src;
+        o.default_sampling =
+            resolve_sampling_defaults(meta_, file_ != nullptr, cfg_, &stated, &src);
+        for (const GenFieldSource& f : gen_sampling_sources(stated, src, o.default_sampling, cfg_))
+            decide(f.flag, f.value, f.why);
+    }
+    o.default_dry_breakers_set = cfg_.sample_dry_seq_breakers.has_value();
+    /* -1 keeps ServerOptions' default, `auto` (0), resolved per request against the context, so
+     * it needs a known context. */
+    if (cfg_.default_max_tokens >= 0) o.default_max_tokens = cfg_.default_max_tokens;
+    if (o.default_max_tokens == 0 && o.max_ctx <= 0) {
+        RAD_ERR("a request that names no max_tokens gets what the context leaves after its prompt "
+                "(--default-max-tokens auto), and this model states no context; pass "
+                "--max-model-len, or --default-max-tokens N");
+        return RAD_E_INVAL;
+    }
+    o.max_tokens_cap  = cfg_.max_tokens_cap;
+    o.queue_depth     = cfg_.max_queued_requests;      /* 0: the server's 8 x max_seqs */
+    o.max_stops       = cfg_.max_stop_strings;
+    o.max_stop_bytes  = cfg_.max_stop_bytes;
+    o.default_template_kwargs = cfg_.chat_template_kwargs;
+    o.reasoning_format = cfg_.reasoning_format;
+    return RAD_OK;
+}
+
+/* The model's tokenizer and template alone, built as run_server builds them; logprobs, media,
+ * files, control vectors and the grammar engine are left out, so a request needing them is
+ * refused here and the caller asks the loaded model instead. */
+int Engine::prompt_server(const Config& cfg, std::shared_ptr<server::Server>* out) {
+    struct Held {
+        std::unique_ptr<server::TokenizerBridge> tok;
+        server::ChatTemplateBridge               chat;
+        std::unique_ptr<server::Server>          srv;
+    };
+    out->reset();
+    Engine e(cfg);
+    EngineScope es(e.owner_, cfg.served_model_name.c_str());
+    RAD_TRY(e.read_metadata());
+    RAD_TRY(e.read_vocab());
+    auto h = std::make_shared<Held>();
+    if (!e.init_chat(&h->chat)) return RAD_E_UNSUPPORTED;
+    h->tok = std::make_unique<server::TokenizerBridge>(e.vocab_);
+    server::ServerOptions o{};
+    RAD_TRY(e.chat_options(o));
+    server::Deps d{};
+    d.tok  = h->tok.get();
+    d.chat = &h->chat;
+    h->srv = std::make_unique<server::Server>(d, o);
+    /* The checks run_server stops on, and the efforts the template takes, which a render reads. */
+    std::string kw_why, eff_why;
+    h->srv->check_template_defaults(&kw_why, &eff_why);
+    h->srv->probe_reasoning_efforts();
+    if (!kw_why.empty() || !h->srv->check_reasoning_effort_map().empty() ||
+        !h->srv->check_thinking_budget().empty())
+        return RAD_E_INVAL;
+    *out = std::shared_ptr<server::Server>(h, h->srv.get());
+    return RAD_OK;
+}
 
 /* The HTTP server over the engine. `/v1/completions`, `/v1/chat/completions`, `/v1/models`,
  * `/metrics` and `/health` are live. `/v1/embeddings` answers 501 unless the program is an
@@ -139,6 +238,12 @@ int Engine::run_server() {
                 s.experts.no_record    = (int64_t)ms.no_record;
                 s.experts.starved_slab = (int64_t)ms.starved_slab;
                 s.experts.starved_pool = (int64_t)ms.starved_pool;
+                s.experts.pool_claims        = (int64_t)ms.pool_claims;
+                s.experts.pool_returns       = (int64_t)ms.pool_returns;
+                s.experts.pool_starved_full  = (int64_t)ms.pool_starved_full;
+                s.experts.pool_squeezes      = (int64_t)ms.pool_squeezes;
+                s.experts.pool_gap_bytes     = (int64_t)ms.pool_gap_bytes;
+                s.experts.pool_claimed_bytes = (int64_t)ms.pool_claimed_bytes;
                 s.experts.quarantined  = (int64_t)ms.quarantined;
                 s.experts.stage_layers   = (int64_t)ms.stage_layers;
                 s.experts.staged_units   = (int64_t)ms.staged_units;
@@ -409,14 +514,8 @@ int Engine::run_server() {
         return embed_rc;
     }
 
-    /* The template loader warns on its own about a missing or broken template; this only decides
-     * whether the chat endpoint exists. The reply format is the architecture plugin's when it
-     * declares one, else derived from the template. */
-    const RadChatFormat* declared_format = rad_tools_chat_format(plugins_, meta_);
     /* An image model's template is its conditioning network's; nothing is served as chat. */
-    const bool have_tpl = !gen_ && vocab_ && !vocab_->chat_template().empty() &&
-                          chat_bridge.init(*vocab_, declared_format, plugins_.arch_plugin) >= 0 &&
-                          chat_bridge.ready();
+    const bool have_tpl = !gen_ && init_chat(&chat_bridge);
     if (embedding_) {
         /* No chat endpoint: the model's template, when it has one, renders a `messages` input. */
         if (have_tpl) embed_info.tpl = &chat_bridge;
@@ -432,6 +531,12 @@ int Engine::run_server() {
     o.image_model = img_gen_ != nullptr;
     o.audio_model = aud_gen_ != nullptr;
     o.voice_dir = cfg_.voice_dir;
+    o.aligner = cfg_.aligner;
+    if (!o.aligner.empty() && !aud_gen_) {
+        RAD_ERR("--aligner %s: this model makes no speech to align (it declares no audio "
+                "generator)", o.aligner.c_str());
+        return RAD_E_INVAL;
+    }
     if (!o.voice_dir.empty()) {
         std::error_code ec;
         if (!std::filesystem::is_directory(o.voice_dir, ec)) {
@@ -459,6 +564,30 @@ int Engine::run_server() {
      * and reads each question with (server/adapters/laya.h); rad-convert writes them from the checkpoint's
      * rl_agent_config.json and tokenizer/. */
     /* Mica's calibration: one temperature, and a bias on a noul's true logit (server/adapters/mica.h). */
+    /* Decider's pointer head biases and temperature, which the server applies to the head's
+     * projections (server/adapters/decider.h); rad-convert writes them with --set. */
+    if (o.decision_type == "decider") {
+        o.decider.temperature = rad_meta_getf(&meta_, "decision.decider.temperature", 1.0);
+        auto floats = [&](const char* key) {
+            std::vector<double> v;
+            const char* s = rad_meta_gets(&meta_, key, "");
+            for (const char* p = s ? s : ""; *p;) {
+                char* end = nullptr;
+                const double x = std::strtod(p, &end);
+                if (end == p) break;
+                v.push_back(x);
+                p = end;
+                while (*p == ' ' || *p == ',') ++p;
+            }
+            return v;
+        };
+        o.decider.q_bias = floats("decision.decider.q_bias");
+        o.decider.k_bias = floats("decision.decider.k_bias");
+        if (!o.decider.ok())
+            RAD_WARN("decider: decision.decider.q_bias / k_bias / temperature are incomplete "
+                     "(%zu, %zu); /v1/systemone will refuse", o.decider.q_bias.size(),
+                     o.decider.k_bias.size());
+    }
     if (o.decision_type == "mica") {
         o.mica.temperature     = rad_meta_getf(&meta_, "decision.mica.temperature", 1.0);
         o.mica.noul_logit_bias = rad_meta_getf(&meta_, "decision.mica.noul_logit_bias", 0.0);
@@ -495,9 +624,43 @@ int Engine::run_server() {
             at = end + 1;
         }
     }
+    /* d1-2B's prompt settings and calibration (server/adapters/d1set.h); rad-convert writes them
+     * from the checkpoint's config.json, tokenizer and calibration.json. */
+    if (o.decision_type == "d1set") {
+        server::D1SetSettings& d = o.d1set;
+        d.bos      = rad_meta_gets(&meta_, "decision.d1set.bos", "<|startoftext|>");
+        d.lead     = rad_meta_gets(&meta_, "decision.d1set.lead", "<think></think>");
+        d.codes    = (int)rad_meta_geti(&meta_, "decision.d1set.codes", 1);
+        d.numbers  = rad_meta_geti(&meta_, "decision.d1set.numbers", 0) != 0;
+        d.set_size = (int)rad_meta_geti(&meta_, "decision.d1set.set_size", 16);
+        try {
+            bool over = false, deep = false;
+            const server::json sp = server::json::parse_container(
+                std::string(rad_meta_gets(&meta_, "decision.d1set.specials", "[]")), &over, &deep);
+            if (!over && !deep && sp.is_array()) {
+                for (const server::json& t : sp)
+                    if (t.is_string() && t.get<std::string>().size() > 1) d.specials.push_back(t.get<std::string>());
+                std::stable_sort(d.specials.begin(), d.specials.end(),
+                                 [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
+            }
+            over = deep = false;
+            const server::json cal = server::json::parse_container(
+                std::string(rad_meta_gets(&meta_, "decision.d1set.calibration", "{}")), &over, &deep);
+            if (!over && !deep && cal.is_object()) {
+                if (cal.contains("default") && cal["default"].is_number())
+                    d.default_temperature = cal["default"].get<double>();
+                if (cal.contains("temperatures")) d.temperatures = cal["temperatures"];
+                if (cal.contains("tables")) d.tables = cal["tables"];
+            }
+        } catch (const std::exception& e) {
+            RAD_WARN("d1set: decision.d1set.specials / calibration do not parse (%s)", e.what());
+        }
+        if (d.specials.empty())
+            RAD_WARN("d1set: no decision.d1set.specials; a state holding a special token's text "
+                     "will read as that token");
+    }
     o.plugin_words = ranks_.empty() ? 0 : ranks_[0]->program.plugin_words;
-    o.model_id = !cfg_.served_model_name.empty() ? cfg_.served_model_name
-               : meta_.name && *meta_.name       ? meta_.name : "radiance";
+    RAD_TRY(chat_options(o));
     o.control_vector_variant = cfg_.control_vector_variant;
     if (!o.control_vector_variant.empty() && o.control_vector_variant == o.model_id) {
         RAD_ERR("--control-vector-variant '%s' is the served model's own name, so a request "
@@ -511,13 +674,6 @@ int Engine::run_server() {
     o.local_hosts = cfg_.allow_hosts;
     o.keyless_remote_access = cfg_.keyless_remote_access;
     o.trusted_proxies = cfg_.trusted_proxies;
-    o.max_seqs = cfg_.max_seqs;
-    /* `n` fans one request out over the batch, so the default scales with --max-num-seqs; the
-     * floor of 8 keeps a small batch from refusing what it would queue. */
-    o.max_n    = cfg_.max_n > 0 ? (int)cfg_.max_n : (int)std::max<int64_t>(o.max_n, cfg_.max_seqs);
-    if (cfg_.max_n <= 0)
-        decide("--max-n", std::to_string(o.max_n), "the larger of 8 and --max-num-seqs");
-    o.max_ctx  = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
     if (!gen_ && !ranks_.empty()) {
         o.kv_cache_dtype = cfg_.kv_cache_dtype;
         for (const KVGroupInfo& kg : ranks_[0]->program.kv_groups)
@@ -526,42 +682,8 @@ int Engine::run_server() {
         o.prefix_cache_mib = cfg_.prefix_cache_mib;
     }
     o.model_path = cfg_.model;
-    o.default_reasoning_effort = cfg_.reasoning_effort;
-    o.reasoning_effort_map = cfg_.reasoning_effort_map;
-    o.default_thinking_budget = cfg_.thinking_token_budget;
-    o.reasoning_effort_budgets = cfg_.reasoning_effort_budgets;
-    if (!gen_) {
-        /* The four sampler defaults a file can state: the served value and, per field, its
-         * source. A generator samples by its own rules and serves no text requests. */
-        GenSampling stated;
-        std::string src;
-        o.default_sampling =
-            resolve_sampling_defaults(meta_, file_ != nullptr, cfg_, &stated, &src);
-        for (const GenFieldSource& f : gen_sampling_sources(stated, src, o.default_sampling, cfg_))
-            decide(f.flag, f.value, f.why);
-    }
-    if (cfg_.served_model_name.empty())
-        decide("--served-model-name", o.model_id,
-               meta_.name && *meta_.name ? "the name the container states"
-                                         : "the container states no name");
-    o.default_dry_breakers_set = cfg_.sample_dry_seq_breakers.has_value();
     /* An embedding model samples nothing, so it has no logprobs to give. */
     o.supports_logprobs = !embedding_ && ranks_[0]->sampler.has_logprobs();
-    /* -1 keeps ServerOptions' default, `auto` (0), resolved per request against the context, so
-     * it needs a known context. */
-    if (cfg_.default_max_tokens >= 0) o.default_max_tokens = cfg_.default_max_tokens;
-    if (o.default_max_tokens == 0 && o.max_ctx <= 0) {
-        RAD_ERR("a request that names no max_tokens gets what the context leaves after its prompt "
-                "(--default-max-tokens auto), and this model states no context; pass "
-                "--max-model-len, or --default-max-tokens N");
-        return RAD_E_INVAL;
-    }
-    o.max_tokens_cap  = cfg_.max_tokens_cap;
-    o.queue_depth     = cfg_.max_queued_requests;      /* 0: the server's 8 x max_seqs */
-    o.max_stops       = cfg_.max_stop_strings;
-    o.max_stop_bytes  = cfg_.max_stop_bytes;
-    o.default_template_kwargs = cfg_.chat_template_kwargs;
-    o.reasoning_format = cfg_.reasoning_format;
     o.n_threads       = server::idle_workers(cfg_.http_threads);
     if (cfg_.http_threads <= 0)
         decide("--http-threads", std::to_string(o.n_threads),
@@ -599,7 +721,23 @@ int Engine::run_server() {
             return gen_lora_validate(uses, err);
         };
         o.gen_loras = [this] { return gen_loras(); };
+        o.gen_max_loras = cfg_.lora.slots();
+        o.gen_max_lora_rank = cfg_.lora.rank(true);
+        o.gen_lora_merge = cfg_.lora.merge != LoraConfig::kMergeOff;
+        if (!cfg_.lora.edit.empty()) o.gen_edit_loras = { { cfg_.lora.edit, cfg_.lora.edit_scale } };
         o.lora_load = [this](const std::string& n, const std::string& d, std::string* e) {
+            if (!cfg_.lora.dir.empty()) {
+                std::error_code ec;
+                const auto root = std::filesystem::canonical(cfg_.lora.dir, ec);
+                const auto target = std::filesystem::canonical(d, ec);
+                const auto rel = (!ec && !root.empty() && !target.empty())
+                                     ? target.lexically_relative(root) : std::filesystem::path();
+                if (ec || rel.empty() || rel.is_absolute() || *rel.begin() == "..") {
+                    if (e) *e = "lora_path must stay inside the configured lora directory";
+                    return (int)RAD_E_INVAL;
+                }
+                return lora_load(n, target.string(), e);
+            }
             return lora_load(n, d, e);
         };
         o.lora_unload = [this](const std::string& n, std::string* e, int* in_flight) {
@@ -620,6 +758,18 @@ int Engine::run_server() {
         };
         o.lora_names = [this] { return lora_names(); };
         o.lora_load = [this](const std::string& n, const std::string& d, std::string* e) {
+            if (!cfg_.lora.dir.empty()) {
+                std::error_code ec;
+                const auto root = std::filesystem::canonical(cfg_.lora.dir, ec);
+                const auto target = std::filesystem::canonical(d, ec);
+                const auto rel = (!ec && !root.empty() && !target.empty())
+                                     ? target.lexically_relative(root) : std::filesystem::path();
+                if (ec || rel.empty() || rel.is_absolute() || *rel.begin() == "..") {
+                    if (e) *e = "lora_path must stay inside the configured lora directory";
+                    return (int)RAD_E_INVAL;
+                }
+                return lora_load(n, target.string(), e);
+            }
             return lora_load(n, d, e);
         };
         o.lora_unload = [this](const std::string& n, std::string* e, int* in_flight) {
@@ -632,6 +782,10 @@ int Engine::run_server() {
      * rather than found as garbage rows. */
     std::unique_ptr<mm::Processor> mm_proc;
     std::unique_ptr<server::MultimodalBridge> mm_bridge;
+    /* The speech route's word times read the clip through these: the text model's, whose pieces
+     * are the words of a language written without spaces, and the container's second vocabulary,
+     * which spells the alignment labels. Both outlive the bridge below. */
+    Tokenizer speech_text_tok, speech_align_tok;
     /* How the model hears, for the speech routes: the plugin's RadAudioFormat copied out. */
     server::SpeechFormat speech_fmt;
     const RadEncoderDecl& encd = ranks_[0]->program.encoder;
@@ -873,6 +1027,9 @@ int Engine::run_server() {
          * a marker. */
         const RadAudioFormat* afmt = rad_tools_audio_format(plugins_, meta_);
         auto one_token = [&](const char* spell, int32_t* id) -> int {
+            /* An encoder that cross-attends puts no clip in the token stream, so it names no
+             * markers either (RadEncoderDecl::cross). */
+            if (aend.cross) return RAD_OK;
             if (*id >= 0 || !spell || !*spell) return RAD_OK;
             const std::vector<int32_t> t = tok_bridge.encode(spell, /*add_special=*/false,
                                                              /*parse_special=*/true);
@@ -895,8 +1052,24 @@ int Engine::run_server() {
             for (uint32_t i = 0; afmt->languages && i < afmt->n_languages; ++i)
                 speech_fmt.languages.emplace_back(str(afmt->languages[2 * i]),
                                                   str(afmt->languages[2 * i + 1]));
+            /* Forced alignment, read only from a plugin built with those fields (struct_size). */
+            if (afmt->struct_size >= offsetof(RadAudioFormat, align_unit_ms) + sizeof(uint32_t) &&
+                afmt->align_prompt && *afmt->align_prompt) {
+                if (!embedding_ || pooled_dim_ < RAD_ALIGN_POOLED) {
+                    RAD_ERR("the architecture plugin states an alignment prompt but declares no "
+                            "pooled output of %d values to answer in (rad_declare_pooled, "
+                            "abi/rad_align.h)", (int)RAD_ALIGN_POOLED);
+                    return RAD_E_INVAL;
+                }
+                RAD_TRY(one_token(afmt->align_marker, &speech_fmt.align_marker));
+                speech_fmt.align_prompt  = afmt->align_prompt;
+                speech_fmt.align_unit_ms = (int32_t)afmt->align_unit_ms;
+            }
+            speech_fmt.language_auto = str(afmt->language_auto);
+            for (uint32_t i = 0; afmt->prompt_tokens && i < afmt->n_prompt_tokens; ++i)
+                speech_fmt.prompt_tokens.push_back(str(afmt->prompt_tokens[i]));
         }
-        if (ac.tok_start < 0 || ac.tok_end < 0) {
+        if (!aend.cross && (ac.tok_start < 0 || ac.tok_end < 0)) {
             RAD_ERR("the '%s' encoder's clips have no opening or closing token: the container "
                     "names none and the architecture plugin states none (rad_arch_audio_format)",
                     ranks_[0]->program.audio_encoder_name.c_str());
@@ -925,12 +1098,30 @@ int Engine::run_server() {
                      ac.hop * 1000 / ac.rate, ac.merge, (long long)aend.max_patches);
     }
     if (mm_proc) {
+        const mm::AudioConfig& mac = mm_proc->audio_config();
+        if (aend.cross && aend.align_dim > 0 && !mac.align_word.empty()) {
+            if (!aux_vocab_) {
+                RAD_ERR("speech: '%s' times its words through a second tokenizer and %s carries "
+                        "none; convert it with rad-convert --tokenizer2",
+                        ranks_[0]->program.audio_encoder_name.c_str(), cfg_.model.c_str());
+                return RAD_E_FORMAT;
+            }
+            RAD_TRY(speech_text_tok.init(vocab_));
+            RAD_TRY(speech_align_tok.init(aux_vocab_));
+        }
         mm_bridge = std::make_unique<server::MultimodalBridge>(
-            mm_proc.get(), encd.modalities | aend.modalities);
+            mm_proc.get(), encd.modalities | aend.modalities, mac,
+            mac.align_word.empty() ? nullptr : &speech_align_tok,
+            mac.align_word.empty() ? nullptr : &speech_text_tok);
         d.mm = mm_bridge.get();
-        if (speech_fmt.transcribes() && o.allow_audio) {
+        d.align_rule = [this](const std::string& l, const std::string& t) {
+            return rad_tools_align_words(plugins_, l, t);
+        };
+        if ((speech_fmt.transcribes() || speech_fmt.aligns()) && o.allow_audio) {
             d.speech = &speech_fmt;
-            RAD_INFO("speech: /v1/audio/transcriptions through '%s', %zu languages",
+            RAD_INFO("speech: %s through '%s', %zu languages",
+                     speech_fmt.transcribes() ? "/v1/audio/transcriptions"
+                                              : "/v1/audio/align",
                      ranks_[0]->program.audio_encoder_name.c_str(), speech_fmt.languages.size());
         }
     }
@@ -1021,11 +1212,17 @@ int Engine::run_server() {
         // A JOINT_STEP image template declares grounded vision plus latent references (Krea)
         // unless vit_ref_area selects dual-resolution independent reference sizing (Qwen-Image-Edit).
         in.refs_fit_output = gd.layout == RAD_GEN_LAYOUT_JOINT_STEP && !in.refs_encoder_only &&
-                             gd.vit_ref_area <= 0;
+                             gd.vit_ref_area <= 0 && gd.vit_short_max <= 0;
         in.max_refs = mm_proc || in.refs_encoder_only ? gen::refs_within(gd, o.max_ctx) : 0;
         in.ref_shrink_only = gd.ref_shrink_only != 0;
         in.ref_area = gd.ref_area;
         in.vit_ref_area = gd.vit_ref_area;
+        in.min_gen_area = gd.min_gen_area;
+        in.ref_short_min = gd.ref_short_min;
+        in.ref_short_max = gd.ref_short_max;
+        in.vit_short_min = gd.vit_short_min;
+        in.vit_short_max = gd.vit_short_max;
+        in.ref_crop_top_left = gd.ref_crop_top_left != 0;
         in.ref_multiple = gd.ref_latent_scale > 0 ? gd.ref_latent_scale : gd.size_multiple;
         in.default_width = gd.default_width;
         in.default_height = gd.default_height;
@@ -1036,10 +1233,12 @@ int Engine::run_server() {
         in.fixed_steps = (int64_t)pg.gen_str.sigmas.size();
         in.default_cfg = gd.default_cfg;
         in.cfg_original = gd.cfg_original != 0;
+        in.recommended = pg.gen_recommended;
         in.has_default_negative = pg.gen_str.has_default_negative;
         in.default_negative = pg.gen_str.default_negative;
         in.min_tokens = gd.min_tokens;
         in.pad_token = gd.pad_token;
+        in.max_text_tokens = gd.max_text_tokens;
         in.aux_tokens = gd.aux_tokens != 0;
         in.aux_max_tokens = gd.aux_max_tokens;
         if (in.aux_tokens) {
@@ -1052,7 +1251,7 @@ int Engine::run_server() {
             RAD_TRY(image_bridge.aux.init(aux_vocab_));
             image_bridge.has_aux = true;
         }
-        in.samplers = gd.train_steps > 0 ? gd.samplers : 0;
+        in.samplers = gd.samplers;
         in.default_sampler = gd.default_sampler;
         in.default_scheduler = gd.default_scheduler;
         in.chunk_tokens = gd.chunk_tokens;
@@ -1130,6 +1329,11 @@ int Engine::run_server() {
         in.ref_max = ad.ref_max;
         in.ref_pad_left = ad.ref_pad_left != 0;
         in.split_words = ad.split_words;
+        in.voices = pg.agen_str.voices;
+        in.voice_free = pg.audio_voice_free != 0;
+        in.kind = pg.audio_kind == RAD_AUDIO_MUSIC    ? "music"
+                  : pg.audio_kind == RAD_AUDIO_SPEECH ? "speech"
+                                                      : "";
         audio_bridge.drv = aud_gen_;
         audio_bridge.plugins = &plugins_;
         d.audio = &audio_bridge;
@@ -1190,9 +1394,13 @@ int Engine::run_server() {
             o.model_id = in.name;
             decide("--served-model-name", o.model_id, "an image filter: its own name");
         }
-        RAD_INFO("filter: '%s', a picture to %dx its size in tiles of %d pixels (%d of halo), up "
-                 "to %lld pixels", in.name.c_str(), (int)in.scale, (int)in.tile, (int)in.halo,
-                 (long long)in.max_pixels);
+        if (in.mask())
+            RAD_INFO("filter: '%s', a picture's subject masked at %dx%d, up to %lld pixels",
+                     in.name.c_str(), (int)in.tile, (int)in.tile, (long long)in.max_pixels);
+        else
+            RAD_INFO("filter: '%s', a picture to %dx its size in tiles of %d pixels (%d of halo), "
+                     "up to %lld pixels", in.name.c_str(), (int)in.scale, (int)in.tile,
+                     (int)in.halo, (long long)in.max_pixels);
     }
     struct VideoBridge final : server::IVideoGen {
         gen::VideoDriver*    drv = nullptr;
@@ -1217,6 +1425,8 @@ int Engine::run_server() {
         in.frames_tail = vd.frames_tail;
         in.min_chunks = vd.min_chunks;
         in.max_chunks = vd.max_chunks;
+        in.max_long_chunks = pg.video_long.max_long_chunks;
+        in.keyframes_with_refs = pg.video_long.keyframes_with_refs != 0;
         in.size_multiple = vd.size_multiple;
         in.min_side = vd.min_side;
         in.max_area = vd.max_area;
@@ -1233,6 +1443,7 @@ int Engine::run_server() {
         in.shift_audio = vd.shift_audio;
         in.upscale_max = vd.upscale_max;
         in.upscale_refine = vd.upscale_refine;
+        in.recommended = pg.gen_recommended;
         in.step_evals = vd.sched_kind != 0;
         in.unipc_only = vd.sched_kind == RAD_VIDEO_SCHEDULE_UNIPC;
         in.guidance_cfg_only = vd.guidance == RAD_VIDEO_GUIDANCE_CFG;
@@ -1386,6 +1597,9 @@ int Engine::run_server() {
     else if (vid_gen_)
         RAD_INFO("model %s serves  (/v1/videos; completions and chat are 501%s)",
                  cfg_.served_model_name.c_str(), keyed);
+    else if (flt_gen_ && flt_gen_->info().mask())
+        RAD_INFO("model %s serves  (/v1/images/mask, one picture's subject masked; completions "
+                 "and chat are 501%s)", cfg_.served_model_name.c_str(), keyed);
     else if (flt_gen_ || restoration_)
         RAD_INFO("model %s serves  (/v1/images/edits, one picture upscaled; completions and chat "
                  "are 501%s)", cfg_.served_model_name.c_str(), keyed);

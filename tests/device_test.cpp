@@ -155,6 +155,31 @@ TEST(chained_launches_follow_the_plugins_ask_on_the_aql_backend_only) {
     CHECK_EQ(rad_dev_chain_unfenced(), 0);
 }
 
+/* A thread that launched before the last unload must resolve fresh kernel objects on reuse. */
+TEST(idle_card_reclaims_queues_and_reloads_kernel_code) {
+    if (rad::device_is_host()) SKIP("requires hardware queues");
+    REQUIRE_EQ(rad_dev_set(0), RAD_OK);
+    for (int pass = 0; pass < 2; ++pass) {
+        {
+            Stream st;
+            REQUIRE(st.s != nullptr);
+            CHECK(!rad::dev_trim_idle(0));
+            DevBuf<unsigned> x(64 * sizeof(unsigned), RAD_MEM_DEVICE);
+            DevBuf<unsigned> seen(sizeof(unsigned), RAD_MEM_DEVICE);
+            REQUIRE(x && seen);
+            CHECK_OK(rad::aql::chain_probe(st.s, x, seen, 1, 1));
+            unsigned got = 0;
+            CHECK_OK(rad_memcpy_async(&got, seen, sizeof(got), st.s));
+            CHECK_OK(rad_stream_sync(st.s));
+            CHECK_EQ(got, 1u);
+        }
+        REQUIRE(rad::dev_trim_idle(0));
+        int open = -1;
+        rad::dev_stream_counts(0, &open, nullptr);
+        CHECK_EQ(open, 0);
+    }
+}
+
 /* A chained kernel reads behind its wait what the launch in front of it wrote, a value all its
  * lanes share included. The compiler loads such a value through the scalar data cache, which no
  * fence it emits empties: only the packet processor's acquire did, when the kernel was launched,
@@ -725,6 +750,114 @@ TEST(link_hold_concurrent_streams_keep_gate_even) {
     CHECK(std::memcmp(back, src, (size_t)n) == 0);
     CHECK_OK(rad_stream_sync(a.s));
     CHECK_OK(rad_stream_sync(b.s));
+}
+
+/* rad_memcpy_list_event: the copies go behind the events given and every `done` event completes once
+ * they have landed, while the stream named gets nothing to wait for. The source is written behind a
+ * closed gate, so a list that did not wait would copy the old bytes. `ready` releases at system
+ * scope: the engine reads what a kernel wrote. */
+TEST(memcpy_list_event_is_ordered_by_its_events) {
+    const int64_t n = rad::device_is_host() ? 64 << 10 : 8 << 20;
+    DevBuf<uint8_t> want(n, RAD_MEM_HOST_PINNED), src(n, RAD_MEM_HOST_PINNED),
+        dst(n, RAD_MEM_DEVICE), seen(n, RAD_MEM_HOST_PINNED);
+    REQUIRE(want && src && dst && seen);
+    fill(want, n, 0x1E57u);
+    std::memset(src, 0, (size_t)n);
+    std::memset(seen, 0, (size_t)n);
+    Stream c, t, r;
+    RadEvent ready = nullptr, probe = nullptr, done[2] = {nullptr, nullptr};
+    REQUIRE_EQ(rad_event_create_as(&ready, 0), RAD_OK);
+    REQUIRE_EQ(rad_event_create_local(&probe), RAD_OK);
+    for (RadEvent& e : done) REQUIRE_EQ(rad_event_create_local(&e), RAD_OK);
+    void* gate = nullptr;
+    if (!rad::device_is_host()) REQUIRE_EQ(rad_stream_gate(c.s, &gate), RAD_OK);
+    CHECK_OK(rad_memcpy_async(src, want, n, c.s));
+    CHECK_OK(rad_event_record(ready, c.s));
+    const RadCopySeg seg{src, dst, n};
+    CHECK_OK(rad_memcpy_list_event(&seg, 1, 0, &ready, 1, done, 2, t.s));
+    CHECK_OK(rad_event_record(probe, t.s));               /* the list is not ahead of this */
+    CHECK_OK(rad_event_wait(r.s, done[1]));               /* a reader goes behind `done` */
+    CHECK_OK(rad_memcpy_async(seen, dst, n, r.s));
+    if (gate) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        for (RadEvent e : done) CHECK_EQ(rad_event_query(e), 0);
+        if (rad::aql::copy_lists_on_engine(0)) CHECK_EQ(rad_event_query(probe), 1);   /* no wait on `t` */
+        CHECK_OK(rad_gate_open(gate));
+    }
+    CHECK_OK(rad_stream_sync(t.s));
+    CHECK_OK(rad_stream_sync(r.s));
+    CHECK_OK(rad_stream_sync(c.s));
+    for (RadEvent e : done) CHECK_EQ(rad_event_query(e), 1);
+    CHECK(std::memcmp(seen, want, (size_t)n) == 0);
+    rad_event_destroy(ready);
+    rad_event_destroy(probe);
+    for (RadEvent e : done) rad_event_destroy(e);
+}
+
+/* rad_xp_after: a list put on the prefetch queue afterwards waits for the event, here behind a
+ * closed gate, and runs once it completes; the stream the event is on holds no extra wait. */
+TEST(xp_after_holds_later_prefetch_lists_behind_an_event) {
+    if (rad::device_is_host()) SKIP("a card only");
+    if (!rad_xp_supported(0)) SKIP("no prefetch DMA queue on this card");
+    constexpr int64_t kBytes = 64 << 10;
+    Stream c;
+    DevBuf<uint8_t> src(kBytes, RAD_MEM_HOST_PINNED), dst(kBytes, RAD_MEM_HOST_PINNED),
+                    word(64, RAD_MEM_HOST_PINNED);
+    REQUIRE(src && dst && word);
+    fill(src, kBytes, 0xAF7u);
+    std::memset(dst, 0, (size_t)kBytes);
+    *(volatile uint32_t*)word.p = 1u;
+    RadEvent ev = nullptr;
+    REQUIRE_EQ(rad_event_create_local(&ev), RAD_OK);
+    void* gate = nullptr;
+    REQUIRE_EQ(rad_stream_gate(c.s, &gate), RAD_OK);
+    CHECK_OK(rad_event_record(ev, c.s));
+    CHECK_OK(rad_xp_after(0, ev));
+    const uint64_t s64 = (uint64_t)(uintptr_t)src.p, d64 = (uint64_t)(uintptr_t)dst.p, n64 = kBytes;
+    CHECK_OK(rad_xp_list(0, nullptr, 1, &s64, &d64, &n64, (uint32_t*)word.p, 0, RAD_XP_NO_YIELD));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK_EQ(*(volatile uint32_t*)word.p, 1u);
+    CHECK_OK(rad_gate_open(gate));
+    const auto t0 = std::chrono::steady_clock::now();
+    while (*(volatile uint32_t*)word.p != 0u &&
+           std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5))
+        std::this_thread::yield();
+    CHECK_EQ(*(volatile uint32_t*)word.p, 0u);
+    CHECK(std::memcmp(dst.p, src.p, (size_t)kBytes) == 0);
+    CHECK_OK(rad_stream_sync(c.s));
+    rad_event_destroy(ev);
+}
+
+/* The same events recorded over and over, as the prefill stager does, thousands of lists deep:
+ * every signal the engine polls or completes goes back to the pool and out again. A signal reused
+ * too early hangs the queue; a list run too early leaves a stale value. */
+TEST(memcpy_list_event_reuses_its_events) {
+    const int64_t n = 4096;
+    /* The reuse is the card's; the host backend only has to run the path. */
+    const int rounds = rad::device_is_host() ? 100 : 20000;
+    DevBuf<uint32_t> src(n, RAD_MEM_HOST_PINNED), dst(n, RAD_MEM_DEVICE), out(rounds * 4, RAD_MEM_HOST_PINNED);
+    REQUIRE(src && dst && out);
+    std::memset(out, 0, (size_t)rounds * 4);
+    Stream c, t;
+    RadEvent ready = nullptr, done = nullptr;
+    REQUIRE_EQ(rad_event_create_as(&ready, 0), RAD_OK);
+    REQUIRE_EQ(rad_event_create_local(&done), RAD_OK);
+    for (int k = 0; k < rounds; ++k) {
+        CHECK_OK(rad_memset_async(src, k & 0xFF, n, c.s));
+        CHECK_OK(rad_event_record(ready, c.s));
+        const RadCopySeg seg{src, dst, n};
+        CHECK_OK(rad_memcpy_list_event(&seg, 1, 0, &ready, 1, &done, 1, t.s));
+        CHECK_OK(rad_event_wait(c.s, done));
+        CHECK_OK(rad_memcpy_async(out + k, dst, 4, c.s));
+        if (k % 1000 == 999) CHECK_OK(rad_stream_sync(c.s));
+    }
+    CHECK_OK(rad_stream_sync(c.s));
+    CHECK_OK(rad_stream_sync(t.s));
+    int wrong = 0;
+    for (int k = 0; k < rounds; ++k) wrong += out[k] != 0x01010101u * (uint32_t)(k & 0xFF);
+    CHECK_EQ(wrong, 0);
+    rad_event_destroy(ready);
+    rad_event_destroy(done);
 }
 
 TEST(memset_async) {
@@ -2271,13 +2404,15 @@ struct Paged {
     /* Index of the first byte that differs from `want`, -1 when none does, -2 when the copy back
      * fails. */
     int64_t first_bad() {
-        std::vector<uint8_t> got((size_t)n);
+        /* Compared in the pinned buffer itself: a copy of it would be another n bytes of first
+         * touches, which is most of what these cases cost on a host whose page faults are slow. */
         void* h = rad_dev_alloc(n, RAD_MEM_HOST_PINNED);
         if (!h) return -2;
-        const bool ok = rad_memcpy_async(h, d, n, s) >= 0 && rad_stream_sync(s) >= 0;
-        if (ok) std::memcpy(got.data(), h, (size_t)n);
-        rad_dev_free(h, RAD_MEM_HOST_PINNED);
-        if (!ok) return -2;
+        if (rad_memcpy_async(h, d, n, s) < 0 || rad_stream_sync(s) < 0) {
+            rad_dev_free(h, RAD_MEM_HOST_PINNED);
+            return -2;
+        }
+        const uint8_t* got = static_cast<const uint8_t*>(h);
         int64_t first = -1, count = 0;
         for (int64_t i = 0; i < n; ++i)
             if (got[(size_t)i] != want[(size_t)i]) {
@@ -2295,6 +2430,7 @@ struct Paged {
             }
             std::fprintf(stderr, "\n");
         }
+        rad_dev_free(h, RAD_MEM_HOST_PINNED);
         return first;
     }
 };
@@ -2560,6 +2696,89 @@ TEST(an_allocation_its_owner_refills_parks_with_no_copy_and_comes_back_to_be_fil
     CHECK(spans[0].p > (char*)a.d);
     CHECK_OK(a.upload());
     CHECK_EQ(a.first_bad(), -1);
+}
+
+/* With a refill budget (park: {weights: ram}), an allocation its owner refills takes host copies
+ * instead of leaving with an unmap: the page-in copies it back and hands nothing to the owner; the
+ * kept copy makes the next park a swap, and a write since is patched in. Past the budget, chunks
+ * leave with an unmap as without one, and come back to be filled. */
+TEST(a_refilled_allocation_with_a_refill_budget_parks_to_host_memory) {
+    if (!need_vmem_host()) return;
+    Paged a(9126, kParkBytes, 67u);
+    CHECK_OK(a.upload());
+    rad::dev_page_seal(a.d);
+    rad::dev_page_refilled(a.d);
+    rad::PageOut req;
+    req.refill_budget = (int64_t)1 << 30;
+    rad::PageResult res = page_out_ok(a, req);
+    CHECK(res.host >= kParkBytes);
+    CHECK_EQ(res.file, 0);
+    CHECK_EQ(res.disk, 0);
+    CHECK_EQ(rad::dev_page_fillable(a.owner), 0);
+    std::vector<rad::PageSpan> spans;
+    CHECK_OK(rad::dev_page_in(a.owner, &spans));
+    CHECK(spans.empty());
+    CHECK_EQ(a.first_bad(), -1);
+    /* Kept: the next park copies nothing. */
+    res = page_out_ok(a, req);
+    CHECK_EQ(res.reused, res.freed[0]);
+    CHECK_EQ(res.host, 0);
+    CHECK_OK(rad::dev_page_in(a.owner, &spans));
+    CHECK(spans.empty());
+    CHECK_EQ(a.first_bad(), -1);
+    /* A write since: only its block moves into the kept copy. */
+    a.want[(size_t)(70 << 20)] ^= 0x33;
+    CHECK_OK(a.upload());
+    rad::dev_page_invalidate((char*)a.d + (70 << 20), 1);
+    res = page_out_ok(a, req);
+    CHECK_EQ(res.host, (int64_t)64 << 10);
+    CHECK_EQ(res.file, 0);
+    CHECK_OK(rad::dev_page_in(a.owner, &spans));
+    CHECK(spans.empty());
+    CHECK_EQ(a.first_bad(), -1);
+    /* Without a budget the kept copy still serves an exact chunk (the swap), as before. */
+    res = page_out_ok(a);
+    CHECK_EQ(res.reused, res.freed[0]);
+    CHECK_OK(rad::dev_page_in(a.owner, &spans));
+    CHECK_EQ(a.first_bad(), -1);
+}
+
+TEST(a_refill_budget_short_of_the_allocation_copies_what_fits_and_unmaps_the_rest) {
+    if (!need_vmem_host()) return;
+    Paged a(9127, kParkBytes, 71u);
+    CHECK_OK(a.upload());
+    rad::dev_page_seal(a.d);
+    rad::dev_page_refilled(a.d);
+    rad::PageOut req;
+    req.refill_budget = 2 * kParkChunk;
+    rad::PageResult res = page_out_ok(a, req);
+    /* From the top down: the short last chunk (its span rounded up to the mapping granularity)
+     * and one whole one fit, the next does not. */
+    CHECK(res.host > kParkChunk && res.host < 2 * kParkChunk);
+    CHECK(res.file > 0);
+    CHECK_EQ(res.host + res.file, res.freed[0]);
+    std::vector<rad::PageSpan> spans;
+    CHECK_OK(rad::dev_page_in(a.owner, &spans));
+    CHECK(!spans.empty());
+    int64_t handed = 0;
+    for (const auto& s : spans) handed += s.bytes;
+    CHECK_EQ(handed, res.file);
+    CHECK_OK(a.upload());   /* the owner fills what it was handed (here: all of it, as the test can) */
+    CHECK_EQ(a.first_bad(), -1);
+    /* The host budget bounds the refill budget too. */
+    Paged b(9128, kParkBytes, 73u);
+    CHECK_OK(b.upload());
+    rad::dev_page_seal(b.d);
+    rad::dev_page_refilled(b.d);
+    rad::PageOut tight;
+    tight.refill_budget = (int64_t)1 << 30;
+    tight.host_budget = kParkChunk;
+    res = page_out_ok(b, tight);
+    CHECK(res.host > 0 && res.host < kParkChunk);   /* the short chunk alone */
+    spans.clear();
+    CHECK_OK(rad::dev_page_in(b.owner, &spans));
+    CHECK_OK(b.upload());
+    CHECK_EQ(b.first_bad(), -1);
 }
 
 /* Runtime LoRA state is a mutable arena allocation, separate from the container-backed base

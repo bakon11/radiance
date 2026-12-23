@@ -73,6 +73,28 @@ int run_hfget(const std::string& script, const std::string& repo, const std::str
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+/* Nearest existing ancestor is writable and traversable by the effective user. Used to detect
+ * unwritable $HOME values such as HOME=/ in non-root containers before hfget.sh fails with EACCES. */
+bool path_creatable_or_writable(const fs::path& p) {
+    std::error_code ec;
+    fs::path cur = p;
+    while (!cur.empty()) {
+        if (fs::exists(cur, ec))
+            return ::access(cur.c_str(), W_OK | X_OK) == 0;
+        const fs::path parent = cur.parent_path();
+        if (parent == cur) break;
+        cur = parent;
+    }
+    return false;
+}
+
+std::string join_subpath(const char* base, const char* sub) {
+    std::string b(base);
+    while (b.size() > 1 && b.back() == '/') b.pop_back();
+    if (b == "/") return std::string(sub);
+    return b + sub;
+}
+
 }  /* namespace */
 
 bool hf_repo_id(const std::string& s) {
@@ -89,9 +111,16 @@ bool hf_repo_id(const std::string& s) {
 
 std::string hf_default_download_dir() {
     if (const char* x = std::getenv("XDG_CACHE_HOME"); x && *x)
-        return std::string(x) + "/radiance/hf";
-    if (const char* h = std::getenv("HOME"); h && *h)
-        return std::string(h) + "/.cache/radiance/hf";
+        return join_subpath(x, "/radiance/hf");
+    if (const char* h = std::getenv("HOME"); h && *h) {
+        const std::string dir = join_subpath(h, "/.cache/radiance/hf");
+        if (path_creatable_or_writable(dir)) return dir;
+        const char* tmp = std::getenv("TMPDIR");
+        const char* base = (tmp && *tmp) ? tmp : "/tmp";
+        const std::string fallback = join_subpath(base, "/radiance/hf");
+        if (path_creatable_or_writable(fallback)) return fallback;
+        return dir;
+    }
     return std::string();
 }
 
@@ -168,6 +197,47 @@ bool resolve_hf_model(Config& c) {
     }
     c.model = path;
     RAD_INFO("model: serving %s", c.model.c_str());
+    return true;
+}
+
+std::string hf_vectors_cache_dir(const Config& c) {
+    const std::string root = c.download_dir.empty() ? hf_default_download_dir() : c.download_dir;
+    if (root.empty()) return std::string();
+    return root + "/" + kHfVectorsRepo;
+}
+
+bool hf_fetch_vectors(const Config& c, std::string* out_dir) {
+    if (out_dir) out_dir->clear();
+    const std::string dest = hf_vectors_cache_dir(c);
+    if (dest.empty()) {
+        RAD_WARN("control vectors: no download cache directory (set --download-dir, XDG_CACHE_HOME, "
+                 "or HOME) to fetch %s", kHfVectorsRepo);
+        return false;
+    }
+    std::error_code ec;
+    const bool cached = fs::is_regular_file(dest + "/.hfget-manifest", ec);
+    const std::string script = hfget_path();
+    if (script.empty()) {
+        if (cached) {
+            if (out_dir) *out_dir = dest;
+            return true;
+        }
+        RAD_WARN("control vectors: hfget.sh is not installed beside this binary (libexec/radiance/), "
+                 "so %s could not be fetched", kHfVectorsRepo);
+        return false;
+    }
+    RAD_INFO("control vectors: fetching %s into %s", kHfVectorsRepo, dest.c_str());
+    const int rc = run_hfget(script, kHfVectorsRepo, dest, std::string());
+    if (rc != 0) {
+        if (rc == 3 && cached) {
+            RAD_WARN("control vectors: %s could not be checked for updates (hfget.sh, above); "
+                     "using cached copy in %s", kHfVectorsRepo, dest.c_str());
+        } else {
+            RAD_WARN("control vectors: fetching %s failed (hfget.sh exit %d)", kHfVectorsRepo, rc);
+            return false;
+        }
+    }
+    if (out_dir) *out_dir = dest;
     return true;
 }
 

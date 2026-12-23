@@ -42,6 +42,10 @@ int zip_entries(const uint8_t* b, uint64_t n, std::unordered_map<std::string, En
             eocd = (int64_t)at;
             break;
         }
+    /* torch.save before torch 1.6 wrote pickles back to back, the first a protocol-2 long. */
+    if (eocd < 0 && b[0] == 0x80 && b[1] == 0x02 && b[2] == 0x8a)
+        return no("a torch.save from before torch 1.6, which is read only as a zip archive: load "
+                  "it with torch and save it again, or as safetensors");
     if (eocd < 0) return no("no zip end-of-central-directory record");
     if (u16(b + eocd + 4) != 0 || u16(b + eocd + 6) != 0) return no("a multi-disk zip archive");
     uint64_t count = u16(b + eocd + 10), cd_size = u32(b + eocd + 12), cd_off = u32(b + eocd + 16);
@@ -585,6 +589,11 @@ int TorchZipFile::open(const std::string& path, std::string* why) {
         close();
         return RAD_E_IO;
     }
+    if (!S_ISREG(st.st_mode)) {
+        *why = "not a regular file";
+        close();
+        return RAD_E_FORMAT;
+    }
     bytes_ = (uint64_t)st.st_size;
     void* m = bytes_ ? ::mmap(nullptr, (size_t)bytes_, PROT_READ, MAP_PRIVATE, fd_, 0) : MAP_FAILED;
     if (m == MAP_FAILED) {
@@ -633,14 +642,22 @@ int TorchZipFile::parse(std::string* why) {
     Machine m(pk.data, pk.bytes);
     size_t root = 0;
     RAD_TRY(m.run(&root, why));
-    if (m.at(root).k != V::Dict) {
-        *why = "the pickle's result is not a state dict";
+    std::vector<std::pair<std::string, size_t>> found;
+    if (m.at(root).k == V::Tensor) {
+        /* torch.save(tensor): one tensor, named by the archive (torch names it after the file). */
+        if (dir.size() <= 1) {
+            *why = "the archive has no root name for its bare tensor";
+            return RAD_E_FORMAT;
+        }
+        found.emplace_back(dir.substr(0, dir.size() - 1), root);
+    } else if (m.at(root).k == V::Dict) {
+        std::vector<char> seen(m.size(), 0);
+        size_t key_bytes = 0;
+        if (!walk(m, root, "", 0, &seen, &found, &key_bytes, why)) return RAD_E_FORMAT;
+    } else {
+        *why = "the pickle's result is neither a state dict nor a tensor";
         return RAD_E_FORMAT;
     }
-    std::vector<std::pair<std::string, size_t>> found;
-    std::vector<char> seen(m.size(), 0);
-    size_t key_bytes = 0;
-    if (!walk(m, root, "", 0, &seen, &found, &key_bytes, why)) return RAD_E_FORMAT;
     for (const auto& [name, ti] : found) {
         const V& t = m.at(ti);
         const V& s = m.at(t.storage);

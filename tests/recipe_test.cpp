@@ -629,6 +629,33 @@ TEST(the_flint_recipes_decide_the_model_they_were_written_for) {
         CHECK(!has_opt(head, "transform", "fwht128"));
         check_kept(r, kept);
     }
+    /* flint-iq8r-df2: the same trunk, and incoai's DFlash2 drafter decided by its own rules --
+     * its seven linears rotated int8 at a bf16 scale a (row, 128), its head plain int8 -- while
+     * its norms, selector and convolution stay as the checkpoint holds them. */
+    {
+        Recipe r;
+        REQUIRE(load_shipped("flint-iq8r-df2.recipe", &r));
+        CHECK_EQ(r.rules().size(), (size_t)21);
+        check_iq8r(r, { "blk.0.attn_q.weight", "blk.48.attn_k.weight", "blk.3.attn_v.weight",
+                        "blk.5.attn_output.weight", "blk.0.ffn_gate_up.weight",
+                        "blk.1.ffn_down.weight", "blk.2.ffn_gate_up_shexp.weight" });
+        check_i8h(r, { "blk.2.ffn_gate_up_exps.0.weight", "blk.48.ffn_down_exps.255.weight",
+                       "blk.17.ffn_down_shexp.weight", "dflash.fc.weight",
+                       "dflash.blk.0.attn_q.weight", "dflash.blk.4.attn_k.weight",
+                       "dflash.blk.4.attn_v.weight", "dflash.blk.2.attn_output.weight",
+                       "dflash.blk.0.ffn_gate_up.weight", "dflash.blk.4.ffn_down.weight" });
+        CHECK_EQ(r.match("dflash.blk.0.attn_k.weight")->pattern,
+                 std::string("dflash.blk.*.attn_k.weight"));
+        check_rule(r, "dflash.draft_head.weight", nullptr,
+                   { { "codes", "i8" }, { "group", "128" }, { "scale", "f16" } });
+        CHECK(!has_opt(r.match("dflash.draft_head.weight"), "transform", "fwht128"));
+        check_opts(r.match("output.weight"), { { "codes", "i8" } });
+        check_kept(r, { "dflash.blk.0.attn_norm.weight", "dflash.norm.weight",
+                        "dflash.hidden_norm.weight", "dflash.sel_proj.weight",
+                        "dflash.blk.0.attn_conv_proj.weight",
+                        "dflash.blk.0.ffn_conv_proj.weight" });
+        check_kept(r, kept);
+    }
     {
         Recipe r;
         REQUIRE(load_shipped("flint-bf16-q4.recipe", &r));
@@ -1104,6 +1131,53 @@ TEST(set_ranks_from_traffic_skips_negative_expert_indices) {
     REQUIRE(m1 != nullptr && m0 != nullptr);
     CHECK_EQ(m1->quantizer, std::string("iq4_rv4"));
     CHECK_EQ(m0->quantizer, std::string("iq3_rv4"));
+}
+
+TEST(the_flux2_klein_recipes_decide_the_text_encoder_dit_and_vae) {
+    Recipe bf16, iq8r;
+    REQUIRE(load_shipped("flux2-klein-bf16.recipe", &bf16));
+    REQUIRE(load_shipped("flux2-klein-iq8r.recipe", &iq8r));
+
+    check_rules(bf16, { "dit.single.0.attn_output.weight", "dit.single.0.ffn_out.weight",
+                        "vae.decoder.conv_in.weight" },
+                "cast", { { "dtype", "bf16" } });
+    check_kept(bf16, { "te.blk.0.attn_qkv.weight", "dit.double.0.img.attn_qkv.weight",
+                       "dit.single.0.attn_qkv.weight", "dit.proj_out.weight" });
+
+    const std::initializer_list<OptPair> want_iq8r = {
+        { "codes", "i8" }, { "group", "256" }, { "scale", "u8" }, { "scale2", "bf16" },
+        { "block2", "1x*" }, { "transform", "fwht128" }, { "clamp", "sym" }, { "rule", "search" }
+    };
+    check_rules(iq8r, { "te.blk.0.attn_qkv.weight", "te.blk.0.attn_output.weight",
+                        "te.blk.0.ffn_gate_up.weight", "te.blk.0.ffn_down.weight",
+                        "dit.double.0.txt.attn_qkv.weight", "dit.double.0.img.attn_qkv.weight",
+                        "dit.double.0.txt.attn_output.weight", "dit.double.0.img.attn_output.weight",
+                        "dit.double.0.txt.ffn_in.weight", "dit.double.0.img.ffn_in.weight",
+                        "dit.double.0.txt.ffn_out.weight", "dit.double.0.img.ffn_out.weight",
+                        "dit.single.0.attn_qkv.weight", "dit.single.0.attn_output.weight",
+                        "dit.single.0.ffn_in.weight", "dit.single.0.ffn_out.weight" },
+                "rtn", want_iq8r);
+    check_rule(iq8r, "vae.decoder.conv_in.weight", "cast", { { "dtype", "bf16" } });
+    check_kept(iq8r, { "dit.double.0.img.q_norm.weight", "dit.single.0.k_norm.weight",
+                       "te.token_embd.weight", "ctx.weight", "dit.x_embed.weight",
+                       "dit.t1.weight", "dit.mod_img.weight", "dit.norm_out.weight",
+                       "dit.proj_out.weight" });
+}
+
+/* MOSS-Image's VAE ships f32 and its decoder and encoder run conv2d_nhwc, whose device kernels
+ * read bf16 weights only and relayout them, which the loader cannot do after narrowing. So every
+ * moss-image recipe casts both: the encoder is declared `venc.*`, not under the decoder's `vae.*`. */
+TEST(the_moss_image_recipes_cast_the_whole_vae_to_bf16) {
+    for (const char* file : { "moss-image-bf16.recipe", "moss-image-bf16dit.recipe",
+                              "moss-image-iq8r.recipe" }) {
+        Recipe r;
+        REQUIRE(load_shipped(file, &r));
+        check_rules(r, { "vae.decoder.conv_in.weight", "vae.bn.mean", "venc.conv_in.weight",
+                         "venc.d0.ds.weight", "venc.d1.r0.sc.weight", "venc.m.r1.conv2.weight",
+                         "venc.m.to_q.weight", "venc.out_norm.weight", "venc.out.weight",
+                         "venc.q.weight", "venc.q.bias" },
+                    "cast", { { "dtype", "bf16" } });
+    }
 }
 
 RAD_TEST_MAIN()

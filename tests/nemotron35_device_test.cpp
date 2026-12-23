@@ -10,8 +10,8 @@
 #include <random>
 
 namespace {
-const RadKernelInfo* find_op(const KernelPlugin& plug, const char* op, int dim) {
-    const RadKernelInfo* found = plug.find_if([op, dim](const RadKernelInfo* k) {
+const RadKernelInfo* find_op_opt(const KernelPlugin& plug, const char* op, int dim) {
+    return plug.find_if([op, dim](const RadKernelInfo* k) {
         if (!k->op || std::strcmp(k->op, op)) return false;
         for (int j = 0; j < k->n_constraints; ++j) {
             auto& c = k->constraints[j];
@@ -24,6 +24,9 @@ const RadKernelInfo* find_op(const KernelPlugin& plug, const char* op, int dim) 
         }
         return true;
     });
+}
+const RadKernelInfo* find_op(const KernelPlugin& plug, const char* op, int dim) {
+    const RadKernelInfo* found = find_op_opt(plug, op, dim);
     if (!found) throw std::runtime_error(std::string("missing row ") + op);
     return found;
 }
@@ -64,10 +67,13 @@ struct Buffer {
 };
 void compare(const char* op, std::vector<Buffer*> b, std::vector<RadParam> params, int output,
              int dim = 128, bool exact = true) {
-    KernelPlugin ref, gpu;
+    KernelPlugin ref, gpu, gen;
     ref.open_named_or_throw("libref", false);
     gpu.open_named_or_throw("libr4d", false);
-    auto kr = find_op(ref, op, dim), kg = find_op(gpu, op, dim);
+    gen.open_named_or_throw("libgeneric", false);
+    auto kr = find_op(ref, op, dim);
+    auto kg = find_op_opt(gpu, op, dim);
+    if (!kg) kg = find_op(gen, op, dim);
     RadStreamGuard stream;
     std::vector<RadTensor> ht, dt;
     std::vector<std::vector<uint8_t>> oracle;
@@ -142,7 +148,10 @@ void compare(const char* op, std::vector<Buffer*> b, std::vector<RadParam> param
     REQUIRE_OK(rad_memcpy_async(before.data(), alloc[output], before.size(), stream));
     REQUIRE_OK(rad_stream_sync(stream));
     auto invalid = dt;
-    invalid[0].shape[0] = 0;
+    if (!std::strcmp(op, "attn_dense"))
+        invalid[0].shape[1] = 1;
+    else
+        invalid[0].shape[0] = 0;
     a.t = invalid.data();
     CHECK(kg->launch(&a, stream) < 0);
     invalid = dt;
@@ -164,7 +173,7 @@ void compare(const char* op, std::vector<Buffer*> b, std::vector<RadParam> param
 }
 }
 TEST(nemotron35_device_position_scale_boundary_and_row_grid_tail) {
-    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     for (int M : {4, 65539}) {
         Buffer x(RAD_BF16, M, 5, 19, 2);
         x.fill(3);
@@ -179,7 +188,7 @@ TEST(nemotron35_device_position_scale_boundary_and_row_grid_tail) {
     }
 }
 TEST(nemotron35_device_rotary_pitches_active_rows_and_reference_seams) {
-    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     for (bool pix : {false, true})
         for (int D : {64, 128}) {
             const int M = 17, H = 4, K = pix ? 4 : 1;
@@ -209,7 +218,7 @@ TEST(nemotron35_device_rotary_pitches_active_rows_and_reference_seams) {
         }
 }
 TEST(nemotron35_device_merger_ragged_rectangular_images) {
-    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     const int M = 32, N = 37;
     Buffer x(RAD_BF16, M, N, 91, 2), y(RAD_BF16, M / 4, N * 4, 307, 2);
     x.fill(91);
@@ -230,7 +239,7 @@ TEST(nemotron35_device_merger_ragged_rectangular_images) {
             {RAD_INT("M", 64), RAD_INT("n", N), RAD_INT("merge", 2), RAD_STR("dtype", "bf16")}, 2);
 }
 TEST(nemotron35_device_attention_ragged_pitches_and_partial_tiles) {
-    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     for (int D : {64, 128})
         for (int G : {1, 3, 4})
             for (int M : {1, 17, 73, 129}) {
@@ -250,7 +259,7 @@ TEST(nemotron35_device_attention_ragged_pitches_and_partial_tiles) {
             }
 }
 TEST(nemotron35_device_1b_exact_attention_head_geometry) {
-    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     const int M = 49, D = 128, H = 24, G = 3;
     Buffer q(RAD_BF16, M, H * D, H * D + 13), k(RAD_BF16, M, 8 * D, 8 * D + 7),
         v(RAD_BF16, M, 8 * D, 8 * D + 11), o(RAD_BF16, M, H * D, H * D + 5);
@@ -264,7 +273,7 @@ TEST(nemotron35_device_1b_exact_attention_head_geometry) {
             4, D, false);
 }
 TEST(nemotron35_device_combined_tokens_exceed_context_without_splitting_segments) {
-    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     const int M = 32770, D = 64;
     Buffer q(RAD_BF16, M, D, D + 3), k(RAD_BF16, M, D, D + 5), v(RAD_BF16, M, D, D + 7),
         o(RAD_BF16, M, D, D + 11);
@@ -281,7 +290,7 @@ TEST(nemotron35_device_combined_tokens_exceed_context_without_splitting_segments
             4, D, true);
 }
 TEST(nemotron35_device_patch_projection_588_tail_and_pitched_rows) {
-    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     for (int M : {1, 17, 65})
         for (int N : {37, 64, 1024}) {
             Buffer a(RAD_BF16, M, 588, 599), w(RAD_BF16, N, 588, 607), y(RAD_BF16, M, N, N + 5);
@@ -295,8 +304,8 @@ TEST(nemotron35_device_patch_projection_588_tail_and_pitched_rows) {
 }
 
 TEST(nemotron35_device_rerank_pool_bf16_sum_rounding_ragged_strides_and_tails) {
-    if (!rad_has_device())
-        SKIP("explicit R9700 card run required");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0)
+        SKIP("no card libr4d runs on");
     for (int N : {7, 37, 257, 4096}) {
         Buffer x(RAD_BF16, 10, N, 2 * N + 3, 2), y(RAD_BF16, 3, N, 2 * N + 7, 2);
         x.fill(3508);
@@ -307,8 +316,8 @@ TEST(nemotron35_device_rerank_pool_bf16_sum_rounding_ragged_strides_and_tails) {
 }
 
 TEST(nemotron35_device_rerank_pool_full_context_and_sequence_grid_boundary) {
-    if (!rad_has_device())
-        SKIP("explicit R9700 card run required");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0)
+        SKIP("no card libr4d runs on");
     for (bool many : {false, true}) {
         const int M = many ? 65539 : 32768, S = many ? M : 3, N = 7;
         Buffer x(RAD_BF16, M, N, 11), y(RAD_BF16, S, N, 13);
@@ -322,6 +331,37 @@ TEST(nemotron35_device_rerank_pool_full_context_and_sequence_grid_boundary) {
         auto cu = Buffer::ids(lengths);
         compare("seg_mean_bf16_sum", {&x, cu.get(), &y},
                 {RAD_INT("M", M), RAD_INT("n", N), RAD_STR("dtype", "bf16")}, 2, 0, true);
+    }
+}
+
+TEST(nemotron35_device_attn_dense_h128_all_gqa_and_long_seq_tiles) {
+    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    for (int G : {1, 2, 3, 4, 5, 6, 7, 8}) {
+        const int M = 73, D = 128, H = G * 2;
+        Buffer q(RAD_BF16, M, H * D, H * D + 16), k(RAD_BF16, M, 2 * D, 2 * D + 8),
+            v(RAD_BF16, M, 2 * D, 2 * D + 16), o(RAD_BF16, M, H * D, H * D + 8);
+        q.fill(100 + G);
+        k.fill(200 + G);
+        v.fill(300 + G);
+        auto c = Buffer::ids({0, 1, 17, M});
+        compare("attn_dense", {&q, &k, &v, c.get(), &o},
+                {RAD_INT("M", M + 128), RAD_INT("head_dim", D), RAD_INT("gqa", G),
+                 RAD_INT("causal", 0), RAD_INT("max_seqlen", M), RAD_STR("dtype", "bf16")},
+                4, D, false);
+    }
+    // Exercise the NQB=4 long-sequence launch (max_q >= 2048 * num_seqs) for 1B (gqa 3) and 8B (gqa 4).
+    for (int G : {3, 4}) {
+        const int M = 2065, D = 128, H = G * 2;
+        Buffer q(RAD_BF16, M, H * D), k(RAD_BF16, M, 2 * D), v(RAD_BF16, M, 2 * D),
+            o(RAD_BF16, M, H * D);
+        q.fill(400 + G);
+        k.fill(500 + G);
+        v.fill(600 + G);
+        auto c = Buffer::ids({0, M});
+        compare("attn_dense", {&q, &k, &v, c.get(), &o},
+                {RAD_INT("M", M), RAD_INT("head_dim", D), RAD_INT("gqa", G), RAD_INT("causal", 0),
+                 RAD_INT("max_seqlen", M), RAD_STR("dtype", "bf16")},
+                4, D, false);
     }
 }
 

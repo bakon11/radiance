@@ -114,6 +114,8 @@ struct Plugin {
     /* Optional (rad_builder.h); null means a request's texts go into the audio generator's
      * prompt as given. */
     int64_t (*arch_text_prepare)(int, const char*, char*, int64_t) = nullptr;
+    /* Its transcript's word split; absent means the core splits on whitespace. */
+    int (*arch_align_words)(const char*, const char*) = nullptr;
     /* Required of a video generator (rad_builder.h); null for every other plugin. */
     int64_t (*arch_video_positions)(int, const RadVideoGeom*, float*, int64_t) = nullptr;
     /* Optional (rad_builder.h, rad_arch_multi_instance); absent is false: the plugin backs one
@@ -247,6 +249,9 @@ public:
      * every row, as on the serving machine. */
     void set_no_device_code(bool v) { set_->no_device_code = v; }
     bool no_device_code() const { return set_->no_device_code; }
+    /* Skip rad_plugin_open() hardware probes during cross-architecture offline declare tests. */
+    void set_skip_open(bool v) { set_->skip_open = v; }
+    bool skip_open() const { return set_->skip_open; }
     /* Measured facts about the ranks' devices, for constraints on "device." keys (rad_types.h).
      * Set before the first selection by whoever chose the devices; without a fact, a kernel
      * constrained on it is not selected. */
@@ -355,6 +360,10 @@ public:
      * rank and world size, off the hot path: e.g. libr4d's all-reduce sets up peer signal buffers
      * and IPC handles here. A negative return aborts startup; the caller names the kernel. */
     int  init_instance(Resolved& r, int rank, int world_size);
+    /* Calls scratch() on a resolved row with the frozen geometry plus this engine's resolved
+     * `option.<key>` parameters (the same options init_instance delivers). Returns 0 when the
+     * kernel has no scratch hook, or the hook's byte count / negative RAD_E_* status. */
+    int64_t scratch_size(const Resolved& r, int rank, int world_size);
     /* The resolved options init_instance hands each kernel plugin, as `option.<key>` parameters
      * (rad_abi.h). Set once per engine before its first init_instance; unset, every plugin gets
      * its declared defaults, which is what a tool that runs no model delivers. */
@@ -416,6 +425,7 @@ private:
     /* What loading produced: shared by every registry made with share(). */
     struct Set {
         bool                     no_device_code = false;
+        bool                     skip_open = false;
         TuneCache                tune;
         std::vector<Plugin>      plugins;
         std::unordered_map<std::string, size_t> plugin_idx;
@@ -450,6 +460,7 @@ private:
     bool probe_plugin_device_(const Plugin& p, int device, std::string* why) const;
     void rebuild_device_filter_(bool log_absent);
     void record_(const std::string& op, int domain, const Geometry& g, const SelectionTrace& t);
+    std::shared_ptr<const ResolvedPluginOptions> resolved_options_();
     void err_(const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 
     mutable std::mutex           mu_;

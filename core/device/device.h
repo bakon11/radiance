@@ -110,6 +110,19 @@ struct RadCopySeg {
  * while a stream of that card holds the link (rad_link_hold). */
 #define RAD_COPY_YIELD 1u
 extern "C" int rad_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream s);
+/* rad_memcpy_list_async ordered by events alone: the list runs behind the `n_after` events of
+ * `after` (each as recorded at the call) and records the `n_done` >= 1 events of `done` behind the
+ * copies. Nothing else orders it: neither what is already on `s` nor what follows, so whatever reads
+ * the copies or frees either end waits on an event of `done`. A stream sync of `s` does not cover it.
+ * `s` names the card. Nothing writes the card's L2 back for the list: where kernels behind an event
+ * of `after` wrote memory the list touches, that event must release at system scope (not
+ * RAD_EVENT_LOCAL). A backend with a DMA engine has the engine do the waiting, so no queue holds an
+ * unmet wait while the link is busy, which on RDNA4 slows the kernels of a queue sharing its pipe of
+ * the compute processor (aql.cpp). Elsewhere it is the waits, the list and the records on `s`, which
+ * orders more, never less. */
+extern "C" int rad_memcpy_list_event(const RadCopySeg* segs, int n, unsigned flags,
+                                     const RadEvent* after, int n_after, const RadEvent* done,
+                                     int n_done, RadStream s);
 
 /* Holds the card's link for the work `s` issues between two calls. `on` = 1 where step-critical
  * link traffic (a collective) starts, 0 where it ends, or 2 where the work in between released the
@@ -188,6 +201,11 @@ extern "C" int     rad_xp_list(int device, void* mark, int n, const uint64_t* sr
                                const uint64_t* bytes, uint32_t* done, uint32_t done_val,
                                unsigned flags);
 extern "C" int64_t rad_xp_behind(int device);
+/* The card's prefetch DMA queue runs the lists put on it after this call behind `ev`, as recorded
+ * now: the engine polls the event, so no compute queue waits. RAD_E_UNSUPPORTED, with nothing
+ * submitted, where the card has no prefetch queue or a tape records; the caller then orders the
+ * lists another way. */
+extern "C" int     rad_xp_after(int device, RadEvent ev);
 extern "C" void*   rad_dev_alloc_uncached(int64_t bytes);
 extern "C" void    rad_dev_free_uncached(void* p);
 
@@ -452,13 +470,22 @@ struct DeviceBackend {
     int     (*memcpy_2d_cvt_async)(void* dst, int64_t dpitch, int dst_dtype, const void* src,
                                    int64_t spitch, int src_dtype, int64_t n, int64_t height,
                                    RadStream s);
-    /* ---- rad_event_dma_complete; null wherever event_dma is. Last, so a backend that fills this
-     * table by position leaves it null. */
+    /* ---- rad_memcpy_list_event. Null, or RAD_E_UNSUPPORTED with nothing submitted, where the
+     * stream has to do the waiting. */
+    int     (*memcpy_list_event)(const RadCopySeg* segs, int n, unsigned flags, const RadEvent* after,
+                                 int n_after, const RadEvent* done, int n_done, RadStream s);
+    /* ---- rad_xp_after. Null where xp_list is, or RAD_E_UNSUPPORTED with nothing submitted. */
+    int     (*xp_after)(int device, RadEvent ev);
+    /* ---- rad_event_dma_complete; null wherever event_dma is. */
     int     (*event_dma_complete)(RadEvent e, RadStream s);
     /* ---- the address a kernel reads when this host pointer is stored in a device buffer (a
      * weight table). Metal's MTLBuffer contents are host addresses while its GPU address differs;
      * null on a backend where the two coincide. */
     void* (*stored_ptr)(void* p);
+    /* ---- dev_trim_idle. Null on a backend that keeps no idle card resources. */
+    bool    (*trim_idle)(int device);
+    /* Like vram_used, but only this process's allocations. Null without a process counter. */
+    int     (*process_vram)(int device, int64_t* out);
 };
 
 
@@ -482,6 +509,7 @@ int     dev_peer_access(int self, int peer);
 
 /* The current backend's DeviceBackend::vram_used. */
 int     dev_vram_used(int device, int64_t* out);
+int     dev_process_vram(int device, int64_t* out);
 
 /* The address a device kernel reads for host pointer `p` stored in a device buffer (a weight
  * table): the backend's stored_ptr, or `p` where host and device addresses coincide. */
@@ -520,10 +548,21 @@ extern std::atomic<int64_t> dev_stuck_exit_ms;
  * disarms: the phase the flag exempts is only the engine's first. */
 extern std::atomic<bool> dev_engine_ready;
 
-/* The NUMA node GPU-accessible pinned host memory prefers, -1 for the node nearest each card.
- * Set from `memory.pinned-numa-node` before serving (the fleet validates the number); the AQL
- * backend reads it wherever it pins. A reload moves only what it pins after. */
+/* The NUMA node GPU-accessible pinned host memory prefers or binds to, -1 for the node nearest
+ * each card. Set from `memory.pinned-numa-node` and `memory.pinned-numa-policy` before serving;
+ * the AQL backend reads them wherever it pins. A reload moves only what it pins after. */
 extern std::atomic<int> dev_pinned_numa_node;
+extern std::atomic<bool> dev_pinned_numa_bind;
+
+/* Residency summary of pinned host ranges recorded by the device backend (0/empty on host). */
+struct PinnedNumaStats {
+    int     target_node   = -1;
+    int     spilled_node  = -1;
+    int64_t total_bytes   = 0;
+    int64_t spilled_bytes = 0;
+    int     mbind_errno   = 0;
+};
+PinnedNumaStats dev_pinned_numa_stats();
 
 /* Longest run of dispatches a played tape leaves unordered. Of any kTapeOverlapRun + 1
  * consecutive packets on a queue one carries the barrier bit, so a launched packet still proves
@@ -561,6 +600,8 @@ struct HostCopy {
     void*       host = nullptr;   /* pinned, `bytes` rounded up to the direct-I/O block */
     int64_t     bytes = 0;
     std::string file;             /* the disk tier's copy, when written */
+    uint64_t    file_dev = 0;     /* st_dev recorded at creation, checked on load */
+    uint64_t    file_ino = 0;     /* st_ino recorded at creation, checked on load */
     bool        on_disk = false;  /* `file` holds exactly what `host` holds (or held) */
 
     int64_t ram() const { return host ? bytes : 0; }
@@ -718,6 +759,12 @@ struct PageOut {
     std::string dir;
     /* The elastic ranges (the KV cache) are dropped, not copied. */
     bool        discard_elastic = false;
+    /* Host memory, within host_budget, that sealed chunks of an allocation its owner refills
+     * (dev_page_refilled) may take as host copies instead of leaving with an unmap: the restore
+     * then copies them back over the link and hands nothing to the owner, and the copy is kept
+     * for the next park, which leaves by a swap. A chunk past it, or whose host memory cannot be
+     * had, leaves with an unmap as before. 0, the default, copies none of them. */
+    int64_t     refill_budget = 0;
 };
 struct PageResult {
     std::map<int, int64_t> freed;   /* bytes unmapped on each card */
@@ -804,6 +851,9 @@ void    dev_stream_counts(int device, int* open, int* idle);
  * caller sees to it that nothing is launched on the card during the call: destroying a queue
  * beside a busy one can reset the card. */
 int     dev_stream_trim(int device, int keep);
+/* Release cached queues, mappings and kernel code. Only after the last engine (including
+ * parked engines) has left, with placement excluded. False if work still needs to drain. */
+bool    dev_trim_idle(int device);
 /* The device this thread last selected with rad_dev_set. */
 int     dev_current();
 /* The container at `path`, by an id for dev_page_source (the same path gives the same id). */
@@ -838,7 +888,9 @@ int dev_page_in_cleared(int owner);
  * mappings with nothing of the engine in flight (Engine::run_quiet). Returns the bytes moved, 0
  * when none is left, or an error (no device memory for them: the rest stays in host memory). */
 int64_t dev_page_promote(int owner, int64_t max_bytes,
-                         const std::function<int(const std::function<int()>&)>& quiet);
+                         const std::function<int(const std::function<int()>&)>& quiet,
+                         const std::function<int(const std::function<int()>&)>& pause = {},
+                         const std::function<int(const std::function<int()>&)>& copy_guard = {});
 /* Bytes of `owner`'s chunks served from host memory in place, on `device` (-1: all). */
 int64_t dev_page_live_bytes(int owner, int device = -1);
 /* Host memory all parked and kept copies hold (they are host-backed mappings, not pinned
@@ -885,6 +937,8 @@ void rad_dev_flush_stamps(void);
  * but no card runs the host backend instead of failing at the first hipMalloc. Configure decides
  * which kernels are compiled; this decides whether there is a card to run them. */
 const DeviceBackend* hip_backend_if_present(void);
+/* Passive amdgpu counters, in bytes (DRM card total and KFD process allocation). */
+int     read_vram_counter(int fd, int64_t* out);
 /* The HIP backend with streams, events, copies and fills replaced by AQL packets the engine writes
  * itself (aql.cpp). Aborts with the reason on a machine it cannot run on. */
 const DeviceBackend* aql_backend_if_present(void);

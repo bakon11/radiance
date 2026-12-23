@@ -6,6 +6,7 @@
 #include "kfixture.h"
 #include "opshapes.h"
 #include "format/encoding.h"
+#include "rad_host_common.h"
 #include "rad_plugin.h"
 #include "rad_sample.h"
 
@@ -13,6 +14,11 @@
 #include <cstring>
 #include <cmath>
 #include <algorithm>
+
+/* The fill laws on disk are OpdShape::Fill's values, which a recording copies across. */
+static_assert((int)rad::OpdShape::FillSampleParams == rad::KF_FILL_SAMPLE_PARAMS &&
+                  (int)rad::OpdShape::FillKvScales == rad::KF_FILL_KV_SCALES,
+              "KF_FILL_* must mirror OpdShape::Fill");
 
 namespace rad {
 namespace {
@@ -87,7 +93,7 @@ bool operand_valid(const KfOperand& o) {
         if (x <= 0 || x > KF_MAX_NUMEL || n > KF_MAX_NUMEL / x) return false;
         n *= x;
     }
-    if (o.fill < KF_FILL_NORMAL || o.fill > KF_FILL_SAMPLE_PARAMS) return false;
+    if (o.fill < KF_FILL_NORMAL || o.fill > KF_FILL_KV_SCALES) return false;
     if (o.idx_max < 0 || o.idx_max > KF_MAX_NUMEL ||
         o.fill_chunk < 0 || o.fill_chunk > KF_MAX_NUMEL || o.idx_const < -1)
         return false;
@@ -212,6 +218,8 @@ int Kfixture::load(const std::string& path) {
     const bool v4 = version == 4;
     /* The sampler laws are version 6's; an older file naming one is corrupt. */
     const bool sampler_laws = version >= 6;
+    /* And the cache-scale law version 7's. */
+    const bool kv_scale_law = version >= 7;
     source   = r.str();
     oracle   = r.str();
     recorded = r.str();
@@ -255,6 +263,7 @@ int Kfixture::load(const std::string& path) {
             /* A flag this reader does not know is a law it would draw as another. */
             if ((flags & ~0x1Fu) != 0) r.ok = false;
             if (!sampler_laws && (o.idx_history || o.fill == KF_FILL_SAMPLE_PARAMS)) r.ok = false;
+            if (!kv_scale_law && o.fill == KF_FILL_KV_SCALES) r.ok = false;
             o.idx_max    = r.i64();
             o.idx_const  = r.i64();
             o.fill_chunk = r.i64();
@@ -297,6 +306,48 @@ int Kfixture::load(const std::string& path) {
     const bool ok = r.ok;
     std::fclose(f);
     return ok ? RAD_OK : RAD_E_FORMAT;
+}
+
+std::vector<KfDerived> kf_derived_inputs(const RadOpSchema* schema,
+                                         const std::vector<KfOperand>& opd) {
+    std::vector<KfDerived> out;
+    if (!schema) return out;
+    auto at = [&](const char* name) -> int {
+        for (int j = 0; j < schema->n_operands && j < (int)opd.size(); ++j)
+            if (schema->operands[j].name && !std::strcmp(schema->operands[j].name, name))
+                return opd[(size_t)j].absent ? -1 : j;
+        return -1;
+    };
+    const int a = at("a"), a_sum = at("a_sum");
+    if (a >= 0 && a_sum >= 0) out.push_back({ (size_t)a_sum, (size_t)a });
+    return out;
+}
+
+bool kf_derive(const KfDerived& d, const std::vector<KfOperand>& opd, const Geometry& g,
+               const uint8_t* from, uint8_t* out) {
+    if (d.k >= opd.size() || d.from >= opd.size() || !from || !out) return false;
+    const KfOperand& a = opd[d.from];
+    const KfOperand& s = opd[d.k];
+    long long group = 0;
+    if (a.dtype != RAD_I8 || a.shape.size() != 2 || s.dtype != RAD_F32 || s.shape.size() != 2 ||
+        !g.get_i("group", &group))
+        return false;
+    return kf_a_sum_from_codes((const int8_t*)from, a.shape[0], a.shape[1], group,
+                               rad_host::i8_steps_dtype(g.get_s("dtype")), (float*)out,
+                               s.shape[0], s.shape[1]);
+}
+
+bool kf_a_sum_from_codes(const int8_t* a, int64_t m, int64_t k, int64_t group, bool steps,
+                         float* a_sum, int64_t n_groups, int64_t mpad) {
+    if (!a || !a_sum || m < 0 || group <= 0 || n_groups * group != k || mpad < m) return false;
+    for (int64_t gi = 0; gi < n_groups; ++gi)
+        for (int64_t r = 0; r < m; ++r) {
+            int64_t sum = 0;
+            for (int64_t c = gi * group; c < (gi + 1) * group; ++c)
+                sum += a[r * k + (steps ? rad_host::i8_step_pos(c) : c)];
+            a_sum[gi * mpad + r] = (float)sum;
+        }
+    return true;
 }
 
 void kf_reduce(const float* v, int64_t n, uint64_t seed, double* sumsq, int64_t* nonfinite,
@@ -675,6 +726,11 @@ void kf_draw(const std::vector<KfOperand>& opd, size_t k, int64_t M, int64_t voc
         }
     }
     rad_narrow(tmp.data(), d.dtype, n, out->data());
+    /* The cache's codes are drawn as codes; each row's last four bytes are then its scales. */
+    if (d.fill == KF_FILL_KV_SCALES && !d.shape.empty() && rad_dtype_bytes(d.dtype, 1) == 1) {
+        const int64_t w = d.shape.back();
+        rad_fill_kv_scales(out->data(), n / w, w, seed);
+    }
 }
 
 uint64_t kf_weight_seed(const KfOperand& d, size_t k) {

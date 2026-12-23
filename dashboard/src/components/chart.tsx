@@ -140,6 +140,7 @@ export function Chart({ data, version, lines, range, fmt, height = 220, stack, m
     const oFmt = ov?.fmt ?? ((v: number) => Math.round(v * 100) + "%")
     const opts: uPlot.Options = {
       width: Math.max(120, el.clientWidth), height,
+      pxAlign: 0,
       padding: [10, 22, 0, 0],
       legend: { show: false },
       cursor: { y: false, points: { size: 7, width: 2 }, drag: { x: false, y: false } },
@@ -167,7 +168,13 @@ export function Chart({ data, version, lines, range, fmt, height = 220, stack, m
             if (cycle > 1) return axis._size ?? 40
             let w = 10
             const longest = (values ?? []).reduce((a, v) => (v.length > a.length ? v : a), "")
-            if (longest) { self.ctx.font = font; w += self.ctx.measureText(longest).width / devicePixelRatio }
+            if (longest) {
+              // Measure in CSS pixels without disturbing uPlot's cached, DPR-scaled canvas font.
+              self.ctx.save()
+              self.ctx.font = font
+              w += self.ctx.measureText(longest).width
+              self.ctx.restore()
+            }
             return Math.ceil(Math.max(34, w))
           } },
         ...(ov ? [{ scale: "o", side: 1, stroke: ink, font, grid: { show: false }, ticks: { show: false }, gap: 6, space: 28, size: 40,

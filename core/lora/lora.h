@@ -62,6 +62,11 @@ struct Site {
     int64_t K_r = 0, k_lo = 0, K_full = 0;      /* x columns on this rank; COL: A columns
                                                  * [k_lo, k_lo + K_r). K_full 0 = not recorded on
                                                  * the weight (a COL span): taken from lora_A. */
+    /* The weight is a column range of its checkpoint tensor (RAD_MAP_COLS), starting at column
+     * `col0`: the adapter's A, as wide as the whole tensor, is read from there. K_full and k_lo
+     * count within the range. */
+    bool    col_slice = false;
+    int64_t col0 = 0;
     int64_t N_r = 0;                            /* per-rank y width the gemm writes */
     int64_t R = 0;                              /* capacity: n_modules * max_rank */
     std::vector<SitePart> parts;                /* empty while !parts_resolved */
@@ -154,7 +159,8 @@ bool source_targeted(const Program& prog, const TargetSet& targets, const std::s
  * gemm_nt and gemm_nt_bias without `act` read plain activations, including when the kernel's
  * layout presents transformed stored weights in the plain basis. gemm_nt_q without pb1/pb2,
  * with K == the weight's K, and gemm_nt_q_bias require an untransformed weight, except that a
- * generator's supported fwht128 INT8/asymmetric U4 path adapts in the rotated input basis. */
+ * supported fwht128 INT8 / IQR (i8a8h) or asymmetric U4 (w4a8i8_asym) path adapts in the rotated
+ * input basis, on a text model's token steps as on a generator's passes. */
 bool op_is_site(const Program& prog, const OpInfo& op, rad_weight* b_out, std::string* why);
 
 /* Every op that reads a targeted weight (any view of it) and is not a capable site over it. */

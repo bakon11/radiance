@@ -29,9 +29,10 @@
 #
 # GPU_TARGETS must be named: a build container has no card to detect, unlike a bare-metal
 # ./build.sh. They are the targets of the shipped kernel libraries, each of which keeps only its own
-# family: libr4d takes gfx1201 (RDNA4), libr3d gfx11-generic (every RDNA3 chip) and gfx1151, and
-# libhalo gfx1151 (Strix Halo), where the loader prefers it over libr3d. On any one card the other
-# libraries decline or are left out, so the default image serves all three. The engine's own
+# family: libr4d takes gfx1201 (RDNA4), libr3d gfx11-generic (every RDNA3 chip), gfx1150 and
+# gfx1151, and libhalo gfx1150 (Strix Point) and gfx1151 (Strix Halo), where the loader prefers it
+# over libr3d. On any one card the other libraries decline or are left out, so the default image
+# serves all three. The engine's own
 # kernels carry the generic family targets and run on every AMD GPU family, so a kernel library for
 # another card is added by mounting it on the search path:
 #   docker run ... -v /my/plugins:/plugins -e RADIANCE_HOME=/plugins:/opt/radiance/share/radiance
@@ -181,11 +182,19 @@ RUN set -e; R=/opt/rocm; D=/opt/rocm-repeatable; L=lib/llvm; \
     done; \
     rm -rf /tmp/llvm-out
 
+# bblanchon/pdfium-binaries' plain build (no V8, no XFA) for rad-pdf, which reads PDF parts in chat
+# messages; its top-level LICENSE goes into licenses/, which the install ships.
+ADD --checksum=sha256:d9a0530e58ba813240eb699ad47c1c699e4dd6f967941b4a76ca1e9e61f38d89 \
+    https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8206/pdfium-linux-x64.tgz \
+    /tmp/pdfium.tgz
+RUN mkdir -p /opt/pdfium && tar -xzf /tmp/pdfium.tgz -C /opt/pdfium \
+ && cp /opt/pdfium/LICENSE /opt/pdfium/licenses/LICENSE && rm /tmp/pdfium.tgz
+
 WORKDIR /src
 COPY . .
 
 # Declared after COPY so changing -t or -j keeps the layers above.
-ARG GPU_TARGETS="gfx1201;gfx12-generic;gfx11-generic;gfx1151"
+ARG GPU_TARGETS="gfx1201;gfx12-generic;gfx11-generic;gfx1150;gfx1151;gfx1152"
 # Parallel compile jobs; empty means one per core. A device-kernel translation unit takes 2-3 GB
 # of RAM under hipcc, so lower it on a host that is also serving.
 ARG JOBS=
@@ -203,7 +212,8 @@ RUN --mount=type=cache,id=radiance-ccache,target=/ccache \
     ccache -z > /dev/null \
  && cmake -S . -B /build -G Ninja \
       -DCMAKE_INSTALL_PREFIX=/opt/radiance \
-      -DRAD_WITH_HIP=ON -DRAD_WITH_FFMPEG=ON \
+      -DRAD_WITH_HIP=ON -DRAD_WITH_FFMPEG=ON -DRAD_PDFIUM_DIR=/opt/pdfium \
+      -DRAD_HIP_RPATH=OFF \
       "-DRAD_GPU_TARGETS=${GPU_TARGETS}" \
       -DCMAKE_HIP_COMPILER=/opt/rocm-repeatable/lib/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm \
       -DCMAKE_HIP_FLAGS=--rocm-path=/opt/rocm \
@@ -214,7 +224,11 @@ RUN --mount=type=cache,id=radiance-ccache,target=/ccache \
  && ccache -s \
  && DESTDIR=/stage cmake --install /build \
  && mkdir -p /stage/opt/radiance/share/radiance/recipes \
- && cp data/recipes/*.recipe /stage/opt/radiance/share/radiance/recipes/
+ && cp data/recipes/*.recipe /stage/opt/radiance/share/radiance/recipes/ \
+ && find /build -name '*.o' \
+      ! -path '/build/libr4d/CMakeFiles/libr4d.dir/r4d_hc_bf16.hip.o' \
+      ! -path '/build/libgeneric/CMakeFiles/libgeneric.dir/*.hip.o' \
+      -delete
 
 # ------------------------------------------------------------------------------------------- test
 FROM build AS test
@@ -275,7 +289,7 @@ RUN set -e; R=/rootfs; L=$R/usr/lib/x86_64-linux-gnu; \
     elves=$(find $R/opt/radiance -type f -exec sh -c 'head -c4 "$1" | grep -q ELF' _ {} \; -print); \
     strip --strip-unneeded $elves; \
     libs=$(for f in $elves /usr/bin/curl /usr/bin/jq /opt/rocm/lib/libamd_comgr.so.3; do ldd "$f"; done \
-           | awk '/=> \//{print $3} /^\t\/lib64\//{print $1}' | sort -u); \
+           | awk '/=> \//{print $3} /^\t\/lib64\//{print $1}' | grep -v "^$R/" | sort -u); \
     if echo "$libs" | grep /opt/rocm-repeatable/; then \
       echo "these resolve through the compiler's shadow ROCm tree, not /opt/rocm" >&2; exit 1; fi; \
     for lib in $libs; do \
@@ -298,7 +312,7 @@ RUN set -e; R=/rootfs; L=$R/usr/lib/x86_64-linux-gnu; \
 
 # ---------------------------------------------------------------------------------------- runtime
 FROM scratch AS runtime
-ARG GPU_TARGETS="gfx1201;gfx12-generic;gfx11-generic;gfx1151"
+ARG GPU_TARGETS="gfx1201;gfx12-generic;gfx11-generic;gfx1150;gfx1151;gfx1152"
 ARG VERSION=dev
 ARG REVISION=unknown
 
@@ -312,12 +326,18 @@ LABEL org.opencontainers.image.title="radiance" \
 COPY --from=rootfs /rootfs/ /
 
 # Let one allocation take the whole card and the HIP heap grow to all of VRAM; the runtime's
-# defaults cap both below what the placement plan hands out.
+# defaults cap both below what the placement plan hands out. Point XDG_CACHE_HOME at the 1777 /tmp
+# directory so non-root runs (where FROM scratch has no /etc/passwd and Docker defaults HOME=/) can
+# cache auto-fetched control vectors and Hugging Face repos without extra mounts.
 ENV PATH=/opt/radiance/bin:/usr/bin:/bin \
+    XDG_CACHE_HOME=/tmp/.cache \
     GPU_MAX_ALLOC_PERCENT=100 \
     GPU_MAX_HEAP_SIZE=100
 
 WORKDIR /data
+# Default to an unprivileged numeric UID/GID so standalone `docker run` never executes as root;
+# Compose overrides this with host UID/GID and render/video supplementary groups.
+USER 65532:65532
 EXPOSE 8000
 ENTRYPOINT ["radiance"]
 CMD ["--help"]

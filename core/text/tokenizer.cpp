@@ -432,6 +432,14 @@ int TokEncoder::build(const VocabBuild& b, const std::vector<int32_t>& special) 
     for (const VocabStep& s : b.steps) {
         if (step_is_norm(s.kind)) {
             Step st{ s, nullptr, nullptr, nullptr };
+            if (s.kind == RAD_NORM_PREPEND && !utf8_is_canonical(s.arg0)) {
+                RAD_ERR("vocab: Prepend normaliser carries non-canonical UTF-8");
+                return RAD_E_FORMAT;
+            }
+            if (s.kind == RAD_NORM_REPLACE && !utf8_is_canonical(s.arg1)) {
+                RAD_ERR("vocab: Replace normaliser replacement carries non-canonical UTF-8");
+                return RAD_E_FORMAT;
+            }
             if (s.kind == RAD_NORM_REPLACE && (s.flags & 1)) RAD_TRY(compile(s.arg0, "Replace", &st.re));
             if (s.kind == RAD_NORM_PRECOMPILED) {
                 st.pmap = std::make_unique<PrecompiledMap>();
@@ -468,7 +476,13 @@ int TokEncoder::build(const VocabBuild& b, const std::vector<int32_t>& special) 
             }
             if (s.kind == RAD_PRE_BYTE_FALLBACK) byte_fallback = true;
             if (s.kind == RAD_PRE_END_OF_WORD) eow = s.arg0;
-            if (s.kind == RAD_PRE_METASPACE && s.iarg == 1) prepend_first = true;
+            if (s.kind == RAD_PRE_METASPACE) {
+                if (!utf8_is_canonical(s.arg0)) {
+                    RAD_ERR("vocab: Metaspace pre-tokeniser carries non-canonical UTF-8");
+                    return RAD_E_FORMAT;
+                }
+                if (s.iarg == 1) prepend_first = true;
+            }
             pre.push_back(std::move(st));
         }
     }
@@ -1183,6 +1197,7 @@ void rebuild(Pieces& p, const std::vector<std::string>& words) {
     }
     p.buf.swap(buf);
     p.spans.swap(spans);
+    p.canonical = false;
 }
 
 std::vector<std::string> words_of(const Pieces& p) {
@@ -2153,6 +2168,19 @@ std::string utf8_trim_unicode(std::string_view s) {
 bool utf8_is_single_letter(std::string_view s) {
     const std::vector<uint32_t> cps = unicode_cpts_from_utf8(std::string(s));
     return cps.size() == 1 && unicode_cpt_flags_from_cpt(cps[0]).is_letter;
+}
+
+std::vector<Utf8Cp> utf8_codepoints(std::string_view s) {
+    const std::vector<uint32_t> cps = unicode_cpts_from_utf8(std::string(s));
+    std::vector<Utf8Cp> out(cps.size());
+    for (size_t i = 0; i < cps.size(); ++i) {
+        const auto f = unicode_cpt_flags_from_cpt(cps[i]);
+        out[i].cp = cps[i];
+        out[i].text = unicode_cpt_to_utf8(cps[i]);
+        out[i].space = f.is_whitespace || (cps[i] >= 0x1c && cps[i] <= 0x1f);
+        out[i].letter_or_number = f.is_letter || f.is_number;
+    }
+    return out;
 }
 
 }  /* namespace rad */

@@ -60,6 +60,13 @@ inline bool rad_gpu_ar_link_bottleneck(const std::string& root, const std::strin
     RadGpuArLink h;
     h.bdf = p;
     h.gts = std::strtod(rad_gpu_ar_sysfs_line(devs + p + "/current_link_speed").c_str(), nullptr);
+    /* Idle GPUs under AMD DPM park below max speed (Gen 1 2.5 GT/s or Gen 4 16 GT/s on Gen 5
+     * x8 links) and retrain on first workload; always compare against max_link_speed so startup
+     * AR init weights cards by their active link capability. */
+    if (h.gts > 0.0) {
+      const double max_gts = std::strtod(rad_gpu_ar_sysfs_line(devs + p + "/max_link_speed").c_str(), nullptr);
+      if (max_gts > h.gts) h.gts = max_gts;
+    }
     h.width = std::atoi(rad_gpu_ar_sysfs_line(devs + p + "/current_link_width").c_str());
     const double r = rad_gpu_ar_link_gbs(h);
     if (r <= 0.0) continue;

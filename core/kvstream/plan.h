@@ -70,6 +70,10 @@ struct KVStreamRing {
     int64_t raised_blocks = 0; /* the depth a floor raised the flag to; 0 when not raised */
     int64_t floor_blocks = 0;  /* kStreamFloorTokens in blocks, at most the context */
     bool by_union = false;     /* the raise was the decode-step bound, not kStreamFloorTokens */
+    /* The free ring: the depth the ring was raised to because the one-layer stage beside it
+     * already reserves that much (kvstream_ring); 0 when not raised. The floors' raise above is
+     * still `raised_blocks`. */
+    int64_t free_blocks = 0;
     /* The group's id space: max_seqs x ceil(ctx / block_size), or --kv-host-tokens in blocks when
      * that is smaller (kvstream_id_blocks). */
     int64_t ctx_blocks  = 0;
@@ -90,12 +94,15 @@ int64_t kvstream_ceiling_blocks(const Config& cfg, int64_t sel_pitch);
  * reads block ids as ring slots, past the ring; without the store a miss copies zeros. A
  * declaration whose stated geometry (`block_bytes` on the resolve, `block_size` on the store)
  * belongs to another group does not count, nor does one that resolved to no kernel (a packed cache
- * layout has no streamed store row). */
+ * layout has no streamed store row). A `kv_dtype=fp8_ds` store may name an opaque U8 row; bring-up
+ * admits that exact dtype only when this validator has checked its geometry. */
 struct KVStreamOps {
     bool    resolve   = false;   /* kv_resolve with this group's layer bytes and a sel_pitch */
     bool    store     = false;   /* kv_store_streamed */
     bool    folded    = false;   /* qk_norm_rope_gate_kv_store_streamed */
+    bool    fp8_ds    = false;   /* a validated opaque-byte U8 row with kv_dtype=fp8_ds */
     int64_t sel_pitch = 0;       /* the blocks one selection row can name */
+    int64_t slots     = 0;       /* the ring ceiling kv_resolve declares; 0 when it states none */
     bool streams() const { return resolve && (store || folded); }
     /* The first op missing, for the startup line; null when streams(). */
     const char* missing() const {
@@ -108,8 +115,10 @@ KVStreamOps kvstream_ops(const Program& prog, const KVGroupInfo* group);
 
 /* The depth a ring is never carved below, in tokens (at most the group's context): below it the
  * misses of a decode step cost more than the VRAM the ring gives back (docs/KV-STREAMING.md §3.9).
- * A floor, not a default: --kv-resident 0 is still off. */
-constexpr int64_t kStreamFloorTokens = 32768;
+ * A floor, not a default: --kv-streaming off (0) is still off. When on, the ring is sized to the
+ * largest of this floor (48K), the decode-step union bound, the free stage-buffer ceiling
+ * (ctx_blocks / n_layers), and any larger explicit token count. */
+constexpr int64_t kStreamFloorTokens = 49152;
 
 /* The ring and the id space from the flag and kStreamFloorTokens alone, so a caller can tell a
  * model with no streamed path from a ring below the decode-step bound. */
@@ -117,9 +126,16 @@ KVStreamRing kvstream_ring_shape(const Config& cfg, int64_t ctx, int64_t block_s
 
 /* kvstream_ring_shape, then raised to kvstream_ceiling_blocks: a ring below what one decode step
  * can select would serve a selection table that no longer addresses the pool. Never refuses; the
- * caller prints the one warning. `block_size` is the group's page (1 when unknown). */
+ * caller prints the one warning. `block_size` is the group's page (1 when unknown).
+ *
+ * Then raised to the free ring, `ctx_blocks / n_layers`: the group's allocation is max(ring,
+ * stage) and the stage is `ctx_blocks` blocks of one layer, so a ring up to that depth costs no
+ * VRAM the stage has not already taken, and nothing another model on the card could have had.
+ * Never past `declared_slots` (the kv_resolve ceiling, which the kernel refuses a deeper pool
+ * against) and never to the whole id space (that would stop streaming). Skipped when `n_layers` is
+ * 0. */
 void kvstream_ring(const Config& cfg, int64_t ctx, int64_t block_size, int64_t sel_pitch,
-                   KVStreamRing* out);
+                   KVStreamRing* out, int64_t n_layers = 0, int64_t declared_slots = 0);
 
 /* Turn the prefix cache's host tier off when a group streams: no entry holding a streamed group
  * can be demoted to it. Returns the MiB turned off, 0 when nothing changed. Call after

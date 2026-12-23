@@ -222,6 +222,15 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                         "implements silu and sigmoid and nothing else\n", cfg.act ? cfg.act : "(null)");
         return RAD_E_INVAL;
     }
+    /* Anchor-mode GDN recurrence stores per-token replay factors in a fixed 16-token block
+     * (1 anchor + up to 15 speculative tokens). Refuse wider verify windows at startup rather
+     * than silently skipping recurrent updates on the GPU. */
+    if (g.max_spec > 15) {
+        fprintf(stderr, "radiance: gdn: speculative window of %d exceeds the 15-token limit of "
+                        "gated-delta-net anchor state (lower --num-speculative-tokens, "
+                        "--spec-ngram, or --draft-suffix-max to <= 15)\n", g.max_spec);
+        return RAD_E_UNSUPPORTED;
+    }
     const int64_t v_dim    = cfg.v_dim();
     const int64_t conv_dim = cfg.conv_dim();
     const int64_t ab_dim   = cfg.ab_dim();
@@ -512,9 +521,8 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     }
 
     RAD_ARCH_TRY(q_o.declare(b, g, w.o, v_dim));
-    /* qwen4exp_lora: linear_attn.out_proj is a LoRA module kind. The plain bf16 view is
-     * taken only when a runtime adapter targets this source (see the gated attn block). */
-    out.plain_bf16_view = s.out && rad_lora_source_targeted(b, s.out);
+    /* linear_attn.out_proj is a LoRA module kind, carried on its own i8a8h GEMM (see the gated
+     * attention block). */
     RAD_ARCH_TRY(out.declare(b, nm, g, nm.f("blk.%d.ssm_out", l), g.n_embd, v_dim,
                              RAD_SHARD_COL, grp_layer(l), { s.out }, w.o, w.h.x, 0, {},
                              cfg.uneven() ? cfg.v_first * cfg.head_v : 0,

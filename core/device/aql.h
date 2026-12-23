@@ -84,6 +84,9 @@ bool profiling_enabled();
 bool ride_reusable(void* token);
 /* Signals the pool has ever made, live or free: bounded under a workload that recycles them. */
 int64_t signals_made();
+/* Whether rad_memcpy_list_event gives card `ord`'s lists to its DMA engine rather than the stream
+ * (tests/device_test.cpp). Opens the card's DMA queue if nothing has yet. */
+bool copy_lists_on_engine(int ord);
 
 /* `pairs` launches of two chained kernels onto `stream`, one behind the other: the first stores
  * i + 1 over the 64 words at `x`; the second loads x[0] the way a kernel loads a value all its
@@ -117,6 +120,10 @@ bool chain_env_off();
 /* Non-null reason when every AQL device disables chaining by default (host-memory kargs or
  * low-CU guard without RADIANCE_AQL_HOST_CHAIN=1). */
 const char* chain_blocked_why();
+
+/* Sample NUMA residency of pinned host ranges via move_pages (Linux) and report any mbind errno. */
+void pinned_numa_stats(int* target_node, int* spilled_node, int64_t* total_bytes,
+                       int64_t* spilled_bytes, int* mbind_errno);
 
 }  // namespace aql
 }  // namespace rad

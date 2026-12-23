@@ -18,6 +18,7 @@
 #include "sched/advance_impl.h"
 #include "sched/derive.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -33,27 +34,40 @@
 namespace {
 
 /* A minimal GGUF writer, just enough for a control vector: the header, a string/int KV table, one
- * F32 one-dimensional tensor per direction, and the data blob at the file's alignment. */
+ * tensor per direction (F32, or F16/BF16 when T::h carries the half-width storage), and the data
+ * blob at the file's alignment. */
 struct GgufWriter {
-    /* `k` > 1 writes the tensor as [n, k] (k directions of n). */
-    struct T { std::string name; std::vector<float> data; int64_t k = 1; };
+    /* `k` > 1 writes the tensor as [n, k] (k directions of n). A non-empty `h` stores the tensor
+     * half-width instead of from `data`, as ggml type `type` (1 F16, 2 BF16). */
+    struct T { std::string name; std::vector<float> data; int64_t k = 1;
+               int type = 0; std::vector<uint16_t> h; };
     std::vector<std::pair<std::string, std::string>> strs;
     std::vector<std::pair<std::string, int32_t>> ints;
+    std::vector<ggufw::GKv> kvs;   /* any other key, in its own GGUF type */
     std::vector<T> tensors;
 
     void write(const std::string& path, uint64_t alignment = 32) const {
-        std::vector<ggufw::GKv> kvs;
+        std::vector<ggufw::GKv> kvs = this->kvs;
         for (const auto& [k, v] : strs) kvs.push_back({ k, 8, 0.0, { v } });
         for (const auto& [k, v] : ints) kvs.push_back({ k, 5, (double)v, {} });
         kvs.push_back({ "general.alignment", 4, (double)alignment, {} });
         std::vector<ggufw::GTensor> ts;
         for (const T& t : tensors) {
-            std::vector<uint8_t> bytes(t.data.size() * 4);
-            if (!bytes.empty()) std::memcpy(bytes.data(), t.data.data(), bytes.size());
+            std::vector<uint8_t> bytes;
+            size_t elems = t.data.size();
+            if (!t.h.empty()) {
+                elems = t.h.size();
+                bytes.resize(elems * 2);
+                if (!bytes.empty()) std::memcpy(bytes.data(), t.h.data(), bytes.size());
+            } else {
+                bytes.resize(elems * 4);
+                if (!bytes.empty()) std::memcpy(bytes.data(), t.data.data(), bytes.size());
+            }
             std::vector<uint64_t> ne = t.k > 1
-                ? std::vector<uint64_t>{ (uint64_t)t.data.size() / (uint64_t)t.k, (uint64_t)t.k }
-                : std::vector<uint64_t>{ (uint64_t)t.data.size() };
-            ts.push_back({ t.name, 0, std::move(ne), std::move(bytes) });
+                ? std::vector<uint64_t>{ elems / (uint64_t) t.k, (uint64_t) t.k }
+                : std::vector<uint64_t>{ elems };
+            ts.push_back({ t.name, t.h.empty() ? 0u : (uint32_t) t.type, std::move(ne),
+                           std::move(bytes) });
         }
         ggufw::write_gguf(path, kvs, ts, alignment);
     }
@@ -77,6 +91,66 @@ GgufWriter make_vector(int64_t n, int layers, const char* arch = "controlvector"
         for (float& v : d) v *= inv;
         w.tensors.push_back({ "direction." + std::to_string(l), std::move(d) });
     }
+    return w;
+}
+
+/* IEEE half bits for v = k/1024, |k| <= 1023. Every such value is exactly representable
+ * (magnitudes in [2^-10, 1), or zero), and these bits are written from the exponent/mantissa
+ * definition -- not from rad_f32_to_f16() -- because a test must not lean on the very
+ * conversion it checks. */
+uint16_t half_of_1024ths(int64_t k) {
+    if (k == 0) return 0;
+    const uint16_t s = k < 0 ? 0x8000u : 0u;
+    const uint64_t a = k < 0 ? (uint64_t) (-k) : (uint64_t) k;
+    int p = 0;                                        /* a's msb position: a < 2^(p+1) */
+    while ((a >> (p + 1)) != 0) ++p;
+    const uint64_t mant = (a - (1ull << p)) << (10 - p);
+    return (uint16_t) (s | ((uint32_t) (p + 5) << 10) | (uint32_t) mant);
+}
+
+/* A package with `layers` rows of n*k values in [0,1), every one exactly k/1024 -- exact in f32
+ * and in f16, so an f32 file and an f16 file of the same rows hold identical values and their
+ * loads must agree bit for bit, with no tolerance anywhere. */
+GgufWriter rows_vector(int64_t n, int layers, int64_t k = 1) {
+    GgufWriter w;
+    w.strs.push_back({ "general.architecture", "controlvector" });
+    w.strs.push_back({ "controlvector.model_hint", "qwen4exp" });
+    w.ints.push_back({ "controlvector.layer_count", (int32_t) layers });
+    for (int l = 1; l <= layers; ++l) {
+        std::vector<float> d((size_t) (n * k));
+        for (size_t i = 0; i < d.size(); ++i)
+            d[i] = (float) ((int64_t) ((i * 7 + (size_t) l * 13) % 1024) - 512) / 1024.0f;
+        w.tensors.push_back({ "direction." + std::to_string(l), std::move(d), k });
+    }
+    return w;
+}
+
+/* The same package stored half-width. type 1 (F16) keeps every value exactly; type 2 (BF16)
+ * writes arbitrary bits -- such a file must be refused before its contents are read. */
+GgufWriter to_half_storage(const GgufWriter& w, int type) {
+    GgufWriter o = w;
+    for (auto& t : o.tensors) {
+        t.h.resize(t.data.size());
+        for (size_t i = 0; i < t.data.size(); ++i) {
+            t.h[i] = type == 1
+                ? half_of_1024ths((int64_t) std::llround(t.data[i] * 1024.0))
+                : (uint16_t) (0x3c00u | (i & 0x3ffu));
+        }
+        t.type = type;
+    }
+    return o;
+}
+
+/* A GLP version 3 file for the `hc_fold_pre_engram` site, keyed as captain-vector writes one:
+ * make_vector's unit rows, the glp.* keys typed as the published DeepSeek-V4.1 file has them. */
+GgufWriter glp_vector(int64_t n, int layers, float alpha = 1.0f) {
+    GgufWriter w = make_vector(n, layers, "controlvector", "dsv41-flash-1214");
+    w.strs.push_back({ "glp.mode", "project" });
+    w.strs.push_back({ "glp.hook_point", "hc_fold_pre_engram" });
+    w.strs.push_back({ "glp.derived_at", "hc_fold_pre_engram" });
+    w.kvs.push_back({ "glp.spec_version", 4, 3 });
+    w.kvs.push_back({ "glp.rank", 4, 1 });
+    w.kvs.push_back({ "glp.alpha_default", 6, (double) alpha });
     return w;
 }
 
@@ -149,11 +223,206 @@ TEST(a_vector_for_another_architecture_is_refused) {
     CHECK(l.err.find("gemma4") != std::string::npos);
 }
 
+/* As load(), by a plugin that applies GLP's fold site under the name "dsv41"
+ * (RadArchProbe::control_vector_glp). */
+static Loaded glp_load(const GgufWriter& w, const std::string& leaf, const std::string& json = std::string(),
+                       const char* model = nullptr) {
+    const std::string path = radtest::tmp_path(leaf);
+    w.write(path);
+    const std::string side = path.substr(0, path.find_last_of('.')) + ".json";
+    std::remove(side.c_str());
+    if (!json.empty()) {
+        std::ofstream f(side, std::ios::binary | std::ios::trunc);
+        f << json;
+    }
+    Loaded out;
+    out.rc = rad::control_vector_load(path, "deepseek41", 64, 8, &out.cv, &out.err, {}, "dsv41",
+                                      model);
+    return out;
+}
+
+TEST(a_glp_fold_site_file_loads_as_stored_at_its_own_alpha) {
+    /* GLP forbids folding alpha into the data: each row is kept bit for bit and every layer's
+     * scale is the file's alpha (glp.alpha_default), or the package JSON's scale when it states
+     * one. Alpha 0 loads and steers nothing (every scale 0), which the format requires to be the
+     * unsteered model. The hint names the model in GLP's words ("dsv41-..."). glp.content_sha256
+     * only describes the file and is not read, so any value loads. */
+    const GgufWriter w = glp_vector(64, 7, 3.5f);
+    const Loaded l = glp_load(w, "glp-ok.gguf");
+    CHECK_OK(l.rc);
+    CHECK_EQ(l.cv.first, 1);
+    CHECK_EQ(l.cv.last, 7);
+    for (int i = 1; i <= 7; ++i) {
+        CHECK_EQ(l.cv.scales[(size_t) i], 3.5f);
+        CHECK(std::memcmp(&l.cv.dir[(size_t) i * 64], w.tensors[(size_t) i - 1].data.data(),
+                          64 * sizeof (float)) == 0);
+    }
+    CHECK_EQ(l.cv.scales[0], 0.0f);
+    const Loaded j = glp_load(w, "glp-json.gguf", R"({"scale": 1.25, "layer_range": [2, 5]})");
+    CHECK_OK(j.rc);
+    CHECK_EQ(j.cv.scales[2], 1.25f);
+    CHECK_EQ(j.cv.scales[6], 0.0f);
+    const Loaded z = glp_load(glp_vector(64, 7, 0.0f), "glp-zero.gguf");
+    CHECK_OK(z.rc);
+    for (float s : z.cv.scales) CHECK_EQ(s, 0.0f);
+    GgufWriter hashed = glp_vector(64, 7);
+    hashed.strs.push_back({ "glp.content_sha256", std::string(64, '0') });
+    const Loaded h = glp_load(hashed, "glp-sha.gguf");
+    CHECK_OK(h.rc);
+    CHECK_EQ(h.cv.scales[7], 1.0f);
+}
+
+TEST(a_glp_file_derived_on_another_checkpoint_loads_with_a_warning_naming_both) {
+    /* glp.base_model pins the checkpoint the directions were derived on. A model's name carries no
+     * revision, so another model's name warns (with the file's revision) rather than refuses; a
+     * name one contains the other's letters and digits of does not warn, and neither does a name
+     * that is only the arch id, which is all a .rad reports. */
+    GgufWriter w = glp_vector(64, 7);
+    w.strs.push_back({ "glp.base_model", "deepseek-ai/DeepSeek-V4.1-Flash-1017" });
+    w.strs.push_back({ "glp.base_revision", "0123abcd" });
+    Loaded l;
+    const std::string other = stderr_of([&] {
+        l = glp_load(w, "glp-base.gguf", std::string(), "DeepSeek-V4.1-Flash-1214");
+    });
+    CHECK_OK(l.rc);
+    CHECK(other.find("derived on deepseek-ai/DeepSeek-V4.1-Flash-1017 at 0123abcd, and this "
+                     "model is 'DeepSeek-V4.1-Flash-1214'") != std::string::npos);
+    for (const char* same : { "deepseek-v4.1-flash-1017", "DeepSeek-V4.1-Flash-1017-IQ2_XXS",
+                              "DeepSeek-V4.1-Flash" }) {
+        const std::string quiet = stderr_of([&] {
+            l = glp_load(w, "glp-base.gguf", std::string(), same);
+        });
+        CHECK_OK(l.rc);
+        CHECK(quiet.find("derived on") == std::string::npos);
+    }
+    GgufWriter r = glp_vector(64, 7);
+    r.strs.push_back({ "glp.base_model", "deepseek-ai/DeepSeek-V4.1-Flash-1214" });
+    const std::string rad = stderr_of([&] {
+        l = glp_load(r, "glp-base-rad.gguf", std::string(), "deepseek41");
+    });
+    CHECK_OK(l.rc);
+    CHECK(rad.find("derived on") == std::string::npos);
+}
+
+TEST(a_glp_plugin_refuses_every_file_it_cannot_apply_as_written) {
+    /* A fold-site plugin applies one operation; any file that asks for another -- a plain
+     * llama.cpp vector, another hook, mode or version, rank 2, the scale and clamp keys of other
+     * versions, f16 rows, a row that is not unit, direction.0, another model, a negative alpha,
+     * a rank-k row name (direction.<N>.<j>) with no glp.rank -- is refused with the reason rather
+     * than applied differently. */
+    const auto with_str = [](const char* k, const char* v) {
+        GgufWriter w = glp_vector(64, 7);
+        for (auto& s : w.strs) if (s.first == k) s.second = v;
+        return w;
+    };
+    const auto with_num = [](const char* k, uint32_t type, double v) {
+        GgufWriter w = glp_vector(64, 7);
+        bool found = false;
+        for (auto& e : w.kvs) if (e.key == k) { e.type = type; e.num = v; found = true; }
+        if (!found) w.kvs.push_back({ k, type, v });
+        return w;
+    };
+    struct Case { const char* leaf; GgufWriter w; const char* why; std::string json = {}; };
+    std::vector<Case> cases;
+    cases.push_back({ "glp-plain.gguf", make_vector(64, 7, "controlvector", "deepseek41"),
+                      "hc_fold_pre_engram" });
+    cases.push_back({ "glp-hook.gguf", with_str("glp.hook_point", "residual_stream_post_layer"),
+                      "residual_stream_post_layer" });
+    cases.push_back({ "glp-mode.gguf", with_str("glp.mode", "add"), "glp.mode" });
+    cases.push_back({ "glp-v2.gguf", with_num("glp.spec_version", 4, 2), "spec_version" });
+    cases.push_back({ "glp-v4.gguf", with_num("glp.spec_version", 4, 4), "spec_version" });
+    cases.push_back({ "glp-rank.gguf", with_num("glp.rank", 4, 2), "glp.rank" });
+    cases.push_back({ "glp-lsc.gguf", with_num("glp.layer_scales", 6, 1.0), "glp.layer_scales" });
+    cases.push_back({ "glp-clamp.gguf", with_num("glp.clamp_tau", 6, 0.5), "glp.clamp_tau" });
+    cases.push_back({ "glp-neg.gguf", with_num("glp.alpha_default", 6, -1.0), "alpha" });
+    cases.push_back({ "glp-hint.gguf", with_str("controlvector.model_hint", "qwen4exp"), "qwen4exp" });
+    cases.push_back({ "glp-jmode.gguf", glp_vector(64, 7), "projects", R"({"mode": "add"})" });
+    GgufWriter f16 = glp_vector(64, 7);
+    for (auto& t : f16.tensors) {
+        t.h.assign(t.data.size(), 0x2c00u);
+        t.type = 1;
+    }
+    cases.push_back({ "glp-f16.gguf", f16, "F32" });
+    GgufWriter long_row = glp_vector(64, 7);
+    for (float& v : long_row.tensors[2].data) v *= 1.001f;
+    cases.push_back({ "glp-norm.gguf", long_row, "unit" });
+    GgufWriter zero = glp_vector(64, 7);
+    zero.tensors.push_back({ "direction.0", zero.tensors[0].data });
+    cases.push_back({ "glp-dir0.gguf", zero, "direction.0" });
+    GgufWriter rank_k = glp_vector(64, 7);
+    rank_k.kvs.erase(std::remove_if(rank_k.kvs.begin(), rank_k.kvs.end(),
+                                    [](const auto& e) { return e.key == std::string("glp.rank"); }),
+                     rank_k.kvs.end());
+    rank_k.tensors.push_back({ "direction.3.1", rank_k.tensors[0].data });
+    cases.push_back({ "glp-rank-name.gguf", rank_k, "direction.3.1' does not end in a layer number" });
+    for (const Case& c : cases) {
+        const Loaded l = glp_load(c.w, c.leaf, c.json);
+        CHECK(l.rc < 0);
+        if (l.err.find(c.why) == std::string::npos)
+            std::fprintf(stderr, "    %s: '%s' does not name %s\n", c.leaf, l.err.c_str(), c.why);
+        CHECK(l.err.find(c.why) != std::string::npos);
+    }
+}
+
 TEST(a_vector_of_the_wrong_width_is_refused) {
     /* 2048-wide directions in a 2560-wide model: the kernel would read past the row. */
     const Loaded l = load(make_vector(2048, 47), 2560, 48, "wrong-width.gguf");
     CHECK(l.rc < 0);
     CHECK(l.err.find("2560") != std::string::npos);
+}
+
+TEST(f16_direction_rows_load_exactly_as_the_f32_file_of_the_same_values) {
+    /* The published package's rows stored f16 instead of f32. Both files hold identical values
+     * (every row value is k/1024, exact in f16), so the loads must be bit-identical: the f16
+     * file is exactly as faithful as its own storage, no less. This is the whole contract of
+     * the f16 payload. */
+    const GgufWriter f32w = rows_vector(640, 6);
+    const Loaded a = load(f32w, 640, 7, "twin-f32.gguf");
+    const Loaded b = load(to_half_storage(f32w, 1), 640, 7, "twin-f16.gguf");
+    CHECK_OK(a.rc);
+    CHECK_OK(b.rc);
+    CHECK_EQ(b.cv.n_dirs, a.cv.n_dirs);
+    CHECK_EQ(b.cv.rank, a.cv.rank);
+    CHECK(b.cv.dir.size() == a.cv.dir.size());
+    CHECK(std::memcmp(b.cv.dir.data(), a.cv.dir.data(), b.cv.dir.size() * sizeof (float)) == 0);
+    CHECK(std::memcmp(b.cv.scales.data(), a.cv.scales.data(),
+                      b.cv.scales.size() * sizeof (float)) == 0);
+    /* And the rows are the values themselves, so the normalised rows carry unit length. */
+    for (int l = 1; l <= 6; ++l) {
+        double ss = 0.0;
+        for (int64_t i = 0; i < 640; ++i)
+            ss += (double) b.cv.dir[(size_t) (l * 640 + i)] *
+                  (double) b.cv.dir[(size_t) (l * 640 + i)];
+        CHECK_NEAR(std::sqrt(ss), 1.0, 1e-5);
+    }
+}
+
+TEST(f16_per_stream_rows_load_exactly_as_the_f32_file_of_the_same_values) {
+    /* The same through the per-stream loader: [n, 2] rows, the shape every recent package
+     * (hy4, ernie) ships. */
+    const GgufWriter f32w = rows_vector(512, 5, 2);
+    const Loaded a = load(f32w, 512, 6, "twin2d-f32.gguf");
+    const Loaded b = load(to_half_storage(f32w, 1), 512, 6, "twin2d-f16.gguf");
+    CHECK_OK(a.rc);
+    CHECK_OK(b.rc);
+    CHECK_EQ(b.cv.rank, (int64_t) 2);
+    CHECK_EQ(b.cv.rank, a.cv.rank);
+    CHECK(b.cv.dir.size() == a.cv.dir.size());
+    CHECK(std::memcmp(b.cv.dir.data(), a.cv.dir.data(), b.cv.dir.size() * sizeof (float)) == 0);
+    CHECK(std::memcmp(b.cv.scales.data(), a.cv.scales.data(),
+                      b.cv.scales.size() * sizeof (float)) == 0);
+}
+
+TEST(a_direction_stored_in_another_16_bit_format_is_refused) {
+    /* bf16 is the other 16-bit kind a GGUF carries, and the one a caller might mistake for f16.
+     * Directions accept f32 and f16 and nothing else, in both shapes -- a misread basis or
+     * exponent layout would steer the model with noise. */
+    const Loaded one_d = load(to_half_storage(rows_vector(640, 2), 2), 640, 3, "bf16-1d.gguf");
+    CHECK(one_d.rc < 0);
+    CHECK(one_d.err.find("neither F32 nor F16") != std::string::npos);
+    const Loaded two_d = load(to_half_storage(rows_vector(512, 2, 2), 2), 512, 3, "bf16-2d.gguf");
+    CHECK(two_d.rc < 0);
+    CHECK(two_d.err.find("F32 or F16") != std::string::npos);
 }
 
 TEST(a_layer_range_with_a_gap_is_refused) {
@@ -349,6 +618,16 @@ TEST(the_home_key_is_the_models_fingerprint_not_its_architecture_or_name) {
     CHECK_OK(rad::control_vector_discover(dir + "/puppy.rad", "qwen4exp", home,
                                           &found, &tried, 2048, 40));
     CHECK(found.empty());
+
+    /* An extra cache directory (e.g. persistent HF vector cache) is searched directly without
+     * appending /vectors when local and home directories do not hold a match. */
+    const std::string cache = dir + "/hf-vectors";
+    std::filesystem::create_directories(cache);
+    const std::string cached = cache + "/qwen4-35b-a3b-qwen4exp-2048-40-control-vector.gguf";
+    make_vector(2048, 40).write(cached);
+    CHECK_OK(rad::control_vector_discover(dir + "/puppy.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40, cache));
+    CHECK_EQ(found, cached);
 }
 
 /* The range is the package's, and it must lie inside the container. Twenty directions fit a

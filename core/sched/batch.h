@@ -130,9 +130,19 @@ public:
               const KVGeom& kvg, const std::vector<RankIO>& ranks);
     void fini();
 
+    /* Whether the program declares a `conv_state_index` derivation. Ahead planning cannot guess
+     * its next cursor before the commit advances it, so the scheduler keeps ahead off for such
+     * programs. */
+    bool derives_conv_state_index() const { return derives_conv_state_index_; }
+
     /* Bytes init() allocates on each rank's card (the step slab and, with an encoder, the media
      * regions), computed without allocating, for the VRAM budget. -1 if init() would refuse. */
     static int64_t device_bytes(Program& prog, const Config& cfg, const KVGeom& kvg);
+    /* Pinned host bytes init() reserves (the staging ring and the media regions' host mirrors),
+     * computed the same way, for the host memory still to be allocated when bring-up sizes what
+     * it pins (checkpoint slots, tables). On unified memory these are the card's own pages.
+     * -1 if init() would refuse. */
+    static int64_t host_bytes(Program& prog, const Config& cfg, const KVGeom& kvg);
 
     /* Cause of a null return from build(): status == RAD_OK means the plan was empty (nothing to
      * do); status < 0 means staging failed. When seq != 0 the failure belongs to that single
@@ -169,6 +179,8 @@ public:
      * order; null for another batch (an encoder pass). What a streamed group's prefill stage
      * copies is read from their tables (kvstream/stage.h, "Volume"). */
     const std::vector<uint64_t>* step_seqs(const RadBatch* b) const;
+    /* Pre-step context lengths (tokens already in KV cache before this step) matching step_seqs. */
+    const std::vector<int32_t>*  step_seq_ctx(const RadBatch* b) const;
 
     /* Longest sequence a batch can describe, in tokens, as sized into the block-table rows at
      * init. A position at or past it cannot be addressed. */
@@ -255,6 +267,9 @@ private:
          * mm_rows): carved only when the program declared an encoder, empty otherwise. */
         int32_t   *h_rope = nullptr, *d_rope = nullptr;
         int32_t   *h_mmrow = nullptr, *d_mmrow = nullptr;
+        /* [max_seqs + 1] the per-sequence bounds of the staged rows (RadBatch::mm_cu), carved only
+         * when an encoder cross-attends over its items. */
+        int32_t   *h_mmcu = nullptr, *d_mmcu = nullptr;
         /* [max_tok] i32: 1 inside a typed media span (RadBatch::vl_mask), mm_off only. */
         int32_t   *h_vl = nullptr, *d_vl = nullptr;
         /* [4][max_tok] the runs read both ways (RadBatch::n_bidi): their key counts (the one plane
@@ -305,8 +320,9 @@ private:
         std::vector<std::vector<RadKVStream>>     stream;
         std::vector<RadBatch>                     batch;
         std::vector<int32_t>                      kv_used_max_h;
-        /* The build's sequences in row order (step_seqs); none for an encoder pass. */
+        /* The build's sequences and pre-step ctx_len in row order; none for an encoder pass. */
         std::vector<uint64_t>                     seqs;
+        std::vector<int32_t>                      seq_ctx;
         bool                                      has_seqs = false;
     };
 
@@ -375,6 +391,7 @@ private:
 
     int64_t               derived_bytes_ = 0;
     std::vector<Derived>  derived_;
+    bool                  derives_conv_state_index_ = false;
 
     /* Media staging, allocated only when the program declares an encoder (mm_on_).
      *
@@ -385,6 +402,12 @@ private:
      * (`mm_ev_`). */
     bool                   mm_on_ = false;
     bool                   bidi_on_ = false;   /* RadEncoderDecl::bidirectional */
+    /* An encoder whose rows the language model cross-attends over (RadEncoderDecl::cross): every
+     * step stages each sequence's whole item, bounded by RadBatch::mm_cu, and the rows no longer
+     * fit in max_tok -- a clip's rows are not tokens. */
+    bool                   cross_ = false;
+    /* One plane's row capacity: max_tok, or every sequence's whole clip when cross_. */
+    int64_t                mm_plane_ = 0;
     bool                   ckpt_cut_on_ = false;   /* set_ckpt_cut */
     /* The engine serves runtime LoRA adapters (Config::lora): the batch carries each row's slot. */
     bool                   lora_on_ = false;
@@ -422,12 +445,16 @@ private:
      * many it added, or negative on error. */
     int64_t stage_mm_rows(const StepEntry& e, int64_t k, int64_t shift, int64_t n_rows,
                           int32_t* rows, int32_t* vl, int64_t* vl_rows);
+    /* ...and the whole of one entry's media items, for a cross-attending encoder: their rows from
+     * row `n_rows` on, in item order, however many tokens the entry carries. */
+    int64_t stage_mm_cross(const StepEntry& e, int64_t n_rows);
 
     /* Derive the members init() needs from the program and config, without allocating. */
     int  layout(Program& prog, const Config& cfg);
     /* Fill the set's groups and sizes (dev_bytes, host_bytes) without reserving anything. */
     void size_set(Set& s, const std::vector<KVGroupInfo>& groups);
     int  alloc_set(Set& s, const std::vector<KVGroupInfo>& groups);
+    int64_t ring_bytes(const Set& s) const;
     void free_set(Set& s);
     /* Point every h_* at host staging based at `base`, and every d_* at rank 0's slab. */
     void carve(Set& s, char* base);
@@ -435,7 +462,7 @@ private:
     int  reserve(int64_t need, int64_t* off);
     int  run_derivations(const StepPlan& plan, Set& s, int32_t step, int64_t n_out,
                          int32_t ckpt_cut);
-    int  build_groups(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o,
+    int  build_groups(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o, int step,
                       uint64_t* bad_seq = nullptr);
 };
 
