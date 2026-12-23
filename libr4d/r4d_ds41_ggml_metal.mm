@@ -487,8 +487,11 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
     GgMoeArgsM ma{(long)x_ld, (long)w_ld, (long)w_es, (long)y_ld, (long)T, (long)N, (long)K,
                   (long)ne, (long)top_k, (long)(a_sorted ? 1 : 0), (long)AR, (long)ty, (long)(table ? 1 : 0),
                   (long)((T + 31) / 32 + ne)};
-    /* Prefill band (>=16 routed rows): BM=64 NAX MoE kernel for ~q2/~q3 experts; slots past the last
-     * block only scan off[] and exit. Slice 98 lowered this from 24*ne so tail chunks take NAX. */
+    /* Prefill band (>=16 source tokens' routed rows: T = AR*top_k; the doc 16/17-token tails are
+     * T=96/102): BM=64 NAX MoE kernel for ~q2/~q3 experts; slots past the last block scan off[] and
+     * exit. Slice 98 lowered this from 24*ne; a gate in routed rows catches the 6-token decode verify
+     * batch (T=36) and the 13-token code prompt (T=78), where the M=64 tile is wasted and decode
+     * slows 27% (measured). */
     const int mt = ty == 4 ? 0 : ty == 6 ? 1 : -1;
     /* int8 pays its extra weight decode/scale when an expert averages >=16 rows; the doc main chunk
      * (36.5 rows/expert) takes it (slice 98 lowered this from 64*ne). */
@@ -499,7 +502,7 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
             return metal_launch("moe_gemm_ggml", pi8, s, bufs, offs, 6, &ma, sizeof ma,
                                 (int)nb, (int)ne, true, 256);
     }
-    if (mt >= 0 && T >= 16) {
+    if (mt >= 0 && T >= 16LL * top_k) {
         const long long nb = (N + 127) / 128;
         id<MTLComputePipelineState> pn = metal_pipe(49 + mt);
         if (pn && (K % 32) == 0 && nb <= 0x7fffffffLL && ne <= 0x7fffffffLL)
