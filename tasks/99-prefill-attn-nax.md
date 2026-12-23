@@ -1,6 +1,6 @@
 # 99 — Prefill ≥ 1000: Metal 4 tensor attention (NAX) re-landed — doc text re-baselined
 
-**Status:** done — NAX re-landed + row bench + kbench + paired quiet battery (deterministic, no regression) + profile; final gate PASS `2c41dab82006f5ea` on `a5c54387` (code `6cd7f866` gate `b3af5ec194823fd3`)
+**Status:** merged — review **merge** (`2026-12-23T09-48-16-659Z-night-99-prefill-attn-nax-1798018993373.json`); `mac/metal` fast-forward to `cbd82295` (carries 97 + 98 + 99); tip gate `2c41dab82006f5ea` PASS (on `a5c54387`); quiet `s1b`: prefill 645.76 / decode 0.03993 / code 0.05236. NAX re-landed + row bench + kbench + paired quiet battery (deterministic, no regression) + profile; (code `6cd7f866` gate `b3af5ec194823fd3`)
 **Size:** L · **Base:** `night/98-prefill-moe-1k` @ `d6efc0e2` (tip gate `715bc83ea086f010` PASS — no pre-gate) · **Branch:** `night/99-prefill-attn-nax`
 
 ## Where we stand
