@@ -91,18 +91,18 @@ bool NgramIndex::may_repeat(const TokenSeq& s, int n, const int32_t* draft, int 
         for (int j = 0; j < n; ++j) key[j] = at(end - n + j);
         if (!tab_.empty()) {
             const TokenSeq probe{key, n};
-            for (uint64_t i = hash(probe, n-1, n) & mask_; tab_[i]; i = (i+1) & mask_) {
+            for (uint64_t i = hash(probe, n - 1, n) & mask_; tab_[i]; i = (i + 1) & mask_) {
                 const int64_t start = (int64_t)(tab_[i] >> 4) - n;
                 int j = 0;
-                while (j < n && s[start+j] == key[j]) ++j;
+                while (j < n && s[start + j] == key[j]) ++j;
                 if (j == n) return true;
             }
         }
-        // Earlier matches ending at the last committed token or in the
-        // candidate itself are deliberately absent from the table.
+        /* Earlier matches ending at the last committed token or in the candidate itself are
+         * deliberately absent from the table. */
         for (int64_t prev = std::max<int64_t>(len, n); prev < end; ++prev) {
             int j = 0;
-            while (j < n && at(prev-n+j) == key[j]) ++j;
+            while (j < n && at(prev - n + j) == key[j]) ++j;
             if (j == n) return true;
         }
     }

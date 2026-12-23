@@ -64,8 +64,8 @@ public:
      * `n` tokens, or -1. Visible for tests; propose() calls it after indexing. */
     int64_t find_suffix(const TokenSeq& seq, int n) const;
 
-    // Dedicated lookahead index: test suffixes after each possible accepted
-    // prefix. Only committed history may enter the persistent table.
+    /* Dedicated lookahead index: test suffixes after each possible accepted prefix. Only
+     * committed history may enter the persistent table. */
     bool may_repeat(const TokenSeq& seq, int n, const int32_t* draft, int count);
 
     int64_t indexed() const { return filled_; }   /* n-grams ending before this are in */

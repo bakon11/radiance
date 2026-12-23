@@ -186,6 +186,9 @@ struct WeightInfo {
     /* rad_weight_row_order: declared row i is the entry's row row_order[i]; empty is stored
      * order. */
     std::vector<int32_t> row_order;
+    /* A whole single-plane view declared with fewer rows than its source's plane: a row selection
+     * to come (rad_weight_row_order), and the plane's rows it chooses among. 0: none. */
+    int64_t        select_of = 0;
     /* rad_weight_alias: logical zero-copy slice of `alias_of` at `alias_row_off` along dim 0.
      * finish_layouts() verifies layout compatibility and sets `alias_byte_off`. */
     rad_weight     alias_of = 0;
@@ -664,8 +667,8 @@ enum class ReqState { Waiting, Running, Preempted, Finished, Failed, Cancelled }
 
 /* A chat reply's reasoning block by token id, so the engine can count and close it without
  * detokenising; the reply parser reads the same block as text (core/text/chatparse.h). It exists
- * only when both markers are single tokens (`<think>`/`</think>` are on every served model).
- * `close < 0` means no countable block: the reasoning is still split out as text, but is not
+ * when the parser's markers fit the token sequences below.
+ * Without a known close the reasoning is still split out as text, but is not
  * counted and cannot carry a budget.
  *
  * The block starts the reply: open from the first token when the generation prompt opened it
@@ -686,6 +689,7 @@ struct ReasoningSpan {
     int32_t close_seq[kMaxSeq] = {};
     uint8_t n_open  = 0;
     uint8_t n_close = 0;
+    int32_t open_alt_first = -1;  /* leading space merged into the first opener token */
     int32_t open_alt_last  = -1;
     int32_t close_alt_last = -1;
     bool known() const { return close >= 0 || n_close > 0; }
@@ -718,6 +722,7 @@ struct ReasoningCount {
                 if (open_pos == 0 && s.frame >= 0 && tok == s.frame) return;
                 const bool last = (open_pos + 1 == s.n_open);
                 const bool match = (tok == s.open_seq[open_pos]) ||
+                                   (open_pos == 0 && s.open_alt_first >= 0 && tok == s.open_alt_first) ||
                                    (last && s.open_alt_last >= 0 && tok == s.open_alt_last);
                 if (match) {
                     ++open_pos;
@@ -1283,6 +1288,8 @@ struct Config {
      * the tail snapshot at its own boundary. Output of a cold prompt differs only as another
      * chunking does. */
     bool    prefill_tail_snapshot = true;
+    /* --prefill-tail-64: checkpoint linear state just before a short editable suffix. */
+    bool    prefill_tail_64 = false;
     /* --prefill-span-first on|off: whether a span may start at a prompt's first token (on, the
      * default: from its first token; off starts at its second interval, Scheduler::plan_chunk). On, the first interval is no
      * step of its own: its rows read the indexer's selection where the dense pass served them,
@@ -1340,6 +1347,11 @@ struct Config {
     /* Seconds an unused conversation is kept in any tier (VRAM, host memory, its snapshots). 0
      * keeps everything until the memory is needed. */
     int64_t prefix_cache_ttl = 3600;
+    /* Older expired conversations are discarded as usual; when the last cached conversation would
+     * be discarded by the prefix-cache TTL, the idle model is unloaded gracefully instead (draining
+     * it and saving with --prefix-cache-save), so the next request loads the cache back. Off by
+     * default. Needs --prefix-cache-save and a --prefix-cache-ttl above 0. */
+    bool    prefix_cache_ttl_stop = false;
     /* A file the host tier and the snapshot store are written to at a graceful stop and read back
      * from (then unlinked) at the next start, so a restart keeps the cache. Empty is off. Nothing
      * touches it while the server runs (PrefixCache::save). */
@@ -1759,7 +1771,7 @@ struct Config {
 /* Declared here because config.cpp is owned by the engine, and every tool parses the same flags,
  * so `rad-info --model X` and `radiance --model X` agree on what a flag means. */
 namespace rad {
-int  config_parse(int argc, char** argv, Config* c);
+int  config_parse(int argc, char** argv, Config* c, bool dry_run = false);
 void config_usage(const char* argv0);
 
 /* One entry of the option table: the flag with its dashes, the argument's placeholder (null for a

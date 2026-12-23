@@ -293,11 +293,14 @@ int Engine::configure_kv() {
                          "to move. --prefix-cache-mib does nothing here.");
         } else {
             IdleTiers::Config tc;
-            /* Unified memory: the host tier is the same RAM as the device tier, so the
-             * tiers collapse to resident -- no capacity on the host side, nothing moves. */
+            /* Unified memory: the host tier is the same RAM as the device tier, so collapse it
+             * unless disk persistence (--prefix-cache-save) or disaggregated handoff needs it. */
             RadDeviceProps tprops{};
             rad_dev_props(ranks_[0]->device, &tprops);
-            tc.host_cap_bytes  = tprops.unified ? 0 : (cfg_.prefix_cache_mib << 20);
+            const bool need_host_tier = !cfg_.prefix_cache_save.empty() || cfg_.handoff_pool_mib > 0;
+            const bool unified_collapse = tprops.unified && !need_host_tier;
+            tc.host_cap_bytes  = unified_collapse ? 0 : (cfg_.prefix_cache_mib << 20);
+            tc.unified_off     = unified_collapse && cfg_.prefix_cache_mib > 0;
             tc.entry_bytes     = slot_bytes;
             tc.ckpt_bytes      = ck_slot_bytes;
             tc.ckpt_slots      = ck_store_.capacity();

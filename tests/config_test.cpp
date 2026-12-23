@@ -299,6 +299,10 @@ TEST(the_lora_flags_reach_their_fields_and_refuse_what_serves_no_adapter) {
     CHECK(e.lora.enabled());
     CHECK_EQ(e.lora.slots(), 2);
     CHECK_EQ(e.lora.rank(true), 64);
+    Config f;
+    CHECK_OK(parse({ "--lora", "a=/ad/a", "--edit-lora", "a:0.8" }, &f));
+    CHECK_EQ(f.lora.edit, std::string("a"));
+    CHECK_EQ(f.lora.edit_scale, 0.8);
 
     auto refused = [](std::initializer_list<const char*> v, const char* why) {
         int st = RAD_OK;
@@ -318,6 +322,8 @@ TEST(the_lora_flags_reach_their_fields_and_refuse_what_serves_no_adapter) {
     refused({ "--lora", "a=/x", "--lora-target-modules", "self_attn.q_proj" }, "leaf names");
     refused({ "--lora", "a=/x", "--lora-target-modules", ".*proj" }, "leaf names");
     refused({ "--lora", "a=/x", "--lora-target-modules", " , " }, "names no module");
+    refused({ "--edit-lora", "a" }, "none is served");
+    refused({ "--lora", "a=/x", "--edit-lora", "b" }, "'b' is not one of");
     refused({ "--lora", "a=/x", "--kld-lora", "a" }, "in KL mode");
     refused({ "--lora", "a=/x", "--kld-lora", "b", "--kld-ref", "/r" }, "'b' is not one of");
     refused({ "--lora", "a=/x", "--kld-ref", "/r", "--kld-lora-sources", "d" }, "give --kld-lora");
@@ -362,6 +368,23 @@ TEST(the_prefix_cache_disk_flags_are_gone_and_the_host_size_was_renamed) {
     CHECK_EQ(parse({ "--prefix-cache-ttl", "-1" }, &n), RAD_E_INVAL);
     Config h;
     CHECK_EQ(parse({ "--prefix-cache-ttl", "1h" }, &h), RAD_E_INVAL);
+}
+
+TEST(prefix_cache_ttl_stop_needs_a_save_file_and_a_ttl) {
+    Config no_save;
+    CHECK_EQ(parse({ "--prefix-cache-ttl-stop", "true" }, &no_save), RAD_E_INVAL);
+    Config no_ttl;
+    CHECK_EQ(parse({ "--prefix-cache-ttl-stop", "true", "--prefix-cache-save", "/c.pcs",
+                     "--prefix-cache-ttl", "0" }, &no_ttl), RAD_E_INVAL);
+    Config ok;
+    CHECK_EQ(parse({ "--prefix-cache-ttl-stop", "true", "--prefix-cache-save", "/c.pcs",
+                     "--prefix-cache-ttl", "60" }, &ok), RAD_OK);
+    CHECK(ok.prefix_cache_ttl_stop);
+    CHECK_EQ(ok.prefix_cache_ttl, 60ll);
+    Config off;
+    CHECK_EQ(parse({ "--prefix-cache-ttl-stop", "false", "--prefix-cache-save", "/c.pcs" }, &off),
+             RAD_OK);
+    CHECK(!off.prefix_cache_ttl_stop);
 }
 
 TEST(the_sizes_and_counts_reach_the_fields_they_name) {
@@ -531,6 +554,10 @@ TEST(the_span_pass_and_the_span_minimum_need_a_span) {
     CHECK_EQ(parse_fresh({ "--prefill-span", "2" }), RAD_OK);
 
     /* --prefill-tail-snapshot: on by default, off and on parse, nothing else does. */
+    CHECK(!d.prefill_tail_64);
+    Config margin;
+    CHECK_EQ(parse({ "--prefill-tail-64" }, &margin), RAD_OK);
+    CHECK(margin.prefill_tail_64);
     CHECK(d.prefill_tail_snapshot);
     Config t;
     CHECK_EQ(parse({ "--prefill-tail-snapshot", "off" }, &t), RAD_OK);
@@ -596,8 +623,8 @@ TEST(prefill_interleave_takes_a_step_count_up_to_64) {
     CHECK_EQ(parse({ "--prefill-interleave", "auto:x" }, &c), RAD_E_INVAL);
 }
 
-/* The draft-window extensions and the DSpark walk are off by default; the probe interval, its
- * back-off and the hybrid's match are bounded counts. */
+/* The draft-window extensions and the DSpark walk are off by default; the hybrid is on by
+ * default; the probe interval, its back-off and the hybrid's match are bounded counts. */
 TEST(draft_depth0_hybrid_and_dspark_walk_take_their_ranges) {
     Config d;
     REQUIRE_EQ(parse({}, &d), RAD_OK);
@@ -680,6 +707,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--vision-tower-placement", { "ram" } }, { "--ngram-placement", { "disk" } },
         { "--debug-draft-oracle", { "/o.txt", "--spec-ngram", "4" } },
         { "--prefix-cache-mib", { "256" } }, { "--prefix-cache-ttl", { "60" } },
+        { "--prefix-cache-ttl-stop", { "true", "--prefix-cache-save", "/c.pcs" } },
         { "--prefix-cache-save", { "/c.pcs" } },
         { "--handoff-pool-mib", { "512" } }, { "--handoff-p2p-mib", { "512" } },
         { "--handoff-min-tokens", { "2048" } },
@@ -774,6 +802,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--max-loras", { "2", "--lora-target-modules", "q_proj" } },
         { "--max-lora-rank", { "32", "--lora", "a=/adapters/a" } },
         { "--lora-merge", { "auto", "--lora-dir", "/" } },
+        { "--edit-lora", { "a:0.8", "--lora", "a=/adapters/a" } },
         { "--lora-target-modules", { "q_proj,v_proj", "--max-loras", "1" } },
         { "--kld-lora", { "a", "--lora", "a=/adapters/a", "--kld-ref", "/r" } },
         { "--kld-lora-sources", { "doc/", "--kld-lora", "a", "--lora", "a=/adapters/a",

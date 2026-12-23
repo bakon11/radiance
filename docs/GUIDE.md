@@ -112,7 +112,8 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `host-floor-mib` | `8192` | Host RAM a fleet of more than one model keeps free beside what it pins (`2048` or more; lowering it risks a host that stops responding while models swap) |
 | `disk-tier` | none | Directory for prefix-cache disk tier and parked models |
 | `queue-reserve` | `8` | Hardware queues reserved per card (`1..24`, ~41 MiB each) |
-| `pinned-numa-node` | nearest card | NUMA node preference for pinned host pools |
+| `pinned-numa-node` | nearest card | NUMA node preference (or binding) for pinned host pools |
+| `pinned-numa-policy` | `prefer` | `prefer` (`MPOL_PREFERRED`) or `bind` (`MPOL_BIND` to reclaim clean local page cache instead of spilling to a remote NUMA node) |
 
 #### `scheduler:` (fleet & concurrency)
 | Key | Default | Purpose |
@@ -148,7 +149,9 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `draft-depth-lawless` | `0` (off) | Cap per-row verify depth on a coupled block drafter with no draft tree (`1..16`) |
 | `spec-ngram` / `spec-ngram-max` | `0` | Prompt-lookup n-gram drafting |
 | `prefix-cache-mib` | auto | Host RAM budget for evicted prefix-cache blocks & checkpoints |
+| `prefix-cache-ttl` | `3600` | Seconds a cached conversation no request uses is kept, in VRAM or host memory (`0` keeps it until the memory is wanted) |
 | `prefix-cache-save` | off | File the host tier and checkpoints are written to on a graceful stop and loaded from (then deleted) at the next start; raise the stop timeout to cover the write |
+| `prefix-cache-ttl-stop` | off | With `prefix-cache-save`: unload an idle model gracefully at `prefix-cache-ttl` (drain, then save the cache) instead of expiring its cached conversations; the next request loads it again. A one-model process exits after the unload; a pinned or held model is not unloaded |
 | `checkpoint-interval` | `2048` | Token interval between linear-attention state checkpoints |
 | `checkpoint-dir` / `checkpoint-io` | off / `direct` | Back linear-attention checkpoints on a sparse file in `checkpoint-dir` (`direct` or `buffered` I/O) instead of pinned host RAM |
 | `checkpoint-staging-slots` | `2` | Pinned staging ring depth (`2..32`) for `checkpoint-dir`; raise to prevent dropped checkpoints under fast prefill or concurrent requests |
@@ -173,6 +176,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `document-page-tokens` | `1568` | Image tokens a page's picture may cost at `detail: auto` (`low` 512, `high` twice this) |
 | `document-timeout` / `document-cache-mib` | `60` / `512` | Seconds to read one PDF; host RAM keeping read files for the next turn (`0` off) |
 | `lora` / `max-loras` / `max-lora-rank` | off | Runtime PEFT LoRA adapter slots ([`docs/LORA-ROTATED.md`](LORA-ROTATED.md)) |
+| `edit-lora` | none | An image model's edit adapter, `NAME` or `NAME:SCALE` from its `lora` or `lora-dir`: every `/v1/images/edits` request runs with it alone, and one naming adapters of its own is refused. Set it on the model, not under `defaults:` |
 | `control-vector` | off | Additive or CAST v3 geometry-preserving steering vector file(s); up to 2 stacked slots |
 | `control-vector-file` | discovery | Exact path to this model's control-vector GGUF, bypassing discovery (sidecar, model dir, `$RADIANCE_HOME/vectors`); implies `control-vector: off`, and a file that does not load refuses startup |
 | `weight-sidecar` | none | Sidecar `.rad` overriding selected weights (`rad-sidecar`) |
@@ -445,13 +449,18 @@ curl -s -X POST localhost:8000/admin/models/qwen3.8-27b/max-in-flight -H 'Conten
   - `RADIANCE_API_KEY` (or whatever `server.api-key-env` names): server auth token.
   - `RADIANCE_REL_COMPACT_MIN`: minimum sequence length for Inkling 2 relative-attention compaction.
   - `R4D_ATTN_GQ_CHAIN`: `1` enables chained launches for gated decode attention at Flash-Next's four-rank geometry (`attn_decode_gq_`/`ghq_h256_gqa6_bs4_*`) and for its two-rank sparse int8 form (`attn_decode_ghq_h256_gqa12_i8`, at decode heights); byte-identical to plain launches (read once per process; unset uses plain launches).
+  - `RADIANCE_DS41_VISION_MIB` limits the RAM used for DeepSeek V4.1 image reuse per loaded engine. The default is 256 MiB when CMake finds OpenSSL Crypto. Set 0 to disable it or 1–1024 to select a budget in MiB. Without Crypto the server encodes images normally. This feature works independently of tensor parallelism.
+    - The server retains transformed image patches and encoder results in process memory. It checks the complete patch data and layout before a hit. Up to 128 images can be retained. Entries expire after 30 minutes without use and are removed on lookup or engine teardown. No image cache is written to disk.
+    - Reuse is scoped to the HTTP client and model. For reuse across reconnects, send a stable session ID (for example, `X-Session-Id`) or retain a matching tool call and result with a long call ID. Otherwise reuse is confined to one connection. Adapters, control vectors and encoder dumps bypass this cache.
+    - In a chat carrying media, a literal `<__media__>` in message text is shown to the model as `< __media__>`. Real image blocks keep their original positions. Text-only chats keep the literal. For DeepSeek templates that reject a quoted `<｜deepseek_image｜>`, the server writes its opening bracket as the literal characters `\u003c`. Use an image content block to send an actual picture.
   - `RADIANCE_DS41_CHAIN`: DeepSeek V4.1's decode rows that only it issues (the GGML-coded embedding, a layer's elementwise and mHC rows, the sparse attention and the indexer's candidates) and the three-rank one-shot all-reduce always run as chained launches; `1` chains the rows it shares with other plugins too (the GGML-coded linears, lm_head, routed experts up to 4 tokens, small-form `moe_scatter`, `swiglu_clamped`, `mhc_contract`, the scored router, the indexer's score and top-k); byte-identical to plain launches (read once per process).
+  - `RADIANCE_DS41_PF_SMALL`: DeepSeek V4.1 prefill runs `mhc_mix`, the f32 `gemm_nt` and `rope_rows_roundtrip` as tiled kernels at 64 or more rows (byte-identical to the old kernels); on by default, `0` keeps the old kernels (read on every launch).
   - `RADIANCE_R4D_CHAIN_SKIP`: comma-separated libr4d row names kept plain for one run, to measure a row's chained form against its plain one without a rebuild.
   - `RADIANCE_AQL_CHAIN=0`: disable chained launches at the AQL stream layer while keeping kernel arguments in VRAM.
   - `RADIANCE_AQL_CHAIN_FENCE=1`: keep the packet processor's acquire fence on every chained launch (for isolating unfenced launch races).
   - `RADIANCE_AQL_HOST_KARGS=1`: keep kernel arguments in pinned host memory even with a large BAR, to reproduce a small-BAR card.
   - `RADIANCE_AQL_HOST_CHAIN=1`: let chained launches run where kernel arguments are in host memory (they are off by default there; the chain counter lives in that memory).
-  - `RADIANCE_CPU_TAIL=1`: under `expert_tiered`, decode computes the int8 rotated experts that sit in the host pool on the CPU (AVX-512 VNNI) instead of reading them over the link. Off by default; see `docs/CPU-TAIL.md`.
+  - `RADIANCE_CPU_TAIL=1`: under `expert_tiered`, decode computes the int8 rotated experts that sit in the host pool on the CPU (AVX-512 VNNI, AVX-VNNI or plain AVX2) instead of reading them over the link. Off by default; see `docs/CPU-TAIL.md`.
   - `RADIANCE_HC_QUANT_E4M3=1`: opt-in load-time BF16-to-E4M3 quantisation for hyper-connection `hc_read` weights.
   - `RADIANCE_HC_WRITE_READ=0`: disable the fused `hc_write_read` hyper-connection op in `qwen4exp_fp8` (enabled by default).
   - `HF_TOKEN`: Hugging Face token used by `scripts/hfget.sh` for gated repos.

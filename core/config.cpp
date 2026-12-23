@@ -11,6 +11,7 @@
 #include "sample/host_ref.h"
 #include "server/oai.h"
 #include "server/http.h"
+#include "server/loras.h"
 #include "diag/diag.h"
 #include "fleet/config.h"
 #include "util/kernel_list.h"
@@ -129,9 +130,13 @@ const char* const kTemplateOwnNames[] = {
 };
 
 /* --chat-template-kwargs: a JSON object, or @FILE holding one, merged key by key into `out`. */
-bool parse_template_kwargs(const char* v, std::map<std::string, std::string>* out) {
+bool parse_template_kwargs(const char* v, std::map<std::string, std::string>* out, bool dry_run) {
     std::string text = v, src = "--chat-template-kwargs";
     if (!text.empty() && text[0] == '@') {
+        if (dry_run) {
+            RAD_ERR("--chat-template-kwargs @FILE cannot be read during dry-run validation");
+            return false;
+        }
         const std::string path = text.substr(1);
         if (!read_file_bytes(path, &text)) {
             RAD_ERR("--chat-template-kwargs %s: cannot read %s", v, path.c_str());
@@ -139,7 +144,8 @@ bool parse_template_kwargs(const char* v, std::map<std::string, std::string>* ou
         }
         src += " " + path;
     }
-    const Json j = Json::parse(text, nullptr, false);
+    bool over = false, deep = false;
+    const Json j = Json::parse_container(text, &over, &deep);
     if (j.is_discarded() || !j.is_object()) {
         RAD_ERR("%s takes a JSON object, such as '{\"enable_thinking\": false}'", src.c_str());
         return false;
@@ -190,6 +196,7 @@ std::string joined_ints(const std::vector<int>& v) {
 
 struct ParseCtx {
     bool pool_all = false;   /* --host-pool-mib was given: split among the ranks at the end */
+    bool dry_run  = false;   /* untrusted validation: skip host @FILE reads, stat() and getenv() */
 };
 
 using ParseFn = std::function<bool(const char* flag, const char* v, Config* c, ParseCtx* ctx)>;
@@ -520,8 +527,12 @@ bool parse_draft_verify(const char*, const char* v, Config* c, ParseCtx*) {
     return true;
 }
 
-bool parse_api_key_env(const char*, const char* v, Config* c, ParseCtx*) {
+bool parse_api_key_env(const char*, const char* v, Config* c, ParseCtx* ctx) {
     if (!*v) { RAD_ERR("--api-key-env takes the name of an environment variable"); return false; }
+    if (ctx && ctx->dry_run) {
+        c->api_key_env = v;
+        return true;
+    }
     const char* k = std::getenv(v);
     if (!k || !*k) {
         RAD_ERR("--api-key-env: %s is unset or empty; refusing to serve keyless under a "
@@ -550,7 +561,8 @@ bool parse_reasoning_effort_map(const char*, const char* v, Config* c, ParseCtx*
 }
 
 bool parse_reasoning_effort_budgets(const char*, const char* v, Config* c, ParseCtx*) {
-    const Json j = Json::parse(v, nullptr, false);
+    bool over = false, deep = false;
+    const Json j = Json::parse_container(v, &over, &deep);
     if (j.is_discarded() || !j.is_object()) {
         RAD_ERR("--reasoning-effort-budgets takes a JSON object");
         return false;
@@ -607,7 +619,8 @@ std::string reasoning_effort_budgets_json(const Config& c) {
 }
 
 bool parse_dry_breakers(const char*, const char* v, Config* c, ParseCtx*) {
-    const Json j = Json::parse(v, nullptr, false);
+    bool over = false, deep = false;
+    const Json j = Json::parse_container(v, &over, &deep);
     bool strings = j.is_array();
     if (strings) for (const auto& e : j) strings = strings && e.is_string();
     if (!strings) {
@@ -882,6 +895,14 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    or host memory (default 3600). 0 keeps it until the memory\n"
                 "                                    is wanted",
                 &Config::prefix_cache_ttl, 0, INT32_MAX, "0 (never)"),
+        opt_bool("--prefix-cache-ttl-stop", "BOOL",
+                "true: when the last cached conversation would expire under\n"
+                "                                    --prefix-cache-ttl, unload the idle model gracefully\n"
+                "                                    (drain and write --prefix-cache-save); older expired\n"
+                "                                    conversations still discard as usual. The next request\n"
+                "                                    loads it again. Needs --prefix-cache-save and a\n"
+                "                                    --prefix-cache-ttl above 0",
+                &Config::prefix_cache_ttl_stop, "true", "false"),
         opt_str("--prefix-cache-save", "FILE",
                 "keep the prefix cache across a graceful restart: on SIGTERM\n"
                 "                                    or an unload, write the host tier and the checkpoint slots\n"
@@ -975,6 +996,20 @@ const std::vector<ConfigOpt>& config_opts() {
                     return std::string(c.lora.merge == LoraConfig::kMergeOn ? "on" :
                                        c.lora.merge == LoraConfig::kMergeAuto ? "auto" : "off");
                 }),
+        opt_custom("--edit-lora", "ADAPTER",
+                "image generators: NAME or NAME:SCALE, an adapter from\n"
+                "                                    --lora or --lora-dir that every /v1/images/edits request\n"
+                "                                    runs with; an edit that names adapters of its own is\n"
+                "                                    refused. Generations are unchanged",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    if (server::split_lora(v, &c->lora.edit, &c->lora.edit_scale)) return true;
+                    RAD_ERR("--edit-lora wants NAME or NAME:SCALE, got '%s'", v);
+                    return false;
+                },
+                [](const Config& c) {
+                    return c.lora.edit.empty() ? std::string("none")
+                                               : c.lora.edit + ":" + fnum(c.lora.edit_scale);
+                }),
         opt_custom("--lora-target-modules", "LIST",
                 "comma-separated HF module leaf names adapters may\n"
                 "                                    target (q_proj,k_proj,...). Default: what the --lora\n"
@@ -1067,6 +1102,10 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    runs to the prompt's end, one step fewer, and a next turn\n"
                 "                                    resumes up to an interval earlier",
                 &Config::prefill_tail_snapshot, "on", "off"),
+        opt_flag("--prefill-tail-64",
+                 "leave 64 to 79 trailing tokens after a linear checkpoint\n"
+                 "                                    on 16-token nearest-resume grids. May add one prefill\n"
+                 "                                    step. Off by default", &Config::prefill_tail_64),
         opt_bool("--prefill-span-first", "MODE",
                 "on (default) | off -- whether a lone prefill may span from\n"
                 "                                    its first token; on: the first interval rides the span (its\n"
@@ -1513,7 +1552,9 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    A key the request's own chat_template_kwargs names is the request's, and a\n"
                 "                                    request that says anything about thinking replaces enable_thinking and\n"
                 "                                    reasoning_effort here",
-                [](const char*, const char* v, Config* c, ParseCtx*) { return parse_template_kwargs(v, &c->chat_template_kwargs); },
+                [](const char*, const char* v, Config* c, ParseCtx* ctx) {
+                    return parse_template_kwargs(v, &c->chat_template_kwargs, ctx && ctx->dry_run);
+                },
                 [](const Config& c) { return joined(c.chat_template_kwargs, "="); }),
         opt_custom("--keep-token", "TOKEN",
                 "a control token chat replies keep as text instead of dropping (as\n"
@@ -1831,8 +1872,9 @@ void config_usage(const char* argv0) {
 
 /* Returns 0 on success, 1 for --help (caller exits 0), negative on a bad argument. An unknown flag
  * is an error, not a warning, since a mistyped budget flag changes the plan. */
-int config_parse(int argc, char** argv, Config* c) {
+int config_parse(int argc, char** argv, Config* c, bool dry_run) {
     ParseCtx ctx;
+    ctx.dry_run = dry_run;
     /* --help wins from anywhere on the line, even after an otherwise fatal argument. */
     for (int i = 1; i < argc; ++i)
         if (!std::strcmp(argv[i], "--help") || !std::strcmp(argv[i], "-h")) return 1;
@@ -1884,6 +1926,16 @@ int config_parse(int argc, char** argv, Config* c) {
     if (c->given.count("--gpu-memory-mib") && c->given.count("--gpu-headroom-mib")) {
         RAD_ERR("--gpu-memory-mib claims the card and --gpu-headroom-mib leaves it unclaimed; "
                 "give one");
+        return RAD_E_INVAL;
+    }
+    if (c->prefix_cache_ttl_stop && c->prefix_cache_ttl <= 0) {
+        RAD_ERR("--prefix-cache-ttl-stop needs a --prefix-cache-ttl above 0: with 0 the cache "
+                "never expires, so there is no last conversation to unload at");
+        return RAD_E_INVAL;
+    }
+    if (c->prefix_cache_ttl_stop && c->prefix_cache_save.empty()) {
+        RAD_ERR("--prefix-cache-ttl-stop needs --prefix-cache-save: without a file to save the "
+                "cache to, unloading would lose it as an expiry does");
         return RAD_E_INVAL;
     }
 
@@ -2017,12 +2069,20 @@ int config_parse(int argc, char** argv, Config* c) {
                     rank_given ? "--max-lora-rank" : "--lora-target-modules");
             return RAD_E_INVAL;
         }
-        if (!L.dir.empty()) {
+        if (!L.dir.empty() && !dry_run) {
             struct stat sb{};
             if (stat(L.dir.c_str(), &sb) != 0 || !S_ISDIR(sb.st_mode)) {
                 RAD_ERR("--lora-dir '%s' is not a directory", L.dir.c_str());
                 return RAD_E_INVAL;
             }
+        }
+        if (!L.edit.empty() && L.adapters.empty() && L.dir.empty()) {
+            RAD_ERR("--edit-lora names an adapter, and none is served: give --lora or --lora-dir");
+            return RAD_E_INVAL;
+        }
+        if (!L.edit.empty() && !L.adapters.empty() && L.dir.empty() && !names.count(L.edit)) {
+            RAD_ERR("--edit-lora '%s' is not one of the adapters --lora names", L.edit.c_str());
+            return RAD_E_INVAL;
         }
         if (!c->kld_lora.empty() && !c->kld()) {
             RAD_ERR("--kld-lora scores through an adapter in KL mode; give --kld-record or "
@@ -2122,6 +2182,7 @@ int config_parse(int argc, char** argv, Config* c) {
             return RAD_E_INVAL;
         }
         c->draft_coupling = true;
+        if (!c->given.count("--draft-verify")) c->draft_verify_traversal = true;
     }
     if (c->draft_verify_traversal) {
         if (c->given.count("--draft-coupling") && !c->draft_coupling) {
