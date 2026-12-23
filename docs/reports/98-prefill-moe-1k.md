@@ -10,7 +10,7 @@ to `m90_battery.json`. **Measured doc prefill is parity, not the planned 8–10 
 bf16-x scalar kernel, and the M=64 NAX tile is 3.1× slower than the scalar kernel at T=96 in
 isolation. Quiet battery rows are deterministic (two final-build rows identical) and no regression
 vs the paired 97-tip base row. Branch `night/98-prefill-moe-1k`; no merge. Final gate
-**8d31a57c9f4855a5 PASS** on commit `f02c30c5`.
+**2c37f4663abb82c2 PASS** on commit `ad44e843` (code commit `f02c30c5` gate `8d31a57c9f4855a5`).
 
 ## Gates (the whole code diff)
 
@@ -154,5 +154,6 @@ code change.
   rerun PASS), and `CCACHE_BASEDIR` ccache hits gave relative `__FILE__` in `recipe_test`,
   `quant_test`, `text_test` (their `load_shipped` fixture path broke); those 3 objects were rebuilt
   with `CCACHE_DISABLE=1` (no repo change) and the gate PASSed. Final gate PASS
-  `8d31a57c9f4855a5` on `f02c30c5` (3 steps, 28.4 s).
+  `2c37f4663abb82c2` on `ad44e843` (report commit; code commit `f02c30c5` gate
+  `8d31a57c9f4855a5`, 28.4 s).
 - No merge.

@@ -1,6 +1,6 @@
 # 98 — Prefill ≥ 1000: MoE doc band — NAX for the 16/17-token tails + i8 NAX at 36.5 rows/expert
 
-**Status:** done — gates + probe + bench + kbench + quiet battery (deterministic, paired no-regression) + profile; gate PASS `8d31a57c9f4855a5` on `f02c30c5`
+**Status:** done — gates + probe + bench + kbench + quiet battery (deterministic, paired no-regression) + profile; final gate PASS `2c37f4663abb82c2` on `ad44e843` (code `f02c30c5` gate `8d31a57c9f4855a5`)
 **Size:** L · **Base:** `night/97-prefill-nax-i8` @ `274f30d1` (tip gate `e9d53bf021e934c7` PASS — no pre-gate) · **Branch:** `night/98-prefill-moe-1k`
 
 ## Where we stand
@@ -100,5 +100,5 @@ Profile before/after (`prof_before98`/`prof_after98`, qpost=0): `moe_gemm_ggml` 
 (−11.1 %), `attn_sparse_sink` 697.6→697.3, `gemm_nt_ggml` 915.1→893.8, table 0 4539.8→3636.0,
 prompt_ms 4960.4→4126.2 (−16.8 %); held 305.86/178.96 vs 329.11/155.71 (after under more TF
 residency, conservative). Report `docs/reports/98-prefill-moe-1k.md`. Final gate
-**8d31a57c9f4855a5 PASS** on commit `f02c30c5`. Stretch (≥700) missed — measured parity, not the
+**2c37f4663abb82c2 PASS** on `ad44e843` (code commit `f02c30c5` gate `8d31a57c9f4855a5`). Stretch (≥700) missed — measured parity, not the
 planned 8–10 %; 1000 line unaffected.
