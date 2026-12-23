@@ -123,3 +123,23 @@ Upstream PR against `v2.12.1` (`60883f88`) carrying only the DeepSeek-V4.1 CED
 prefill split in `arch/deepseek41/deepseek41.cpp`; no other daily files, no
 `kv_fmt` hunk, and (for the final PR branch) the `RADIANCE_DS41_CED` env A/B
 instrument removed.
+
+## Review
+
+`bun workflow/src/review.ts --repo <this worktree> --head night/96-pr-ced-prefill-split
+--base 60883f88 --slice tasks/96-pr-ced-prefill-split.md --json`:
+**verdict `merge`** (251.3 s, 61725-byte diff, reviewer marked truncated but still ruled
+mergeable), saved record
+`.harbor/reviews/2026-12-23T07-02-15-668Z-night-96-pr-ced-prefill-split-1798009084389.json`.
+
+Reasons: scope is right — diff is exactly the three files and the 10 CED hunks, no
+`kv_fmt`/`rad_kv_group_replicated` change and no other daily files; gate and the three
+host tests reproduce; the shape gate, `ced_split_gate`, `ced_wskip` and `pass_key` fail
+safe to the stock program, pinned bounds are per distinct row count and freed in the
+destructor, and the `RADIANCE_DS41_CED` env read is guarded and documented as
+measurement-branch only. The reviewer also ran its own cold-19218-token A/B against
+`:8011` on a candidate binary (stock v2.12.1 5292.5 ms, CED=1 4120.9 ms −22.1%, CED=0
+5328.5 ms, identical `text_sha256` and decode speed across arms). Non-blocking notes:
+the branch push was still pending at review time, the report's diffstat shows only the
+`.cpp` (the full diff also adds this report and `MEMORY.md`), no new unit test covers the
+pure helpers, and `step_ced` duplicates the stock `step()` body.
