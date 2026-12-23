@@ -187,3 +187,19 @@ Upstream PR against `v2.12.1` (`60883f88`) carrying only the general
 
 No env var, no model special-casing, no daily-line CED code, no other files. Default
 on preserves v2.12.1 behavior byte-for-byte when the flag is omitted.
+
+## Stock v2.12.1 control A/B (a-b-95)
+
+Same binary/config except the new switch; both on spare `:8011` inside the daily-down wrapper;
+daily restored after each arm. Cold ~22k prefill x3 and 48-token decode x3, protocol unchanged.
+
+| Arm | cold prefill median | 48-token decode median |
+|---|---:|---:|
+| stock v2.12.1 (no switch key) | 5330.0 ms | 56.798 tok/s |
+| stock + switch, `prefill-staging: on` (default) | 5328.6 ms | 56.811 tok/s |
+| stock + switch, `prefill-staging: off` | **5084.4 ms** | 56.906 tok/s |
+
+Default-on is within noise of stock (parity); `off` gives **−4.6% cold-prefill latency**
+(5330.0 → 5084.4 ms) and decode neutral (+0.19%). Candidate-off prefill/decode outputs were
+identical across reps; this is a general pooled-expert stager gate, not a model change.
+(Timing gate: `radiance-1214-hip` passed; host ctest 4/4 passed; review verdict merge.)
