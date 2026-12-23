@@ -210,8 +210,9 @@ int dense_gemm_m(const RadArgs* a, RadStream s, bool f32_op) {
         else which = mt == 1 ? P_FT1 : mt == 2 ? P_FT2 : mt == 3 ? P_FT3 : P_FT4;
     }
     if (gy > UINT32_MAX) return RAD_E_SHAPE;
+    const uint32_t gx = (which == P_GF6 || which == P_GB6) ? (uint32_t)((N + 15) / 16) : (uint32_t)ng;
     return mrun(which, who, s, bufs, offs, 3, &args, sizeof args,
-                (uint32_t)ng, (uint32_t)gy, 128);
+                gx, (uint32_t)gy, 128);
 }
 
 /* rmsnorm: y = x * rsqrt(mean(x^2) + eps) * (w + wadd) * mult, bf16 x / y. */

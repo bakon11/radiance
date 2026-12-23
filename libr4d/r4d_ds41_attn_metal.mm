@@ -318,8 +318,8 @@ int index_score_m(const RadArgs* a, RadStream s) {
     args.M = (int32_t)sc->shape[0]; args.Mv = (int32_t)Mv; args.C = (int32_t)sc->shape[1];
     args.H = (int32_t)H; args.ratio = (int32_t)ratio; args.slot = (int32_t)(kslots / ratio);
     args.kf8 = kf8 ? 1 : 0; args.wscale = wscale;
-    const uint32_t M = (uint32_t)sc->shape[0], C = (uint32_t)sc->shape[1];
-    return mrun(P_SCORE, "index_score", s, bufs, offs, 7, &args, sizeof args, false, C, M, 32);
+    const uint32_t M = (uint32_t)sc->shape[0];
+    return mrun(P_SCORE, "index_score", s, bufs, offs, 7, &args, sizeof args, true, M, 1, 256);
 }
 
 /* ---------------------------------------------------------------- index_candidates */

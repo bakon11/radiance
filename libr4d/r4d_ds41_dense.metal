@@ -99,6 +99,63 @@ static inline void ds_gemm_nt_body(const device ushort* x, const device WT* w, d
     }
 }
 
+
+/* One warp covers four columns (16 a threadgroup) over an MT-row tile: x is loaded once per lane
+ * for four columns instead of once per column, while each column's lane k order and wave sum stay
+ * the m8 kernel's, so every output is bit-identical. */
+template <typename WT, int MT, bool GUARD>
+static inline void ds_gn_c4_body(device const ushort* x, device const WT* w, device void* y,
+                                 constant DsDenseGemm* a, uint2 grp, uint tid) {
+    const long n0 = (long)grp.x * 16 + (long)(tid >> 5) * 4;
+    if (n0 >= a->N) return;
+    const long m0 = (long)grp.y * MT;
+    const long cnt = GUARD ? (a->M - m0 < MT ? a->M - m0 : (long)MT) : (long)MT;
+    if (cnt <= 0) return;
+    const uint lane = tid & 31u;
+    const long K = a->K, x_ld = a->x_ld, w_ld = a->w_ld;
+    const device WT* w0p = w + (n0 + 0) * w_ld;
+    const device WT* w1p = w + (n0 + 1) * w_ld;
+    const device WT* w2p = w + (n0 + 2) * w_ld;
+    const device WT* w3p = w + (n0 + 3) * w_ld;
+    const bool ok1 = (n0 + 1) < a->N, ok2 = (n0 + 2) < a->N, ok3 = (n0 + 3) < a->N;
+    float acc[4 * MT];
+#pragma unroll
+    for (int t = 0; t < 4 * MT; ++t) acc[t] = 0.0f;
+    for (long k = (long)lane; k < K; k += 32) {
+        float xv[MT];
+#pragma unroll
+        for (int j = 0; j < MT; ++j)
+            xv[j] = (GUARD && (long)j >= cnt) ? 0.0f : ds77_bf(x[(m0 + j) * x_ld + k]);
+        const float wv0 = ds77_wload(w0p[k]);
+        const float wv1 = ok1 ? ds77_wload(w1p[k]) : 0.0f;
+        const float wv2 = ok2 ? ds77_wload(w2p[k]) : 0.0f;
+        const float wv3 = ok3 ? ds77_wload(w3p[k]) : 0.0f;
+#pragma unroll
+        for (int j = 0; j < MT; ++j) {
+            acc[0 * MT + j] = fma(xv[j], wv0, acc[0 * MT + j]);
+            acc[1 * MT + j] = fma(xv[j], wv1, acc[1 * MT + j]);
+            acc[2 * MT + j] = fma(xv[j], wv2, acc[2 * MT + j]);
+            acc[3 * MT + j] = fma(xv[j], wv3, acc[3 * MT + j]);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        if (c == 0 || (c == 1 ? ok1 : (c == 2 ? ok2 : ok3))) {
+#pragma unroll
+            for (int j = 0; j < MT; ++j) {
+                if (!GUARD || (long)j < cnt) {
+                    const float s = ds77_wave_sum(acc[c * MT + j]);
+                    if (lane == 0) {
+                        const long idx = (m0 + j) * a->y_ld + (n0 + c);
+                        if (a->yf32) ((device float*)y)[idx] = s;
+                        else ((device ushort*)y)[idx] = ds77_bf16(s);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #define DS_GEMM_KERNEL(NAME, MT, GUARD, WT)                                                   \
 kernel void NAME(device const ushort* x [[buffer(0)]],                                        \
                  device const WT* w [[buffer(1)]],                                            \
@@ -114,14 +171,22 @@ DS_GEMM_KERNEL(ds_gemm_nt_bf16_m3, 3, false, ushort)
 DS_GEMM_KERNEL(ds_gemm_nt_bf16_m4, 4, false, ushort)
 DS_GEMM_KERNEL(ds_gemm_nt_bf16_m5, 5, false, ushort)
 DS_GEMM_KERNEL(ds_gemm_nt_bf16_m6, 6, false, ushort)
-DS_GEMM_KERNEL(ds_gemm_nt_bf16_m8, 8, true, ushort)
+[[kernel]] void ds_gemm_nt_bf16_m8(device const ushort* x [[buffer(0)]], device const ushort* w [[buffer(1)]],
+                                device void* y [[buffer(2)]], constant DsDenseGemm* a [[buffer(3)]],
+                                uint2 grp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    ds_gn_c4_body<ushort, 8, true>(x, w, y, a, grp, tid);
+}
 DS_GEMM_KERNEL(ds_gemm_nt_f32_m1, 1, false, float)
 DS_GEMM_KERNEL(ds_gemm_nt_f32_m2, 2, false, float)
 DS_GEMM_KERNEL(ds_gemm_nt_f32_m3, 3, false, float)
 DS_GEMM_KERNEL(ds_gemm_nt_f32_m4, 4, false, float)
 DS_GEMM_KERNEL(ds_gemm_nt_f32_m5, 5, false, float)
 DS_GEMM_KERNEL(ds_gemm_nt_f32_m6, 6, false, float)
-DS_GEMM_KERNEL(ds_gemm_nt_f32_m8, 8, true, float)
+[[kernel]] void ds_gemm_nt_f32_m8(device const ushort* x [[buffer(0)]], device const float* w [[buffer(1)]],
+                                device void* y [[buffer(2)]], constant DsDenseGemm* a [[buffer(3)]],
+                                uint2 grp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    ds_gn_c4_body<float, 8, true>(x, w, y, a, grp, tid);
+}
 /* Guarded row tiles for small-N f32 shapes where the exact buckets hold too few threadgroups. */
 DS_GEMM_KERNEL(ds_gemm_nt_f32_t1, 1, true, float)
 DS_GEMM_KERNEL(ds_gemm_nt_f32_t2, 2, true, float)
