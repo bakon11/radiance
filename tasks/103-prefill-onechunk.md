@@ -53,3 +53,42 @@
   objects with `CCACHE_DISABLE=1`.
 - Build `scripts/mac/mac-build.sh`; battery `python3 ~/mac_battery.py http://127.0.0.1:8020 <out.json>`.
 - No merge. Push `fork night/103-prefill-onechunk`. Result into this file + one `MEMORY.md` line.
+
+## Result
+
+The scheduler split 2337 into 2304 + 16 + 17 through `ChunkGeometry::window_tail`
+(linear state + trunk sliding window + prefix cache + checkpoint interval): in
+`Scheduler::tail_checkpoint` the window branch `t=(target-max(Q,16))/Q*Q; return t >=
+min(I,kWindowSnapshotMin) ? t : -1` applied to `window_tail`, so `plan_chunk` took the
+window tail at 2320 and the chat history end (2335) at 2304; `hist_cut` pre-empted the
+tail cut → 2304 + 16 + 17 (`probe102.log` -vv: step 0 2304, step 1 16, step 2 17;
+debug `a snapshot at 2320, where its chat history ends (2335)`). Config `max-tok 6144`,
+`busy-prefill-chunk 3072`, quantum 16, `prefill_span 1` never cut it; `prefill-tail-
+snapshot: off` still gave 2320 + 17; `prefix-resume: exact` skips it but changes resume
+semantics. Code fix (`144e6f97`, `core/sched/scheduler.cpp` + test): keep the low
+`kWindowSnapshotMin` floor for `window_ckpt` only; for `window_tail` take the tail only
+where nearest's linear rule takes one (`t > I && t - t/I*I >= max(Q, I/4)`, with the
+`(target-max(Q,16))/Q*Q` margin). Below the first interval no tail cut → `plan_chunk(0,
+2337, 6144)=2337`; `probe_new.log` -vv shows `step 0: 2337 tok / 1 seq`. Tail share
+before: 102 warm profile main MoE 937.3 ms vs tails 98.2 + ~108 ms (≈18 % of
+doc-prefill MoE); fresh `prof_before103.log` 976.4 vs 113.7 + ~115 ms (≈19 %); tails'
+profile-step totals 236.1 ms vs main 2642.1 ms. Paired quiet warm battery
+(`~/m103/warm/pair103.log`, `pair103w.sh`, 220 GiB demote touch, TF
+`tensorfold:requests_running` 0 pre/mid/end, sampled max 0, `:8020` killed): base `b1`
+held 148.74/336.08 GiB doc prefill **2337/2952.12 ms = 791.63 tok/s**, predicted
+128/3402.06 ms; slice `s1` held 149.33/335.49 **2337/2599.13 ms = 899.14 tok/s**
+(−352.99 ms, −11.96 %, +13.6 %), predicted 128/3208.01 ms; extra `s1b` (held
+148.96/335.86, `qpost=1 max=1` TF busy at end) 2609.26 ms. Five contents unchanged
+(m90: 29x37 4/390e9825, haiku 87/b9744b10, 17x23 28/78fde286, hello 26/a771e398, code
+480/c2f6cbc4); doc **drifts** with one-chunk batching: base 394/45578d2c → slice
+**393/1ac81e4f** (deterministic on s1/s1b; re-baselined). kbench `~/m103f/snap`
+(`radiance` sha256 2f19d658..., libr4d MD5 acca2ae5): rows_ggml 22/22, rec78 40/40,
+rec91c_attn_m3 56/56, rec91c_attn 144/144, rec74 29/30 + index 10/10, rec93b_prefill
+16/16, rec97_nax_i8 4/4. Profile before/after (`prof103.sh`, held 375.23/367.86 — not
+the warm 149 window; weights-from-disk inflates absolute prompt_ms 16.64→11.72 s):
+before 3 doc chunks main MoE 976.4 + tails ≈229 ms; after one chunk ≈976 ms, dumps 8→5.
+Code commit `144e6f97` gate **`90d0206cf6c23104` PASS** (first gate only ccache __FILE__
+tests 69 text/84 quant/86 recipe + front rebuilt CCACHE_DISABLE=1, 177/177 pass).
+Report `docs/reports/103-prefill-onechunk.md`. Final gate on the report/task/MEMORY
+commit: digest cited in this Result/report/MEMORY by the following citation commit.
+Stretch ≥850 met (899.14); ≥1000 missed. No merge.
