@@ -179,7 +179,10 @@ int dense_gemm_m(const RadArgs* a, RadStream s, bool f32_op) {
                        M == 6 ? 5 : 6;
     long long gy = bucket < 6 ? 1 : (M + 7) / 8;
     int which = (wmode ? P_GF : P_GB) + bucket;
-    if (f32_op) {
+    if (f32_op && wmode) {
+        /* f32 weights only: the guarded f32 templates and P_GF kernels read 32-bit weights;
+         * a w_dtype=bf16 weight must keep the P_GB bucket kernel above, where a->yf32 widens
+         * the output to f32 */
         /* Enough threadgroups for the card (768 = ~10 groups/core at 80 cores, 4 warps each); at
          * small N the exact MT=M bucket leaves ~100 groups, so split rows over fewer-row tiles
          * instead. The per-warp k order is the same scalar order either way. */
