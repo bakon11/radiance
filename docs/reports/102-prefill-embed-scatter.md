@@ -184,7 +184,8 @@ to keep the production split arm and no first-use risk.
   those four objects (`build-host/tests/CMakeFiles/rad_suite_{text,format,format,server}.dir/{text,quant,recipe,front}_test.cpp.o`)
   rebuilt with `CCACHE_DISABLE=1` (no repo change, 177/177 pass); rerun gate PASS
   **`ebce1a28f58a62e8`** (27.1 s, 3 steps, smoke-mac ok).
-- Report/task/MEMORY commit final gate digest cited in Result/report/MEMORY by the
+- Report/task/MEMORY commit `a937ee9c` final gate **`bfba4c1791fa0206` PASS**
+  (30.6 s, 3 steps, smoke-mac ok) — digest cited in Result/report/MEMORY by the
   following citation commit (pattern as 101). No merge.
 
 ## Risks / limits

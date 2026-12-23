@@ -99,7 +99,7 @@ rows≥32 (`prof_warm_slice2.log`, bit-exact, reverted) saved steady mhc but pai
 Report `docs/reports/102-prefill-embed-scatter.md`. Code commit `10afbf92` gate
 **`ebce1a28f58a62e8` PASS** (first gate only ccache `__FILE__` tests 69 text/84
 quant/86 recipe (+103 front per note) failed; four objects rebuilt CCACHE_DISABLE=1,
-177/177 pass, no repo change; 27.1 s 3 steps smoke-mac ok). Final gate PASS on the
-report/task/MEMORY commit — digest cited in this Result/report/MEMORY by the
-following citation commit. Stretch ≥750 met (792.59); ≥800 missed by 7.4 tok/s;
-≥1000 missed. No merge.
+177/177 pass, no repo change; 27.1 s 3 steps smoke-mac ok). Final gate
+**`bfba4c1791fa0206` PASS** on the report/task/MEMORY commit `a937ee9c` — digest
+cited in this Result/report/MEMORY by the following citation commit. Stretch ≥750
+met (792.59); ≥800 missed by 7.4 tok/s; ≥1000 missed. No merge.
