@@ -1,6 +1,6 @@
 # 100 — Prefill ≥ 1000: drop dense hi+lo compensation (dense weights half-rounded like MoE; text re-baselined)
 
-**Status:** done — dense `gemm_nt_ggml` matmul2d uncompensated + row bench + kbench + paired quiet battery (deterministic, no regression) + profile; code gate PASS `3e5617f17c4b892b` on `ba987b03`; final gate PASS `ac80d9e829c04faa` on `20f41352`
+**Status:** merged — review **merge** (`2026-12-23T10-35-16-569Z-night-100-dense-uncomp-1798021542263.json`); `mac/metal` fast-forward to `45ed4cc2`; quiet `s3b`: prefill 691.92 / decode 0.03896 / code 0.05232; dense `gemm_nt_ggml` matmul2d uncompensated + row bench + kbench + paired quiet battery (deterministic, no regression) + profile; code gate PASS `3e5617f17c4b892b` on `ba987b03`; final gate PASS `ac80d9e829c04faa` on `20f41352`
 **Size:** L · **Base:** `night/99-prefill-attn-nax` @ `cbd82295` (tip gate `2c41dab82006f5ea` PASS — no pre-gate) · **Branch:** `night/100-dense-uncomp`
 
 ## Where we stand
