@@ -1852,8 +1852,10 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         if (!L.pcn_a || (m.ced && l == m.ced_cut))
             L.cn_a = collapse_norm(b, m, T, L.attn_norm, m.h0, m.pre_f, m.xcol, m.xn);
         /* pcn_a collapses the streams before the previous layer's fold projects them; a steered
-         * step collapses them again after it. */
-        if (L.pcn_a && m.cv_on && HcProject::layer_active(m.cvec, l - 1) &&
+         * step collapses them again after it. The CED cut layer already declares its unfused
+         * collapse as cn_a (daily CED band), which is issued after the fold as well. */
+        if (L.pcn_a && !(m.ced && l == m.ced_cut) && m.cv_on &&
+            HcProject::layer_active(m.cvec, l - 1) &&
             !(L.cv_cn = collapse_norm(b, m, T, L.attn_norm, m.h0, m.pre_f, m.xcol, m.xn))) {
             fprintf(stderr, "radiance: deepseek41: no mhc_collapse_rmsnorm beside the fused "
                             "post -- this rank cannot serve the control vector\n");
@@ -3413,6 +3415,10 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
     const int64_t HD = g.n_head * c.head_dim, hd = c.head_dim;
     const RadOperand pos = praw(batch->positions, RAD_I32, T);
     const auto* wb = kv_batch(batch, m.win);
+    /* Some row takes the control vector: the steered ops are issued, and the rows whose switch is
+     * 0 come through them unchanged (step() carries the same switch). */
+    const bool steer = m.cv_on && (batch->control_vector & 1);
+    bool fin_redo = false;
     if (!wb || !wb->block_table || !wb->slot_mapping) {
         rad_step_fail(x, "deepseek41: the window group has no block table");
         return;
@@ -3850,9 +3856,13 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
             /* The cut layer's KV-only duty: everything past its KV writes is the band's, not the
              * encoder pass's. */
             if (!kvonly) {
-            /* A wider step keeps the separate all-reduce, on every rank alike (kArPcnMaxRows). */
-            const bool ar_f = L.ar_pcn_f && T <= kArPcnMaxRows;
+            /* A wider step keeps the separate all-reduce, on every rank alike (kArPcnMaxRows), and
+             * so does a steered one: the companion writer projects the sum before the post reads
+             * it. */
+            const bool cv_w = steer && L.cv_attn.op;
+            const bool ar_f = L.ar_pcn_f && T <= kArPcnMaxRows && !cv_w;
             if (L.ar_attn && !ar_f) RAD_ISSUE_N(x, L.ar_attn, T * D, brows(m.attn_out, T), RAD_NONE);
+            if (cv_w) L.cv_attn.step(x, batch, 0, T);
             if (ar_f)
                 RAD_ISSUE_N(x, L.ar_pcn_f, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
                             brows(m.comb, T), brows(m.h1, T), brows(m.pre_a, T), brows(m.xcol, T),
@@ -3911,6 +3921,20 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
             else
                 RAD_ISSUE_N(x, L.post_f, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
                             brows(m.comb, T), brows(m.h0, T));
+            /* GLP's fold site, then the collapse + norm again where a fused post already read the
+             * streams (step() carries the same steered pair). */
+            if (steer && L.cv_fold) {
+                RAD_ISSUE_N(x, L.cv_fold, T, brows(m.h0, T), praw(L.cv_dir, RAD_F32, D),
+                            praw((const int32_t*)rad_buf_ptr(x, m.cv_on), RAD_I32, T));
+                if (!nx) {
+                    fin_redo = m.pcn_fin != 0;
+                } else if (nx->cv_cn) {
+                    RAD_ISSUE_N(x, nx->cv_cn, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
+                                RAD_W(nx->attn_norm), brows(m.xn, T));
+                } else if (m.zero && nx->ar_pcn_a && T <= kArPcnMaxRows) {
+                    RAD_ISSUE_N(x, nx->col_a, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T));
+                }
+            }
             }   /* !kvonly */
         }
     }   /* the pass: the encoder half at every row, then the decoder band at the tail's */
@@ -3919,7 +3943,7 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
      * the band's rows; these are the unfused fallbacks) and the tail's hidden states moved back to
      * their own rows, where the gather reads them (out_ids are absolute row ids). */
     const int64_t Tf = ced ? ced_tail : T;
-    if (m.pcn_fin) {
+    if (m.pcn_fin && !fin_redo) {
     } else if (m.cn_fin) {
         RAD_ISSUE_N(x, m.cn_fin, Tf, brows(m.h0, Tf), brows(m.pre_f, Tf), brows(m.xcol, Tf),
                     RAD_W(m.final_gain), brows(m.final_hidden, Tf));
