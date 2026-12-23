@@ -1,6 +1,6 @@
 # 99 — Prefill ≥ 1000: Metal 4 tensor attention (NAX) re-landed — doc text re-baselined
 
-**Status:** done — NAX re-landed + row bench + kbench + paired quiet battery (deterministic, no regression) + profile; code gate PASS `b3af5ec194823fd3` on `6cd7f866`
+**Status:** done — NAX re-landed + row bench + kbench + paired quiet battery (deterministic, no regression) + profile; final gate PASS `2c41dab82006f5ea` on `a5c54387` (code `6cd7f866` gate `b3af5ec194823fd3`)
 **Size:** L · **Base:** `night/98-prefill-moe-1k` @ `d6efc0e2` (tip gate `715bc83ea086f010` PASS — no pre-gate) · **Branch:** `night/99-prefill-attn-nax`
 
 ## Where we stand
@@ -78,5 +78,5 @@ m90's pre-98 doc). Profile before/after (`prof_before99`/`prof_after99`, qpost=0
 unchanged (moe 1030.0→1037.3, gemm_nt 893.2→894.3, token_map 1682.9→1678.3 event-pair artifact).
 Report `docs/reports/99-prefill-attn-nax.md`. Code gate **`b3af5ec194823fd3` PASS** on `6cd7f866`
 (build-host 177/177; 4 `__FILE__` test objects rebuilt with `CCACHE_DISABLE=1`, no repo change).
-Final gate **`b3af5ec194823fd3` PASS** on commit `6cd7f866`. Stretch (doc ≥700 / ≥1000) missed —
+Final gate **`2c41dab82006f5ea` PASS** on commit `a5c54387` (code commit `6cd7f866` gate `b3af5ec194823fd3`). Stretch (doc ≥700 / ≥1000) missed —
 measured **645.76** (max).

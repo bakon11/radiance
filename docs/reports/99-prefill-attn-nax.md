@@ -13,7 +13,8 @@ Profile table 0: `attn_sparse_sink` **697.7 → 423.1 ms (−39.4 %, 1.65×)**, 
 **443 / `940076c3`** (was 393 / `1ac81e4f`; now identical to `m90_battery.json`), other five
 contents stay m90. Stretch 700/1000 missed. Branch `night/99-prefill-attn-nax` (base
 `night/98-prefill-moe-1k` @ `d6efc0e2`); no merge. Code commit `6cd7f866` gate
-**`b3af5ec194823fd3` PASS** (28.4 s equivalent; evidence below); report/task commit is the tip.
+**`b3af5ec194823fd3` PASS** (26.9 s); report/task commit `a5c54387` final gate
+**`2c41dab82006f5ea` PASS** (26.0 s); citation commit follows.
 
 ## Code diff (exact, 300 lines added)
 
@@ -145,8 +146,9 @@ delta are.
 - First gate on this worktree failed only build-host tests 69 `text_test`, 84 `quant_test`,
   86 `recipe_test`, 103 `front_test` — the 98 ccache note: `CCACHE_BASEDIR` makes `__FILE__`
   relative; those four objects were rebuilt with `CCACHE_DISABLE=1` (no repo change), all 177
-  tests pass, then the gate PASSed. Report/task/MEMORY commit is the final gate commit; its
-  digest is cited in Result after the gate (the citation commit follows, as in 98).
+  tests pass, then the gate PASSed. Report/task/MEMORY commit `a5c54387` is the final gate
+  commit: final gate **`2c41dab82006f5ea` PASS** (26.0 s, 3 steps); its digest is cited in
+  Result by the following citation commit (as in 98).
 
 ## Risks / limits
 
