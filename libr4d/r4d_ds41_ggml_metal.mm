@@ -487,29 +487,43 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
     GgMoeArgsM ma{(long)x_ld, (long)w_ld, (long)w_es, (long)y_ld, (long)T, (long)N, (long)K,
                   (long)ne, (long)top_k, (long)(a_sorted ? 1 : 0), (long)AR, (long)ty, (long)(table ? 1 : 0),
                   (long)((T + 31) / 32 + ne)};
-    /* Prefill band (>=24 routed rows per expert): one BM=32 tile per ceil(cnt/32) block of the
-     * ~q2/~q3 experts; slots past the last block only scan off[] and exit. */
+    /* Prefill band (>=16 routed rows): BM=64 NAX MoE kernel for ~q2/~q3 experts; slots past the last
+     * block only scan off[] and exit. Slice 98 lowered this from 24*ne so tail chunks take NAX. */
     const int mt = ty == 4 ? 0 : ty == 6 ? 1 : -1;
-    /* int8 pays its extra weight decode/scale only when an expert averages a full M=64 tile (>=64 rows);
-     * below that the proven half path is kept (also the byte-identical battery/doc band: T/ne ~36.5). */
-    if (mt >= 0 && T >= 64LL * ne) {
+    static const bool moe_dbg = std::getenv("RAD_MOE_DBG") && *std::getenv("RAD_MOE_DBG");
+    auto dbg = [&](const char* path) {
+        if (moe_dbg)
+            std::fprintf(stderr, "RAD_MOE_DBG %s AR=%lld T=%lld N=%lld K=%lld ne=%lld topk=%lld sorted=%d ty=%d\n",
+                         path, (long long)AR, (long long)T, (long long)N, (long long)K, (long long)ne,
+                         (long long)top_k, (int)a_sorted, ty);
+    };
+    /* int8 pays its extra weight decode/scale when an expert averages >=16 rows; the doc main chunk
+     * (36.5 rows/expert) takes it (slice 98 lowered this from 64*ne). */
+    if (mt >= 0 && T >= 16LL * ne) {
         const long long nb = (N + 127) / 128;
         id<MTLComputePipelineState> pi8 = metal_pipe(51 + mt);
-        if (pi8 && (K % 256) == 0 && nb <= 0x7fffffffLL && ne <= 0x7fffffffLL)
+        if (pi8 && (K % 256) == 0 && nb <= 0x7fffffffLL && ne <= 0x7fffffffLL) {
+            dbg("i8");
             return metal_launch("moe_gemm_ggml", pi8, s, bufs, offs, 6, &ma, sizeof ma,
                                 (int)nb, (int)ne, true, 256);
+        }
     }
-    if (mt >= 0 && T >= 24 * ne) {
+    if (mt >= 0 && T >= 16) {
         const long long nb = (N + 127) / 128;
         id<MTLComputePipelineState> pn = metal_pipe(49 + mt);
-        if (pn && (K % 32) == 0 && nb <= 0x7fffffffLL && ne <= 0x7fffffffLL)
+        if (pn && (K % 32) == 0 && nb <= 0x7fffffffLL && ne <= 0x7fffffffLL) {
+            dbg("nax");
             return metal_launch("moe_gemm_ggml", pn, s, bufs, offs, 6, &ma, sizeof ma,
                                 (int)nb, (int)ne, true, 128);
-        if (ma.nslots * nb <= 0x7fffffffLL)
+        }
+        if (ma.nslots * nb <= 0x7fffffffLL) {
+            dbg("tile");
             return metal_launch("moe_gemm_ggml", metal_pipe(28 + mt), s, bufs, offs, 6, &ma,
                                 sizeof ma, (int)(ma.nslots * nb), 1, true, 256);
+        }
     }
     /* Decode band: the bf16 activation goes straight into the kernel (no f32 scratch pass). */
+    dbg("scalar");
     return metal_launch("moe_gemm_ggml", g_pipe_moe, s, bufs, offs, 6, &ma, sizeof ma, (int)N, (int)T);
 }
 
