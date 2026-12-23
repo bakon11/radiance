@@ -1,6 +1,6 @@
 # 101 — Prefill ≥ 1000: indexer fast path (index_score / index_topk / index_candidates / gemm_nt_f32)
 
-**Status:** ready
+**Status:** merged — review **merge** (`2026-12-23T12-49-01-430Z-night-101-prefill-indexer-1798028250953.json`); `mac/metal` fast-forward to `f4812141`; quiet `s6`: prefill 760.41; bit-exact, doc text unchanged `45578d2c`; gate `b0ceb7bf1aab9660` PASS
 **Size:** L · **Base:** `night/100-dense-uncomp` @ `45ed4cc2` (tree of gate `ac80d9e829c04faa` PASS; also on `mac/metal` after 100) · **Branch:** `night/101-prefill-indexer`
 
 ## Where we stand
