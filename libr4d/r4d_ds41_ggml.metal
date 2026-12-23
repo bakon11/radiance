@@ -2055,9 +2055,8 @@ GG_MOE_TILE_KERNEL(gg_moe_tile_iq3_bf16, 6)
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 /* Half matmul2d rounds q6_K/q5_K weights to 11 bits and drifts the doc-2337 battery text;
  * a second half MMA on the weight residual (hi + lo) restores the scalar bf16 output bits.
- * Compensating dense alone is enough for six byte-identical contents; dense is the cheaper of
- * the two to compensate (measured variant A vs B). */
-constant bool kCompDense = true;
+ * Slice 100 drops dense compensation (dense runs uncompensated like MoE; text drift accepted). */
+constant bool kCompDense = false;
 constant bool kCompMoe = false;
 
 template <int T>
