@@ -1,6 +1,6 @@
 # 100 — Prefill ≥ 1000: drop dense hi+lo compensation (dense weights half-rounded like MoE; text re-baselined)
 
-**Status:** done — dense `gemm_nt_ggml` matmul2d uncompensated + row bench + kbench + paired quiet battery (deterministic, no regression) + profile; code gate PASS `3e5617f17c4b892b` on `ba987b03`; final gate PASS on report/task commit (digest cited by the following citation commit)
+**Status:** done — dense `gemm_nt_ggml` matmul2d uncompensated + row bench + kbench + paired quiet battery (deterministic, no regression) + profile; code gate PASS `3e5617f17c4b892b` on `ba987b03`; final gate PASS `ac80d9e829c04faa` on `20f41352`
 **Size:** L · **Base:** `night/99-prefill-attn-nax` @ `cbd82295` (tip gate `2c41dab82006f5ea` PASS — no pre-gate) · **Branch:** `night/100-dense-uncomp`
 
 ## Where we stand
@@ -78,6 +78,6 @@ held 180.63/304.19, `prof97.sh`, qpost=0): `gemm_nt_ggml` **894.3→655.6 ms (�
 5569.4→5402.6 ms (−3.0 %). Report `docs/reports/100-dense-uncomp.md`. Code gate
 **`3e5617f17c4b892b` PASS** on `ba987b03` (first gate only the 4 `__FILE__` tests
 text/quant/recipe/front failed from ccache; those objects rebuilt with `CCACHE_DISABLE=1`,
-no repo change, 177/177 pass). Final gate on the report/task/MEMORY commit PASS — digest cited
-in this Result/report/MEMORY by the following citation commit. Stretch 750/1000 missed
-(measured max 692.33).
+no repo change, 177/177 pass). Final gate **`ac80d9e829c04faa` PASS** on the report/task/MEMORY
+commit `20f41352` — digest cited in this Result/report/MEMORY by the following citation
+commit. Stretch 750/1000 missed (measured max 692.33).

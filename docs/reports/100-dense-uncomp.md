@@ -15,9 +15,9 @@ slice rows; the other five contents stay m90. Profile table 0: `gemm_nt_ggml` **
 655.6 ms (−238.7 ms, −26.7 %)**, table 0 total 5062.4 → 4890.1 ms (−3.4 %), prompt_ms
 5569.4 → 5402.6 ms (−3.0 %); all other families unchanged. Branch `night/100-dense-uncomp`
 (base `night/99-prefill-attn-nax` @ `cbd82295`); no merge. Code commit `ba987b03` gate
-**`3e5617f17c4b892b` PASS**; report/task/MEMORY commit is the final gate commit (digest
-cited in Result by the following citation commit, as in 98/99). Stretch 750 / 1000 missed
-(measured max 692.33).
+**`3e5617f17c4b892b` PASS**; report/task/MEMORY commit `20f41352` final gate
+**`ac80d9e829c04faa` PASS** (26.0 s, cited in Result by the following citation commit, as in 98/99).
+Stretch 750 / 1000 missed (measured max 692.33).
 
 ## Code diff (the whole change)
 
@@ -146,8 +146,9 @@ state), so the dense delta and matched-state prompt_ms pair are the evidence.
   `__FILE__` issue; those four objects (`tests/CMakeFiles/rad_suite_{text,format,server}.dir/
   {text,quant,recipe,front}_test.cpp.o`) were rebuilt with `CCACHE_DISABLE=1` (no repo
   change), all 177 tests pass; gate then PASS **`3e5617f17c4b892b`** (27.0 s, 3 steps).
-- Report/task/MEMORY commit is the final gate commit; its digest is cited in Result after
-  the gate (the citation commit follows, as in 98/99).
+- Report/task/MEMORY commit `20f41352` is the final gate commit: final gate
+  **`ac80d9e829c04faa` PASS** (26.0 s, 3 steps); its digest is cited in Result by the
+  following citation commit (as in 98/99).
 
 ## Risks / limits
 
