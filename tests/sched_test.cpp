@@ -1524,6 +1524,27 @@ TEST(a_window_snapshot_is_taken_at_the_tail_of_a_short_prompt_too) {
     CHECK_EQ(g.sch.tail_checkpoint(I + back - 1), (int64_t)-1);
 }
 
+/* Linear state beside the sliding window: its tail snapshot is the chunk's last token's, so it
+ * cuts a step off. A prompt that fits one chunk (inside the first interval) runs whole with no
+ * snapshot; past the interval the snapshot is taken where nearest's linear tail rule takes one. */
+TEST(a_window_tail_snapshot_does_not_split_a_prompt_inside_the_first_interval) {
+    Fixture f(4096, 64, /*max_tok=*/2048, 4096, /*windowed=*/true, /*linear=*/true);
+    f.cfg.checkpoint_interval = 2048;
+    CHECK_OK(f.start());
+    CHECK(f.sch.geometry().window_tail);
+    int64_t ck = -1;
+    CHECK_EQ(f.sch.plan_chunk(0, 1000, 2048, &ck), 1000);
+    CHECK_EQ(ck, -1);
+    CHECK_EQ(f.sch.tail_checkpoint(3000), 2880);       /* 832 past 2048, >= 512 */
+    CHECK_EQ(f.sch.plan_chunk(0, 3000, 2048, &ck), 2048);
+    CHECK_EQ(ck, 2048);
+    CHECK_EQ(f.sch.plan_chunk(2048, 3000, 2048, &ck), 832);
+    CHECK_EQ(ck, 2880);
+    CHECK_EQ(f.sch.tail_checkpoint(2200), (int64_t)-1); /* 64 past 2048, < 512 */
+    CHECK_EQ(f.sch.plan_chunk(2048, 2200, 2048, &ck), 152);
+    CHECK_EQ(ck, -1);
+}
+
 /* A prompt longer than the step budget takes its window snapshot inside its last chunk: the chunks
  * before it are the budget's, and the last runs to the prompt's end with the snapshot at its tail
  * row. */

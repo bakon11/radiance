@@ -1904,9 +1904,17 @@ int64_t Scheduler::tail_checkpoint(int64_t target, bool in_step) const {
      * of 16. The snapshot is the only way a hit resumes on a model whose windowed layers the cache
      * does not index, so the floor is low: copying the window out and back costs a few
      * milliseconds, recomputing the prompt a prefill. */
-    if (geo_.window_ckpt || geo_.window_tail) {
+    if (geo_.window_ckpt) {
         const int64_t t = (target - std::max<int64_t>(Q, 16)) / Q * Q;
         return t >= std::min<int64_t>(I, kWindowSnapshotMin) ? t : -1;
+    }
+    /* Linear state beside the window: the snapshot is its chunk's last token's, so it cuts a step
+     * off. Take it where nearest's linear tail rule takes one (past the first interval, a quarter
+     * interval over the interval checkpoint below), not for a prompt that fits one chunk: a routed
+     * MoE pays a full expert tile for the few dozen tail rows. */
+    if (geo_.window_tail) {
+        const int64_t t = (target - std::max<int64_t>(Q, 16)) / Q * Q;
+        return t > I && t - t / I * I >= std::max<int64_t>(Q, I / 4) ? t : -1;
     }
     if (in_step) return tail > I && tail % I != 0 ? tail : -1;
     return tail > I && tail - tail / I * I >= std::max<int64_t>(Q, I / 4) ? tail : -1;
