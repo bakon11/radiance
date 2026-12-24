@@ -69,7 +69,10 @@ Row bench M=6: `index_topk` 0.930→**0.190** ms @2.3k, 7.962→**4.577** @24.3k
 **0.164**, 2.120→**0.366**, 7.293→**0.759** ms @2.3k/24k/64k (diff 0 floats). Equality:
 `index_topk` list diff **0/3072** vs base bitset at live widths 5,000/12,000/24,303/25,678 and
 0/1024 vs bitonic at 2,337; vs old serial at wide live: **setdiff 0** (same set, order now the
-contract's ascending). kbench final: main 276 checked/275 passed/1 pre-existing `rec74 mhc_mix
+contract's ascending); review2 edge (topk > 2048): the fallback's threadgroup `selpos` (u32[2048])
+is used only when `min(K,C) ≤ 2048`, larger `min(K,C)` writes chosen positions to device `sel`
+and t0 insertion-sorts ascending — **diff 0/10000** (width 3000, K 5000), **0/8192** (width 8192,
+K 4096), **0/4096** (K 2048), **0/4098** (K 2049) vs base bitset. kbench final: main 276 checked/275 passed/1 pre-existing `rec74 mhc_mix
 hc=8` exact fail, worst `2.520e-03`, 236 capped, 8 vacuous, 2 pre-existing mhc_mix out-of-bounds
 notes; `rec74 --op index` 10/10 `0.000e+00`; `rec93b` 16/16, `rec97` 4/4 `7.390e-03`. Final
 paired battery b4/s4 (`:8020` only; `:8000` Radiance daily untouched but serving during the
@@ -82,5 +85,7 @@ cliff so the base already uses the bitset path; wider live widths show the 22,00
 in the bench. Earlier b3/s3 pair (pre-wiring fix) is superseded; its decode win was topk alone.
 Code gate **`8dc8904350cb3ada` PASS** on `6b7c7593` (after recreating `build-host` post repo
 path move; ccache `__FILE__` text/quant/recipe objects rebuilt `CCACHE_DISABLE=1`); final
-report/task/MEMORY gate **`7f4625b92bfdb41d` PASS** on `ff2a4783`. Report
+report/task/MEMORY gate **`7f4625b92bfdb41d` PASS** on `ff2a4783`. Review2: rebased onto
+`mac/metal` `e971d31d` (112/113/118 merged); code gate **`9603910390bf7ddd` PASS** on `06e07f87`;
+report/task/MEMORY final gate digest appended after the docs gate. Report
 `docs/reports/117-attn-longctx.md`; branch `night/117-attn-longctx`; no merge.

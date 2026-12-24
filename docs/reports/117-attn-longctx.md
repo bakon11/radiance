@@ -17,9 +17,9 @@ bitonic path's and the op contract's ascending order. (2) `ds_index_score` — d
 split their reach over `grid.y` threadgroups (`parts` = min(8, 64/M)); every column is written
 by one part, bit-identical. The decode wiring is `part <= 0` (the graph sends `row_part=0` for
 decode, so the earlier `part < 0` gate never fired); the indexer row-bench deltas are
-`index_topk` **0.954 → 0.190 ms** at ctx 2.3k, **7.96 → 4.50 ms** at 24.3k (live 24,303 ≤ 32,768,
-base bitset), **9.07 → 4.72 ms** at the long24k live width 25,678, and **17.9 / 39.4 / 82.4 ms**
-at 64k/128k/275k where the base (live > 32,768) took the serial path — **177,620 ms/call**
+`index_topk` **0.930 → 0.190 ms** at ctx 2.3k, **7.962 → 4.577 ms** at 24.3k (live 24,303 ≤
+32,768, base bitset), **9.069 → 4.780 ms** at the long24k live width 25,678, and
+**17.90 / 39.45 / 82.55 ms** at 64k/128k/275k where the base (live > 32,768) took the serial path — **177,620 ms/call**
 measured at 24.3k with a 409,601-wide live plane; `index_score` **1.112 → 0.164**, **2.120 →
 0.366**, **7.293 → 0.759 ms** at 2.3k/24k/64k (5.8–9.6×, diff 0 floats). `index_topk` list diff vs
 the base bitset path: **0/3072** at live widths 5,000/12,000/24,303/25,678 (K=512, M=6) and
@@ -84,8 +84,14 @@ contract at `abi/rad_op_schemas.h` is ascending, matching base bitset and libref
 - `libr4d/r4d_ds41_attn.metal` `ds_index_topk`: bitonic path kept for `C ≤ 4096`; the 32,768-bit
   threadgroup bitset branch and its `taken[1024]` array removed; `C > 4096` runs the 256-thread
   pass-per-rank selection (`rk/rj` warp reduce), marks the chosen `srow[bj] = -inf`, appends the
-  position to `selpos` and sorts `selpos` ascending (in-place bitonic over ≤512) before writing
-  `sel`. The cross-warp skip barrier is
+  position to `selpos` (`threadgroup u32[2048]`) and sorts `selpos` ascending (in-place bitonic
+  over ≤512) before writing `sel`. The threadgroup list is used only when `min(K, C) ≤ 2048`;
+  when `min(K, C) > 2048` (a legal op input, e.g. width 3000 / topk 5000 or width 8192 / topk
+  4096) the chosen positions go straight to device `sel` and thread 0 insertion-sorts them
+  ascending in place — no K-sized threadgroup array. Edge check vs the base bitset path:
+  **diff 0/10000** (width 3000, K 5000), **0/8192** (width 8192, K 4096), boundary
+  **0/4096** (K 2048) and **0/4098** (K 2049), all M=2, 3 positions each. The cross-warp skip
+  barrier is
   `threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device)` (threadgroup flags
   for `rk/rj`/`selpos`/`nsel_s`, device for the score mark). Removes the O(K²·C·rank) serial
   fallback (one thread, global `sel` list walk) that every `a->C > 32768` live score plane fell
