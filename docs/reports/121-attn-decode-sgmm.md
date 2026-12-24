@@ -137,7 +137,7 @@ over the clean base rows (b1, b3) and all three slice rows.
   failures/202, `build-mac` 6.1 s, `smoke-mac` `radiance-on-mac-ok`). The first `build-host` attempt
   hit the known ccache `__FILE__` quirk (`text_test`, `quant_test`, `recipe_test`); those three
   objects were rebuilt with `CCACHE_DISABLE=1`.
-- Final report/task/MEMORY gate on the last tip: FINAL_GATE_PLACEHOLDER.
+- Final report/task/MEMORY gate on `09be8da0`: **`c939033adbc6e3a9` PASS on `09be8da0`** (33.5 s: `build-host` 27.2 s, `build-mac` 6.1 s, `smoke-mac` ok); the only change after it is this report note.
 - Row-bench / kbench artifacts: host `~/.hermes/cache/scratch/m121` (`bench121.mm`, `b1.mm`,
   `craft121.py`, `kbfinal121.sh`, `pair121.sh`), Mac `~/m121` (`attn.metal`, `bench121`, `bench121_final.log`,
   `kbfinal121.sh`, `snap/`). `rec121_attn_dec.rkb` uses RKB1 v7, 1024 samples, sha256
