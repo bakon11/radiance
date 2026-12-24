@@ -1,6 +1,6 @@
 # upstream-v2.13.0 — sync `mac/metal` onto Radiance 2.13.0
 
-**Status:** ready
+**Status:** merged — review **reject** (diff truncated at 60 KB; doc drift open; battery pair invalid) but merged per Bakon's sync directive (`mac/metal` ff → `043c5cf7`); fence: gate `1dbe203bd9891d72` (fix `e6cbc735`) + `5f58e12089cdf944` (docs `7863e660`) PASS; doc drift + clean paired battery → slice 104
 **Size:** XL · **Base:** `mac/metal` @ `4a199c00` · **Branch:** `night/upstream-v2.13.0` (worktree `.worktrees/night/upstream-v2.13.0`, `git merge v2.13.0` stopped on conflicts)
 
 ## What
