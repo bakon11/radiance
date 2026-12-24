@@ -53,3 +53,29 @@ rad_ref_dflash_couple, "ref_dflash_couple_propose")`), `arch/deepseek41/deepseek
   (ccache `__FILE__` quirk → rebuild those objects with `CCACHE_DISABLE=1`).
 - Push: `GIT_ASKPASS=$HOME/.config/codeberg/git-askpass.sh GIT_TERMINAL_PROMPT=0 git push -u fork night/114-dflash-row`
   (no -f/--force; codeberg 504s → retry). AMD `:8010` untouched.
+
+## Result
+
+**Done (no merge; fork `night/114-dflash-row`).** The Mac `spechub.so` now carries the four
+coupling device rows (4 device + 4 host oracle rows, `RAD_SPECHUB_BUILD_TARGET="metal"`):
+`plugin/spechub/spechub_metal.cpp` runs the reference arithmetic over the card's own buffers after
+`rad_stream_sync` (MSL has no double and the laws are FP64 softmaxes + 53-bit uniforms), built by
+an `APPLE AND RAD_WITH_METAL` branch in `plugin/spechub/CMakeLists.txt`; `exports.cpp` drops the
+HIP-only `r4d_emit.h` include and chain claim under `RAD_SPECHUB_METAL`. `--draft-depth adaptive`
++ `--draft-depth-load on` starts on Metal (`DFlash coupled LIVE`, `draft depth adaptive: 1..5`,
+no `dsp_declare` refusal; `dflash_couple_propose` and `mtp_trav_verify` resolve to the device rows;
+19 reference ops / 17 distinct same as base). Bit-exact vs the host oracle: new
+`tests/dflash_couple_row_test.cpp` on the Mac → **bitdiff 0** on tokens and state over 4 shapes
+(sampled, greedy, request-temp + no hp, NaN/-inf/dup/out-of-vocab/anchor-out), 39 checks ok;
+`spechub_wiring_test` passes on the Mac. Six-row battery A/B (paired b1/b2 vs a1/a2, `:8020`
+killed per row, `:8000` daily untouched — `vllm:num_requests_running` max 0, 28/28 zeros per row;
+held 172.56–173.07 GiB): adaptive == baseline — draft 5/1, 80/6, 10/6, 20/6, 160/96, 205/86 and
+m90 hashes identical, tok/s 28.30 / 19.5–19.7 / 48.4–48.5 / 23.9–24.0 / 53.5–53.6 / 39.1–39.3 —
+because the battery is greedy and a coupled block drafter's greedy rows keep the full depth
+(`--draft-depth-lawless N` is their knob; load-aware needs ≥5 sequences). A sampled probe
+(temperature 0.7, 24 tokens) cuts: base 45/14 drafts 33.6 s → adaptive 32/17, 24.0 s. kbench
+unchanged (22/22, 40/40, 56/56, 144/144, 29/30 pre-existing mhc_mix, `--op index` 10/10, 16/16,
+4/4). No config change (`deploy/mac/mac-daily.yaml` untouched, `api-key-env` still commented).
+Report `docs/reports/114-dflash-row.md`; artifacts `~/m114` (Mac) / `~/.hermes/cache/scratch/m114`
+(host). Gate **`GATEDIGEST` PASS** on `GATECOMMIT` (3 steps: build-host, build-mac, smoke-mac
+`radiance-on-mac-ok`). No merge.
