@@ -117,7 +117,7 @@ static const RadConstraint cMetalSwiglu[] = { C_IN("dtype", "bf16") };
 /* Slice 122 decode glue: the two-linear projection wave and the window key's norm, rope, round
  * trip and cache scatter. */
 static const RadConstraint cMetalGgml2[] = {
-    C_GE("M", 2), C_LE("M", 6), C_GE("K", 1), C_GE("N0", 1), C_GE("N1", 1),
+    C_GE("M", 1), C_LE("M", 6), C_GE("K", 1), C_GE("N0", 1), C_GE("N1", 1),
     C_IN("dtype", "bf16"),
 };
 static const RadConstraint cMetalNormRopeStore[] = {
@@ -374,7 +374,9 @@ static const RadKernelInfo kKernels[] = {
         "two gemm_nt_ggml of one M, K and type in one launch, each slice its own N",
         "M 2..6, K a ggml block multiple; each N a row count (N0, N1); bf16 out",
         "bf16 a and y0/y1, GGUF blocks or the float logical form",
-        R4D_PRIO_ONLY, cMetalGgml2, r4d_rad_gemm_nt_ggml2, nullptr, nullptr, nullptr, nullptr),
+        R4D_PRIO_ONLY, cMetalGgml2, r4d_rad_gemm_nt_ggml2, nullptr,
+        r4d_ds41_ggml_layout, r4d_ds41_ggml_relayout, r4d_shape_gemm_nt_ggml2,
+        r4d_ds41_ggml_unrelayout),
     ROW_DEV_NOTUNE("rmsnorm_rope_roundtrip_store_bf16", "rmsnorm_rope_roundtrip_store", "norm",
         "rmsnorm_rope_roundtrip then kv_store of the row it wrote, in one launch",
         "any M, n <= 16384; block 32, gptj, one head, even head_dim and off; the cache's block_size is its shape[2]",

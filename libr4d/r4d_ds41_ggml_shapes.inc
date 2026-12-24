@@ -34,6 +34,23 @@ extern "C" int r4d_shape_gemm_nt_ggml(const RadParam* p, int n_p, int operand, R
     R4D_PICK(l);
 }
 
+/* Two linears of one M, K and type: a, b0 (N0 rows), b1 (N1 rows), y0, y1. */
+extern "C" int r4d_shape_gemm_nt_ggml2(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t blk = ds41_ggml_block(p, n_p);
+    const int64_t M = pi(p, n_p, "M"), N0 = pi(p, n_p, "N0"), N1 = pi(p, n_p, "N1"),
+                  K = pi(p, n_p, "K");
+    if (blk <= 0 || M <= 0 || N0 <= 0 || N1 <= 0 || K <= 0 || K % blk) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, K),                       /* a */
+        opd((uint32_t)RAD_F32, N0, K),      /* b0, the logical form */
+        opd((uint32_t)RAD_F32, N1, K),      /* b1, the logical form */
+        opd(D, M, N0),                      /* y0 */
+        opd(D, M, N1),                      /* y1 */
+    };
+    R4D_PICK(l);
+}
+
 extern "C" int r4d_shape_moe_gemm_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t blk = ds41_ggml_block(p, n_p);
     const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"), K = pi(p, n_p, "K");
