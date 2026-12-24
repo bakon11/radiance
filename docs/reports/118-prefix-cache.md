@@ -3,7 +3,7 @@
 **Result:** the morning log's `cache 0` on grown prompts has two causes and a third Mac-only
 one; the first two are fixed here, the third is a follow-up note. (1) `checkpoint-interval:
 12288` is coarser than the turns being sent: `prefix-resume: nearest` can only resume at a
-committed checkpoint, so a conversation under 12,288 tokens — or any prefill a 30 s client
+committed checkpoint, so a conversation under 12,288 tokens — or any prefill a client
 abort killed before the first 12,288-token boundary — has no snapshot at all. The replay on
 `:8020` shows it in the engine's own words: `admit 3: prefix hit of 8388 tokens reuses nothing
 -- no snapshot at or below it`, and after an aborted 15,482-token prompt `admit 5: prefix hit
@@ -13,8 +13,7 @@ history end when it lies past a quarter of an interval from one) plus `deepest_c
 anything without a valid snapshot. Setting `checkpoint-interval: 6144` (= one
 `max-num-batched-tokens` chunk) makes the first committed prefill chunk of every request leave
 a checkpoint: the same grown prompt A2 went `cache 0 → 8368` and the resend of the aborted B
-went `cache 0 → 6144` (tables below). (2) The closing log line (and the usage/timings it
-feeds) reported `cache 0` for any request that never produced a token: `Server::timings_of`
+went `cache 0 → 6144` (tables below). (2) The closing log line reported `cache 0` for any request that never produced a token: `Server::timings_of`
 skipped `t.cache_n += s.n_cached()` when `t_first_token_ns() < 0` and `Sink::n_cached()` is
 only set when a prompt is fully placed (`set_prompt_stats`), so every client-aborted request —
 all seven `(cache 0)` lines in the 08:35–09:36 log end `finish=abort gen=0 ttft=-` — printed 0
@@ -22,7 +21,8 @@ even when the admission had already served it a prefix hit (`sink_prompt_progres
 only in `progress_cached()`). `Sink::cached_tokens()` now falls back to that admission count
 and `timings_of` counts it before the first-token gate: the replay's 3 s abort of a grown
 prompt logs `prompt=23431 (cache 8384) gen=0 ttft=- finish=abort` where the old line format
-would print `(cache 0)`. (3) Mac-only, observed once in the replay: while the expert slab's
+would print `(cache 0)`. (`usage_of` and the timing JSON are untouched: usage still reads
+`n_cached()`, and the timings are emitted only when a choice produced a token.) (3) Mac-only, observed once in the replay: while the expert slab's
 KV loan is being filled, `engine.cpp` calls `prefix.drop_clean(ceiling)` and
 `PrefixCache::drop_stragglers` gives up resident cache entries above the loan mark
 (`radiance:kv_dropped_tokens_total{from="vram",why="reserve"} 10602` = 5301 two-token entries;
@@ -37,7 +37,8 @@ usage/finish match). Gate PASS; branch `night/118-prefix-cache`; no merge.
 
 `~/ai/logs/radiance-mac.log`, 08:35–09:36: `prompt=22610 (cache 0)` ×4, `prompt=275289 (cache 0)`
 ×2, `prompt=275297 (cache 0)`; one hit `prompt=27720 (cache 24272)` at `ttft=7.45s`. Every
-`cache 0` line in that window is `finish=abort ... gen=0 ... ttft=-` (30 s client timeouts);
+`cache 0` line in that window is `finish=abort ... gen=0 ... ttft=-` (client aborts:
+29.99–30.02 s, 232.44 s, 300.11 s, 599.64 s and 599.90 s);
 the hit is the only line with a `ttft`. The log line is `core/server/server.cpp:1285`
 (`req %s done ... prompt=%lld (cache %lld) ...`), fed by `Server::timings_of`:
 
@@ -75,12 +76,14 @@ Content equality: A `ok`, A2 `done`, B2 `ok`, A3 `again` in both runs (`base.jso
 ## Fix (diff, `a78ae7e3`)
 
 - `core/server/sink.h` — `cached_tokens()`: placed prompt's count, else the admission's
-  progress count.
+  progress count. "Placed" is `n_prompt() > 0`, not `n_cached() > 0`: a prompt that placed
+  with a legitimate zero hit keeps 0 even if a recompute after preemption reports a progress
+  hit.
 - `core/server/server.cpp` — `timings_of` accumulates `cache_n` before the first-token gate;
   the `done` line prints `t.cache_n` (not `t.valid ? t.cache_n : 0`).
 - `core/server/oai.h` — `TimingsOut::valid` comment updated.
 - `tests/server_test.cpp` — `a_sink_reports_the_admissions_hit_before_the_prompt_places`
-  (5 checks; `rad_suite_server` 591516 checks / 472 cases, `rad_suite_sched` 568993 / 443).
+  (6 checks, including the placed-zero-hit + nonzero-progress case; `rad_suite_server` 591516 checks / 472 cases, `rad_suite_sched` 568993 / 443).
 - `deploy/mac/mac-daily.yaml:35` — `checkpoint-interval: 6144` (one chunk; api-key-env stays
   commented, `prefix-resume: nearest` unchanged).
 

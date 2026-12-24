@@ -47,12 +47,12 @@ Config: `prefix-resume: nearest`, `checkpoint-interval: 12288`, `max-num-seqs: 4
 
 **Result:** three causes, two fixed. (1) `checkpoint-interval: 12288` is coarser than the
 turns Hermes sends: `prefix-resume: nearest` can only resume at a committed checkpoint and a
-prompt under 12,288 tokens — or a prefill a 30 s abort kills before the first boundary — has
+prompt under 12,288 tokens — or a prefill a client abort kills before the first boundary — has
 none. Engine evidence on `:8020`: `admit 3: prefix hit of 8388 tokens reuses nothing -- no
 snapshot at or below it` (grown A2), `admit 5: prefix hit of 6144 tokens reuses nothing`
 (resend of an aborted 15,482-token B). Set `checkpoint-interval: 6144` (one chunk) →
 A2 cache 0 → **8368**, B2 cache 0 → **6144** (17.13 → 2.26 s and 42.02 → 32.52 s on the same
-loaded serve). (2) The `(cache N)` the log prints (and usage/timings) was 0 for every
+loaded serve). (2) The `(cache N)` the log prints was 0 for every
 request aborted before its first token: `timings_of` skipped `cache_n` when
 `t_first_token_ns() < 0` and `n_cached()` is only set when the prompt fully places
 (`set_prompt_stats`). `Sink::cached_tokens()` falls back to `progress_cached()` and is counted

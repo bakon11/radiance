@@ -2536,7 +2536,9 @@ TEST(a_sink_keeps_the_first_placements_prompt_counts) {
 }
 
 /* A request aborted before its first token never places its prompt, so set_prompt_stats never
- * runs: the hit the admission already reported is what its closing log line must print. */
+ * runs: the hit the admission already reported is what its closing log line must print. A
+ * placed prompt keeps its own count even when that is 0, though a recompute after preemption
+ * reports a progress hit. */
 TEST(a_sink_reports_the_admissions_hit_before_the_prompt_places) {
     Sink s;
     CHECK_EQ(s.cached_tokens(), 0);
@@ -2547,6 +2549,11 @@ TEST(a_sink_reports_the_admissions_hit_before_the_prompt_places) {
     CHECK_EQ(s.cached_tokens(), 6144);
     s.set_prompt_progress(34000, 34500, 0);       /* a later recompute's progress does not win */
     CHECK_EQ(s.cached_tokens(), 6144);
+
+    Sink z;                                       /* placed with a legitimate zero hit */
+    z.set_prompt_stats(34500, 0);
+    z.set_prompt_progress(34000, 34500, 6144);    /* preempted, re-admitted on its tail snapshot */
+    CHECK_EQ(z.cached_tokens(), 0);
 }
 
 /* A request the scheduler refuses gets id 0 and a failed sink, so the HTTP thread waiting on the

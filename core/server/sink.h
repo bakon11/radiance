@@ -111,10 +111,11 @@ public:
     int32_t progress_processed() const { return prog_done_.load(std::memory_order_acquire); }
     int32_t progress_total() const    { return prog_total_.load(std::memory_order_acquire); }
     int32_t progress_cached() const   { return prog_cached_.load(std::memory_order_acquire); }
-    /* Prompt tokens the prefix cache served, for a request's closing log and timings: the placed
-     * prompt's count (`set_prompt_stats`), or the admission's progress one where the request was
-     * aborted before its prompt ever placed (no first token). */
-    int32_t cached_tokens() const { return n_cached() > 0 ? n_cached() : progress_cached(); }
+    /* Prompt tokens the prefix cache served, for a request's closing log: the placed prompt's
+     * count, or the admission's last progress one where the request was aborted before its
+     * prompt ever placed (no first token). `n_prompt() > 0` is the placed test: n_cached() may
+     * legitimately be 0 on a placed prompt, whose later recompute's hit must not be reported. */
+    int32_t cached_tokens() const { return n_prompt() > 0 ? n_cached() : progress_cached(); }
 
     /* ------------------------------------------------------------------ consumer: HTTP */
 
