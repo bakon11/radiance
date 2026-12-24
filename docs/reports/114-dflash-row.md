@@ -3,9 +3,11 @@
 **Result:** `--draft-depth adaptive` (+ `--draft-depth-load on`) **starts and runs on Metal**. The
 Mac `spechub.so` now carries the four device rows (4 device + 4 host oracle rows,
 `RAD_SPECHUB_BUILD_TARGET="metal"`); the new `dflash_couple_row_test` holds the device row
-bit-exact against its host oracle (**bitdiff 0** on tokens and state, 39 checks, 4 shapes: sampled
-with row 1's card mismatched, greedy, request-temp + no hp,
-NaN/-inf/repeated/out-of-vocab/anchor-out-of-vocab). Adaptive depth is
+bit-exact against its host oracle (**bitdiff 0** on tokens and state; 4 shapes: sampled with row 1's
+card mismatched → `status -1`, greedy → `status 0`, request-temp + no hp,
+NaN/-inf/repeated/out-of-vocab/anchor-out-of-vocab; **44 checks on the Mac** at `9e3787bb` after
+the two review fixes — the first Mac run at `83541423` was 39 checks with every row card-bound).
+Adaptive depth is
 still a **no-win on the six-row battery**: the battery is temperature 0 (greedy) and a coupled block
 drafter's greedy rows keep the full depth (`--draft-depth-lawless N` is the knob for those), so
 draft counts (5/1, 80/6, 10/6, 20/6, 160/96, 205/86), hashes (m90) and tok/s (28.30 / 19.5–19.7 /
@@ -61,23 +63,30 @@ operands come from, then runs the same `rad_ref_*` function the oracle row runs
 ```
 I device: Metal backend, 1 device(s) [0:metal]
   ok   dflash_couple_propose_device_row_matches_the_host_reference_bit_for_bit
-39 check(s) over 1 case(s) in 0.02 s, 0.01 s of CPU
+44 check(s) over 1 case(s) in 0.02 s, 0.02 s of CPU
 ```
 
-`bitdiff 0` on `tokens` (M×steps i32) and the whole `state` plane (steps×M×42 u32 incl. the q[]
-doubles) for every case; the sampled case also asserts a row with `status 1 && count > 0` so the
-compare is not vacuous. `ctest -R spechub_wiring_test` on the Mac passes too (4 device rows
-non-reference, 4 host rows reference, 0 reference-only ops).
+Mac run of `9e3787bb` (`ctest -R '^(dflash_couple_row_test|spechub_wiring_test)$'`: both pass;
+`spechub_wiring_test` checks the 4 device rows non-reference / 4 host rows reference). `bitdiff 0`
+on `tokens` (M×steps i32) and the whole `state` plane (steps×M×42 u32 incl. the q[] doubles) for
+every case; the sampled case also asserts a row with `status 1 && count > 0` (not vacuous), the
+card-mismatch row asserts the fallback (`status == -1`, `count == 0`, `x == tokens[r*steps]`) and
+the greedy row asserts `status == 0`.
 
-**Review fix (`review.json` 20:15 UTC — card mismatch claim):** the first case's comment said
-"row 1's card mismatched" but every case passed `card_ok = true`, so the `status -1` fallback never
-ran. `Case` now carries a per-row `card_bad` mask, the first case sets bit 1 (`card_bad = 2`:
-row 1's draw names card 4 while `card[1] = 1`), and the check block asserts the fallback
-(`status == -1`, `count == 0`, `x == tokens[row*steps]`) and `status == 0` on the greedy row —
-five more asserts (39 → 44 by the code). The edited test compiles and host-skips here (the host
-build has no device row); its Mac re-run is due with the next Mac window (Mac busy with 119) —
-the fallback path was checked on the host with the same data through `rad_dflash_couple_walk`
-(row 0 `status 1, count 8, x 3`; row 1 `status -1, count 0, x 16 == tokens[1*5]`).
+**Review fix 1 (`review.json` 20:15 UTC):** the first case's comment said "row 1's card
+mismatched" but every case passed `card_ok = true`. `Case` now carries a per-row `card_bad` mask,
+case 1 sets bit 1 (`card_bad = 2`: row 1's draw names card 4 while `card[1] = 1`), and the
+assertion block checks the fallback and the greedy `status 0` (5 asserts, 39 → 44).
+
+**Review fix 2 (`review2.json` 20:40 UTC):** the fixed test failed its first case — random
+candidate ids collided in a top-8 (id 23 twice in case 0 row 0), `rad_mtp_couple_build_q` refused
+the row, `status` fell to -1 and `CHECK(drafted >= 1)` failed. The candidate ids are now
+`(col + row*5) % V` (K distinct a row, K < V; `rnd()` is still drawn so the rest of the stream is
+unchanged). Host replay of the test's exact Bufs data through `rad_dflash_couple_walk`
+(`~/.hermes/cache/scratch/m114/probe_114d.cpp`): case 0 row 0 `status 1, count 8, x 29`, row 1
+`status -1, count 0, x 37 == tokens[0]`; case 1 greedy `status 0`; case 2 `status 1, count 8`;
+case 3 both rows `status 1, count 8`. (The "row 0 status 1 x 3; row 1 x 16" note in the first
+review fix was a probe on synthetic data, not the test's stream — replaced by this replay.)
 
 ## Adaptive starts on Metal (`~/m114/smoke.log`)
 
@@ -161,6 +170,12 @@ house pattern for a no-force push); host side only — `./build.sh --no-hip -b b
 **202 fast tests, 100 % pass** (`declare_matrix_test` and `dflash_couple_row_test` host-skipped);
 build-mac / smoke-mac not re-run (Mac busy with slice 119), so the Mac re-run of the edited
 `dflash_couple_row_test` is still pending the next Mac window.
+
+**Review fix 2 (`9e3787bb`) and the Mac run:** `gate radiance-mac` on `9e3787bb` →
+**`5db3b28d2dce5a8d` PASS** (45.5 s, 3 steps: build-host, build-mac 20.9 s, smoke-mac
+`radiance-on-mac-ok`); then on the Mac `ctest -R '^(dflash_couple_row_test|spechub_wiring_test)$'`
+passed both, `dflash_couple_row_test` **44 checks** (output above). This report's commit carries
+the final gate (digest in the reply); no merge.
 
 ## Risks / open items
 

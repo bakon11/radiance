@@ -65,11 +65,12 @@ HIP-only `r4d_emit.h` include and chain claim under `RAD_SPECHUB_METAL`. `--draf
 + `--draft-depth-load on` starts on Metal (`DFlash coupled LIVE`, `draft depth adaptive: 1..5`,
 no `dsp_declare` refusal; `dflash_couple_propose` and `mtp_trav_verify` resolve to the device rows;
 19 reference ops / 17 distinct same as base). Bit-exact vs the host oracle: new
-`tests/dflash_couple_row_test.cpp` on the Mac → **bitdiff 0** on tokens and state over 4 shapes
-(sampled with row 1's card mismatched, greedy, request-temp + no hp,
-NaN/-inf/dup/out-of-vocab/anchor-out), 39 checks ok (review fix: the mismatch is real now —
-per-row `card_bad` mask, `status -1` / `count 0` / `x == tokens` asserted; Mac re-run pending,
-Mac busy with 119);
+`tests/dflash_couple_row_test.cpp` on the Mac (final: `9e3787bb`) → **bitdiff 0** on tokens and
+state over 4 shapes (sampled with row 1's card mismatched → `status -1`, greedy → `status 0`,
+request-temp + no hp, NaN/-inf/dup/out-of-vocab/anchor-out), **44 checks ok** (the first Mac run at
+`83541423` was 39 checks with every row card-bound; review 1 added the per-row `card_bad` mask and
+the `status -1` / `count 0` / `x == tokens` asserts, review 2 replaced the colliding random
+candidate ids with K distinct ids a row — replay `probe_114d.cpp` in the report);
 `spechub_wiring_test` passes on the Mac. Six-row battery A/B (paired b1/b2 vs a1/a2, `:8020`
 killed per row, `:8000` daily untouched — `vllm:num_requests_running` max 0, 28/28 zeros per row;
 held 172.56–173.07 GiB): adaptive == baseline — draft 5/1, 80/6, 10/6, 20/6, 160/96, 205/86 and
