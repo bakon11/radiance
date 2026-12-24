@@ -56,24 +56,30 @@ lf8): **1.1315 ms/call at ctx 2,337 → 1.1316 at 275,289** (ratio 2 also flat 1
 2.3k→24.3k; mh8_640 7.996, arithmetic E4M3 1.60, 4-key unroll 1.1313 — all rejected/no change).
 The long-ctx wall is the indexer: `index_topk` fell into a one-thread `O(K²·C)` serial path when
 the live score width > 32,768 and `index_score` used M threadgroups (6 cores at decode). Landed
-two bit-exact Metal kernels: `ds_index_topk` drops the bitset branch and runs a 256-thread
-pass-per-rank selection past 4,096 positions, marking chosen scores `-inf` in place (score is
-index_topk's last reader) — old rank/tie/list order kept bit for bit; `ds_index_score` splits
-decode rows (M≤16) over `grid.y` parts (`min(8, 64/M)`). Row bench M=6: `index_topk`
-0.954→**0.190** ms @2.3k, 9.292→**7.990** @24.3k (live 24,303≤32,768), **17.79/39.98/82.34** ms
-@64k/128k/275k (base live>32,768: serial **177,620 ms** measured @24.3k wide live);
-`index_score` 1.112→**0.164**, 2.120→**0.366**, 7.293→**0.759** ms @2.3k/24k/64k (diff 0 floats;
-topk diff 0/3072 across 12 cases with has_keep). kbench final: main 276 checked/275
-passed/1 pre-existing `rec74 mhc_mix hc=8` exact fail, worst `2.626e-03`, 236 capped, 8 vacuous,
-2 pre-existing mhc_mix out-of-bounds notes; `rec74 --op index` 10/10 `0.000e+00`; `rec93b` 16/16,
-`rec97` 4/4 `7.390e-03`. Paired battery b3/s3 (`:8020` only, `:8000` Radiance daily untouched;
-its `num_requests_running` stuck at 1 while `prompt_tokens_total` stayed flat 3,220,557 after the
-early busy window): short rows byte-identical (doc session drift 1ac81e4f→9a13f6a6 as in 112's
-pair; a6 token-174 change, acc 86→85) and noise-level timing; new **long24k** row (25,678 tok,
-16 out): prefill 77,426→**75,685 ms**, decode 2,152→**2,046 ms** (7.4→7.8 tok/s, same hash
-`60676ab8`) — it sits under the 32,768 live-width cliff so the base already uses the bitset path
-(5% win matches the topk 9.3→8.0 + score 2.1→0.37 ms ×8 per step); wider live widths show the
-22,000× serial gap in the bench. Code gate **`d1894663fe644410` PASS** on `ca6a7b45` (known
-ccache `__FILE__` text/quant/recipe objects rebuilt `CCACHE_DISABLE=1`); report/task/MEMORY
-gate **`79a3e49b7a2a2b94` PASS** on `38324179`. Report `docs/reports/117-attn-longctx.md`;
-branch `night/117-attn-longctx`; no merge.
+two bit-exact Metal kernels: `ds_index_topk` drops the 32,768-bit bitset branch and runs a
+256-thread pass-per-rank selection past 4,096 positions, marking chosen scores `-inf` in place
+(score plane is per-run scratch, re-scored before its next reader — documented in
+`index_runs()` and the op schema) and sorting the chosen positions ascending before the store
+so the list matches the base bitset/bitonic path and the op contract's ascending order;
+`ds_index_score` splits decode rows (M≤16) over `grid.y` parts (`min(8, 64/M)`) and the decode
+wiring is `part <= 0` (graph sends `row_part=0`; the first draft's `part < 0` never fired).
+Row bench M=6: `index_topk` 0.930→**0.190** ms @2.3k, 7.962→**4.577** @24.3k (live
+24,303≤32,768, base bitset), 9.069→**4.780** @25,678, **17.90/39.45/82.55** ms @64k/128k/275k
+(base live>32,768: serial **177,620 ms** measured @24.3k wide live); `index_score` 1.112→
+**0.164**, 2.120→**0.366**, 7.293→**0.759** ms @2.3k/24k/64k (diff 0 floats). Equality:
+`index_topk` list diff **0/3072** vs base bitset at live widths 5,000/12,000/24,303/25,678 and
+0/1024 vs bitonic at 2,337; vs old serial at wide live: **setdiff 0** (same set, order now the
+contract's ascending). kbench final: main 276 checked/275 passed/1 pre-existing `rec74 mhc_mix
+hc=8` exact fail, worst `2.520e-03`, 236 capped, 8 vacuous, 2 pre-existing mhc_mix out-of-bounds
+notes; `rec74 --op index` 10/10 `0.000e+00`; `rec93b` 16/16, `rec97` 4/4 `7.390e-03`. Final
+paired battery b4/s4 (`:8020` only; `:8000` Radiance daily untouched but serving during the
+pair — prompt_tokens_total 6.38M→6.91M — so paired, not quiet; qmon 1/1/1; :8020 killed after
+each): short rows mostly faster (haiku 2,064→1,771, code 4,454→3,683, hello 525→338 ms), all
+hashes same except `doc` session drift (1ac81e4f→5e20b59d, acc 86→90, pre-existing as in 112);
+**long24k** row (25,678 tok, 16 out): prefill **55,308→44,937 ms (−18.8%)**, decode
+**1,012→950 ms** (15.8→16.9 tok/s, +7%), same hash `60676ab8` — sits under the 32,768 live
+cliff so the base already uses the bitset path; wider live widths show the 22,000× serial gap
+in the bench. Earlier b3/s3 pair (pre-wiring fix) is superseded; its decode win was topk alone.
+Code gate **`8dc8904350cb3ada` PASS** on `6b7c7593` (after recreating `build-host` post repo
+path move; ccache `__FILE__` text/quant/recipe objects rebuilt `CCACHE_DISABLE=1`). Report
+`docs/reports/117-attn-longctx.md`; branch `night/117-attn-longctx`; no merge.
