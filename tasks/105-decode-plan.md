@@ -39,3 +39,26 @@ Write `docs/plans/decode-parity.md`:
 ## Stretch
 
 - If a lever is trivially provable off-line (a row bench script exists), say so — don't run it.
+
+## Result
+
+Docs-only (no code, no gate, no Mac/ssh): `docs/plans/decode-parity.md` committed and pushed
+on fork `night/105-decode-plan` (base `mac/metal` @ `8a90f573`).
+
+- **Facts**: battery `mup13/{b7,s7}.json` decode 18.5–47.0 tok/s x-row (doc 38.1, code 51.6,
+  haiku 18.8) vs TF solo 94.8 (col A doc 38.4 n/ms; 95/96 quiet 38.98; 103 39.9). 91c/95/96
+  profiles, 92/92b 29×37 table, 95/96 reverted-attempt records, 99 NAX row bench, TF notes.
+- **Step budget** (doc 128/3284 ms = 74.6 ms/step, 2.91 tok/step, 44 steps): ~53–55 ms kernel
+  positive-row sum (`moe_gemm_ggml` 19.9/80, `gemm_nt_ggml` 7.9–9.2/562, `attn_sparse_sink`
+  5.7/43, logits 2.9, `moe_gemm_q` 1.98, host embed 1.9, ~1,000 tiny calls ~13) + ~13 ms
+  launch floor (1,593 × 8.2 µs) + ~8 ms sync/advance; unknowns listed (no phase-wall split,
+  no M≤6 tensor GEMV bench, 29×37 root cause, launch-floor overlap).
+- **Ranked levers**: (1) decode GEMV on simdgroup-MMA/`matmul2d` M=1..6 (+6–10 tok/s, L,
+  high drift/new-module risk), (2) glue fusion + `gemm_nt_ggml` batching (+3–4.5, M, low
+  risk), (3) spec acceptance/depth incl. existing `--draft-depth` knobs (+5–8, M), (4)
+  small-M attention NAX (+1.5, M), (5) 29×37 schedule (row-only). No single lever reaches
+  94.8; ceiling check documented.
+- **Slice drafts**: A `decode-launches` (launch audit + glue fusion, recommended first),
+  B `decode-gemv-mma` (bench-first tensor GEMV, separate Metal module), C
+  `decode-spec-acceptance` (adaptive-depth/ngram A-B + 29×37 probe), D `decode-attn-smallM`.
+- No gate (docs-only). No merge. Branch `night/105-decode-plan` pushed to fork.
