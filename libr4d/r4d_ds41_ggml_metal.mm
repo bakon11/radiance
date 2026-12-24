@@ -13,6 +13,7 @@
 
 #include "r4d_ds41_ggml_metal_src.inc"
 #include "r4d_ds41_ggml_i8_metal_src.inc"
+#include "r4d_ds41_ggml_dec_metal_src.inc"
 
 #include <cstdint>
 #include <cstring>
@@ -46,6 +47,7 @@ struct GgEmbedArgsM { long w_ld; long x_ld; long E; long V; long M; long voff; l
 
 static id<MTLLibrary> g_lib = nil;
 static id<MTLLibrary> g_lib_i8 = nil;
+static id<MTLLibrary> g_lib_dec = nil;
 static id<MTLComputePipelineState> g_pipe_dense_bf16 = nil;
 static id<MTLComputePipelineState> g_pipe_dense_f32 = nil;
 static id<MTLComputePipelineState> g_pipe_moe = nil;
@@ -59,6 +61,7 @@ static id<MTLComputePipelineState> g_pipe_moe_tile[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_nax_tile[4] = {nil, nil, nil, nil};
 static id<MTLComputePipelineState> g_pipe_nax_moe[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_nax_moe_i8[2] = {nil, nil};
+static id<MTLComputePipelineState> g_pipe_dec[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_warr[5][2] = {};
 static id<MTLComputePipelineState> g_pipe_g8[5] = {};
 static std::once_flag g_init_once;
@@ -116,6 +119,14 @@ static void metal_init() {
                     g_lib_i8 = [dev newLibraryWithSource:src8 options:nil error:&e8]; }
                 if (!g_lib_i8) mlog_err(e8);
             }
+            {
+                NSString* srcd = [NSString stringWithUTF8String:kGgDecMslSource];
+                NSError* ed = nil;
+                g_lib_dec = [dev newLibraryWithSource:srcd options:opt error:&ed];
+                if (!g_lib_dec) { mlog_err(ed); ed = nil;
+                    g_lib_dec = [dev newLibraryWithSource:srcd options:nil error:&ed]; }
+                if (!g_lib_dec) mlog_err(ed);
+            }
             g_pipe_dense_bf16 = make_pipe(dev, @"gg_dense_bf16");
             g_pipe_dense_f32  = make_pipe(dev, @"gg_dense_f32");
             g_pipe_moe        = make_pipe(dev, @"gg_moe_bf16");
@@ -154,6 +165,12 @@ static void metal_init() {
             g_pipe_nax_moe[1] = make_pipe(dev, @"gg_nax_moe_iq3_bf16");
             g_pipe_nax_moe_i8[0] = make_pipe_i8(dev, @"gg_nax_moe_i8_iq2");
             g_pipe_nax_moe_i8[1] = make_pipe_i8(dev, @"gg_nax_moe_i8_iq3");
+            if (g_lib_dec) {
+                id<MTLFunction> fd0 = [g_lib_dec newFunctionWithName:@"gg_dec_moe_iq2_bf16"];
+                id<MTLFunction> fd1 = [g_lib_dec newFunctionWithName:@"gg_dec_moe_iq3_bf16"];
+                if (fd0) g_pipe_dec[0] = [dev newComputePipelineStateWithFunction:fd0 error:nil];
+                if (fd1) g_pipe_dec[1] = [dev newComputePipelineStateWithFunction:fd1 error:nil];
+            }
             for (int m = 2; m <= 6; ++m) {
                 g_pipe_warr[m - 2][0] = make_pipe(dev, [NSString stringWithFormat:@"gg_warr_m%d_bf16", m]);
                 g_pipe_warr[m - 2][1] = make_pipe(dev, [NSString stringWithFormat:@"gg_warr_m%d_f32", m]);
@@ -213,6 +230,8 @@ static id<MTLComputePipelineState> metal_pipe(int which) {
         case 50: return g_pipe_nax_moe[1];
         case 51: return g_pipe_nax_moe_i8[0];
         case 52: return g_pipe_nax_moe_i8[1];
+        case 53: return g_pipe_dec[0];
+        case 54: return g_pipe_dec[1];
         case 30: case 31: case 32: case 33: case 34: return g_pipe_warr[which - 30][0];
         case 35: case 36: case 37: case 38: case 39: return g_pipe_warr[which - 35][1];
         case 40: case 41: case 42: case 43: case 44: return g_pipe_g8[which - 40];
@@ -512,6 +531,17 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
         if (ma.nslots * nb <= 0x7fffffffLL)
             return metal_launch("moe_gemm_ggml", metal_pipe(28 + mt), s, bufs, offs, 6, &ma,
                                 sizeof ma, (int)(ma.nslots * nb), 1, true, 256);
+    }
+    /* Decode-band tensor GEMV (slice 109): iq2/iq3 experts, M<=6 tokens (T <= 6*top_k), and
+     * only when routing is dense (T >= 4*n_expert, avg >=4 routed rows/expert): at DS41's
+     * sparse decode routing (T=36, ne=384) the 8-row MMA tile is mostly padding and the bench
+     * shows the tensor path slower, so the scalar kernel stays for it. */
+    if (mt >= 0 && T <= 6LL * top_k && T >= 4LL * ne) {
+        const long long nb = (N + 127) / 128;
+        id<MTLComputePipelineState> pd = metal_pipe(53 + mt);
+        if (pd && nb <= 0x7fffffffLL)
+            return metal_launch("moe_gemm_ggml", pd, s, bufs, offs, 6, &ma, sizeof ma,
+                                (int)nb, (int)T, true, 256);
     }
     /* Decode band: the bf16 activation goes straight into the kernel (no f32 scratch pass). */
     return metal_launch("moe_gemm_ggml", g_pipe_moe, s, bufs, offs, 6, &ma, sizeof ma, (int)N, (int)T);

@@ -56,3 +56,19 @@ Budget (91c/95/96, per verify step): `moe_gemm_ggml` 19.9 ms / 80 calls (27 %), 
 - Time-box 03:30 CST; `:8020` only, killed after each batch; AMD `:8010` untouched; TF stop/restore
   handle in `docs/reports/104-doc-drift.md`; ccache gate env as 103 (`CCACHE_BASEDIR=$PWD
   CCACHE_NOHASHDIR=1`; 4 `__FILE__` objects rebuilt `CCACHE_DISABLE=1`); codeberg 504s — retry push.
+
+
+## Result
+
+**Landed** `libr4d/r4d_ds41_ggml_dec.metal` (own MTLLibrary) `gg_dec_moe_iq2_bf16` /
+`gg_dec_moe_iq3_bf16`: expert-block (BM=8) x 128 col Metal 4 `matmul2d` 8x128x32 strict f32
+(row stride 33), weights decoded once per expert block. **Bit-exact bitdiff 0** on every bench
+shape (27k–614k outputs). Row bench: DS41 sparse band (M=1,2,4,6 / T=6..36 / ne=384) tensor is
+0.51–0.56x (8-row tile padding) -> **not used**; dense band (T>=4*ne, avg >=4 rows/expert)
+**1.32–1.33x** faster and bit-exact. Gate in `gg_moe_m`: `mt>=0 && T<=6*top_k && T>=4*ne`
+(M<=6 tokens, dense band only); new Metal-only row `moe_gemm_ggml_dec256`. kbench rows_ggml
+22/22, rec97 4/4, rec93b 16/16 (no rec109 fixture: `--record-rows` rejects native-block MoE
+cases; open item). Paired quiet battery (TF frozen 91151, q 0/0/0/0, :8020 killed): six contents
+byte-identical; doc decode 39.21 vs 39.21 tok/s (base b1 held 325.6 GiB vs slice s1 171.6 GiB,
+memory states differ; prefill 2509 vs 2830 ms). Parity-only on DS41; +6 tok/s stretch not met.
+Report `docs/reports/109-decode-gemv.md`; gate **4089be1bce79128f** PASS on `3c5074d3`; branch `night/109-decode-gemv`; no merge.
