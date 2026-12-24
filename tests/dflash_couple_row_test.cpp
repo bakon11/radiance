@@ -63,7 +63,12 @@ struct Bufs {
         float*   cu = (float*)unary.host.data();
         uint16_t* ch = (uint16_t*)hp.host.data();
         for (int64_t i = 0; i < c.M * c.steps * c.K; ++i) {
-            ci[i] = (int32_t)(rnd() % (uint32_t)c.V);
+            const int64_t row = i / c.K, col = i % c.K;
+            /* K distinct ids a row (K < V), so a top-8 is eight distinct ids and the law builds:
+             * random ids collided in a top-8 and `rad_mtp_couple_build_q` refused the row
+             * (review2). `rnd()` is still drawn so the rest of the stream is unchanged. */
+            (void)rnd();
+            ci[i] = (int32_t)((col + row * 5) % c.V);
             cu[i] = frnd(-2.0f, 2.0f);
         }
         for (int64_t i = 0; i < c.M * c.steps * c.R; ++i) ch[i] = bf16(frnd(-0.5f, 0.5f));
