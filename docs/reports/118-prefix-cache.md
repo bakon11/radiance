@@ -110,6 +110,9 @@ the slab after the loan).
 
 ## Gate
 
+Review fixes gated: `2358a5a656126b23` **PASS** on `1fb05939` (build-host 90.1 s,
+build-mac 36.8 s, smoke-mac `radiance-on-mac-ok`).
+
 `a95d591c31b346f4` **PASS** on `473f6669`: build-host 21.7 s (201 + 196 ctest cases, one
 skipped `declare_matrix_test`), build-mac 5.5 s, smoke-mac `radiance-on-mac-ok`. (The first
 run was cut mid-gate by the repo move to `/home/don/llms/models/research/radiance-mac`; the
