@@ -3,13 +3,15 @@
 # :8010); values that differ for the Mac are commented with the reason. Draft only -- nothing is
 # installed by this file; scripts/mac/serve-mac-daily.sh runs the installed binary with it.
 server:
-  host: 127.0.0.1          # Mac: loopback (AMD daily binds 0.0.0.0)
+  host: 0.0.0.0          # LAN: Hermes reaches 192.168.1.165:8000 (AMD daily binds 0.0.0.0)
   port: 8000               # default; scripts/mac/serve-mac-daily.sh takes PORT and overrides it
+  api-key-env: RADIANCE_API_KEY   # scripts/mac/serve-mac-daily.sh loads ~/ai/secrets/omlx_api_key (the TF key Hermes sends)
   radiance-home: /Users/hlabs1/ai/src/radiance-mac/build/radiance_home   # Mac build tree
   kernels: libr4d,libref   # Mac: libr4d carries the Metal DS41 rows, libref the rest
   debug-accept-reference-kernels: true   # Mac: libref covers ops the Metal rows do not serve yet
 models:
   DeepSeek-V4.1-Flash:
+    aliases: [DeepSeek-V4.1-Flash-1214-mlx, DeepSeek-V4.1-Flash-1214-abliterated-release]  # Hermes M5Studio model ids
     model: /Users/hlabs1/ai/models/radiance-ds41/ds41-1214-iq2xxs-iq3xxs36-39-atomic-uncensored.rad
     tp: 1                  # Mac: one M5 Ultra (AMD daily: tp 4)
     tp-wire: exact         # default; tp 1 has no cross-rank all-reduce (AMD daily states it for tp 4)

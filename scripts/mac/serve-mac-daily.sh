@@ -8,7 +8,10 @@ case "$PORT" in (*[!0-9]*|'') echo "usage: $0 [PORT]" >&2; exit 2;; esac
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BIN="${RADIANCE_BIN:-$HOME/ai/src/radiance-mac/build/bin/radiance}"
 CFG="$ROOT/deploy/mac/mac-daily.yaml"
-TMP="$(mktemp "${TMPDIR:-/tmp}/radiance-mac-daily.XXXXXX.yaml")"
+# server.api-key-env: the TF key file Hermes already sends
+RADIANCE_API_KEY="${RADIANCE_API_KEY:-$(cat "$HOME/ai/secrets/omlx_api_key")}"
+export RADIANCE_API_KEY
+TMP="$(mktemp "${TMPDIR:-/tmp}/radiance-mac-daily.XXXXXX")"   # macOS mktemp wants the Xs last
 trap 'rm -f "$TMP"' EXIT
 # radiance takes only --config, so the port is substituted into a throwaway copy.
 sed -E "s/^([[:space:]]*)port: [0-9]+/\1port: ${PORT}/" "$CFG" > "$TMP"
