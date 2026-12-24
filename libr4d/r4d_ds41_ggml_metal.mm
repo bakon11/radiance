@@ -63,6 +63,7 @@ static id<MTLComputePipelineState> g_pipe_nax_moe[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_nax_moe_i8[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_dec[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_col[5][2] = {};  /* slice 112 dense column GEMV, M 2..6 */
+static id<MTLComputePipelineState> g_pipe_slot[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_warr[5][2] = {};
 static id<MTLComputePipelineState> g_pipe_g8[5] = {};
 static std::once_flag g_init_once;
@@ -88,6 +89,16 @@ static id<MTLComputePipelineState> make_pipe(id<MTLDevice> dev, NSString* name) 
 static id<MTLComputePipelineState> make_pipe_i8(id<MTLDevice> dev, NSString* name) {
     if (!g_lib_i8) return nil;
     id<MTLFunction> fn = [g_lib_i8 newFunctionWithName:name];
+    if (!fn) return nil;
+    NSError* err = nil;
+    id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:fn error:&err];
+    if (!p) mlog_err(err);
+    return p;
+}
+
+static id<MTLComputePipelineState> make_pipe_dec(id<MTLDevice> dev, NSString* name) {
+    if (!g_lib_dec) return nil;
+    id<MTLFunction> fn = [g_lib_dec newFunctionWithName:name];
     if (!fn) return nil;
     NSError* err = nil;
     id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:fn error:&err];
@@ -179,6 +190,10 @@ static void metal_init() {
                     if (fb) g_pipe_col[m - 2][0] = [dev newComputePipelineStateWithFunction:fb error:nil];
                     if (ff) g_pipe_col[m - 2][1] = [dev newComputePipelineStateWithFunction:ff error:nil];
                 }
+                const char* tn[2] = {"iq2", "iq3"};
+                for (int t = 0; t < 2; ++t)
+                    g_pipe_slot[t] = make_pipe_dec(dev, [NSString stringWithFormat:
+                                               @"gg_dec_moe_slots_%s", tn[t]]);
             }
             for (int m = 2; m <= 6; ++m) {
                 g_pipe_warr[m - 2][0] = make_pipe(dev, [NSString stringWithFormat:@"gg_warr_m%d_bf16", m]);
@@ -554,12 +569,23 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
             return metal_launch("moe_gemm_ggml", metal_pipe(28 + mt), s, bufs, offs, 6, &ma,
                                 sizeof ma, (int)(ma.nslots * nb), 1, true, 256);
     }
-    /* Dense-routing tensor GEMV (slices 109/113): iq2/iq3 experts, M<=6 tokens (T <= 6*top_k),
-     * routing dense enough (T >= 4*n_expert, avg >=4 routed rows/expert) and wide enough N
-     * (N >= 3072: the tensor path only beats the scalar row from ~N=2560 at K=5120 and benches
-     * 0.62x/0.36x at the N=200 fixture). DS41's sparse decode (T=36, ne=384) never passes
-     * T >= 4*ne = 1536, so the row is dormant on the only served model and the scalar kernel keeps
-     * decode. */
+    /* Sparse decode-band slot GEMV (slice 116): iq2/iq3 experts, M<=6 tokens (T <= 6*top_k) and
+     * sparse routing (T < 4*n_expert: DS41 decode is T=36, ne=384). TF-style slot grid: 16
+     * output rows per 32-lane simdgroup (2 lanes a row), KS=8/6 in-threadgroup split-K, grid =
+     * (ceil(N/16), T) where grid.y is a routed-row slot (off[e] == slot owns rows
+     * [slot, off[e+1])); the kernel dispatches the m1/m2/m23/multi cnt template at runtime;
+     * rows past off[ne] (dropped slots) are zeroed. Dense routing keeps the 109 tensor path. */
+    if (mt >= 0 && T <= 6LL * top_k && T < 4LL * ne) {
+        const long long nb = (N + 15) / 16;
+        const long long nbc = K / 128;
+        const int ks = (nbc % 8 == 0) ? 8 : ((nbc % 6 == 0) ? 6 : 8);
+        if (nb <= 0x7fffffffLL && g_pipe_slot[mt])
+            return metal_launch("moe_gemm_ggml", g_pipe_slot[mt], s, bufs, offs, 6, &ma,
+                                sizeof ma, (int)nb, (int)T, true, 32 * ks);
+    }
+    /* Decode-band tensor GEMV (slices 109/113), fallback when the slot kernels are unavailable:
+     * iq2/iq3 experts, M<=6 tokens (T <= 6*top_k), dense routing (T >= 4*n_expert) and wide N
+     * (N >= 3072: the tensor path only beats the scalar row from ~N=2560 at K=5120). */
     if (mt >= 0 && T <= 6LL * top_k && T >= 4LL * ne && N >= 3072LL) {
         const long long nb = (N + 127) / 128;
         id<MTLComputePipelineState> pd = metal_pipe(53 + mt);

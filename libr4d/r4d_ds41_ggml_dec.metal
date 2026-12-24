@@ -1227,3 +1227,207 @@ GG_COL_KERNEL(gg_col_m3_f32, 3, true)
 GG_COL_KERNEL(gg_col_m4_f32, 4, true)
 GG_COL_KERNEL(gg_col_m5_f32, 5, true)
 GG_COL_KERNEL(gg_col_m6_f32, 6, true)
+
+/* ---- Slice 116: TF-style slot MoE decode GEMV (iq2_xxs / iq3_xxs), no matmul2d -------------
+ * Structures from TensorFold's decode kernels (Apache-2.0, tfq6_dec_split.metal /
+ * tfq6_common.metal): 16 output rows per 32-lane simdgroup (2 lanes a row, lane parity picks
+ * the 8-value group parity), KS=8/6 in-threadgroup split-K across simdgroups, cnt templates
+ * (1/2/3/multi) dispatched at runtime. Grid = (ceil(N/16), T, 1): slot s (= grid y) is a
+ * routed-row start (off[e] == s owns rows [s, off[e+1])); a slot past off[ne] zeroes its
+ * dropped row. The tokens of one slot share a weight decode.
+ * Arithmetic (deterministic re-baseline, slice 116 bench): f32 grid sums in gg_dot's per-group
+ * order, then one f32 fma with the unit scale per 32-col unit (iq2/iq3's native scale is per
+ * 32-col unit; TF's container has one per 128-col block). No matmul2d, no half. */
+static inline long gg_slot_tok(const device int* sorted, constant GgMoeArgs* a, long row) {
+    const long flat = sorted[row];
+    if (flat < 0) return -1;
+    const long tk = a->a_sorted ? row : flat / a->top_k;
+    return (tk >= 0 && tk < a->AR) ? tk : -1;
+}
+
+template <int T> inline float gg_db(const thread uint* r);
+template <> inline float gg_db<4>(const thread uint* r) {
+    return gg_h2f(r[0]) * (0.5f + (float)(r[2] >> 28)) * 0.25f;
+}
+template <> inline float gg_db<6>(const thread uint* r) {
+    return gg_h2f(r[0]) * (0.5f + (float)(r[3] >> 28)) * 0.5f;
+}
+
+/* The signed grid values (no block/unit scale) with a runtime group index. */
+template <int T> inline void gg_grid_f(const thread uint* r, int G, thread float* w);
+template <> inline void gg_grid_f<4>(const thread uint* r, int G, thread float* w) {
+    const uint gi = gg_byte(r[1], G);
+    const float4 g0 = *(const constant float4*)(kIq2xxsF + 8 * gi);
+    const float4 g1 = *(const constant float4*)(kIq2xxsF + 8 * gi + 4);
+    const uint sx = (r[2] >> (7 * G)) & 127u;
+    const uint sg = sx | (gg_parity(sx) << 7);
+    w[0] = (sg & 1u) ? -g0.x : g0.x;  w[1] = (sg & 2u) ? -g0.y : g0.y;
+    w[2] = (sg & 4u) ? -g0.z : g0.z;  w[3] = (sg & 8u) ? -g0.w : g0.w;
+    w[4] = (sg & 16u) ? -g1.x : g1.x; w[5] = (sg & 32u) ? -g1.y : g1.y;
+    w[6] = (sg & 64u) ? -g1.z : g1.z; w[7] = (sg & 128u) ? -g1.w : g1.w;
+}
+template <> inline void gg_grid_f<6>(const thread uint* r, int G, thread float* w) {
+    const uint cw = (G < 2) ? r[1] : r[2];
+    const uint gi0 = gg_byte(cw, 2 * (G & 1)), gi1 = gg_byte(cw, 2 * (G & 1) + 1);
+    const float4 g0 = *(const constant float4*)(kIq3xxsF + 4 * gi0);
+    const float4 g1 = *(const constant float4*)(kIq3xxsF + 4 * gi1);
+    const uint aux = r[3];
+    const uint sx = (aux >> (7 * G)) & 127u;
+    const uint sg = sx | (gg_parity(sx) << 7);
+    w[0] = (sg & 1u) ? -g0.x : g0.x;  w[1] = (sg & 2u) ? -g0.y : g0.y;
+    w[2] = (sg & 4u) ? -g0.z : g0.z;  w[3] = (sg & 8u) ? -g0.w : g0.w;
+    w[4] = (sg & 16u) ? -g1.x : g1.x; w[5] = (sg & 32u) ? -g1.y : g1.y;
+    w[6] = (sg & 64u) ? -g1.z : g1.z; w[7] = (sg & 128u) ? -g1.w : g1.w;
+}
+
+#define GG_SLOT_FF(U, XP) { \
+    const device ushort* q = (XP) + off; \
+    float a = 0.0f; \
+    a += wv[0] * gg_bf2f(q[0]); a += wv[1] * gg_bf2f(q[1]); \
+    a += wv[2] * gg_bf2f(q[2]); a += wv[3] * gg_bf2f(q[3]); \
+    a += wv[4] * gg_bf2f(q[4]); a += wv[5] * gg_bf2f(q[5]); \
+    a += wv[6] * gg_bf2f(q[6]); a += wv[7] * gg_bf2f(q[7]); \
+    U += a; }
+
+/* One lane's K-range [bc0, bc1) of 128-col chunks for one output row and NT tokens. */
+template <int T, int NT>
+static inline float4 gg_slot_dot(device const uchar* wb, long w_ld, int nrow,
+                                 const device ushort* X0, const device ushort* X1,
+                                 const device ushort* X2, const device ushort* X3,
+                                 int bc0, int bc1, uint p) {
+    using Q = Gg<T>;
+    float4 acc = float4(0.0f);
+    for (int bc = bc0; bc < bc1; ++bc) {
+        const int b = bc >> 1, hf = bc & 1;
+        const device uchar* blk = wb + (long)nrow * w_ld + (long)b * Q::BB;
+        for (int uu = 0; uu < 4; ++uu) {
+            const int u = hf * 4 + uu;
+            uint raw[Q::NR];
+            Q::load(blk, u, raw);
+            const float db = gg_db<T>(raw);
+            float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+            for (int g2 = 0; g2 < 2; ++g2) {
+                const int G = (int)p + 2 * g2;
+                float wv[8];
+                gg_grid_f<T>(raw, G, wv);
+                const int off = bc * 128 + 32 * uu + 8 * G;
+                GG_SLOT_FF(u0, X0)
+                if constexpr (NT > 1) GG_SLOT_FF(u1, X1)
+                if constexpr (NT > 2) GG_SLOT_FF(u2, X2)
+                if constexpr (NT > 3) GG_SLOT_FF(u3, X3)
+            }
+            acc.x = fma(u0, db, acc.x);
+            if constexpr (NT > 1) acc.y = fma(u1, db, acc.y);
+            if constexpr (NT > 2) acc.z = fma(u2, db, acc.z);
+            if constexpr (NT > 3) acc.w = fma(u3, db, acc.w);
+        }
+    }
+    return acc;
+}
+#undef GG_SLOT_FF
+
+/* Dot + lane xor + KS partial reduce for NT tokens (NT == 4 loops 4-token chunks over cnt). */
+template <int T, int NT>
+static inline void gg_slot_emit(device const ushort* x, device const int* sorted,
+                                constant GgMoeArgs* a, device ushort* y, threadgroup float4* sh,
+                                device const uchar* wb, int nrow, long slot, int cnt, bool valid,
+                                int rit, uint sg, uint p, int bc0, int bc1, int ks) {
+    const long yl = a->y_ld;
+    if constexpr (NT < 4) {
+        const long t0 = gg_slot_tok(sorted, a, slot);
+        const long t1 = NT > 1 ? gg_slot_tok(sorted, a, slot + 1) : t0;
+        const long t2 = NT > 2 ? gg_slot_tok(sorted, a, slot + 2) : t0;
+        const device ushort* X0 = x + (t0 >= 0 ? t0 : 0) * a->x_ld;
+        const device ushort* X1 = x + (t1 >= 0 ? t1 : 0) * a->x_ld;
+        const device ushort* X2 = x + (t2 >= 0 ? t2 : 0) * a->x_ld;
+        const float4 acc = gg_slot_dot<T, NT>(wb, a->w_ld, nrow, X0, X1, X2, X0, bc0, bc1, p);
+        const float4 tot = acc + simd_shuffle_xor(acc, 1);
+        if (p == 0u) sh[sg * 16 + rit] = tot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u && p == 0u && valid) {
+            float4 v = sh[rit];
+            for (int s = 1; s < ks; ++s) v += sh[s * 16 + rit];
+            y[slot * yl + nrow] = t0 >= 0 ? gg_bf16(v.x) : (ushort)0;
+            if constexpr (NT > 1) y[(slot + 1) * yl + nrow] = t1 >= 0 ? gg_bf16(v.y) : (ushort)0;
+            if constexpr (NT > 2) y[(slot + 2) * yl + nrow] = t2 >= 0 ? gg_bf16(v.z) : (ushort)0;
+        }
+    } else {
+        for (long j0 = 0; j0 < cnt; j0 += 4) {
+            const int n_tok = (cnt - (int)j0) < 4 ? (cnt - (int)j0) : 4;
+            const long r0 = slot + j0;
+            const long t0 = gg_slot_tok(sorted, a, r0);
+            const long t1 = n_tok > 1 ? gg_slot_tok(sorted, a, r0 + 1) : t0;
+            const long t2 = n_tok > 2 ? gg_slot_tok(sorted, a, r0 + 2) : t0;
+            const long t3 = n_tok > 3 ? gg_slot_tok(sorted, a, r0 + 3) : t0;
+            const device ushort* X0 = x + (t0 >= 0 ? t0 : 0) * a->x_ld;
+            const device ushort* X1 = x + (t1 >= 0 ? t1 : 0) * a->x_ld;
+            const device ushort* X2 = x + (t2 >= 0 ? t2 : 0) * a->x_ld;
+            const device ushort* X3 = x + (t3 >= 0 ? t3 : 0) * a->x_ld;
+            const float4 acc = gg_slot_dot<T, 4>(wb, a->w_ld, nrow, X0, X1, X2, X3, bc0, bc1, p);
+            const float4 tot = acc + simd_shuffle_xor(acc, 1);
+            if (p == 0u) sh[sg * 16 + rit] = tot;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u && p == 0u && valid) {
+                float4 v = sh[rit];
+                for (int s = 1; s < ks; ++s) v += sh[s * 16 + rit];
+                y[r0 * yl + nrow] = t0 >= 0 ? gg_bf16(v.x) : (ushort)0;
+                if (n_tok > 1) y[(r0 + 1) * yl + nrow] = t1 >= 0 ? gg_bf16(v.y) : (ushort)0;
+                if (n_tok > 2) y[(r0 + 2) * yl + nrow] = t2 >= 0 ? gg_bf16(v.z) : (ushort)0;
+                if (n_tok > 3) y[(r0 + 3) * yl + nrow] = t3 >= 0 ? gg_bf16(v.w) : (ushort)0;
+            }
+            if (j0 + 4 < cnt) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+template <int T>
+static inline void gg_slot_moe(device const ushort* x, device const uchar* w,
+                               device const ulong* wtab, device const int* sorted,
+                               device const int* off, device ushort* y,
+                               constant GgMoeArgs* a, threadgroup float4* sh,
+                               uint tile_r, uint slot, uint tid) {
+    const int ne = (int)a->ne, N = (int)a->N;
+    const uint sg = tid >> 5, lane = tid & 31u, p = lane & 1u;
+    const int rit = (int)(lane >> 1);
+    const int n_out = (int)tile_r * 16 + rit;
+    const bool valid = n_out < N;
+    const int nrow = valid ? n_out : 0;
+    if ((long)slot >= off[ne]) {   /* dropped slot (sorted[] = -1): zero its row */
+        if (sg == 0u && p == 0u && valid) y[(long)slot * a->y_ld + nrow] = 0;
+        return;
+    }
+    int lo = 0, hi = ne;
+    while (lo + 1 < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (off[mid] <= (long)slot) lo = mid; else hi = mid;
+    }
+    if (off[lo] != (long)slot) return;   /* not the first routed row of an expert */
+    const int e = lo;
+    const int cnt = (int)(off[e + 1] - (long)slot);
+    const device uchar* wb = a->table ? (const device uchar*)(ulong)wtab[e]
+                                      : w + (long)e * a->w_es;
+    const int n_bc = (int)(a->K >> 7);
+    const int ks = ((n_bc & 7) == 0) ? 8 : (((n_bc % 6) == 0) ? 6 : 8);
+    const int bc_per = (n_bc + ks - 1) / ks;
+    const int bc0 = (int)sg * bc_per;
+    const int bc1 = min(bc0 + bc_per, n_bc);
+    if (cnt == 1)      gg_slot_emit<T, 1>(x, sorted, a, y, sh, wb, nrow, (long)slot, 1, valid, rit, sg, p, bc0, bc1, ks);
+    else if (cnt == 2) gg_slot_emit<T, 2>(x, sorted, a, y, sh, wb, nrow, (long)slot, 2, valid, rit, sg, p, bc0, bc1, ks);
+    else if (cnt == 3) gg_slot_emit<T, 3>(x, sorted, a, y, sh, wb, nrow, (long)slot, 3, valid, rit, sg, p, bc0, bc1, ks);
+    else               gg_slot_emit<T, 4>(x, sorted, a, y, sh, wb, nrow, (long)slot, cnt, valid, rit, sg, p, bc0, bc1, ks);
+}
+
+#define GG_SLOT_KERNEL(NAME, TY)                                                               \
+[[kernel]] void NAME(device const ushort* x [[buffer(0)]], device const uchar* w [[buffer(1)]], \
+                     device const ulong* wtab [[buffer(2)]],                                   \
+                     device const int* sorted [[buffer(3)]],                                   \
+                     device const int* off [[buffer(4)]], device ushort* y [[buffer(5)]],      \
+                     constant GgMoeArgs* a [[buffer(6)]],                                      \
+                     uint3 tg [[threadgroup_position_in_grid]],                                \
+                     uint tid [[thread_index_in_threadgroup]]) {                               \
+    threadgroup float4 sh[8 * 16];                                                             \
+    gg_slot_moe<TY>(x, w, wtab, sorted, off, y, a, sh, tg.x, tg.y, tid);                       \
+}
+
+GG_SLOT_KERNEL(gg_dec_moe_slots_iq2, 4)
+GG_SLOT_KERNEL(gg_dec_moe_slots_iq3, 6)
