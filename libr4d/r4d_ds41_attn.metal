@@ -427,7 +427,7 @@ struct DsTopkA {
     long sr, scs, kr, kcs, ps, selr, selc;
     int M, C, K, ratio, block, bshift, has_keep;
 };
-[[kernel]] void ds_index_topk(device const float* sc [[buffer(0)]], device const int* keep [[buffer(1)]],
+[[kernel]] void ds_index_topk(device float* sc [[buffer(0)]], device const int* keep [[buffer(1)]],
                               device const int* pos [[buffer(2)]], device int* sel [[buffer(3)]],
                               constant DsTopkA* a [[buffer(4)]],
                               uint row [[threadgroup_position_in_grid]],
@@ -439,14 +439,13 @@ struct DsTopkA {
     if (reach < 0) reach = 0;
     const long C = reach;
     const long K = a->K;
-    device const float* srow = sc + m * a->sr;
+    device float* srow = sc + m * a->sr;
     device const int* krow = a->has_keep ? (keep + m * a->kr) : nullptr;
     device int* srowsel = sel + m * a->selr;
-    /* Threadgroup memory: fast path uses packed parallel key/position arrays (24 KiB); the
-     * bitset path uses taken/rk/rj (~4 KiB): total stays under the 32 KiB limit. */
+    /* Threadgroup memory: the bitonic path's packed key/position arrays (24 KiB) + the
+     * reduction's rk/rj (~64 B). */
     threadgroup u32 fk[4096];
     threadgroup ushort fi[4096];
-    threadgroup u32 taken[1024];
     threadgroup u32 rk[8];
     threadgroup int rj[8];
     /* A short candidate list (a context of a few thousand entries) is one bitonic sort of
@@ -521,78 +520,53 @@ struct DsTopkA {
             return;
         }
     }
-    /* threadgroup bitset over positions; 1024 words = 32768 positions */
-    const long NW = ((long)a->C + 31) / 32;
-    for (long w = (long)t; w < NW && w < 1024; w += 256) taken[w] = 0;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (C <= 32768 && a->C <= 32768) {
-        for (long r = 0; r < K; ++r) {
-            u32 top = 0;
-            int topj = -1;
-            for (long j = (long)t; j < C; j += 256) {
-                if ((taken[j >> 5] >> (j & 31)) & 1u) continue;
-                if (a->has_keep) {
-                    const u32 b = a->bshift >= 0 ? ((u32)j >> a->bshift) : ((u32)j / (u32)a->block);
-                    if (!(((u32)krow[((long)(b >> 5)) * a->kcs] >> (b & 31)) & 1u)) continue;
-                }
-                const float v = srow[j * a->scs];
-                if (!(v > -INFINITY)) continue;
-                const u32 k = ds_key(v);
-                if (k > top) { top = k; topj = (int)j; }
+    /* Past 4096 positions: the pass-per-rank selection over 256 threads, marking each chosen
+     * score -inf (index_topk is the score plane's last reader, index_runs() note). Rank order,
+     * ties and the list order are the old serial pass's. */
+    long rank = 0;
+    for (long r = 0; r < K; ++r) {
+        u32 top = 0;
+        int topj = -1;
+        for (long j = (long)t; j < C; j += 256) {
+            if (a->has_keep) {
+                const u32 b = a->bshift >= 0 ? ((u32)j >> a->bshift) : ((u32)j / (u32)a->block);
+                if (!(((u32)krow[((long)(b >> 5)) * a->kcs] >> (b & 31)) & 1u)) continue;
             }
-            for (ushort off = 16; off > 0; off >>= 1) {
-                const u32 ok = simd_shuffle_xor(top, off);
-                const int oj = simd_shuffle_xor(topj, off);
-                if (ok > top || (ok == top && oj >= 0 && (topj < 0 || oj < topj))) {
-                    top = ok; topj = oj;
-                }
-            }
-            if ((t & 31u) == 0) { rk[t >> 5] = top; rj[t >> 5] = topj; }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (t == 0) {
-                u32 bk = rk[0];
-                int bj = rj[0];
-                for (int w = 1; w < 8; ++w) {
-                    const u32 k2 = rk[w];
-                    const int j2 = rj[w];
-                    if (k2 > bk || (k2 == bk && j2 >= 0 && (bj < 0 || j2 < bj))) { bk = k2; bj = j2; }
-                }
-                rk[0] = bk;
-                rj[0] = bj;
-                if (bk != 0 && bj >= 0) taken[bj >> 5] |= (1u << (bj & 31));
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (rk[0] == 0 || rj[0] < 0) break;
+            const float v = srow[j * a->scs];
+            if (!(v > -INFINITY)) continue;
+            const u32 k = ds_key(v);
+            if (k > top) { top = k; topj = (int)j; }
         }
-        long rank = 0;
-        for (long j = 0; j < C; ++j)
-            if ((taken[j >> 5] >> (j & 31)) & 1u) srowsel[rank++ * a->selc] = (int)j;
-        for (long r = rank; r < K; ++r) srowsel[r * a->selc] = -1;
-    } else {
-        if (t != 0) return;
-        long rank = 0;
-        for (long r = 0; r < K; ++r) {
-            u32 top = 0;
-            long topj = -1;
-            for (long j = 0; j < C; ++j) {
-                bool was = false;
-                for (long q = 0; q < rank; ++q)
-                    if (srowsel[q * a->selc] == (int)j) { was = true; break; }
-                if (was) continue;
-                if (a->has_keep) {
-                    const u32 b = a->bshift >= 0 ? ((u32)j >> a->bshift) : ((u32)j / (u32)a->block);
-                    if (!(((u32)krow[((long)(b >> 5)) * a->kcs] >> (b & 31)) & 1u)) continue;
-                }
-                const float v = srow[j * a->scs];
-                if (!(v > -INFINITY)) continue;
-                const u32 k = ds_key(v);
-                if (k > top) { top = k; topj = j; }
+        for (ushort off = 16; off > 0; off >>= 1) {
+            const u32 ok = simd_shuffle_xor(top, off);
+            const int oj = simd_shuffle_xor(topj, off);
+            if (ok > top || (ok == top && oj >= 0 && (topj < 0 || oj < topj))) {
+                top = ok;
+                topj = oj;
             }
-            if (top == 0 || topj < 0) break;
-            srowsel[rank++ * a->selc] = (int)topj;
         }
-        for (long rr = rank; rr < K; ++rr) srowsel[rr * a->selc] = -1;
+        if ((t & 31u) == 0) { rk[t >> 5] = top; rj[t >> 5] = topj; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t == 0) {
+            u32 bk = rk[0];
+            int bj = rj[0];
+            for (int w = 1; w < 8; ++w) {
+                const u32 k2 = rk[w];
+                const int j2 = rj[w];
+                if (k2 > bk || (k2 == bk && j2 >= 0 && (bj < 0 || j2 < bj))) { bk = k2; bj = j2; }
+            }
+            rk[0] = bk;
+            rj[0] = bj;
+            if (bk != 0 && bj >= 0) {
+                srowsel[rank * a->selc] = bj;
+                srow[(long)bj * a->scs] = -INFINITY;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+        if (rk[0] == 0 || rj[0] < 0) break;
+        ++rank;
     }
+    for (long rr = rank + (long)t; rr < K; rr += 256) srowsel[rr * a->selc] = -1;
 }
 
 /* ===================================================== attn_sparse_sink (512 threads a (row, head)) */
