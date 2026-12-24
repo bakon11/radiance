@@ -2635,7 +2635,6 @@ struct DsSgmmSh {
     float4 mlc4[3][4];   /* head m (row 0), l (row 1), corr (row 2), 8 floats each */
     u32 koff[8];         /* key slot: window element offset or compressed byte/element offset */
     int ksrc[8];         /* 0 window, 1 compressed, -1 absent */
-    uint any;
 };
 
 static inline float ds_sgmm_max(float a, float b) {
@@ -2761,11 +2760,11 @@ static inline void ds_attn_sgmm_body(device const ushort* q, device const ushort
                 sh.ksrc[lane] = src;
                 sh.koff[lane] = off;
             }
-            const bool any = simd_any(src >= 0);
-            if (lane == 0u) sh.any = any ? 1u : 0u;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sh.any == 0u) continue;
+        /* Every 8-key block runs, absent keys masked in the softmax: a shared "any key" flag is a
+         * race (a warp reads it after the barrier as simdgroup 0 overwrites it for the next block,
+         * and `continue` then skips a block with valid keys -- M=16..40 cases failed at 2-9e-2). */
         have = true;
 #pragma unroll
         for (uint step = 0u; step < 4u; ++step) {

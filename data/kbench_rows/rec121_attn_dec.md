@@ -4,7 +4,7 @@ Synthetic 4-case decode-band fixture added in slice 121 for the new simdgroup-ma
 `attn_sparse_sink` path (`ds_attn_dec_sgmm` + `ds_attn_dec_sgmm_merge`, M < 64). Format
 `RKB1` version 7, 1024 samples; source `121 crafted from rec93b attention cases (decode
 band)`; oracle `libref`; recorded `2026-12-24`; 24,126 bytes; sha256
-`8cefe82aa6d1ab56535d32ca2ebbe0441942c642abf5e7ed08dcb82a16b0567e`.
+`bd6d6746d28e1966b1195ce94104e5d306e6fc3f0dd01560040d48f069f5db4c`.
 
 ## Why crafted
 
@@ -12,8 +12,13 @@ The existing `rec91c_attn*` fixtures only replay M >= 64 (the prefill band), so 
 `data/kbench_rows/` reached the decode band. The four cases are the two attention cases of
 `rec93b_prefill.rkb` (ratio 0 window 16; lf8 `e4m3_e4m3_16` ratio 2 window 16 topk 16) with
 `M` set to 6 / 1 and, in case 3, the lf8 cache replaced by the bf16 cache (no
-`latent_format`). Their libref answers were filled with `rad-kbench --kernels libavx,libref --ref libref --rerecord` on the host
-build (`8 checked, 8 passed, worst rel_l2 4.156e-05` on the host libref replay).
+`latent_format`). Their libref answers were filled with `rad-kbench --kernels libr4d,libref --ref libref --rerecord` on
+the Mac build (a host-recorded rerecord failed the libref own-answer exact check at rel
+2.062e-06 on case 1 — the fixture is replayed on the Mac, so it is recorded there).
+
+Replay on the Mac build: **8 checked, 8 passed, 0 failed, 0 skipped, worst rel_l2 = 5.311e-05**
+(4 cases x libr4d + libref; `ds41_attn_sparse_sink_d512_bf16` and `ref_attn_sparse_sink` both
+reached, 4 cases in guarded allocations, 0 overruns).
 
 ## The 4 cases
 
@@ -34,3 +39,6 @@ wc `bf16 [18,1,4,512]`, cc `lf8 [66,1,2,272]` (case 3 `bf16 [66,1,2,256]`), cbt
     rad-kbench --home build/radiance_home --kernels libr4d,libref \
         --fixture data/kbench_rows/rec121_attn_dec.rkb --all-rows \
         --coverage data/kbench_rows
+
+Measured on the Mac build (2026-12-24): 8 checked, 8 passed, 0 failed, 0 skipped, 0 diverged, 0
+capped; worst rel_l2 = 5.311e-05.
