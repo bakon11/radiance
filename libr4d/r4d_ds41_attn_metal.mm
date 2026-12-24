@@ -26,6 +26,7 @@ struct ScoreA {
     int64_t qr, wr, wc, btr, btc, ps, cs, sr, scs, nblk, cbs, row0;
     int32_t nbt, S, M, Mv, C, H, ratio, slot, kf8;
     float wscale;
+    int32_t parts;
 };
 struct CandA {
     int64_t sr, scs, ps, kr, kcs;
@@ -325,8 +326,13 @@ int index_score_m(const RadArgs* a, RadStream s) {
     args.M = (int32_t)sc->shape[0]; args.Mv = (int32_t)Mv; args.C = (int32_t)sc->shape[1];
     args.H = (int32_t)H; args.ratio = (int32_t)ratio; args.slot = (int32_t)(kslots / ratio);
     args.kf8 = kf8 ? 1 : 0; args.wscale = wscale;
+    /* Decode rows are few: split each row's reach over extra threadgroups (grid.y). */
     const uint32_t M = (uint32_t)sc->shape[0];
-    return mrun(P_SCORE, "index_score", s, bufs, offs, 7, &args, sizeof args, true, M, 1, 256);
+    const int want = M > 0 ? (int)(64 / M) : 1;
+    const int parts = (part < 0 && M > 0 && M <= 16) ? (want > 8 ? 8 : want) : 1;
+    args.parts = parts;
+    return mrun(P_SCORE, "index_score", s, bufs, offs, 7, &args, sizeof args, true, M,
+                (uint32_t)parts, 256);
 }
 
 /* ---------------------------------------------------------------- index_candidates */

@@ -189,18 +189,25 @@ struct DsScoreA {
     long qr, wr, wc, btr, btc, ps, cs, sr, scs, nblk, cbs, row0;
     int nbt, S, M, Mv, C, H, ratio, slot, kf8;
     float wscale;
+    int parts;
 };
 [[kernel]] void ds_index_score(device const ushort* q [[buffer(0)]], device const ushort* w [[buffer(1)]],
                                device const ushort* kc [[buffer(2)]], device const int* bt [[buffer(3)]],
                                device const int* pos [[buffer(4)]], device const int* cu [[buffer(5)]],
                                device float* sc [[buffer(6)]], constant DsScoreA* a [[buffer(7)]],
-                               uint row [[threadgroup_position_in_grid]],
+                               uint2 row [[threadgroup_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]]) {
-    const long m = (long)row;
+    const long m = (long)row.x;
     if (m >= a->M) return;
     const long what = a->C;
     const long reach = (m < a->Mv) ? (((long)pos[m * a->ps] + 1) / a->ratio) : 0;
     const long limit = reach < what ? reach : what;
+    /* A decode row splits its reach over a->parts threadgroups (grid.y): every column is
+     * written by one part, so the score is the single-group kernel's bit for bit. */
+    const int parts = a->parts > 0 ? a->parts : 1;
+    const long chunk = (limit + parts - 1) / parts;
+    const long jbeg = (long)row.y * chunk;
+    const long jend = jbeg + chunk < limit ? jbeg + chunk : limit;
     device float* srow = sc + m * a->sr;
     threadgroup u32 qsu[2048];
     threadgroup float e4[256];
@@ -216,7 +223,7 @@ struct DsScoreA {
                 wh[tid] = ds_round_bf16(ds_bf(wrow[(long)tid * a->wc]) * a->wscale);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (long j = (long)tid; j < limit; j += 256) {
+            for (long j = jbeg + (long)tid; j < jend; j += 256) {
                 const long col = (j * a->ratio) / a->cbs;
                 device const ushort* kp = nullptr;
                 if (col < a->nbt) {
@@ -253,7 +260,7 @@ struct DsScoreA {
                 srow[j * a->scs] = ds_round_bf16(acc);
             }
         } else {
-            for (long j = (long)tid; j < limit; j += 256) {
+            for (long j = jbeg + (long)tid; j < jend; j += 256) {
                 const long col = (j * a->ratio) / a->cbs;
                 device const ushort* kp = nullptr;
                 if (col < a->nbt) {
@@ -309,7 +316,7 @@ struct DsScoreA {
         }
     }
     /* every column >= reach is -inf; vectorised when the row is contiguous (the score plane is a live width in a cmax-stride plane) */
-    if (limit < what) {
+    if (row.y == 0u && limit < what) {
         if (a->scs == 1) {
             const long e0 = m * a->sr;
             const long aligned = (4L - ((e0 + limit) & 3L)) & 3L;
