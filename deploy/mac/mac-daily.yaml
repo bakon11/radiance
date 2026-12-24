@@ -5,7 +5,7 @@
 server:
   host: 0.0.0.0          # LAN: Hermes reaches 192.168.1.165:8000 (AMD daily binds 0.0.0.0)
   port: 8000               # default; scripts/mac/serve-mac-daily.sh takes PORT and overrides it
-  api-key-env: RADIANCE_API_KEY   # scripts/mac/serve-mac-daily.sh loads ~/ai/secrets/omlx_api_key (the TF key Hermes sends)
+#  api-key-env: RADIANCE_API_KEY   # disabled 2026-12-24 (Bakon: no key atm)
   radiance-home: /Users/hlabs1/ai/src/radiance-mac/build/radiance_home   # Mac build tree
   kernels: libr4d,libref   # Mac: libr4d carries the Metal DS41 rows, libref the rest
   debug-accept-reference-kernels: true   # Mac: libref covers ops the Metal rows do not serve yet
