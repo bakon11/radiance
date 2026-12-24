@@ -1,6 +1,7 @@
 #pragma clang fp contract(off)
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 typedef ushort u16;
@@ -632,6 +633,7 @@ struct DsAttnA {
     long qr, outr, wbtr, wbtc, nwblk, cbtr, cbtc, ncblk, selr, selc, wus, ps, cs, sks;
     int nwbt, bs, ncbt, cbs, ratio, S, M, H, win, nk, cslot, lf8, comp;
     float scale;
+    int splits;
 };
 /* One threadgroup a (row, head): 512 threads, a query of 512 dims staged to shared memory. Two
  * shared sizes: NKMAX 768 covers the DS41 window + topk (128 + 512) at ~8 KiB, which lets more
@@ -2471,6 +2473,663 @@ DS_ATTN_MH_KERNEL(ds_attn_sparse_sink_mh4_768, 4, 768, 640)
                                       sp, koff, red, (threadgroup void*)qh, (threadgroup void*)e4, smx, sden); \
 }
 DS_ATTN_MH8_KERNEL(ds_attn_sparse_sink_mh8_640, 640)
+
+/* ========================= slice 121: decode attention on simdgroup MMA =========================
+ * TF's csa2 decode shapes over our block-table caches:
+ *   ds_attn_dec_swa   one simdgroup a head over the window only (ratio 0): q and each key's 16-dim
+ *                     lane slice in registers, no threadgroup memory or barrier. Two keys a step
+ *                     share one max update (TF tf_attn_batch); the key order is the row's.
+ *   ds_attn_dec_sgmm  four simdgroups (128 threads) a (row, 8 heads): 8x8 bfloat QK^T and f32 PV
+ *                     over the window + selected keys, window/selected block-8 gather through the
+ *                     block table; split-K writes f32 (m, l, 512) parts, ds_attn_dec_sgmm_merge
+ *                     joins them (one threadgroup a (row, head, 128 dims)). Single split stores
+ *                     straight to out. */
+#if __METAL_VERSION__ >= 310
+static inline u32 ds_attn_dec_koff(device const int* wbt, device const int* cbt,
+                                   device const int* sel, constant DsAttnA* a,
+                                   long lm, long s, long p, long first, int k,
+                                   thread int* src) {
+    if (k < a->win) {
+        const long j = p - a->win + 1 + k;
+        const long r = j - first;
+        if (j >= 0 && r >= 0 && r / a->bs < a->nwbt) {
+            const long blk = wbt[(long)s * a->wbtr + (r / a->bs) * a->wbtc];
+            if (blk >= 0 && blk < a->nwblk) {
+                *src = 0;
+                return (u32)((blk * a->bs + r % a->bs) * 512L);
+            }
+        }
+    } else if (a->comp && k < a->nk) {
+        const long c = sel[lm * a->selr + (long)(k - a->win) * a->selc];
+        if (c >= 0) {
+            const long col = (c * a->ratio) / a->cbs;
+            if (col < a->ncbt) {
+                const long blk = cbt[(long)s * a->cbtr + col * a->cbtc];
+                if (blk >= 0 && blk < a->ncblk) {
+                    *src = 1;
+                    return (u32)((blk * a->cbs + (c * a->ratio) % a->cbs) * (long)a->cslot);
+                }
+            }
+        }
+    }
+    *src = -1;
+    return DS_ATTN_INVALID;
+}
+
+static inline void ds_attn_dec_win16(device const ushort* wc, u32 off, uint lane, thread float* x) {
+    const device uint4* kp = (const device uint4*)(wc + off) + 2u * lane;
+    const uint4 k0 = kp[0], k1 = kp[1];
+    x[0] = ds_bf_lo(k0.x);  x[1] = ds_bf_hi(k0.x);  x[2] = ds_bf_lo(k0.y);  x[3] = ds_bf_hi(k0.y);
+    x[4] = ds_bf_lo(k0.z);  x[5] = ds_bf_hi(k0.z);  x[6] = ds_bf_lo(k0.w);  x[7] = ds_bf_hi(k0.w);
+    x[8] = ds_bf_lo(k1.x);  x[9] = ds_bf_hi(k1.x);  x[10] = ds_bf_lo(k1.y); x[11] = ds_bf_hi(k1.y);
+    x[12] = ds_bf_lo(k1.z); x[13] = ds_bf_hi(k1.z); x[14] = ds_bf_lo(k1.w); x[15] = ds_bf_hi(k1.w);
+}
+
+static inline float ds_attn_dec_reduce2(float v0, float v1, uint lane) {
+    const bool b0 = (lane & 1u) != 0;
+    float w = (b0 ? v1 : v0) + simd_shuffle_xor(b0 ? v0 : v1, (ushort)1);
+    w += simd_shuffle_xor(w, (ushort)2);
+    w += simd_shuffle_xor(w, (ushort)4);
+    w += simd_shuffle_xor(w, (ushort)8);
+    w += simd_shuffle_xor(w, (ushort)16);
+    return w;
+}
+
+static inline void ds_attn_dec_upd(thread float& mx, thread float& l, thread float* acc,
+                                   float sc, thread const float* x) {
+    if (sc > mx) {
+        const float a = precise::exp(mx - sc);
+        l = l * a;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) acc[i] = acc[i] * a;
+        mx = sc;
+    }
+    const float p = precise::exp(sc - mx);
+    l = l + p;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) acc[i] = fma(p, x[i], acc[i]);
+}
+
+[[kernel, max_total_threads_per_threadgroup(32)]]
+void ds_attn_dec_swa(device const ushort* q [[buffer(0)]], device const ushort* wc [[buffer(1)]],
+                     device const int* wbt [[buffer(2)]], device const int* wused [[buffer(3)]],
+                     device const ushort* cc [[buffer(4)]], device const int* cbt [[buffer(5)]],
+                     device const int* sel [[buffer(6)]], device const int* pos [[buffer(7)]],
+                     device const int* cu [[buffer(8)]], device const float* sink [[buffer(9)]],
+                     device ushort* out [[buffer(10)]], constant DsAttnA* a [[buffer(11)]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint hh = tg.x, m = tg.y;
+    if (hh >= (uint)a->H || m >= (uint)a->M) return;
+    (void)cc; (void)cbt; (void)sel;
+    const long lm = (long)m;
+    const int s = ds_seq_of_row(cu, a->cs, a->S, lm);
+    const long p = pos[lm * a->ps];
+    long lr = (long)cu[(long)(s + 1) * a->cs] - 1;
+    lr = lr < 0 ? 0 : (lr >= a->M ? a->M - 1 : lr);
+    const long first = pos[lr * a->ps] + 1 - (long)wused[(long)s * a->wus];
+    const int nk = a->nk;
+    const long qbase = lm * a->qr + (long)hh * 512L + 16L * (long)lane;
+    float qv[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) qv[i] = ds_bf(q[qbase + i]);
+    float mx = -1e30f, l = 0.0f, acc[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
+    for (int k = 0; k < nk; k += 2) {
+        int src0 = -1, src1 = -1;
+        const u32 off0 = ds_attn_dec_koff(wbt, cbt, sel, a, lm, s, p, first, k, &src0);
+        const u32 off1 = ds_attn_dec_koff(wbt, cbt, sel, a, lm, s, p, first, k + 1, &src1);
+        const uint valid = (src0 >= 0 ? 1u : 0u) | (src1 >= 0 ? 2u : 0u);
+        if (valid == 0u) continue;
+        float x0[16], x1[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) x0[i] = x1[i] = 0.0f;
+        if (src0 >= 0) ds_attn_dec_win16(wc, off0, lane, x0);
+        if (src1 >= 0) ds_attn_dec_win16(wc, off1, lane, x1);
+        float d0 = 0.0f, d1 = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            d0 = fma(qv[i], x0[i], d0);
+            d1 = fma(qv[i], x1[i], d1);
+        }
+        const float w = ds_attn_dec_reduce2(d0, d1, lane) * a->scale;
+        const bool mine = ((valid >> (lane & 1u)) & 1u) != 0;
+        if (!simd_any(mine && w > mx)) {
+            const float pq = precise::exp(w - mx);
+            if (valid & 1u) {
+                const float pu = simd_broadcast(pq, (ushort)0);
+                l = l + pu;
+#pragma unroll
+                for (int i = 0; i < 16; ++i) acc[i] = fma(pu, x0[i], acc[i]);
+            }
+            if (valid & 2u) {
+                const float pu = simd_broadcast(pq, (ushort)1);
+                l = l + pu;
+#pragma unroll
+                for (int i = 0; i < 16; ++i) acc[i] = fma(pu, x1[i], acc[i]);
+            }
+        } else {
+            if (valid & 1u) ds_attn_dec_upd(mx, l, acc, simd_broadcast(w, (ushort)0), x0);
+            if (valid & 2u) ds_attn_dec_upd(mx, l, acc, simd_broadcast(w, (ushort)1), x1);
+        }
+    }
+    const float sk = sink[(long)hh * a->sks];
+    const float top = sk > mx ? sk : mx;
+    const float af = precise::exp(mx - top);
+    const float e = precise::exp(sk - top);
+    const float den = fma(l, af, e);
+    const long obase = lm * a->outr + (long)hh * 512L + 16L * (long)lane;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) out[obase + i] = ds_bf16((acc[i] * af) / den);
+}
+
+#define DS_SGMM_GRP 8u
+#define DS_SGMM_BLK 8u
+#define DS_SGMM_STRIDE 136u
+#define DS_SGMM_KV_SG (DS_SGMM_BLK * DS_SGMM_STRIDE)
+#define DS_SGMM_PART 514u
+
+struct DsSgmmSh {
+    float4 sc4[4][16];   /* [sg][head * 8 + key], each simdgroup's K/D partial */
+    float4 pf4[16];      /* P 8 heads x 8 keys, f32 */
+    float4 mlc4[3][4];   /* head m (row 0), l (row 1), corr (row 2), 8 floats each */
+    u32 koff[8];         /* key slot: window element offset or compressed byte/element offset */
+    int ksrc[8];         /* 0 window, 1 compressed, -1 absent */
+    uint any;
+};
+
+static inline float ds_sgmm_max(float a, float b) {
+    return (isnan(a) || isnan(b)) ? as_type<float>(0x7fc00000u) : max(a, b);
+}
+
+static inline uint4 ds_sgmm_key8(device const ushort* wc, device const ushort* cc,
+                                 constant DsAttnA* a, int src, u32 off, uint dim,
+                                 threadgroup const float* e4) {
+    if (src == 0) return *(const device uint4*)(wc + (long)off + (long)dim);
+    if (a->lf8) {
+        const device uchar* cc8 = (const device uchar*)cc;
+        const uint2 cw = *(const device uint2*)(cc8 + (long)off + (long)dim);
+        const float ksc = e4[cc8[(long)off + 512 + (long)(dim >> 4u)]];
+        uint4 v;
+        v.x = (u32)ds_bf16(e4[cw.x & 255u] * ksc) | ((u32)ds_bf16(e4[(cw.x >> 8) & 255u] * ksc) << 16);
+        v.y = (u32)ds_bf16(e4[(cw.x >> 16) & 255u] * ksc) | ((u32)ds_bf16(e4[(cw.x >> 24) & 255u] * ksc) << 16);
+        v.z = (u32)ds_bf16(e4[cw.y & 255u] * ksc) | ((u32)ds_bf16(e4[(cw.y >> 8) & 255u] * ksc) << 16);
+        v.w = (u32)ds_bf16(e4[(cw.y >> 16) & 255u] * ksc) | ((u32)ds_bf16(e4[(cw.y >> 24) & 255u] * ksc) << 16);
+        return v;
+    }
+    return *(const device uint4*)(cc + (long)off + (long)dim);
+}
+
+static inline void ds_attn_sgmm_body(device const ushort* q, device const ushort* wc,
+                                     device const int* wbt, device const int* wused,
+                                     device const ushort* cc, device const int* cbt,
+                                     device const int* sel, device const int* pos,
+                                     device const int* cu, device const float* sink,
+                                     device ushort* out, device float* parts,
+                                     constant DsAttnA* a, uint grp, uint split,
+                                     uint sg, uint lane, threadgroup DsSgmmSh& sh,
+                                     threadgroup uint4* kv4, threadgroup float* e4) {
+    const uint nH = (uint)a->H / DS_SGMM_GRP;
+    const uint r = grp / nH, hgi = grp % nH;
+    if (r >= (uint)a->M) return;
+    const uint h0 = hgi * DS_SGMM_GRP;
+    const long lm = (long)r;
+    const int s = ds_seq_of_row(cu, a->cs, a->S, lm);
+    const long p = pos[lm * a->ps];
+    long lr = (long)cu[(long)(s + 1) * a->cs] - 1;
+    lr = lr < 0 ? 0 : (lr >= a->M ? a->M - 1 : lr);
+    const long first = pos[lr * a->ps] + 1 - (long)wused[(long)s * a->wus];
+    const uint d0 = sg * 128u;
+    const uint qid = lane >> 2u;
+    const uint fm = (qid & 4u) + ((lane >> 1u) & 3u);
+    const uint fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    threadgroup float* sc = (threadgroup float*)sh.sc4;
+    threadgroup float* p_f = (threadgroup float*)sh.pf4;
+    threadgroup float* shm = (threadgroup float*)sh.mlc4;
+    threadgroup float* shl = shm + 8;
+    threadgroup float* shc = shm + 16;
+    threadgroup uint4* kd = kv4 + sg * (DS_SGMM_KV_SG / 8u);  /* this simdgroup's 8 x 136 bf16 */
+    threadgroup bfloat* kvb = (threadgroup bfloat*)kd;
+    if (sg == 0u && lane < DS_SGMM_GRP) {
+        shm[lane] = -1e30f; shl[lane] = 0.0f; shc[lane] = 1.0f;
+    }
+    for (uint i = sg * 32u + lane; i < 256u; i += 128u) e4[i] = ds_e4m3(i);
+    {
+        const device ushort* qb = q + lm * a->qr + (long)h0 * 512L;
+#pragma unroll
+        for (uint step = 0u; step < 4u; ++step) {
+            const uint row = step * 2u + (lane >> 4u), du = lane & 15u;
+            const device ushort* qp = qb + row * 512ul + d0 + 8u * du;
+            uint4 v;
+            v.x = (u32)qp[0] | ((u32)qp[1] << 16);
+            v.y = (u32)qp[2] | ((u32)qp[3] << 16);
+            v.z = (u32)qp[4] | ((u32)qp[5] << 16);
+            v.w = (u32)qp[6] | ((u32)qp[7] << 16);
+            kd[row * 17u + du] = v;
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_matrix<bfloat, 8, 8> qm0, qm1, qm2, qm3, qm4, qm5, qm6, qm7, qm8, qm9, qm10, qm11, qm12, qm13, qm14, qm15;
+    simdgroup_load(qm0, kvb + 0u * 8u, DS_SGMM_STRIDE);
+    simdgroup_load(qm1, kvb + 1u * 8u, DS_SGMM_STRIDE);
+    simdgroup_load(qm2, kvb + 2u * 8u, DS_SGMM_STRIDE);
+    simdgroup_load(qm3, kvb + 3u * 8u, DS_SGMM_STRIDE);
+    simdgroup_load(qm4, kvb + 4u * 8u, DS_SGMM_STRIDE);
+    simdgroup_load(qm5, kvb + 5u * 8u, DS_SGMM_STRIDE);
+    simdgroup_load(qm6, kvb + 6u * 8u, DS_SGMM_STRIDE);
+    simdgroup_load(qm7, kvb + 7u * 8u, DS_SGMM_STRIDE);
+    simdgroup_load(qm8, kvb + 8u * 8u, DS_SGMM_STRIDE);
+    simdgroup_load(qm9, kvb + 9u * 8u, DS_SGMM_STRIDE);
+    simdgroup_load(qm10, kvb + 10u * 8u, DS_SGMM_STRIDE);
+    simdgroup_load(qm11, kvb + 11u * 8u, DS_SGMM_STRIDE);
+    simdgroup_load(qm12, kvb + 12u * 8u, DS_SGMM_STRIDE);
+    simdgroup_load(qm13, kvb + 13u * 8u, DS_SGMM_STRIDE);
+    simdgroup_load(qm14, kvb + 14u * 8u, DS_SGMM_STRIDE);
+    simdgroup_load(qm15, kvb + 15u * 8u, DS_SGMM_STRIDE);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_matrix<float, 8, 8> acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, acc8, acc9, acc10, acc11, acc12, acc13, acc14, acc15;
+    acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    acc2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    acc3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    acc4 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    acc5 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    acc6 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    acc7 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    acc8 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    acc9 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    acc12 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    acc13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    acc14 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    acc15 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    const int nk = a->nk;
+    const int splits = a->splits < 1 ? 1 : a->splits;
+    const int per = (nk + splits - 1) / splits;
+    const int jb = (int)split * per, je = min(nk, jb + per);
+    const uint k_lane = lane >> 4u, du = lane & 15u;
+    const uint dim = d0 + 8u * du;
+    bool have = false;
+    for (int j0 = jb; j0 < je; j0 += 8) {
+        if (sg == 0u) {
+            int src = -1;
+            u32 off = DS_ATTN_INVALID;
+            if (lane < DS_SGMM_BLK) {
+                const int j = j0 + (int)lane;
+                if (j < je) off = ds_attn_dec_koff(wbt, cbt, sel, a, lm, s, p, first, j, &src);
+                sh.ksrc[lane] = src;
+                sh.koff[lane] = off;
+            }
+            const bool any = simd_any(src >= 0);
+            if (lane == 0u) sh.any = any ? 1u : 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sh.any == 0u) continue;
+        have = true;
+#pragma unroll
+        for (uint step = 0u; step < 4u; ++step) {
+            const uint k = step * 2u + k_lane;
+            const int src = sh.ksrc[k];
+            const uint4 v = src < 0 ? uint4(0u) : ds_sgmm_key8(wc, cc, a, src, sh.koff[k], dim, e4);
+            kd[k * 17u + du] = v;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_matrix<float, 8, 8> s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_matrix<bfloat, 8, 8> mk0;
+        simdgroup_load(mk0, kvb + 0u * 8u, DS_SGMM_STRIDE, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(s0, qm0, mk0, s0);
+        simdgroup_load(mk0, kvb + 1u * 8u, DS_SGMM_STRIDE, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(s0, qm1, mk0, s0);
+        simdgroup_load(mk0, kvb + 2u * 8u, DS_SGMM_STRIDE, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(s0, qm2, mk0, s0);
+        simdgroup_load(mk0, kvb + 3u * 8u, DS_SGMM_STRIDE, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(s0, qm3, mk0, s0);
+        simdgroup_load(mk0, kvb + 4u * 8u, DS_SGMM_STRIDE, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(s0, qm4, mk0, s0);
+        simdgroup_load(mk0, kvb + 5u * 8u, DS_SGMM_STRIDE, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(s0, qm5, mk0, s0);
+        simdgroup_load(mk0, kvb + 6u * 8u, DS_SGMM_STRIDE, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(s0, qm6, mk0, s0);
+        simdgroup_load(mk0, kvb + 7u * 8u, DS_SGMM_STRIDE, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(s0, qm7, mk0, s0);
+        simdgroup_load(mk0, kvb + 8u * 8u, DS_SGMM_STRIDE, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(s0, qm8, mk0, s0);
+        simdgroup_load(mk0, kvb + 9u * 8u, DS_SGMM_STRIDE, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(s0, qm9, mk0, s0);
+        simdgroup_load(mk0, kvb + 10u * 8u, DS_SGMM_STRIDE, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(s0, qm10, mk0, s0);
+        simdgroup_load(mk0, kvb + 11u * 8u, DS_SGMM_STRIDE, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(s0, qm11, mk0, s0);
+        simdgroup_load(mk0, kvb + 12u * 8u, DS_SGMM_STRIDE, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(s0, qm12, mk0, s0);
+        simdgroup_load(mk0, kvb + 13u * 8u, DS_SGMM_STRIDE, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(s0, qm13, mk0, s0);
+        simdgroup_load(mk0, kvb + 14u * 8u, DS_SGMM_STRIDE, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(s0, qm14, mk0, s0);
+        simdgroup_load(mk0, kvb + 15u * 8u, DS_SGMM_STRIDE, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(s0, qm15, mk0, s0);
+        simdgroup_store(s0, sc + sg * 64u, 8);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg < 2u) {
+            const uint hl = sg * 4u + (lane >> 3u);
+            const uint ki = lane & 7u;
+            const uint idx = hl * DS_SGMM_BLK + ki;
+            const float v = (sc[idx] + sc[64u + idx]) + (sc[128u + idx] + sc[192u + idx]);
+            const bool ok = sh.ksrc[ki] >= 0;
+            const float sv = ok ? (v * a->scale) : -INFINITY;
+            float bmax = sv;
+            bmax = ds_sgmm_max(bmax, simd_shuffle_xor(bmax, (ushort)1));
+            bmax = ds_sgmm_max(bmax, simd_shuffle_xor(bmax, (ushort)2));
+            bmax = ds_sgmm_max(bmax, simd_shuffle_xor(bmax, (ushort)4));
+            const float old_m = shm[hl];
+            const float new_m = ds_sgmm_max(old_m, bmax);
+            const float corr = isnan(new_m) ? as_type<float>(0x7fc00000u)
+                                            : (new_m > old_m ? precise::exp(old_m - new_m) : 1.0f);
+            const float pp = ok ? precise::exp(sv - new_m) : 0.0f;
+            float bsum = pp;
+            bsum += simd_shuffle_xor(bsum, (ushort)1);
+            bsum += simd_shuffle_xor(bsum, (ushort)2);
+            bsum += simd_shuffle_xor(bsum, (ushort)4);
+            p_f[idx] = pp;
+            if (ki == 0u) {
+                shm[hl] = new_m;
+                shl[hl] = shl[hl] * corr + bsum;
+                shc[hl] = corr;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            const float ch = shc[fm];
+            if (simd_any(ch != 1.0f)) {
+                acc0.thread_elements()[0] *= ch;
+                acc0.thread_elements()[1] *= ch;
+                acc1.thread_elements()[0] *= ch;
+                acc1.thread_elements()[1] *= ch;
+                acc2.thread_elements()[0] *= ch;
+                acc2.thread_elements()[1] *= ch;
+                acc3.thread_elements()[0] *= ch;
+                acc3.thread_elements()[1] *= ch;
+                acc4.thread_elements()[0] *= ch;
+                acc4.thread_elements()[1] *= ch;
+                acc5.thread_elements()[0] *= ch;
+                acc5.thread_elements()[1] *= ch;
+                acc6.thread_elements()[0] *= ch;
+                acc6.thread_elements()[1] *= ch;
+                acc7.thread_elements()[0] *= ch;
+                acc7.thread_elements()[1] *= ch;
+                acc8.thread_elements()[0] *= ch;
+                acc8.thread_elements()[1] *= ch;
+                acc9.thread_elements()[0] *= ch;
+                acc9.thread_elements()[1] *= ch;
+                acc10.thread_elements()[0] *= ch;
+                acc10.thread_elements()[1] *= ch;
+                acc11.thread_elements()[0] *= ch;
+                acc11.thread_elements()[1] *= ch;
+                acc12.thread_elements()[0] *= ch;
+                acc12.thread_elements()[1] *= ch;
+                acc13.thread_elements()[0] *= ch;
+                acc13.thread_elements()[1] *= ch;
+                acc14.thread_elements()[0] *= ch;
+                acc14.thread_elements()[1] *= ch;
+                acc15.thread_elements()[0] *= ch;
+                acc15.thread_elements()[1] *= ch;
+            }
+        }
+        simdgroup_matrix<float, 8, 8> pm0;
+        simdgroup_load(pm0, p_f, 8);
+        simdgroup_matrix<float, 8, 8> mv0;
+        {
+            const uint p0 = *(const threadgroup uint*)(kvb + fm * DS_SGMM_STRIDE + 0u * 8u + fn);
+            mv0.thread_elements()[0] = ds_bf_lo(p0);
+            mv0.thread_elements()[1] = ds_bf_hi(p0);
+            simdgroup_multiply_accumulate(acc0, pm0, mv0, acc0);
+        }
+        {
+            const uint p0 = *(const threadgroup uint*)(kvb + fm * DS_SGMM_STRIDE + 1u * 8u + fn);
+            mv0.thread_elements()[0] = ds_bf_lo(p0);
+            mv0.thread_elements()[1] = ds_bf_hi(p0);
+            simdgroup_multiply_accumulate(acc1, pm0, mv0, acc1);
+        }
+        {
+            const uint p0 = *(const threadgroup uint*)(kvb + fm * DS_SGMM_STRIDE + 2u * 8u + fn);
+            mv0.thread_elements()[0] = ds_bf_lo(p0);
+            mv0.thread_elements()[1] = ds_bf_hi(p0);
+            simdgroup_multiply_accumulate(acc2, pm0, mv0, acc2);
+        }
+        {
+            const uint p0 = *(const threadgroup uint*)(kvb + fm * DS_SGMM_STRIDE + 3u * 8u + fn);
+            mv0.thread_elements()[0] = ds_bf_lo(p0);
+            mv0.thread_elements()[1] = ds_bf_hi(p0);
+            simdgroup_multiply_accumulate(acc3, pm0, mv0, acc3);
+        }
+        {
+            const uint p0 = *(const threadgroup uint*)(kvb + fm * DS_SGMM_STRIDE + 4u * 8u + fn);
+            mv0.thread_elements()[0] = ds_bf_lo(p0);
+            mv0.thread_elements()[1] = ds_bf_hi(p0);
+            simdgroup_multiply_accumulate(acc4, pm0, mv0, acc4);
+        }
+        {
+            const uint p0 = *(const threadgroup uint*)(kvb + fm * DS_SGMM_STRIDE + 5u * 8u + fn);
+            mv0.thread_elements()[0] = ds_bf_lo(p0);
+            mv0.thread_elements()[1] = ds_bf_hi(p0);
+            simdgroup_multiply_accumulate(acc5, pm0, mv0, acc5);
+        }
+        {
+            const uint p0 = *(const threadgroup uint*)(kvb + fm * DS_SGMM_STRIDE + 6u * 8u + fn);
+            mv0.thread_elements()[0] = ds_bf_lo(p0);
+            mv0.thread_elements()[1] = ds_bf_hi(p0);
+            simdgroup_multiply_accumulate(acc6, pm0, mv0, acc6);
+        }
+        {
+            const uint p0 = *(const threadgroup uint*)(kvb + fm * DS_SGMM_STRIDE + 7u * 8u + fn);
+            mv0.thread_elements()[0] = ds_bf_lo(p0);
+            mv0.thread_elements()[1] = ds_bf_hi(p0);
+            simdgroup_multiply_accumulate(acc7, pm0, mv0, acc7);
+        }
+        {
+            const uint p0 = *(const threadgroup uint*)(kvb + fm * DS_SGMM_STRIDE + 8u * 8u + fn);
+            mv0.thread_elements()[0] = ds_bf_lo(p0);
+            mv0.thread_elements()[1] = ds_bf_hi(p0);
+            simdgroup_multiply_accumulate(acc8, pm0, mv0, acc8);
+        }
+        {
+            const uint p0 = *(const threadgroup uint*)(kvb + fm * DS_SGMM_STRIDE + 9u * 8u + fn);
+            mv0.thread_elements()[0] = ds_bf_lo(p0);
+            mv0.thread_elements()[1] = ds_bf_hi(p0);
+            simdgroup_multiply_accumulate(acc9, pm0, mv0, acc9);
+        }
+        {
+            const uint p0 = *(const threadgroup uint*)(kvb + fm * DS_SGMM_STRIDE + 10u * 8u + fn);
+            mv0.thread_elements()[0] = ds_bf_lo(p0);
+            mv0.thread_elements()[1] = ds_bf_hi(p0);
+            simdgroup_multiply_accumulate(acc10, pm0, mv0, acc10);
+        }
+        {
+            const uint p0 = *(const threadgroup uint*)(kvb + fm * DS_SGMM_STRIDE + 11u * 8u + fn);
+            mv0.thread_elements()[0] = ds_bf_lo(p0);
+            mv0.thread_elements()[1] = ds_bf_hi(p0);
+            simdgroup_multiply_accumulate(acc11, pm0, mv0, acc11);
+        }
+        {
+            const uint p0 = *(const threadgroup uint*)(kvb + fm * DS_SGMM_STRIDE + 12u * 8u + fn);
+            mv0.thread_elements()[0] = ds_bf_lo(p0);
+            mv0.thread_elements()[1] = ds_bf_hi(p0);
+            simdgroup_multiply_accumulate(acc12, pm0, mv0, acc12);
+        }
+        {
+            const uint p0 = *(const threadgroup uint*)(kvb + fm * DS_SGMM_STRIDE + 13u * 8u + fn);
+            mv0.thread_elements()[0] = ds_bf_lo(p0);
+            mv0.thread_elements()[1] = ds_bf_hi(p0);
+            simdgroup_multiply_accumulate(acc13, pm0, mv0, acc13);
+        }
+        {
+            const uint p0 = *(const threadgroup uint*)(kvb + fm * DS_SGMM_STRIDE + 14u * 8u + fn);
+            mv0.thread_elements()[0] = ds_bf_lo(p0);
+            mv0.thread_elements()[1] = ds_bf_hi(p0);
+            simdgroup_multiply_accumulate(acc14, pm0, mv0, acc14);
+        }
+        {
+            const uint p0 = *(const threadgroup uint*)(kvb + fm * DS_SGMM_STRIDE + 15u * 8u + fn);
+            mv0.thread_elements()[0] = ds_bf_lo(p0);
+            mv0.thread_elements()[1] = ds_bf_hi(p0);
+            simdgroup_multiply_accumulate(acc15, pm0, mv0, acc15);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (splits > 1) {
+        const ulong bh = ((ulong)r * (ulong)splits + (ulong)split) * (ulong)a->H + (ulong)h0;
+        if (sg == 0u && lane < DS_SGMM_GRP) {
+            device float* hp = parts + (bh + (ulong)lane) * (ulong)DS_SGMM_PART;
+            hp[0] = have ? shm[lane] : -INFINITY;
+            hp[1] = have ? shl[lane] : 0.0f;
+        }
+        if (have) {
+            device float* dst = parts + (bh + (ulong)fm) * (ulong)DS_SGMM_PART + 2ul + d0;
+            dst[0u * 8u + fn] = acc0.thread_elements()[0];
+            dst[0u * 8u + fn + 1u] = acc0.thread_elements()[1];
+            dst[1u * 8u + fn] = acc1.thread_elements()[0];
+            dst[1u * 8u + fn + 1u] = acc1.thread_elements()[1];
+            dst[2u * 8u + fn] = acc2.thread_elements()[0];
+            dst[2u * 8u + fn + 1u] = acc2.thread_elements()[1];
+            dst[3u * 8u + fn] = acc3.thread_elements()[0];
+            dst[3u * 8u + fn + 1u] = acc3.thread_elements()[1];
+            dst[4u * 8u + fn] = acc4.thread_elements()[0];
+            dst[4u * 8u + fn + 1u] = acc4.thread_elements()[1];
+            dst[5u * 8u + fn] = acc5.thread_elements()[0];
+            dst[5u * 8u + fn + 1u] = acc5.thread_elements()[1];
+            dst[6u * 8u + fn] = acc6.thread_elements()[0];
+            dst[6u * 8u + fn + 1u] = acc6.thread_elements()[1];
+            dst[7u * 8u + fn] = acc7.thread_elements()[0];
+            dst[7u * 8u + fn + 1u] = acc7.thread_elements()[1];
+            dst[8u * 8u + fn] = acc8.thread_elements()[0];
+            dst[8u * 8u + fn + 1u] = acc8.thread_elements()[1];
+            dst[9u * 8u + fn] = acc9.thread_elements()[0];
+            dst[9u * 8u + fn + 1u] = acc9.thread_elements()[1];
+            dst[10u * 8u + fn] = acc10.thread_elements()[0];
+            dst[10u * 8u + fn + 1u] = acc10.thread_elements()[1];
+            dst[11u * 8u + fn] = acc11.thread_elements()[0];
+            dst[11u * 8u + fn + 1u] = acc11.thread_elements()[1];
+            dst[12u * 8u + fn] = acc12.thread_elements()[0];
+            dst[12u * 8u + fn + 1u] = acc12.thread_elements()[1];
+            dst[13u * 8u + fn] = acc13.thread_elements()[0];
+            dst[13u * 8u + fn + 1u] = acc13.thread_elements()[1];
+            dst[14u * 8u + fn] = acc14.thread_elements()[0];
+            dst[14u * 8u + fn + 1u] = acc14.thread_elements()[1];
+            dst[15u * 8u + fn] = acc15.thread_elements()[0];
+            dst[15u * 8u + fn + 1u] = acc15.thread_elements()[1];
+        }
+        return;
+    }
+    {
+        const uint h = h0 + fm;
+        const float mh = shm[fm];
+        const float sk = sink[(long)h * a->sks];
+        const float top = sk > mh ? sk : mh;
+        const float af = precise::exp(mh - top);
+        const float e = precise::exp(sk - top);
+        const float den = fma(shl[fm], af, e);
+        device ushort* obase = out + (ulong)lm * a->outr + (ulong)h * 512ul + d0;
+        obase[0u * 8u + fn] = ds_bf16((acc0.thread_elements()[0] * af) / den);
+        obase[0u * 8u + fn + 1u] = ds_bf16((acc0.thread_elements()[1] * af) / den);
+        obase[1u * 8u + fn] = ds_bf16((acc1.thread_elements()[0] * af) / den);
+        obase[1u * 8u + fn + 1u] = ds_bf16((acc1.thread_elements()[1] * af) / den);
+        obase[2u * 8u + fn] = ds_bf16((acc2.thread_elements()[0] * af) / den);
+        obase[2u * 8u + fn + 1u] = ds_bf16((acc2.thread_elements()[1] * af) / den);
+        obase[3u * 8u + fn] = ds_bf16((acc3.thread_elements()[0] * af) / den);
+        obase[3u * 8u + fn + 1u] = ds_bf16((acc3.thread_elements()[1] * af) / den);
+        obase[4u * 8u + fn] = ds_bf16((acc4.thread_elements()[0] * af) / den);
+        obase[4u * 8u + fn + 1u] = ds_bf16((acc4.thread_elements()[1] * af) / den);
+        obase[5u * 8u + fn] = ds_bf16((acc5.thread_elements()[0] * af) / den);
+        obase[5u * 8u + fn + 1u] = ds_bf16((acc5.thread_elements()[1] * af) / den);
+        obase[6u * 8u + fn] = ds_bf16((acc6.thread_elements()[0] * af) / den);
+        obase[6u * 8u + fn + 1u] = ds_bf16((acc6.thread_elements()[1] * af) / den);
+        obase[7u * 8u + fn] = ds_bf16((acc7.thread_elements()[0] * af) / den);
+        obase[7u * 8u + fn + 1u] = ds_bf16((acc7.thread_elements()[1] * af) / den);
+        obase[8u * 8u + fn] = ds_bf16((acc8.thread_elements()[0] * af) / den);
+        obase[8u * 8u + fn + 1u] = ds_bf16((acc8.thread_elements()[1] * af) / den);
+        obase[9u * 8u + fn] = ds_bf16((acc9.thread_elements()[0] * af) / den);
+        obase[9u * 8u + fn + 1u] = ds_bf16((acc9.thread_elements()[1] * af) / den);
+        obase[10u * 8u + fn] = ds_bf16((acc10.thread_elements()[0] * af) / den);
+        obase[10u * 8u + fn + 1u] = ds_bf16((acc10.thread_elements()[1] * af) / den);
+        obase[11u * 8u + fn] = ds_bf16((acc11.thread_elements()[0] * af) / den);
+        obase[11u * 8u + fn + 1u] = ds_bf16((acc11.thread_elements()[1] * af) / den);
+        obase[12u * 8u + fn] = ds_bf16((acc12.thread_elements()[0] * af) / den);
+        obase[12u * 8u + fn + 1u] = ds_bf16((acc12.thread_elements()[1] * af) / den);
+        obase[13u * 8u + fn] = ds_bf16((acc13.thread_elements()[0] * af) / den);
+        obase[13u * 8u + fn + 1u] = ds_bf16((acc13.thread_elements()[1] * af) / den);
+        obase[14u * 8u + fn] = ds_bf16((acc14.thread_elements()[0] * af) / den);
+        obase[14u * 8u + fn + 1u] = ds_bf16((acc14.thread_elements()[1] * af) / den);
+        obase[15u * 8u + fn] = ds_bf16((acc15.thread_elements()[0] * af) / den);
+        obase[15u * 8u + fn + 1u] = ds_bf16((acc15.thread_elements()[1] * af) / den);
+    }
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void ds_attn_dec_sgmm(device const ushort* q [[buffer(0)]], device const ushort* wc [[buffer(1)]],
+                      device const int* wbt [[buffer(2)]], device const int* wused [[buffer(3)]],
+                      device const ushort* cc [[buffer(4)]], device const int* cbt [[buffer(5)]],
+                      device const int* sel [[buffer(6)]], device const int* pos [[buffer(7)]],
+                      device const int* cu [[buffer(8)]], device const float* sink [[buffer(9)]],
+                      device ushort* out [[buffer(10)]], device float* parts [[buffer(11)]],
+                      constant DsAttnA* a [[buffer(12)]],
+                      uint2 tg [[threadgroup_position_in_grid]],
+                      uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint4 kv4[4u * DS_SGMM_KV_SG / 8u];
+    threadgroup DsSgmmSh sh;
+    threadgroup float e4[256];
+    ds_attn_sgmm_body(q, wc, wbt, wused, cc, cbt, sel, pos, cu, sink, out, parts, a, tg.x, tg.y, sg,
+                      lane, sh, kv4, e4);
+}
+
+[[kernel, max_total_threads_per_threadgroup(32)]]
+void ds_attn_dec_sgmm_merge(device const float* parts [[buffer(0)]],
+                            device const float* sink [[buffer(1)]],
+                            device ushort* out [[buffer(2)]],
+                            constant DsAttnA* a [[buffer(3)]],
+                            uint2 tg [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    const uint hh = tg.x >> 2u, chunk = tg.x & 3u, r = tg.y;
+    if (hh >= (uint)a->H || r >= (uint)a->M || chunk >= 4u) return;
+    const int splits = a->splits < 1 ? 1 : a->splits;
+    const long lm = (long)r;
+    const ulong row_base = (ulong)r * (ulong)splits * (ulong)a->H;
+    const uint d0 = chunk * 128u;
+    float m_max = -INFINITY;
+    bool any = false;
+    for (int sp = 0; sp < splits; ++sp) {
+        const device float* hp = parts + (row_base + (ulong)sp * (ulong)a->H + hh) * (ulong)DS_SGMM_PART;
+        const float ms = hp[0], ls = hp[1];
+        if (ms == -INFINITY && ls == 0.0f) continue;
+        m_max = any ? ds_sgmm_max(m_max, ms) : ms;
+        any = true;
+    }
+    float l_tot = 0.0f, a0 = 0.0f, a1 = 0.0f, b0 = 0.0f, b1 = 0.0f;
+    const uint off0 = 2u + d0 + 2u * lane, off1 = off0 + 64u;
+    for (int sp = 0; sp < splits; ++sp) {
+        const device float* hp = parts + (row_base + (ulong)sp * (ulong)a->H + hh) * (ulong)DS_SGMM_PART;
+        const float ms = hp[0], ls = hp[1];
+        if (ms == -INFINITY && ls == 0.0f) continue;
+        const float f = precise::exp(ms - m_max);
+        l_tot = fma(ls, f, l_tot);
+        a0 = fma(hp[off0], f, a0);
+        a1 = fma(hp[off0 + 1u], f, a1);
+        b0 = fma(hp[off1], f, b0);
+        b1 = fma(hp[off1 + 1u], f, b1);
+    }
+    const float sk = sink[(long)hh * a->sks];
+    const float top = sk > m_max ? sk : m_max;
+    const float af = precise::exp(m_max - top);
+    const float e = precise::exp(sk - top);
+    const float den = fma(l_tot, af, e);
+    device ushort* obase = out + (ulong)lm * a->outr + (ulong)hh * 512ul + d0;
+    obase[2u * lane] = ds_bf16((a0 * af) / den);
+    obase[2u * lane + 1u] = ds_bf16((a1 * af) / den);
+    obase[64u + 2u * lane] = ds_bf16((b0 * af) / den);
+    obase[64u + 2u * lane + 1u] = ds_bf16((b1 * af) / den);
+}
+#endif  /* __METAL_VERSION__ >= 310 */
 
 /* ==== nax ==== */
 /* ================================ slice 93: Metal 4 matmul2d sparse attention ================================ */

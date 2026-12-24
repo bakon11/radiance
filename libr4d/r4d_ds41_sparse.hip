@@ -2505,3 +2505,9 @@ extern "C" int64_t r4d_rad_ds41_index_topk_scratch(const RadArgs* a) {
 extern "C" int r4d_rad_ds41_attn_sparse_sink(const RadArgs* a, RadStream stream) {
     return attn_body(a, stream);
 }
+/* Metal's decode band sizes split-K parts for ds_attn_dec_sgmm (slice 121); the HIP rows need no
+ * scratch. */
+extern "C" int64_t r4d_rad_ds41_attn_sparse_sink_scratch(const RadArgs* a) {
+    (void)a;
+    return 0;
+}
