@@ -49,7 +49,6 @@ battery (pairs 5–7 at the tip): per-token decode −0.17..−0.47 ms/token (�
 prompts (code 2302.2→2275.8, doc 2857.9→2826.0, haiku 953.1→942.4), prefill prompt_ms flat
 (150.1→150.0 code, 2484.8→2479.5 doc). Graph 1842→1962 ops (+40 of each new op), 0 unresolved
 bands. kbench: 824 checked, 821 passed, the same 3 pre-existing failures as base (rope_table,
-sample_penalties ×2). Gate PASS (`build-host`, `build-mac`, `smoke-mac`) on the tip (digest in
-the report). Measured −1.1 % vs the plan's −6..−8 ms/step estimate: in a saturated step the
+sample_penalties ×2). Gate PASS `2488b015c1b3bf13` on `51743799` (build-host, build-mac, smoke-mac). Measured −1.1 % vs the plan's −6..−8 ms/step estimate: in a saturated step the
 removed launches overlap and merging recovers only the queue gaps (120 saw the same). Report
 `docs/reports/122-decode-glue-waves.md`; fork `night/122-decode-glue-waves` pushed; no merge.
