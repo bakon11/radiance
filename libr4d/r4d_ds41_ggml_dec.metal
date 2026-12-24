@@ -1153,9 +1153,8 @@ GG_DEC_KERNEL(gg_dec_moe_iq2_bf16, 4, 8, 8, false, 33, 32, 0, 0, 256)
 GG_DEC_KERNEL(gg_dec_moe_iq3_bf16, 6, 8, 8, false, 33, 32, 0, 0, 256)
 
 /* Slice 112d: dense verify-band GEMV, one thread an output column, all M rows in registers.
- * Same per-row scalar (block, unit, group) order as gg_dot (gg_warr_row's order) and the same
- * weight-once-per-step traffic as gg_warr_m<M>, but all 32 lanes stay active through the whole
- * dot (no per-chunk smem staging / 6-lane sum phase). */
+ * Same per-row scalar (block, unit, group) order as gg_dot and the same weight-once-per-step
+ * traffic as gg_warr_m<M>, with all 32 lanes active through the whole dot. */
 template <int T, int M, bool F32>
 static inline void gg_col_body(const device ushort* x, const device uchar* wr, device void* y,
                                long n, long x_ld, long y_ld, int K) {
@@ -1222,11 +1221,6 @@ GG_COL_KERNEL(gg_col_m3_bf16, 3, false)
 GG_COL_KERNEL(gg_col_m4_bf16, 4, false)
 GG_COL_KERNEL(gg_col_m5_bf16, 5, false)
 GG_COL_KERNEL(gg_col_m6_bf16, 6, false)
-GG_COL_KERNEL(gg_col_m2_f32, 2, true)
-GG_COL_KERNEL(gg_col_m3_f32, 3, true)
-GG_COL_KERNEL(gg_col_m4_f32, 4, true)
-GG_COL_KERNEL(gg_col_m5_f32, 5, true)
-GG_COL_KERNEL(gg_col_m6_f32, 6, true)
 
 /* ---- Slice 116: TF-style slot MoE decode GEMV (iq2_xxs / iq3_xxs), no matmul2d -------------
  * Structures from TensorFold's decode kernels (Apache-2.0, tfq6_dec_split.metal /

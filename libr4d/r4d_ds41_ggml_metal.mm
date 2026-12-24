@@ -62,7 +62,7 @@ static id<MTLComputePipelineState> g_pipe_nax_tile[4] = {nil, nil, nil, nil};
 static id<MTLComputePipelineState> g_pipe_nax_moe[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_nax_moe_i8[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_dec[2] = {nil, nil};
-static id<MTLComputePipelineState> g_pipe_col[5][2] = {};  /* slice 112 dense column GEMV, M 2..6 */
+static id<MTLComputePipelineState> g_pipe_col[5] = {};  /* slice 112 dense column GEMV, M 2..6 */
 static id<MTLComputePipelineState> g_pipe_slot[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_warr[5][2] = {};
 static id<MTLComputePipelineState> g_pipe_g8[5] = {};
@@ -185,10 +185,7 @@ static void metal_init() {
                 for (int m = 2; m <= 6; ++m) {
                     id<MTLFunction> fb = [g_lib_dec newFunctionWithName:
                         [NSString stringWithFormat:@"gg_col_m%d_bf16", m]];
-                    id<MTLFunction> ff = [g_lib_dec newFunctionWithName:
-                        [NSString stringWithFormat:@"gg_col_m%d_f32", m]];
-                    if (fb) g_pipe_col[m - 2][0] = [dev newComputePipelineStateWithFunction:fb error:nil];
-                    if (ff) g_pipe_col[m - 2][1] = [dev newComputePipelineStateWithFunction:ff error:nil];
+                    if (fb) g_pipe_col[m - 2] = [dev newComputePipelineStateWithFunction:fb error:nil];
                 }
                 const char* tn[2] = {"iq2", "iq3"};
                 for (int t = 0; t < 2; ++t)
@@ -430,22 +427,20 @@ int gg_gemm_m(const RadArgs* a, RadStream s, const char* nN, const char* nK, boo
         return metal_launch("gemm_nt_ggml", metal_pipe(which + (logits ? 10 : 0)), s, bufs, offs, 3,
                             &ma, sizeof ma, (int)((N + R - 1) / R), 1, true, (int)(R * 32));
     }
-    /* Slice 112: wide/short-K verify band takes the column kernel (one thread an output column,
-     * all M rows sharing the decoded weight in registers): 32768x1280 engram_kv and the
-     * 129280x5120 logits head beat gg_warr_row 1.58x / 1.29x in the row bench, and keep
-     * gg_dot's scalar (block, unit, group) order. Narrow N stays on gg_warr_row. */
-    if (M >= 2 && M <= 6 && K <= 8192 && ty >= 0 && ty <= 2) {
-        const bool col_gate = logits ? (N >= 65536 && K <= 5120)
-                                     : (N >= 16384 && K <= 2560);
-        if (col_gate && !g_init_ok) metal_init();
-        id<MTLComputePipelineState> pc = (col_gate && g_init_ok) ? g_pipe_col[M - 2][logits ? 1 : 0] : nil;
+    /* Slice 112: the wide/short-K verify band (32768x1280 engram_kv) takes the column kernel
+     * (one thread an output column, all M rows sharing the decoded weight in registers): it
+     * beats slice 119's 32-chain gg_warr_row 1.38x in the row bench and keeps gg_dot's scalar
+     * (block, unit, group) order. Narrow N and the logits head stay on gg_warr_row. */
+    if (M >= 2 && M <= 6 && K <= 8192 && ty >= 0 && ty <= 2 &&
+        !logits && N >= 16384 && K <= 2560) {
+        if (!g_init_ok) metal_init();
+        id<MTLComputePipelineState> pc = g_init_ok ? g_pipe_col[M - 2] : nil;
         if (pc)
             return metal_launch("gemm_nt_ggml", pc, s, bufs, offs, 3, &ma, sizeof ma,
                                 (int)((N + 31) / 32), 1, true, 32);
     }
-    /* M = 2..6 batch: warp per output row, one lane a contiguous unit range, lanes add their
-     * partials in order (gg_warr*): same scalar group order as gg_mv_rows within each lane and
-     * no threadgroup memory, so many warps stay resident. */
+    /* M = 2..6 batch: warp per output row, lane l owns the chain of 32-value weight units
+     * U = l, l+32, ... (TensorFold's 32-chain + 5-step-tree order, no smem, no barrier). */
     if (M >= 2 && M <= 6 && K <= 8192) {
         const int mi = (int)M - 2;
         return metal_launch("gemm_nt_ggml", metal_pipe(30 + mi + (logits ? 5 : 0)), s, bufs, offs, 3,
