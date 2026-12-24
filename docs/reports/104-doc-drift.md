@@ -35,8 +35,9 @@ N identical doc requests in order). `~/m104/*.json`:
 | `lp128` (mup13f) | spec 5 + logprobs | 420/`9a6bf44d`(205/89), 393/`1ac81e4f`(210/85) ×4 |
 | paired `b3`/`s3` | spec 5 | 393/`1ac81e4f` both (draft 195/88 and 205/86) |
 
-So: spec off → one text (393/`1ac81e4f`) across 12 requests in two boots; spec on → the same boot
-returns different doc texts. Pre-103 rows (saved JSONs, `~/m100`–`~/m102`) were 394/`45578d2c` every
+So: spec off → 393/`1ac81e4f` in 11 of 12 requests over two boots (the twelfth is `u13_spec0`'s
+cold first request, 485); spec on → the same boot returns different doc texts. Pre-103 rows (saved
+JSONs, `~/m100`–`~/m102`) were 394/`45578d2c` every
 time; only after 103's one-chunk prefill did the text move to the 393 branch that carries the tie
 (103's own rows: `m103/b1` 393, `m103/s1` 394, `m103/s1b` 486/`e855d85e` — already mixed).
 
