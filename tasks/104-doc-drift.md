@@ -69,3 +69,25 @@ row exists for the sync.
   gate with ccache as in 103 (`CCACHE_BASEDIR=$PWD CCACHE_NOHASHDIR=1`, 4 `__FILE__` objects
   rebuilt with `CCACHE_DISABLE=1`).
 - No merge. Push `fork night/104-doc-drift`.
+
+## Result
+
+**Done (no merge; fork `night/104-doc-drift`).** No code change: the doc-row drift is **not** the
+v2.13.0 sync. The pre-sync 103 build (`~/m103f`) drifts the same way in one boot (420/`9a6bf44d`,
+393/`1ac81e4f`, 393, 404/`ef87bf50`, 393) and both builds produce the same texts. With
+`num-speculative-tokens: 0` the doc row is deterministic **393/`1ac81e4f`** (8/8 repeats in one boot,
+393×3 warm in another); with speculation on (standard battery, 5) identical requests in one boot
+differ (mup13f: 420, 393, 393, 391/`1291b119`). Cause: near-tie at token 33 (` shrink` −0.9582 vs
+` cut` −1.0202 vs ` compress` −1.4485); spec-on first-token logprob −0.03830452 vs spec-off
+−0.03833229; draft chain varies per step (195/88, 205/89, 205/86, 210/85, 210/88 for the same 128
+tokens). Lookup-only spec (`spec-ngram: 5`, DSpark head not loaded) slips too (394 once) → not the
+DSpark drafter. **`393/1ac81e4f` is the modal hot result under the standard battery, not
+deterministic; it is the deterministic spec-0 result (= 103 baseline).** Paired quiet battery (TF
+`:8000` frozen `kill -STOP` for both rows, restored and verified up after; `:8020` killed): base `b3`
+(m103f = 4a199c00, sha256 `2f19d658…`) held 166.37/318.45 GiB doc **2337/2595.3 ms = 900.5 tok/s**,
+predicted 128/3163.2; slice `s3` (mup13f) held 166.39/318.46 doc **2337/2607.6 = 896.2 tok/s**
+(+12.3 ms, +0.47 %, inside 103's 10 ms `s1`/`s1b` spread), predicted 128/3299.7, code 2443.2→2408.1
+(−1.4 %); both rows doc **393/`1ac81e4f`**, five non-doc contents = m90 → **no regression**. First
+pair `b1`/`s1` (TF up, live zeros, held 316.49/320.11) superseded (window gap + cold noise 4080.6 vs
+6057.7). No code change → kbench not re-run (103 floors stand). Report `docs/reports/104-doc-drift.md`;
+report/task/MEMORY commit `PENDING`; gate **`PENDING`**.
