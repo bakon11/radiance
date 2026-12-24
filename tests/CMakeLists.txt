@@ -365,6 +365,15 @@ rad_add_test_suite(rad_suite_legacy TESTS ${RAD_SUITE_LEGACY_TESTS} EXTRA_LIBS r
 rad_add_test_suite(rad_suite_tools  TESTS ${RAD_SUITE_TOOLS_TESTS}  EXTRA_LIBS rad_tool_shared)
 rad_add_test_suite(rad_suite_tokref TESTS ${RAD_SUITE_TOKREF_TESTS} EXTRA_LIBS rad_tokref)
 rad_add_test_suite(rad_suite_gbnf   TESTS ${RAD_SUITE_GBNF_TESTS}   EXTRA_LIBS rad_test_gbnf_oracle)
+# The suites that dlopen spechub.so: its Metal rows call rad_stream_sync (the device API), so on
+# Apple the test binary exports its symbols like the engine binary does (mem_test sets it too).
+if(APPLE)
+  foreach(_suite rad_suite_core rad_suite_gbnf)
+    if(TARGET ${_suite})
+      set_target_properties(${_suite} PROPERTIES ENABLE_EXPORTS ON)
+    endif()
+  endforeach()
+endif()
 target_compile_definitions(rad_suite_gbnf PRIVATE RAD_GBNF_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/data/chat")
 rad_add_test_suite(rad_suite_r4d_host
   TESTS ${RAD_SUITE_R4D_HOST_TESTS}
@@ -577,8 +586,8 @@ foreach(t ${RAD_TESTS})
                                           ${CMAKE_BINARY_DIR}/rad_include)
   set_target_properties(${n} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
   # mem_test loads a kernel plugin that calls back into the device API, so it exports it like the
-  # engine binary.
-  if(n STREQUAL "mem_test")
+  # engine binary; dflash_couple_row_test dlopens spechub.so, whose Metal rows call rad_stream_sync.
+  if(n STREQUAL "mem_test" OR n STREQUAL "dflash_couple_row_test")
     set_target_properties(${n} PROPERTIES ENABLE_EXPORTS ON)
   endif()
   if(n STREQUAL "mtp_block_test" OR n STREQUAL "mtp_rrs_test" OR n STREQUAL "spechub_device_test")
