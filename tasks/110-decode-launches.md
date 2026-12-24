@@ -38,3 +38,15 @@ Decode lever #2 from `docs/plans/decode-parity.md` (slice A). The decode step is
 - `:8020` only, killed after each batch; AMD `:8010` untouched; TF stop/restore handle in
   `docs/reports/104-doc-drift.md`; ccache gate env as 103; codeberg 504 → retry push.
 - Don't touch `libr4d/r4d_ds41_ggml_dec.metal` (109's module) unless needed.
+
+**Result:** probe + **−266 Metal dispatches a step** (1,600 → 1,334; verify 1,436→1,188,
+context 17→11, draft 147→135; host advance 0 launches 0.006–0.28 ms) with six battery
+contents byte-identical and no prefill regression; **doc decode parity 39.55 → 39.47 n/ms**
+(the −266 launches did not convert to tok/s — additive 8.2 µs/launch does not hold at this
+kernel mix). Landed: `rad_metal_launches()` counter in `rad_metal_dispatch` + `RADIANCE_LAUNCH_PROBE`
+per-pass/advance probe + a `launch` column in `--profile-ops`; fused
+`ds_norm_rope_rows_roundtrip` (3→1 launch, −100); one-launch `ds_moe_scatter` at T≤1024 (−86);
+`mw.inv` / `moe_scatter_inv`+`moe_gather_inv` for DS41 (−80). kbench rows_ggml 22/22, rec78
+40/40, rec91c_attn_m3 56/56, rec91c_attn 144/144; paired quiet battery (TF frozen 91151, q
+0/0/0/0, held 179.22/179.35 GiB) bit-exact. Report `docs/reports/110-decode-launches.md`;
+gate **d9c82487c5caeaa1** PASS on `718e4a92`; stretch 44 tok/s NOT met; no merge.
