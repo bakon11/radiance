@@ -229,10 +229,12 @@ static inline void gg_w_tile_i8_2u(const device uchar* blk, int u0, threadgroup 
     }
 }
 
-/* TF tile: 256 threads / 8 sg, M=64, N=128; K=32 MMA slices per GGUF per-32 db, per-128
- * xsc; scale apply in registers on the probed cooperative layout (no sm.c round-trip):
- * 8 groups g of 4 cols, n = n0 + 64*((g>>1)&1) + j, m = m0 + 8*(g&1) + 32*(g>>2). */
-template <int T>
+/* TF tile: 256 threads / 8 sg, N=128; K=32 MMA slices per GGUF per-32 db, per-128 xsc;
+ * scale apply in registers on the probed cooperative layout (no sm.c round-trip):
+ * BM/8 groups g of 4 cols, n = nbase + 64*((g>>1)&1) + j, m = mbase + 8*(g&1) + 32*(g>>2).
+ * Slice 106: the same layout formula holds for BM=16/32/64 (probed on M5), so a sparse
+ * expert (<=16 or <=32 routed rows) runs a narrow tile instead of a padded BM=64 one. */
+template <int T, int BM>
 static inline void gg_nax_moe_i8(const device ushort* x, const device uchar* w,
                                  const device ulong* wtab, const device int* sorted,
                                  const device int* off, device ushort* y, constant GgMoeArgs* a,
@@ -240,6 +242,7 @@ static inline void gg_nax_moe_i8(const device ushort* x, const device uchar* w,
                                  threadgroup float* sm_xsc, threadgroup float* sm_wsc,
                                  threadgroup int* tok_s, uint tid, uint sg, uint lane,
                                  uint gn, uint e) {
+    constexpr int NG = BM / 8;
     const int ne = (int)a->ne;
     if ((int)e >= ne) return;
     const long o0 = off[e], o1 = off[e + 1];
@@ -251,10 +254,10 @@ static inline void gg_nax_moe_i8(const device ushort* x, const device uchar* w,
     const int n_bc = K / 128;
     const bool xaligned = ((a->x_ld & 7) == 0) && ((((ulong)x) & 15ul) == 0);
     using namespace mpp::tensor_ops;
-    constexpr auto D = matmul2d_descriptor(64, 128, 32, false, true, false,
+    constexpr auto D = matmul2d_descriptor(BM, 128, 32, false, true, false,
                                            matmul2d_descriptor::mode::multiply);
     matmul2d<D, execution_simdgroups<8>> op;
-    auto tAd = tensor(sm_a, dextents<int32_t, 2>(32, 64), array<int, 2>{1, 128});
+    auto tAd = tensor(sm_a, dextents<int32_t, 2>(32, BM), array<int, 2>{1, 128});
     auto tBd = tensor(sm_b, dextents<int32_t, 2>(32, 128), array<int, 2>{1, 128});
     auto cgd = op.template get_destination_cooperative_tensor<decltype(tAd), decltype(tBd), int32_t>();
     const short z0 = 0;
@@ -283,8 +286,8 @@ static inline void gg_nax_moe_i8(const device ushort* x, const device uchar* w,
             if (_nb + 3 < nv) yb[_row + _nb + 3] = bfloat(_av.w);                             \
         }                                                                                     \
     } while (0)
-    for (long m0 = o0; m0 < o1; m0 += 64) {
-        const int rows = (int)gg_tile_min(64, o1 - m0);
+    for (long m0 = o0; m0 < o1; m0 += BM) {
+        const int rows = (int)gg_tile_min(BM, o1 - m0);
         if ((int)tid < rows) {
             const int row = (int)m0 + (int)tid;
             const int flat = sorted[row];
@@ -292,14 +295,14 @@ static inline void gg_nax_moe_i8(const device ushort* x, const device uchar* w,
             tok_s[tid] = (tok >= 0 && tok < a->AR) ? (int)tok : -1;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float4 acc[8];
-        acc[0] = float4(0.0f); acc[1] = float4(0.0f); acc[2] = float4(0.0f); acc[3] = float4(0.0f);
-        acc[4] = float4(0.0f); acc[5] = float4(0.0f); acc[6] = float4(0.0f); acc[7] = float4(0.0f);
+        float4 acc[NG];
+#pragma unroll
+        for (int G = 0; G < NG; ++G) acc[G] = float4(0.0f);
         for (int bc = 0; bc < n_bc; ++bc) {
             const int c0 = bc * 128;
             /* 16 lanes per row, 8 bf16 per lane: vec load, 16-lane amax, per-128 quant. */
             const int hid = (int)(lane >> 4), l16 = (int)(lane & 15);
-            for (int it = 0; it < 4; ++it) {
+            for (int it = 0; it < BM / 16; ++it) {
                 const int m = (int)sg + 8 * (2 * it + hid);
                 threadgroup signed char* dst = sm_a + m * 128 + l16 * 8;
                 const int tok = (m < rows) ? tok_s[m] : -1;
@@ -358,36 +361,50 @@ static inline void gg_nax_moe_i8(const device ushort* x, const device uchar* w,
             for (int u = 0; u < 4; ++u) {
                 const int wu = u * 128;
                 const float4 wv0 = *(threadgroup const float4*)(sm_wsc + wu + nbase0);
-                const float4 wv1 = *(threadgroup const float4*)(sm_wsc + wu + nbase0 + 64);
+                float4 wv1 = wv0;
+                if constexpr (BM > 16)
+                    wv1 = *(threadgroup const float4*)(sm_wsc + wu + nbase0 + 64);
                 auto tB = tensor(sm_b + u * 32, dextents<int32_t, 2>(32, 128), array<int, 2>{1, 128});
-                auto tA = tensor(sm_a + u * 32, dextents<int32_t, 2>(32, 64), array<int, 2>{1, 128});
+                auto tA = tensor(sm_a + u * 32, dextents<int32_t, 2>(32, BM), array<int, 2>{1, 128});
                 auto cg = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
                 op.run(tA, tB, cg);
                 GG_I8_APPLY(cg, acc[0], 0);
                 GG_I8_APPLY(cg, acc[1], 1);
-                GG_I8_APPLY(cg, acc[2], 2);
-                GG_I8_APPLY(cg, acc[3], 3);
-                GG_I8_APPLY(cg, acc[4], 4);
-                GG_I8_APPLY(cg, acc[5], 5);
-                GG_I8_APPLY(cg, acc[6], 6);
-                GG_I8_APPLY(cg, acc[7], 7);
+                if constexpr (NG > 2) {
+                    GG_I8_APPLY(cg, acc[2], 2);
+                    GG_I8_APPLY(cg, acc[3], 3);
+                }
+                if constexpr (NG > 4) {
+                    GG_I8_APPLY(cg, acc[4], 4);
+                    GG_I8_APPLY(cg, acc[5], 5);
+                    GG_I8_APPLY(cg, acc[6], 6);
+                    GG_I8_APPLY(cg, acc[7], 7);
+                }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         device bfloat* yb = (device bfloat*)y;
         GG_I8_STORE(acc[0], 0);
         GG_I8_STORE(acc[1], 1);
-        GG_I8_STORE(acc[2], 2);
-        GG_I8_STORE(acc[3], 3);
-        GG_I8_STORE(acc[4], 4);
-        GG_I8_STORE(acc[5], 5);
-        GG_I8_STORE(acc[6], 6);
-        GG_I8_STORE(acc[7], 7);
+        if constexpr (NG > 2) {
+            GG_I8_STORE(acc[2], 2);
+            GG_I8_STORE(acc[3], 3);
+        }
+        if constexpr (NG > 4) {
+            GG_I8_STORE(acc[4], 4);
+            GG_I8_STORE(acc[5], 5);
+            GG_I8_STORE(acc[6], 6);
+            GG_I8_STORE(acc[7], 7);
+        }
     }
 #undef GG_I8_APPLY
 #undef GG_I8_STORE
 }
 
+/* Slice 106: per-expert narrow tile. Routed experts are skewed (a 2337-token doc layer:
+ * ~60-75 % of the 384 experts have <=32 rows, a few carry >400), so a padded BM=64 tile wastes
+ * more than half the MMA rows on the sparse ones. BM=16/32/64 are bit-identical (same per-row
+ * K order and scale apply; bench bitdiff 0) and the branch is uniform per threadgroup. */
 #define GG_NAX_MOE_I8_KERNEL(NAME, T)                                                       \
 [[kernel]] void NAME(device const ushort* x [[buffer(0)]], device const uchar* w [[buffer(1)]], \
                      device const ulong* wtab [[buffer(2)]],                                    \
@@ -402,10 +419,17 @@ static inline void gg_nax_moe_i8(const device ushort* x, const device uchar* w,
     threadgroup signed char sm_b[128 * 128];                                                    \
     threadgroup float sm_xsc[64];                                                               \
     threadgroup float sm_wsc[4 * 128];                                                          \
-    threadgroup int tok_s[64];                                                                   \
-    gg_nax_moe_i8<T>(x, w, wtab, sorted, off, y, a, sm_a, sm_b, sm_xsc, sm_wsc, tok_s,          \
-                     tid, sg, lane, tg.x, tg.y);                                                \
+    threadgroup int tok_s[64];                                                                  \
+    const long hrows = ((int)tg.y < (int)a->ne) ? (off[tg.y + 1] - off[tg.y]) : 0;              \
+    if (hrows <= 16)                                                                            \
+        gg_nax_moe_i8<T, 16>(x, w, wtab, sorted, off, y, a, sm_a, sm_b, sm_xsc, sm_wsc, tok_s,  \
+                             tid, sg, lane, tg.x, tg.y);                                        \
+    else if (hrows <= 32)                                                                       \
+        gg_nax_moe_i8<T, 32>(x, w, wtab, sorted, off, y, a, sm_a, sm_b, sm_xsc, sm_wsc, tok_s,  \
+                             tid, sg, lane, tg.x, tg.y);                                        \
+    else                                                                                        \
+        gg_nax_moe_i8<T, 64>(x, w, wtab, sorted, off, y, a, sm_a, sm_b, sm_xsc, sm_wsc, tok_s,  \
+                             tid, sg, lane, tg.x, tg.y);                                        \
 }
 GG_NAX_MOE_I8_KERNEL(gg_nax_moe_i8_iq2, 4)
 GG_NAX_MOE_I8_KERNEL(gg_nax_moe_i8_iq3, 6)
-

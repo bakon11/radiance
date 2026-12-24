@@ -488,10 +488,11 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
                   (long)ne, (long)top_k, (long)(a_sorted ? 1 : 0), (long)AR, (long)ty, (long)(table ? 1 : 0),
                   (long)((T + 31) / 32 + ne)};
     /* Prefill band (>=16 source tokens' routed rows: T = AR*top_k; the doc 16/17-token tails are
-     * T=96/102): BM=64 NAX MoE kernel for ~q2/~q3 experts; slots past the last block scan off[] and
+     * T=96/102): NAX MoE kernel for ~q2/~q3 experts; slots past the last block scan off[] and
      * exit. Slice 98 lowered this from 24*ne; a gate in routed rows catches the 6-token decode verify
      * batch (T=36) and the 13-token code prompt (T=78), where the M=64 tile is wasted and decode
-     * slows 27% (measured). */
+     * slows 27% (measured). Slice 106 picks BM=16/32/64 per expert from its routed row count
+     * (skewed routing: most experts are <=32 rows, a few carry hundreds). */
     const int mt = ty == 4 ? 0 : ty == 6 ? 1 : -1;
     /* int8 pays its extra weight decode/scale when an expert averages >=16 rows; the doc main chunk
      * (36.5 rows/expert) takes it (slice 98 lowered this from 64*ne). */
