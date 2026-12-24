@@ -12,6 +12,12 @@ Radiance runs under a `nohup` supervisor loop (`serve-mac-daily.sh 8000`, pid 44
 
 ## Rehearsal (`:8021`, radio `radiance 2.13.0` Mac binary, TF `:8000` up)
 
+Note: the rehearsal started before this slice's gate; the Mac binary then was the 110-branch
+build installed at 00:41 (`host-site execution: 6 ... moe_scatter_inv, moe_gather_inv` in its
+log). The gate's `build-mac` then rebuilt `~/ai/src/radiance-mac/build/bin/radiance` from this
+branch's base (106, `5df6be78`; log: `4`), which is what the switch now runs — re-verified after
+the switch (host chat 28 tok/s, code decode 51.6 tok/s, doc prefill 738.6 tok/s).
+
 Two starts with `scripts/mac/serve-mac-daily.sh 8021`: the stock config first (loopback, no
 key), then the final config (`host: 0.0.0.0`, `api-key-env: RADIANCE_API_KEY`,
 `aliases`). `--help` confirms `--api-key` / `--api-key-env` and per-model `aliases:`;
