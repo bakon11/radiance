@@ -31,3 +31,26 @@
 - Commit as you go (owner cuts happen). Push: `GIT_ASKPASS=$HOME/.config/codeberg/git-askpass.sh GIT_TERMINAL_PROMPT=0 git push -u fork night/119-dense-decode-chains`; Harbor denies `-f` — if non-ff, delete the remote branch first, then push `-u`.
 - Gate: `cd <worktree> && CCACHE_BASEDIR=$PWD CCACHE_NOHASHDIR=1 CMAKE_ARGS="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache" bun /home/don/llms/research/harbor/workflow/src/cli.ts gate radiance-mac --json` (ccache `__FILE__` quirk: rebuild text/quant/recipe test objs with `CCACHE_DISABLE=1`).
 - Mac harness: `~/.hermes/skills/software-development/harbor-gate-workflow/references/mac-harness.md`.
+
+## Result
+
+Landed TF's 32-chain + 5-step-`simd_shuffle_xor`-tree order in `gg_warr_row`
+(`libr4d/r4d_ds41_ggml.metal`, M=2..6 bf16/f32; `gg_g8_m*` shares the body): lane l accumulates the four 8-value group sums of its 32-value weight units U = l, l+32, ... in `gg_dot`'s
+(unit, group) order, then a 5-step xor tree; no smem, no barrier, 3 KiB/threadgroup freed.
+Also moved the `129280x5120` logits head from 112's column kernel onto this order (1.15x there)
+and deleted the now-dead `gg_col_m*_f32` kernels; `32768x1280` engram_kv keeps 112's bf16
+column kernel (1.38x faster than the chain, exact `gg_dot` order). Row bench M=6
+(`~/m119/bench119`, 5x200, `~/m119/rowbench.txt`): 1024x4096 g8 1.19-1.22x, 5120x8192
+q6/q5 1.60x/1.71x, 5120x2304 1.32x/1.50x, 4608x5120 1.58x/1.75x, 1280x5120 1.54x/1.50x,
+512x5120 1.32x/1.41x, 25600x6144 1.46x, logits f32 1.15x vs col = **-5.65 ms/step** predicted
+(19.93->14.28 ms over 524 calls); M=2..5 1.59-2.04x. Bitdiff 0-49/7680-153600 outputs, 1-15
+bf16 ulp, rel_l2 <=1.3e-6; f32 logits rel_l2 4.7e-7 -> deterministic re-baseline. A literal
+per-element `k mod 32` chain variant benched slower (1.16x q6, 0.82x q8, 0.48x g8, 0.30x iq2)
+and was dropped. kbench: rows_ggml 22/22, rec78 40/40, rec91c_attn_m3 56/56, rec91c_attn
+144/144, rec97_nax_i8 4/4 (same floors). Paired quiet battery (`~/m119/warm` b1/s1, b2/s2;
+`:8020` killed; `:8000` daily untouched and idle vq=0): **-4.9 to -5.4 ms/step (-7.0 to
+-7.4 %)** on all six rows; 4 contents identical, `code`/`doc` re-pinned (`c2f6cbc4`,
+`45578d2c`) and deterministic, which moves DSpark acceptance (code steps 30->36) so raw tok/s
+is doc 43.02->44.06 (+2.4 %), code 61.62->55.49 (-10.0 %); prefill parity (doc 2495.8 vs
+2500.7 ms). Gate **GATE_PLACEHOLDER PASS**; report `docs/reports/119-dense-decode-chains.md`;
+branch `night/119-dense-decode-chains`; no merge.
