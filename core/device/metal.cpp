@@ -44,6 +44,8 @@ constexpr int64_t kVmemGranule = RAD_ALIGN_POOL;
 
 /* One RAM ledger: Metal buffers and mmap-backed elastic memory are the same physical memory. */
 std::atomic<int64_t> g_used{0};
+/* Host launch counter: one per rad_metal_dispatch (the decode launch probe's count). */
+std::atomic<uint64_t> g_launches{0};
 
 int64_t physical_ram() {
     int64_t mem = 0;
@@ -1015,7 +1017,12 @@ extern "C" int rad_metal_dispatch(RadStream stream, void* pipeline, void* const*
         if (threadgroups) [enc dispatchThreadgroups:g threadsPerThreadgroup:t];
         else [enc dispatchThreads:g threadsPerThreadgroup:t];
     }
+    rad::g_launches.fetch_add(1, std::memory_order_relaxed);
     return RAD_OK;
+}
+
+extern "C" uint64_t rad_metal_launches(void) {
+    return rad::g_launches.load(std::memory_order_relaxed);
 }
 
 #endif  /* RAD_WITH_METAL */

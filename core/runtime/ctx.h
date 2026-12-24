@@ -31,12 +31,37 @@
 #include <deque>
 #include <vector>
 #include <unordered_map>
+#include <cstdlib>
+#include <cstdint>
+
+#if defined(RAD_WITH_METAL) && RAD_WITH_METAL
+#include "rad_metal.h"
+#endif
 
 /* RadCtx is opaque in the ABI (rad_runtime.h only forward-declares it). Completing it as an empty
  * base makes the C handle to C++ object conversion a well-defined static_cast. */
 struct RadCtx { };
 
 namespace rad {
+
+/* The decode launch probe (slice 110): RADIANCE_LAUNCH_PROBE=1 logs every pass and advance with
+ * its Metal launch count and host wall (engine.cpp rank loop, engine_draft.cpp advance_all); the
+ * per-op profile always carries the launch count of the op (ctx.cpp). Off by default: nothing is
+ * read or printed on the serving path. */
+inline bool launch_probe_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADIANCE_LAUNCH_PROBE");
+        return v && *v && *v != '0';
+    }();
+    return on;
+}
+inline uint64_t probe_launches() {
+#if defined(RAD_WITH_METAL) && RAD_WITH_METAL
+    return rad_metal_launches();
+#else
+    return 0;
+#endif
+}
 
 struct IKVManager;
 
@@ -1031,6 +1056,9 @@ private:
     bool                  prof_overflowed_ = false;
     std::vector<double>   prof_ms_;
     std::vector<int64_t>  prof_calls_;
+    /* Metal dispatches launched by the op (slice 110): a row whose kernel runs as a chain of
+     * dispatches (rmsnorm_rope_roundtrip: norm + rope + quant) shows calls < launches. */
+    std::vector<int64_t>  prof_launches_;
     /* Rows timed on the host clock rather than by a device event pair. A host row includes page
      * faults and link reads, a device row is kernel time, so the table labels each. */
     std::vector<uint8_t>  prof_host_;

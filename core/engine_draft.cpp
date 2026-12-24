@@ -328,6 +328,8 @@ bool Engine::serial_drafting() const {
 /* One advance on every rank against the scheduler's latest build, over its first `rows` rows
  * when given, else all. */
 int Engine::advance_all(int mode, int round, bool from_proposal, int rows) {
+    const auto lp_t0 = std::chrono::steady_clock::now();
+    const uint64_t lp_l0 = probe_launches();
     for (size_t i = 0; i < ranks_.size(); ++i) {
         Rank& rk = *ranks_[i];
         AdvanceArgs a = sched_.advance_args((int)i);
@@ -365,6 +367,12 @@ int Engine::advance_all(int mode, int round, bool from_proposal, int rows) {
             return RAD_E_STATE;
         }
         RAD_TRY(step_advance(a, rk.ctx.stream()));
+    }
+    if (launch_probe_on()) {
+        const double lms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - lp_t0).count();
+        RAD_INFO("launch probe: advance mode %d round %d: %llu launches, %.3f ms host",
+                 mode, round, (unsigned long long)(probe_launches() - lp_l0), lms);
     }
     return RAD_OK;
 }

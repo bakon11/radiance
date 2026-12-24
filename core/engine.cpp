@@ -1643,7 +1643,22 @@ void Engine::rank_loop(int index) {
                     r.xp_pool_epoch = ep;
                 }
             }
+            std::chrono::steady_clock::time_point lp_t0;
+            uint64_t lp_l0 = 0;
+            if (launch_probe_on() && what != kIssueSampler) {
+                lp_t0 = std::chrono::steady_clock::now();
+                lp_l0 = probe_launches();
+            }
             int s = what == kIssueSampler ? RAD_OK : r.ctx.run_step(b);
+            if (launch_probe_on() && what != kIssueSampler) {
+                /* Slice 110 launch probe: this pass's Metal dispatch count and its enqueue wall
+                 * (the per-kind draft/verify split; advance_all logs the host-advance wall). */
+                const double lms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - lp_t0).count();
+                RAD_INFO("launch probe: rank %d step %d pass %d: %llu launches, %.3f ms enqueue",
+                         index, b->step, b->draft_pass,
+                         (unsigned long long)(probe_launches() - lp_l0), lms);
+            }
             if (s < 0) {
                 RAD_ERR("rank %d step %d: %s", index, b->step, r.ctx.step_error());
                 step_status_.store(s, std::memory_order_release);

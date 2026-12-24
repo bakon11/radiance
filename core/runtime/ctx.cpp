@@ -874,6 +874,7 @@ const int32_t* Ctx::route_counts_device(int layer, int64_t* n_expert) const {
 int Ctx::bind_profiling() {
     prof_ms_.assign(program_->ops.size(), 0.0);
     prof_calls_.assign(program_->ops.size(), 0);
+    prof_launches_.assign(program_->ops.size(), 0);
     prof_host_.assign(program_->ops.size(), 0);
     prof_join_ms_.assign(program_->ops.size(), 0.0);
     prof_wait_ms_.assign(program_->ops.size(), 0.0);
@@ -944,8 +945,8 @@ void Ctx::dump_profile() const {
             "includes everything that call waited on -- page faults, link reads. The rest are\n"
             "device event pairs around a kernel. `wait us` is how long, a call, the op's lane\n"
             "sat idle before it started -- stream waits and issue delays, in no op's time.\n\n"
-            "  %10s %12s %10s %5s %10s %10s  %s\n", rank_, "calls", "total ms", "us/call", "site",
-            "join us", "wait us", "op / geometry");
+            "  %10s %8s %12s %10s %5s %10s %10s  %s\n", rank_, "calls", "launch", "total ms",
+            "us/call", "site", "join us", "wait us", "op / geometry");
 
     /* Slowest first. */
     std::vector<size_t> order;
@@ -954,6 +955,7 @@ void Ctx::dump_profile() const {
               [&](size_t a, size_t b) { return prof_ms_[a] > prof_ms_[b]; });
 
     double total = 0.0, waited = 0.0;
+    int64_t total_launches = 0;
     for (size_t i : order) {
         const OpInfo& o = program_->ops[i];
         const bool ho = i < prof_host_.size() && prof_host_[i];
@@ -966,15 +968,18 @@ void Ctx::dump_profile() const {
         const char* wname = !o.weights.empty() && o.weights[0] < program_->weights.size()
                                 ? program_->weights[o.weights[0]].name.c_str() : "-";
         const double wait = i < prof_wait_ms_.size() ? prof_wait_ms_[i] : 0.0;
-        fprintf(stderr, "  %10lld %12.3f %10.2f %5s %s %10.2f  %s  %s  #%d %s\n",
-                (long long)prof_calls_[i], prof_ms_[i],
+        fprintf(stderr, "  %10lld %8lld %12.3f %10.2f %5s %s %10.2f  %s  %s  #%d %s\n",
+                (long long)prof_calls_[i],
+                (long long)(i < prof_launches_.size() ? prof_launches_[i] : 0), prof_ms_[i],
                 prof_ms_[i] * 1000.0 / (double)prof_calls_[i], ho ? "host" : "dev", jbuf,
                 wait * 1000.0 / (double)prof_calls_[i],
                 o.op.c_str(), o.base.str().c_str(), (int)o.index, wname);
         total += prof_ms_[i];
         waited += wait;
+        if (i < prof_launches_.size()) total_launches += prof_launches_[i];
     }
-    fprintf(stderr, "  %10s %12.3f   (waited %.3f ms besides)\n\n", "total", total, waited);
+    fprintf(stderr, "  %10s %8lld %12.3f   (waited %.3f ms besides)\n\n", "total",
+            (long long)total_launches, total, waited);
     if (rowpf_calls_)
         fprintf(stderr, "  row read-ahead: %lld host gather(s) from the mapped tier asked for %lld "
                         "page(s) ahead of their kernel, %lld of them beside it "

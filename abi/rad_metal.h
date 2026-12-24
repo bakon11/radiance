@@ -36,6 +36,9 @@ void  rad_metal_prefault_all(void);
 int   rad_metal_dispatch(RadStream stream, void* pipeline, void* const* buffers,
                          const int64_t* offsets, int n_buffers, const void* args, size_t args_size,
                          uint32_t grid_x, uint32_t grid_y, uint32_t threadgroup, int threadgroups);
+/* Dispatches appended through rad_metal_dispatch since process start: the host launch counter the
+ * decode launch probe reads (deltas around a pass give its launch count). */
+uint64_t rad_metal_launches(void);
 
 #ifdef __cplusplus
 }

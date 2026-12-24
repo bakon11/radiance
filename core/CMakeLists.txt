@@ -51,6 +51,9 @@ add_library(rad_core STATIC ${RAD_CORE_SRC})
 target_link_libraries(rad_core PUBLIC rad_abi ${CMAKE_DL_LIBS} Threads::Threads)
 if(APPLE AND RAD_WITH_METAL)
   target_link_libraries(rad_core PUBLIC "-framework Metal" "-framework Foundation")
+  # The whole archive sees the Metal backend flag: the launch counter (rad_metal_launches) and the
+  # launch probe (ctx.h) are read from engine and runtime files, not only the per-source trio above.
+  target_compile_definitions(rad_core PUBLIC RAD_WITH_METAL=1)
 endif()
 # Hash request identities without retaining authorization headers or cookies.
 find_package(OpenSSL QUIET COMPONENTS Crypto)

@@ -1405,6 +1405,10 @@ static int buffers(RadBuilder* b, Model& m) {
     mw.h = m.act;
     mw.logits = decl_b(b, nm.f("router_logits"), RAD_F32, { T, c.n_expert });
     mw.ids = decl_b(b, nm.f("expert_ids"), RAD_I32, { T, c.top_k });
+    /* The sort's inverse slot table (slice 110): moe_scatter_inv writes it and moe_gather_inv
+     * reads it, so the routed gather is one launch instead of moe_gather's clear + scatter +
+     * gather. */
+    mw.inv = decl_b(b, nm.f("expert_inverse"), RAD_I32, { T * c.top_k });
     mw.ew = decl_b(b, nm.f("expert_weights"), RAD_F32, { T, c.top_k });
     mw.eoff = decl_b(b, nm.f("expert_offsets"), RAD_I32, { c.n_expert + 1 });
     if ((m.trim & kTrimRouteTable) && !m.dsp.on) {

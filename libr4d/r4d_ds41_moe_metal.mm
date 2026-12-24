@@ -189,10 +189,13 @@ int moe_scatter_m(const RadArgs* a, RadStream s, bool want_inv) {
         if (!mslice_t(inv, &bufs[4], &offs[4], "moe_scatter inv")) return RAD_E_STRIDE;
         args.has_inv = 1;
     }
+    /* T <= 1024 slots (every decode and verify step): the one-threadgroup serial sort is one
+     * launch and bit-identical to the block sort below, whose three launches (count, prefix,
+     * place) only pay off at prefill T. */
     const int64_t C = 512, B = (T + C - 1) / C, need = B * ne * 2 * (int64_t)sizeof(int32_t);
     void* sb = nullptr;
     int64_t so = 0;
-    if (a->scratch && a->scratch_bytes >= need &&
+    if (T > 1024 && a->scratch && a->scratch_bytes >= need &&
         mspan(a->scratch, need, &sb, &so, "moe_scatter scratch")) {
         bufs[5] = sb; offs[5] = so;
         DsScat2A a2{};

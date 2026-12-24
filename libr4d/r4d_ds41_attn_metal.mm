@@ -50,6 +50,11 @@ struct RopeRtA {
     int32_t hd, hrot, off, n, block, fmt, sc;
     float sign;
 };
+struct NormRopeRtA {
+    int64_t x_ld, y_ld, cp, cst, ps, rows, tab_rows;
+    int32_t hd, hrot, off, n, block, fmt, sc, wf32;
+    float eps, wadd, mult, sign;
+};
 struct PoolA {
     int64_t sp, op, pgs;
     int32_t n, ratio, W, has_page;
@@ -91,7 +96,8 @@ struct WalkA {
 /* ---------------------------------------------------------------- Metal pipelines */
 enum { P_SCORE, P_CAND, P_TOPK, P_ATTN, P_ATTN_S, P_ATTN_MH, P_ATTN_MH8, P_ROPE, P_ROPE_RT, P_POOL, P_COLLAPSE, P_MIX,
        P_NORM, P_QUANT, P_POST, P_POSTN, P_WALK, P_TOKMAP, P_GATE, P_QRT, P_ENTB, P_ENTF, P_RTR,
-       P_VIT, P_PACK, P_SPAN, P_EMB, P_SWIGLU, P_MIX_PART, P_MIX_PART_Q, P_MIX_FIN, P_MIX2, P_COUNT };
+       P_VIT, P_PACK, P_SPAN, P_EMB, P_SWIGLU, P_MIX_PART, P_MIX_PART_Q, P_MIX_FIN, P_MIX2,
+       P_NRR, P_COUNT };
 static const char* const kPipeNames[P_COUNT] = {
     "ds_index_score", "ds_index_candidates", "ds_index_topk", "ds_attn_sparse_sink",
     "ds_attn_sparse_sink_768", "ds_attn_sparse_sink_mh4_768", "ds_attn_sparse_sink_mh8_640", "ds_rope_rows", "ds_rope_rows_roundtrip", "ds_softmax_pool",
@@ -100,6 +106,7 @@ static const char* const kPipeNames[P_COUNT] = {
     "ds_quant_roundtrip", "ds_entry_store_bf16", "ds_entry_store_fp8", "ds_router_scored",
     "ds41_vit_rope2d", "ds41_pack3x3", "ds41_span_rows", "ds_embed_lookup_planes",
     "ds_swiglu_clamped", "ds_mhc_mix_part", "ds_mhc_mix_part_q", "ds_mhc_mix_fin", "ds_mhc_mix_r2",
+    "ds_norm_rope_rows_roundtrip",
 };
 
 static id<MTLLibrary> g_lib = nil;
@@ -803,6 +810,27 @@ int norm_rope_rt_m(const RadArgs* a, RadStream s) {
     const float mult = (float)r4d_getf(a, "mult", 1.0);
     const bool wf32 = w->dtype == RAD_F32;
     const int64_t y_ld = y->stride[0];
+    /* One launch for the chain when the geometry is the fused kernel's: one head (n == head_dim),
+     * gptj pairs on adjacent lanes (even head_dim and off) and a 32-column quant block, one warp
+     * per block. The fused kernel is the three launches' sums and stores byte for byte. */
+    if (r.gptj && r.hd == n && (r.hd & 1) == 0 && (r.off & 1) == 0 && block == 32) {
+        void* bufs[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+        int64_t offs[5] = {0, 0, 0, 0, 0};
+        if (!mslice_t(x, &bufs[0], &offs[0], "norm_rope_rt") ||
+            !mslice_t(w, &bufs[1], &offs[1], "norm_rope_rt") ||
+            !mslice_t(y, &bufs[2], &offs[2], "norm_rope_rt") ||
+            !mslice_t(cs, &bufs[3], &offs[3], "norm_rope_rt") ||
+            !mslice_t(pos, &bufs[4], &offs[4], "norm_rope_rt"))
+            return RAD_E_STRIDE;
+        NormRopeRtA na{};
+        na.x_ld = x_ld; na.y_ld = y_ld; na.cp = r.cp; na.cst = r.cst; na.ps = r.ps;
+        na.rows = M; na.tab_rows = r.tab_rows;
+        na.hd = r.hd; na.hrot = r.half; na.off = r.off; na.n = (int)n;
+        na.block = (int)block; na.fmt = fmt; na.sc = sc; na.wf32 = wf32 ? 1 : 0;
+        na.eps = eps; na.wadd = wadd; na.mult = mult; na.sign = r.sign;
+        return mrun(P_NRR, "norm_rope_rt", s, bufs, offs, 5, &na, sizeof na, true,
+                    (uint32_t)M, 1, 256);
+    }
     rc = norm_launch(x, w, y, x_ld, y_ld, n, M, wf32, eps, wadd, mult, s, "rmsnorm_rope_rt");
     if (rc != RAD_OK) return rc;
     rc = rope_launch(y, cs, pos, y_ld, r.cp, r.cst, r.ps, M, r.tab_rows, r.hd, r.half,

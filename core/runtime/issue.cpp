@@ -1267,7 +1267,10 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
             ps.op = (int32_t)h;
             ps.lane = (uint8_t)lane_;
             rad_event_record(ps.a, cur_stream());
+            const uint64_t pl0 = probe_launches();
             s = ip.launch(la, cur_stream());
+            if ((size_t)h < prof_launches_.size())
+                prof_launches_[(size_t)h] += (int64_t)(probe_launches() - pl0);
             rad_event_record(ps.b, cur_stream());
         } else {
             prof_overflowed_ = true;
