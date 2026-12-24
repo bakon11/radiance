@@ -45,24 +45,3 @@ Structure to implement (TF's, Apache-2.0 — credit in the report):
   leave alone); AMD `:8010` untouched; TF parked (no `kill -CONT`).
 - Gate env as 103 (`CCACHE_BASEDIR=$PWD CCACHE_NOHASHDIR=1`; ccache `__FILE__` quirk → rebuild
   those objects `CCACHE_DISABLE=1`); codeberg 504 → retry push.
-
-**Result:** landed the TF-style slot MoE decode GEMV for the sparse decode band of
-`moe_gemm_ggml` (`gg_dec_moe_slots_iq2/iq3` in `libr4d/r4d_ds41_ggml_dec.metal`; gate in
-`gg_moe_m` when `M<=6`, `T<=6*top_k`, `T<4*n_expert`; dense band keeps slice 109/113's tensor
-row): 16 output rows per 32-lane simdgroup (2 lanes a row), KS=8/6 in-threadgroup split-K over
-128-col chunks, runtime m1/m2/m23/multi cnt templates (one kernel; TF's four cnt launches cost
-3 x 0.037 ms of idle threadgroups), f32 grid sums in gg_dot's per-group order then one f32 scale
-per 32-col unit (no matmul2d, no half). Row bench at real T=36/ne=384 counts (6 cnt1 + 15 cnt2
-experts) on `~/m116/decbench116f`: gate_up iq2 0.4213->0.3231 ms (1.30x), iq3 0.4294->0.3519
-(1.22x), down iq2 0.2230->0.1877 (1.19x), iq3 0.2263->0.1937 (1.17x) = **-5.25 ms/step**
-(19.9->14.7 ms, 80 calls); bitdiff 94-117/165888 and 52-67/184320 (1-62 bf16 ulp) -> stated
-deterministic re-baseline (exact gg_dot-order variant 1.04x too slow, half4 variant no faster
-and ~15 % drift); dropped-slot zero OK. kbench (snap_slice): rows_ggml 22/22, rec78 40/40,
-rec91c_attn_m3 56/56, rec91c_attn 144/144, rec113_dec256 8/8, new sparse fixture
-`data/kbench_rows/rec116_slots.rkb` 8/8 (worst 7.785e-05, coverage ratchets + manifest).
-Paired quiet battery (`~/m116/warm` b1/s1 b2/s2, `:8020` killed, TF q 0/0/0/0, daily idle
-vq=0; the wedged daily `cache 0` step was restarted): doc 38.40->43.06 tok/s (+12.1 %),
-code 53.69->61.66 (+15.0 %), prefill parity (doc 2497.0->2499.6 ms); six contents deterministic,
-3 identical + 3 re-pinned (`hello a771e398`, `code 093ad835`, `doc aa2fb9db`). Gate
-**`bd52eb65fe4eabda` PASS** on `aca453d4` (ccache `__FILE__` quirk: 3 test objects rebuilt
-`CCACHE_DISABLE=1`, no repo change); report `docs/reports/116-moe-decode-slots.md`; no merge.
