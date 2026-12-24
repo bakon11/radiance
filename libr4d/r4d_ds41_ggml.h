@@ -12,6 +12,7 @@
  * tokens for the grouped GEMM), `_tiled` the 128 x 128 tile path at any M. */
 int r4d_rad_gemm_nt_ggml_gemv(const RadArgs*, RadStream);
 int r4d_rad_gemm_nt_ggml_tiled(const RadArgs*, RadStream);
+int r4d_rad_gemm_nt_ggml2(const RadArgs*, RadStream);   /* Metal alone: slice 122's two-linear wave */
 int r4d_rad_moe_gemm_ggml_gemv(const RadArgs*, RadStream);
 int r4d_rad_moe_gemm_ggml_tiled(const RadArgs*, RadStream);
 int r4d_rad_moe_gemm_ggml_gated(const RadArgs*, RadStream);

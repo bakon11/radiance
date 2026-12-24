@@ -114,6 +114,17 @@ static const RadConstraint cMetalRmsnorm[] = {
     C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cMetalSwiglu[] = { C_IN("dtype", "bf16") };
+/* Slice 122 decode glue: the two-linear projection wave and the window key's norm, rope, round
+ * trip and cache scatter. */
+static const RadConstraint cMetalGgml2[] = {
+    C_GE("M", 2), C_LE("M", 6), C_GE("K", 1), C_GE("N0", 1), C_GE("N1", 1),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalNormRopeStore[] = {
+    C_GE("M", 1), C_GE("n", 1), C_LE("n", 16384), C_GE("n_head", 1), C_GE("head_dim", 2),
+    C_GE("rot", 2), C_DIV("rot", 2), C_GE("off", 0), C_GE("inverse", 0), C_LE("inverse", 1),
+    C_IN("mode", "gptj"), C_EQ("block", 32), C_IN("dtype", "bf16"),
+};
 /* Slice 83 DSpark proposal row: f32 top-R, exact per-row selection as libref. */
 static const RadConstraint cMetalRowTopkF32[] = {
     C_GE("N", 1), C_GE("M", 1), C_LE("M", 65535), C_GE("R", 1), C_LE("R", 32),
@@ -359,6 +370,17 @@ static const RadKernelInfo kKernels[] = {
         "bf16 A / W / C, f32 accumulate",
         R4D_PRIO_ONLY, cMetalGemmNt, r4d_rad_gemm_nt_bf16, nullptr, nullptr, nullptr,
         r4d_shape_gemm_nt),
+    ROW_DEV_NOTUNE("gemm_nt_ggml2_bf16", "gemm_nt_ggml2", "gemm",
+        "two gemm_nt_ggml of one M, K and type in one launch, each slice its own N",
+        "M 2..6, K a ggml block multiple; each N a row count (N0, N1); bf16 out",
+        "bf16 a and y0/y1, GGUF blocks or the float logical form",
+        R4D_PRIO_ONLY, cMetalGgml2, r4d_rad_gemm_nt_ggml2, nullptr, nullptr, nullptr, nullptr),
+    ROW_DEV_NOTUNE("rmsnorm_rope_roundtrip_store_bf16", "rmsnorm_rope_roundtrip_store", "norm",
+        "rmsnorm_rope_roundtrip then kv_store of the row it wrote, in one launch",
+        "any M, n <= 16384; block 32, gptj, one head, even head_dim and off; the cache's block_size is its shape[2]",
+        "bf16 x, y and cache, f32 or bf16 w, f32 cos_sin, i32 positions and slot_mapping",
+        R4D_PRIO_ONLY, cMetalNormRopeStore, r4d_rad_rmsnorm_rope_roundtrip_store, nullptr,
+        nullptr, nullptr, nullptr),
     ROW_DEV_NOTUNE("gemm_nt_f32_bf16", "gemm_nt_f32", "gemm",
         "BF16 activations times F32 or BF16 weights, F32 accumulation and output",
         "any M, N and K; row pitches honoured",

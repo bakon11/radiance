@@ -356,6 +356,9 @@ struct Layer {
      * col_f + norm_f, issued for post_a; pcn_a = the previous layer's post_f + this layer's col_a +
      * norm_a, issued for that post_f (so before this layer's Engram-free tap and mix_a). */
     rad_op pcn_f = 0, pcn_a = 0;
+    /* Slice 122: the fused window key (kv_f + kv_st, rmsnorm_rope_roundtrip_store) and the q_a /
+     * kv_g projection wave (gemm_nt_ggml2), both issued at the decode band only. */
+    rad_op kv_fs = 0, qkv_wave = 0;
     /* The four-rank fused form of pcn_a (ar_post_collapse_norm). Zero where the world is not
      * four (or three, opted in: ar_pcn_world). Declared beside pcn_a; the step takes it only
      * while the row count is inside its cap. */
@@ -1043,6 +1046,39 @@ static rad_op rope_rt(RadBuilder* b, const Model& m, int64_t rows, int64_t heads
                    RAD_STR("scale", scale), RAD_STR("dtype", "bf16") },
                  {}, { x, cs }, { x }, pos);
 }
+/* gemm_nt_ggml2: two GGUF linears of one M, K and type in one launch (slice 122). Zero where the
+ * op is not served, either weight is not a GGUF block weight (the IQR and bf16 arms keep their
+ * own ops), or the types differ. */
+static rad_op ggml_wave2(RadBuilder* b, const Model& m, int64_t rows, rad_buf x, rad_weight w0,
+                         int64_t n0, rad_weight w1, int64_t n1, rad_buf y0, rad_buf y1) {
+    if (!rad_op_declared(b, "gemm_nt_ggml2")) return 0;
+    const auto t0 = m.wty.find(w0), t1 = m.wty.find(w1);
+    if (t0 == m.wty.end() || t1 == m.wty.end() || t0->second != t1->second) return 0;
+    if (rows < 2) return 0;
+    return op(b, "gemm_nt_ggml2",
+              { RAD_RANGE("M", 1, std::min<int64_t>(rows, 6)), RAD_INT("K", m.c.n_embd),
+                RAD_INT("N0", n0), RAD_INT("N1", n1), RAD_STR("type", t0->second),
+                RAD_STR("dtype", m.g.dtype) },
+              { w0, w1 }, { x }, { y0, y1 });
+}
+
+/* rmsnorm_rope_roundtrip_store: kv_f (rmsnorm, rope and round trip of the window key) and kv_st
+ * (its scatter into the window cache) in one launch. Zero where not served, or the geometry is
+ * outside the kernel's band (one head, gptj, even head_dim and off, block 32). */
+static rad_op kv_store_rt(RadBuilder* b, const Model& m, int64_t rows, rad_op kv_f, rad_op kv_st,
+                          rad_weight w, rad_buf x, rad_buf y, rad_buf cs) {
+    if (!kv_f || !kv_st || !rad_op_declared(b, "rmsnorm_rope_roundtrip_store")) return 0;
+    const int64_t n = m.c.head_dim, off = n - m.c.rope;
+    if ((n & 1) || off < 0 || (off & 1)) return 0;
+    return fused(b, "rmsnorm_rope_roundtrip_store",
+                 { RAD_RANGE("M", m_lo(rows), rows), RAD_INT("n", n), RAD_F64("eps", m.c.eps),
+                   RAD_INT("n_head", 1), RAD_INT("head_dim", n), RAD_INT("rot", m.c.rope),
+                   RAD_INT("off", off), RAD_STR("mode", "gptj"), RAD_INT("inverse", 0),
+                   RAD_INT("block", 32), RAD_STR("format", "fp8_e4m3"), RAD_STR("scale", "ue8m0"),
+                   RAD_STR("dtype", "bf16") },
+                 { w }, { x, cs }, { y });
+}
+
 /* mhc_collapse (h, pre -> x) then rmsnorm (x, w -> y), as one op. */
 static rad_op collapse_norm(RadBuilder* b, const Model& m, int64_t rows, rad_weight w, rad_buf h,
                             rad_buf pre, rad_buf x, rad_buf y) {
@@ -1957,6 +1993,8 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                      { RAD_RANGE("M", 1, T), RAD_INT("head_dim", hd / 2), RAD_INT("n_head_kv", 1),
                        RAD_INT("block_size", 16), RAD_STR("kv_dtype", "bf16") },
                      {}, { m.kvn }, {});
+        L.kv_fs = kv_store_rt(b, m, T, L.kv_f, L.kv_st, L.kv_norm, m.kv, m.kvn, cs);
+        L.qkv_wave = ggml_wave2(b, m, T, m.xn, L.wq_a, c.q_lora, L.wkv, hd, m.qr, m.kv);
         if (!m.win_bs) {
             m.win_bs = rad_kv_block_size(b, m.win);
             if (m.win_bs < 1) return RAD_E_INVAL;
@@ -4345,20 +4383,32 @@ static void step(RadCtx* x, const RadBatch* batch) {
              * every dispatch in flight; issued after q_b it joins q_b's dispatches and runs under
              * that GEMV instead. The unfused key norm stays beside q_an, which it does not outlast. */
             c_gemm();
-            q_a(); kv_g();
+            /* Slice 122: q_a and kv_g (one K, one GGUF type, both from xn) in one dispatch at the
+             * decode band; the wave op is declared only where it is served. */
+            if (L.qkv_wave && T >= 2 && T <= 6)
+                RAD_ISSUE_N(x, L.qkv_wave, T, brows(m.xn, T), RAD_W(L.wq_a), RAD_W(L.wkv),
+                            brows(m.qr, T), brows(m.kv, T));
+            else {
+                q_a(); kv_g();
+            }
             i_w(); c_work();
             q_an();
             if (!L.kv_f) kv_n();
             i_q(); c_pool();
             q_b();
-            if (L.kv_f) kv_n();
+            if (L.kv_fs)   /* the window key's norm, rope, round trip and cache scatter in one */
+                RAD_ISSUE_N(x, L.kv_fs, T, brows(m.kv, T), RAD_W(L.kv_norm), brows(m.kvn, T),
+                            brows(cs, g.max_ctx), pos, praw(wb->slot_mapping, RAD_I32, T),
+                            kv_cache(m.win, l));
+            else if (L.kv_f)
+                kv_n();
             kv_rope();
             if (!L.src) i_rope();   /* at a source it reads the angles c_tab rewrites */
             c_tail(); c_norm();
             q_rope(); kv_q();
             if (!L.src) i_qq();
             k_gemm(); c_tab();
-            kv_st();
+            if (!L.kv_fs) kv_st();
             k_norm();
             if (L.src) i_rope();
             l_rope(); k_rope();

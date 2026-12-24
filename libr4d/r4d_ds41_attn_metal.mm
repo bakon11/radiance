@@ -56,6 +56,11 @@ struct NormRopeRtA {
     int32_t hd, hrot, off, n, block, fmt, sc, wf32;
     float eps, wadd, mult, sign;
 };
+struct NormRopeStoreA {
+    int64_t x_ld, y_ld, cp, cst, ps, rows, tab_rows, sb, so, sd;
+    int32_t hd, hrot, off, n, block, fmt, sc, wf32, sblock;
+    float eps, wadd, mult, sign;
+};
 struct PoolA {
     int64_t sp, op, pgs;
     int32_t n, ratio, W, has_page;
@@ -98,7 +103,7 @@ struct WalkA {
 enum { P_SCORE, P_CAND, P_TOPK, P_ATTN, P_ATTN_S, P_ATTN_MH, P_ATTN_MH8, P_ROPE, P_ROPE_RT, P_POOL, P_COLLAPSE, P_MIX,
        P_NORM, P_QUANT, P_POST, P_POSTN, P_WALK, P_TOKMAP, P_GATE, P_QRT, P_ENTB, P_ENTF, P_RTR,
        P_VIT, P_PACK, P_SPAN, P_EMB, P_SWIGLU, P_MIX_PART, P_MIX_PART_Q, P_MIX_FIN, P_MIX2,
-       P_NRR, P_COUNT };
+       P_NRR, P_NRS, P_COUNT };
 static const char* const kPipeNames[P_COUNT] = {
     "ds_index_score", "ds_index_candidates", "ds_index_topk", "ds_attn_sparse_sink",
     "ds_attn_sparse_sink_768", "ds_attn_sparse_sink_mh4_768", "ds_attn_sparse_sink_mh8_640", "ds_rope_rows", "ds_rope_rows_roundtrip", "ds_softmax_pool",
@@ -107,7 +112,7 @@ static const char* const kPipeNames[P_COUNT] = {
     "ds_quant_roundtrip", "ds_entry_store_bf16", "ds_entry_store_fp8", "ds_router_scored",
     "ds41_vit_rope2d", "ds41_pack3x3", "ds41_span_rows", "ds_embed_lookup_planes",
     "ds_swiglu_clamped", "ds_mhc_mix_part", "ds_mhc_mix_part_q", "ds_mhc_mix_fin", "ds_mhc_mix_r2",
-    "ds_norm_rope_rows_roundtrip",
+    "ds_norm_rope_rows_roundtrip", "ds_norm_rope_store",
 };
 
 static id<MTLLibrary> g_lib = nil;
@@ -845,6 +850,65 @@ int norm_rope_rt_m(const RadArgs* a, RadStream s) {
     return quant_launch(y, y_ld, M, n, block, fmt, sc, s, "rmsnorm_rope_rt quant");
 }
 
+/* ---------------------------------------------------------------- rmsnorm_rope_roundtrip_store */
+/* rmsnorm_rope_roundtrip and kv_store_bf16 of the row it writes (first half k, second v) in one
+ * launch: the fused kernel's band only (one head, gptj, even head_dim and off, block 32, cache
+ * head_dim n/2). */
+int norm_rope_store_m(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 7) return RAD_E_INVAL;
+    const RadTensor *x = r4d_opt(a, 0), *w = r4d_opt(a, 1), *y = r4d_opt(a, 2),
+                    *cs = r4d_opt(a, 3), *pos = r4d_opt(a, 4), *sm = r4d_opt(a, 5),
+                    *kv = r4d_opt(a, 6);
+    if (!x || !w || !y || !cs || !pos || !sm || !kv) return RAD_E_INVAL;
+    if (x->dtype != RAD_BF16 || y->dtype != RAD_BF16 || sm->dtype != RAD_I32 ||
+        kv->dtype != RAD_BF16)
+        return RAD_E_DTYPE;
+    if (!r4d_contig(w)) return RAD_E_STRIDE;
+    if (w->dtype != RAD_F32 && w->dtype != RAD_BF16) return RAD_E_DTYPE;
+    const long long n = r4d_geti_or(a, "n", 0);
+    if (n <= 0 || n > 16384 || rad_tensor_numel(w) < n) return RAD_E_SHAPE;
+    long long M = 0;
+    const long long x_ld = r4d_rows_pitch(x, n, &M);
+    if (x_ld < 0) return RAD_E_STRIDE;
+    if (M <= 0 || M > INT_MAX) return RAD_E_SHAPE;
+    FzRope r{};
+    int rc = fz_rope_args(a, y, cs, pos, M, &r);
+    if (rc != RAD_OK) return rc;
+    if ((long long)r.hd * (r.pairs / r.half) != n) return RAD_E_SHAPE;
+    const long long block = r4d_geti_or(a, "block", 0);
+    int fmt, sc;
+    if (!fz_quant_fmt(a, &fmt, &sc)) return RAD_E_UNSUPPORTED;
+    if (block < 1 || n % block) return RAD_E_SHAPE;
+    if (!(r.gptj && r.hd == n && (r.hd & 1) == 0 && (r.off & 1) == 0 && block == 32))
+        return RAD_E_SHAPE;
+    if (kv->rank != 4 || kv->shape[1] != 1 || kv->shape[2] < 1 || kv->shape[2] > 65535 ||
+        kv->shape[3] < n || kv->stride[3] != 1 || sm->rank != 1 || rad_tensor_numel(sm) != M)
+        return RAD_E_SHAPE;
+    const float eps = (float)r4d_getf(a, "eps", 1e-6), wadd = (float)r4d_getf(a, "wadd", 0.0);
+    const float mult = (float)r4d_getf(a, "mult", 1.0);
+    const bool wf32 = w->dtype == RAD_F32;
+    void* bufs[7] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    int64_t offs[7] = {0, 0, 0, 0, 0, 0, 0};
+    if (!mslice_t(x, &bufs[0], &offs[0], "norm_rope_store") ||
+        !mslice_t(w, &bufs[1], &offs[1], "norm_rope_store") ||
+        !mslice_t(y, &bufs[2], &offs[2], "norm_rope_store") ||
+        !mslice_t(cs, &bufs[3], &offs[3], "norm_rope_store") ||
+        !mslice_t(pos, &bufs[4], &offs[4], "norm_rope_store") ||
+        !mslice_t(sm, &bufs[5], &offs[5], "norm_rope_store") ||
+        !mslice_t(kv, &bufs[6], &offs[6], "norm_rope_store"))
+        return RAD_E_STRIDE;
+    NormRopeStoreA na{};
+    na.x_ld = x_ld; na.y_ld = y->stride[0]; na.cp = r.cp; na.cst = r.cst; na.ps = r.ps;
+    na.rows = M; na.tab_rows = r.tab_rows;
+    na.sb = kv->stride[0]; na.so = kv->stride[2]; na.sd = kv->stride[3];
+    na.hd = r.hd; na.hrot = r.half; na.off = r.off; na.n = (int)n;
+    na.block = (int)block; na.fmt = fmt; na.sc = sc; na.wf32 = wf32 ? 1 : 0;
+    na.sblock = (int)kv->shape[2];
+    na.eps = eps; na.wadd = wadd; na.mult = mult; na.sign = r.sign;
+    return mrun(P_NRS, "norm_rope_store", s, bufs, offs, 7, &na, sizeof na, true,
+                (uint32_t)M, 1, 256);
+}
+
 /* ---------------------------------------------------------------- rope_rows_roundtrip */
 int rope_rows_rt_m(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
@@ -1107,6 +1171,9 @@ extern "C" int r4d_rad_rmsnorm_rope_roundtrip(const RadArgs* a, RadStream s) {
 }
 extern "C" int r4d_rad_rope_rows_roundtrip(const RadArgs* a, RadStream s) {
     return rope_rows_rt_m(a, s);
+}
+extern "C" int r4d_rad_rmsnorm_rope_roundtrip_store(const RadArgs* a, RadStream s) {
+    return norm_rope_store_m(a, s);
 }
 extern "C" int r4d_rad_mhc_collapse_rmsnorm(const RadArgs* a, RadStream s) {
     return mhc_collapse_norm_m(a, s);

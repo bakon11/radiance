@@ -1116,6 +1116,73 @@ struct DsNormRopeRtA {
     }
 }
 
+/* rmsnorm_rope_roundtrip_store: ds_norm_rope_rows_roundtrip above and kv_store_bf16's scatter of
+ * the finished row (its first half k, its second v) into the paged cache at slot_mapping, in one
+ * launch: the same row sum, rope pair and quant block, so the row and every stored word are the
+ * two kernels' bytes. */
+struct DsNormRopeStoreA {
+    long x_ld, y_ld, cp, cst, ps, rows, tab_rows, sb, so, sd;
+    int hd, hrot, off, n, block, fmt, sc, wf32, sblock;
+    float eps, wadd, mult, sign;
+};
+[[kernel]] void ds_norm_rope_store(device const ushort* x [[buffer(0)]],
+                                   device const void* w [[buffer(1)]],
+                                   device ushort* y [[buffer(2)]],
+                                   device const float* cs [[buffer(3)]],
+                                   device const int* pos [[buffer(4)]],
+                                   device const int* sm [[buffer(5)]],
+                                   device ushort* kv [[buffer(6)]],
+                                   constant DsNormRopeStoreA* a [[buffer(7)]],
+                                   uint rowg [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+    const long row = (long)rowg;
+    if (row >= a->rows) return;
+    const long n = a->n;
+    const device ushort* xr = x + row * a->x_ld;
+    device ushort* yr = y + row * a->y_ld;
+    float ss = 0.0f;
+    for (long i = (long)tid; i < n; i += 256) {
+        const float v = ds_bf(xr[i]);
+        ss = ss + v * v;
+    }
+    threadgroup float wsum[8];
+    const float wv = ds_wave_sum(ss);
+    if ((tid & 31u) == 0) wsum[tid >> 5] = wv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (int q = 0; q < 8; ++q) total = total + wsum[q];
+    const float rstd = 1.0f / sqrt(total / (float)n + a->eps);
+    const device float* wf = (const device float*)w;
+    const device ushort* wb = (const device ushort*)w;
+    const long p = pos[row * a->ps];
+    const bool pv = p >= 0 && p < a->tab_rows;
+    const int slot = sm[row];
+    const long blk = (long)slot / a->sblock, soff = (long)slot % a->sblock;
+    const long cb = blk * a->sb + soff * a->so;
+    for (long i = (long)tid; i < n; i += 256) {
+        const float v = ds_bf(xr[i]);
+        const float g = a->wf32 ? wf[i] : ds_bf(wb[i]);
+        const uint32_t h = (uint32_t)f2bf_nq(v * rstd * (g + a->wadd) * a->mult);
+        const uint32_t hp = (uint32_t)simd_shuffle_xor(h, (ushort)1);
+        float vn = ds_bf((u16)h);
+        const int hh = (int)i / a->hd, d = (int)i - hh * a->hd - a->off;
+        if (pv && d >= 0 && d < 2 * a->hrot) {
+            const int pi = d >> 1;
+            const bool is_a = (d & 1) == 0;
+            const float c = cs[p * a->cp + (long)pi * a->cst];
+            const float sn = a->sign * cs[p * a->cp + (long)(a->hrot + pi) * a->cst];
+            const float va = is_a ? vn : ds_bf((u16)hp), vb = is_a ? ds_bf((u16)hp) : vn;
+            vn = ds_bf(is_a ? ds_bf16(va * c - vb * sn) : ds_bf16(va * sn + vb * c));
+        }
+        float af = fabs(vn);
+        af = (af == af) ? af : 0.0f;
+        const float amax = ds_xor_maxf((u32)a->block, af);
+        const ushort yb = ds_bf16(ds_roundtrip(vn, ds_block_scale(amax, a->fmt, a->sc), a->fmt));
+        yr[i] = yb;
+        if (slot >= 0) kv[cb + i * a->sd] = yb;
+    }
+}
+
 /* ===================================================== softmax_pool */
 struct DsPoolA {
     long sp, op, pgs;

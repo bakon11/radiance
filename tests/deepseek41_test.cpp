@@ -1541,8 +1541,11 @@ TEST(ds41_fused_window_key_op_is_issued_right_behind_q_b_so_it_runs_under_that_g
             const auto& is = s.steps[0]->issues;
             for (const auto& L : deepseek41::models[rank]->layers) {
                 if (!L.kv_f) continue;
+                /* Slice 122 folds kv_store into the fused key op where it is served: that op is
+                 * the one behind q_b then, and no kv_f issue remains. */
+                const rad_op want = L.kv_fs ? L.kv_fs : L.kv_f;
                 for (size_t i = 0; i < is.size(); ++i) {
-                    if (is[i].op != L.kv_f) continue;
+                    if (is[i].op != want) continue;
                     REQUIRE(i > 0);
                     CHECK_EQ(is[i - 1].op, L.q_b);
                     ++seen;

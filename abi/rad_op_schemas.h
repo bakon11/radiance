@@ -357,6 +357,11 @@ static const RadParamSpec kRadSp_305[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_
 static const RadParamSpec kRadSp_306[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("mult"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_307[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("hc"), RAD_SP_F("scale"), RAD_SP_S("dtype") };
 
+/* Slice 122: two GGUF linears of one M, K and type in one launch, and the window key's norm, rope,
+ * round trip and cache scatter in one launch (DeepSeek-V4.1 decode glue). */
+static const RadParamSpec kRadSp_gemm_nt_ggml2[] = { RAD_SP_I("M"), RAD_SP_I("K"), RAD_SP_I("N0"), RAD_SP_I("N1"), RAD_SP_S("type"), RAD_SP_S("dtype") };
+static const RadParamSpec kRadSp_norm_rope_store[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_F("eps"), RAD_SP_I("n_head"), RAD_SP_I("head_dim"), RAD_SP_I("rot"), RAD_SP_I("off"), RAD_SP_S("mode"), RAD_SP_I("inverse"), RAD_SP_I("block"), RAD_SP_S("format"), RAD_SP_S("scale"), RAD_SP_S("dtype"), RAD_SP_FO("wadd"), RAD_SP_FO("mult") };
+
 static const RadOperandSpec kRadSo_0[] = { RAD_SO_IN("a"), RAD_SO_IN("b"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_1[] = { RAD_SO_IO("x"), RAD_SO_IN("a"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_2[] = { RAD_SO_IN("x"), RAD_SO_OUT("y") };
@@ -744,6 +749,8 @@ static const RadOperandSpec kRadSo_wres_r_hi8_dual[] = { RAD_SO_IN("s"), RAD_SO_
 static const RadOperandSpec kRadSo_gdp_gn_hi8[] = { RAD_SO_IN("z"), RAD_SO_IN("o"), RAD_SO_WGT("w"), RAD_SO_OUT("q"), RAD_SO_OUT("scale"), RAD_SO_OUTO("out_bf16") };
 static const RadOperandSpec kRadSo_wres_w[] = { RAD_SO_IN("u"), RAD_SO_INO("u2"), RAD_SO_WGT("w"), RAD_SO_WGT("ret"), RAD_SO_IO("s") };
 static const RadOperandSpec kRadSo_ar_wres_wr_hi8[] = { RAD_SO_IN("u"), RAD_SO_INO("u2"), RAD_SO_WGT("w"), RAD_SO_WGT("ret"), RAD_SO_IO("s"), RAD_SO_WGT("r0"), RAD_SO_WGT("w0"), RAD_SO_OUT("q0"), RAD_SO_OUT("s0"), RAD_SO_OUTO("y0"), RAD_SO_WGTO("r1"), RAD_SO_WGTO("w1"), RAD_SO_OUTO("q1"), RAD_SO_OUTO("s1"), RAD_SO_OUTO("y1") };
+static const RadOperandSpec kRadSo_gemm_nt_ggml2[] = { RAD_SO_IN("a"), RAD_SO_WGT("b0"), RAD_SO_WGT("b1"), RAD_SO_OUT("y0"), RAD_SO_OUT("y1") };
+static const RadOperandSpec kRadSo_norm_rope_store[] = { RAD_SO_IN("x"), RAD_SO_WGT("w"), RAD_SO_OUT("y"), RAD_SO_IN("cos_sin"), RAD_SO_IN("positions"), RAD_SO_IN("slot_mapping"), RAD_SO_IO("kv_cache") };
 
 /* Anima flow_sampler op schema. */
 static const RadOperandSpec kRadSo_343[] = { RAD_SO_IN("v"), RAD_SO_IN("sigma"), RAD_SO_IN("sigma_next"), RAD_SO_IN("sigma_prev"), RAD_SO_IN("sigma_prev2"), RAD_SO_IN("cfg"), RAD_SO_IN("pair"), RAD_SO_IN("lane"), RAD_SO_IN("flags"), RAD_SO_IN("seed"), RAD_SO_IN("sampler"), RAD_SO_IN("step"), RAD_SO_IN("cu_seqlens"), RAD_SO_IO("state"), RAD_SO_IO("hist"), RAD_SO_IOO("preview") };
@@ -914,6 +921,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "gemm_nt_bias", RAD_SCH_ARR(kRadSp_86), RAD_SCH_ARR(kRadSo_99), "gemm_nt with a per-column bias added in f32, rounded to y's dtype; then, optionally, `act` of that (\\\"gelu\\\" exact, \\\"gelu_tanh\\\" the tanh approximation, \\\"lrelu\\\" leaky ReLU at slope 0.2, \\\"lrelu001\\\" at torch's default 0.01, \\\"mish\\\", \\\"sigmoid\\\", \\\"none\\\"), rounded; then `res` added, rounded. Each step is what a separate tensor would hold." },
     { "gemm_nt_f32", RAD_SCH_ARR(kRadSp_87), RAD_SCH_ARR(kRadSo_98), "BF16 activations times F32 or BF16 weights, F32 accumulation and output; preserves routing and index gate precision." },
     { "gemm_nt_ggml", RAD_SCH_ARR(kRadSp_88), RAD_SCH_ARR(kRadSo_100), "y = a . w^T with w llama.cpp's own blocks of GGUF type `type` (\\\"iq1_s\\\", \\\"q6_K\\\", ...), relayouted from the type's planes at load: each row dequantised as llama.cpp does, f32 dot in index order, rounded once to dtype. A float [N, K] w is the logical form." },
+    { "gemm_nt_ggml2", RAD_SCH_ARR(kRadSp_gemm_nt_ggml2), RAD_SCH_ARR(kRadSo_gemm_nt_ggml2), "two gemm_nt_ggml of one M, K and type in one launch: y0 = a . b0^T at N0 and y1 = a . b1^T at N1, each slice's bytes gemm_nt_ggml's row for it alone at that M. DeepSeek-V4.1 decode's q_a and wkv pair (slice 122)." },
     { "gemm_nt_multi", RAD_SCH_ARR(kRadSp_254), RAD_SCH_ARR(kRadSo_286), "up to three gemm_nt at one M, K and dtype in one launch: y<i> = a<src<i>> @ b<i>^T, each slice's bytes those gemm_nt gives that linear alone at that M." },
     { "gemm_nt_q", RAD_SCH_ARR(kRadSp_89), RAD_SCH_ARR(kRadSo_101), "gemm_nt with quantised operands. The group sub-sum is accumulated from the raw codes and scaled once per group, which is what an int8 or fp8 WMMA kernel does. Scale streams are [rows, groups] or [rows]; an mxfp4 weight's u8 scale stream is read as OCP e8m0." },
     { "gemm_nt_q_bias", RAD_SCH_ARR(kRadSp_90), RAD_SCH_ARR(kRadSo_102), "gemm_nt_q with a per-column bias." },
@@ -1123,6 +1131,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "rmsnorm_quant_i8", RAD_SCH_ARR(kRadSp_185), RAD_SCH_ARR(kRadSo_206), "RMS norm and the per-row int8 quantiser the w4a8 skinny GEMM reads, in one pass; with a residual the norm is of residual + x (+ a post-norm of x, x a scalar), stored back." },
     { "rmsnorm_quant_i8g", RAD_SCH_ARR(kRadSp_185), RAD_SCH_ARR(kRadSo_206), "rmsnorm_quant_i8 with quant_act_i8g's quantiser on its pass: row-major int8 codes and an f32 scale per (row, 128 columns); byte-identical to the chain ending in quant_act_i8g. out_bf16 may be x's own buffer." },
     { "rmsnorm_rope_roundtrip", RAD_SCH_ARR(kRadSp_187), RAD_SCH_ARR(kRadSo_207), "rmsnorm (x, w -> y), then rope_rows over y, then quant_roundtrip over y: y as the three ops leave it, each step rounded to dtype where that op stores. n = n_head * head_dim. A key normalised, rotated and quantise-dequantised before its cache (DeepSeek-V4.1)." },
+    { "rmsnorm_rope_roundtrip_store", RAD_SCH_ARR(kRadSp_norm_rope_store), RAD_SCH_ARR(kRadSo_norm_rope_store), "rmsnorm_rope_roundtrip (x, w -> y, cos_sin, positions) and then kv_store of the y it wrote -- its first n/2 columns k, its second n/2 v, into kv_cache at slot_mapping (block_size the cache's) -- in one launch: y and every stored word the two ops' bytes. DeepSeek-V4.1 decode's window key (slice 122)." },
     { "rmsnorm_rows", RAD_SCH_ARR(kRadSp_2), RAD_SCH_ARR(kRadSo_204), "rmsnorm, for rows a model declares in thousands (the head norms over head_dim)." },
     { "rope", RAD_SCH_ARR(kRadSp_188), RAD_SCH_ARR(kRadSo_208), "Rotary embedding in place over the q and k heads of a fused [q|k|v] row; the v heads are left alone. `mode` is \\\"neox\\\" or \\\"gptj\\\", or a multi-component form: \\\"mrope\\\" (contiguous `sections` of frequencies, one ladder), \\\"imrope\\\" (Qwen3-VL's interleaved sections) or \\\"axial\\\" (contiguous sections, each on its own ladder -- a 2-D rotary). `positions` is [M], or [C, M] component-major for a multi-component mode; with [M] every component is that one. An f32 `positions` holds the positions as they are (fractional coordinates), an integer one integers. `scale` divides the position; `rotary_dim` is optional and defaults to head_dim. `llama3_*` applies Llama 3's frequency scaling (factor, low and high frequency factors, the original length)." },
     { "rope_rows", RAD_SCH_ARR(kRadSp_188), RAD_SCH_ARR(kRadSo_208), "rope, for a model that wants the per-(token, pair) angles form at prefill row counts." },

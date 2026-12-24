@@ -1784,19 +1784,21 @@ GG_WARR_KERNEL(gg_warr_m4_f32, 4, true)
 GG_WARR_KERNEL(gg_warr_m5_f32, 5, true)
 GG_WARR_KERNEL(gg_warr_m6_f32, 6, true)
 
-/* Eight same-shape projection rows (attn_output_a.g0..g7) in one dispatch. Pointers are GPU
+/* Projection rows in one dispatch, up to eight: same M, K and type, each its own N (`nn[g]`, 0
+ * for an unused slot), output pitch (`yl[g]`) and weight / output pointer. Pointers are GPU
  * addresses in the model/arena buffers, passed by value; every row runs the same gg_warr_row. */
-struct GgG8Args { long x_ld, w_ld, y_ld, M, N, K, type; ulong xp[8], wp[8], yp[8]; };
+struct GgG8Args { long x_ld, w_ld, y_ld, M, N, K, type; long nn[8], yl[8]; ulong xp[8], wp[8], yp[8]; };
 #define GG_G8_KERNEL(NAME, MM, OUT)                                                         \
 kernel void NAME(constant GgG8Args* a [[buffer(0)]],                                      \
                  uint grp [[threadgroup_position_in_grid]],                               \
                  uint lane [[thread_position_in_threadgroup]]) {                           \
-    const uint g = grp / (uint)a->N, n = grp - g * (uint)a->N;                             \
-    if (g >= 8u || n >= (uint)a->N) return;                                                \
+    uint g = 0, n = grp;                                                                   \
+    for (; g < 8u; ++g) { const uint e = (uint)a->nn[g]; if (n < e) break; n -= e; }        \
+    if (g >= 8u) return;                                                                   \
     const device ushort* x = (const device ushort*)(ulong)a->xp[g];                       \
     const device uchar* w = (const device uchar*)(ulong)a->wp[g];                          \
     device void* y = (device void*)(ulong)a->yp[g];                                        \
-    gg_warr_type_t<MM, OUT>(x, w + (long)n * a->w_ld, y, a->x_ld, a->y_ld, (int)a->K,     \
+    gg_warr_type_t<MM, OUT>(x, w + (long)n * a->w_ld, y, a->x_ld, a->yl[g], (int)a->K,     \
                             (int)a->type, n, lane);                                        \
 }
 GG_G8_KERNEL(gg_g8_m2_bf16, 2, false)
