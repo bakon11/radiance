@@ -1,6 +1,6 @@
 # 118 — prefix cache: why `cache 0` on long prompts (priority)
 
-**Status:** ready
+**Status:** done
 **Size:** S–M · **Base:** `mac/metal` @ `b1136437` · **Branch:** `night/118-prefix-cache`
 **Mac flag:** host-only until `/home/don/.hermes/cache/scratch/mac_free_117` exists.
 **Deadline: report + push by 13:30 CST.**
@@ -44,3 +44,25 @@ Config: `prefix-resume: nearest`, `checkpoint-interval: 12288`, `max-num-seqs: 4
   leave it alone; TF parked (no `kill -CONT`); AMD `:8010` untouched; gate env as 103; codeberg
   504 → retry push.
 - Long-context test prompts: build from a repeated text, keep the serve's qpre=maxq=0 for timing.
+
+**Result:** three causes, two fixed. (1) `checkpoint-interval: 12288` is coarser than the
+turns Hermes sends: `prefix-resume: nearest` can only resume at a committed checkpoint and a
+prompt under 12,288 tokens — or a prefill a 30 s abort kills before the first boundary — has
+none. Engine evidence on `:8020`: `admit 3: prefix hit of 8388 tokens reuses nothing -- no
+snapshot at or below it` (grown A2), `admit 5: prefix hit of 6144 tokens reuses nothing`
+(resend of an aborted 15,482-token B). Set `checkpoint-interval: 6144` (one chunk) →
+A2 cache 0 → **8368**, B2 cache 0 → **6144** (17.13 → 2.26 s and 42.02 → 32.52 s on the same
+loaded serve). (2) The `(cache N)` the log prints (and usage/timings) was 0 for every
+request aborted before its first token: `timings_of` skipped `cache_n` when
+`t_first_token_ns() < 0` and `n_cached()` is only set when the prompt fully places
+(`set_prompt_stats`). `Sink::cached_tokens()` falls back to `progress_cached()` and is counted
+before the gate → the replay's 3 s abort of a grown prompt logs `prompt=23431 (cache 8384)
+gen=0 ttft=- finish=abort`; every `(cache 0)` line in the morning log was such an abort.
+(3) Mac-only: once per boot the expert-slab KV loan (`engine.cpp` `drop_clean`) drops
+resident cache entries above the loan mark (`kv_dropped_tokens{from=vram,why=reserve} 10602`
+= 5301 entries, `0 entries and 3 snapshot(s) nothing could hit given up`); A3 hit only 10
+tokens after that drop, A4 then hit **8384** again. Outputs unchanged (A ok, A2 done, B2 ok,
+A3 again both runs; 5/6 battery rows byte-identical to the Dec 22 golden, `doc` wording drift
+as 117/112). `rad_suite_server` 591516 checks / 472 cases, `rad_suite_sched` 568993 / 443;
+auto checkpoint slots 36 → 40 (227.96 → 253.28 MiB pinned host). Gate PASS on final tip;
+report `docs/reports/118-prefix-cache.md`; branch `night/118-prefix-cache`; no merge.
