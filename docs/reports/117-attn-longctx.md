@@ -156,7 +156,8 @@ byte-identical. Earlier pair b3/s3 (before the `part <= 0` wiring fix) is supers
   `build-host` dir was recreated after the repo path move to `/home/don/llms/models/...`, then
   the gate passed). Earlier gate records: `d1894663fe644410` on `ca6a7b45`,
   `79a3e49b7a2a2b94` on `38324179` (pre-review).
-- Final docs gate digest in the last line of this file after the report/task/MEMORY gate.
+- Final report/task/MEMORY gate **`7f4625b92bfdb41d` PASS** on `ff2a4783` (38.0 s, 3 steps: build-host,
+  build-mac 7.7 s, smoke-mac `radiance-on-mac-ok`).
 - TF `:8000` Radiance daily left untouched; AMD `:8010` untouched; `:8020` killed after every
   batch; no merge.
 - Remaining for a future slice: `index_score` prefill rows still use `grid.y = 1` (M>16 headroom

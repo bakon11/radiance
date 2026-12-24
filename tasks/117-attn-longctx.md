@@ -81,5 +81,6 @@ hashes same except `doc` session drift (1ac81e4f→5e20b59d, acc 86→90, pre-ex
 cliff so the base already uses the bitset path; wider live widths show the 22,000× serial gap
 in the bench. Earlier b3/s3 pair (pre-wiring fix) is superseded; its decode win was topk alone.
 Code gate **`8dc8904350cb3ada` PASS** on `6b7c7593` (after recreating `build-host` post repo
-path move; ccache `__FILE__` text/quant/recipe objects rebuilt `CCACHE_DISABLE=1`). Report
+path move; ccache `__FILE__` text/quant/recipe objects rebuilt `CCACHE_DISABLE=1`); final
+report/task/MEMORY gate **`7f4625b92bfdb41d` PASS** on `ff2a4783`. Report
 `docs/reports/117-attn-longctx.md`; branch `night/117-attn-longctx`; no merge.
