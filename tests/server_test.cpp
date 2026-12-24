@@ -2535,6 +2535,20 @@ TEST(a_sink_keeps_the_first_placements_prompt_counts) {
     CHECK_EQ(s.n_cached(), 90000);
 }
 
+/* A request aborted before its first token never places its prompt, so set_prompt_stats never
+ * runs: the hit the admission already reported is what its closing log line must print. */
+TEST(a_sink_reports_the_admissions_hit_before_the_prompt_places) {
+    Sink s;
+    CHECK_EQ(s.cached_tokens(), 0);
+    s.set_prompt_progress(6144, 34500, 6144);     /* admitted on a 6144-token prefix hit */
+    CHECK_EQ(s.n_cached(), 0);
+    CHECK_EQ(s.cached_tokens(), 6144);
+    s.set_prompt_stats(34500, 6144);              /* placed: the placed count takes over */
+    CHECK_EQ(s.cached_tokens(), 6144);
+    s.set_prompt_progress(34000, 34500, 0);       /* a later recompute's progress does not win */
+    CHECK_EQ(s.cached_tokens(), 6144);
+}
+
 /* A request the scheduler refuses gets id 0 and a failed sink, so the HTTP thread waiting on the
  * sink answers instead of hanging. An empty prompt is refused before the scheduler reads any
  * state, so an uninitialised one serves. */

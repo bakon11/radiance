@@ -500,7 +500,7 @@ struct UsageOut {
  * earliest choice's start to the latest choice's end; preempted_ms is the longest any choice was
  * preempted. */
 struct TimingsOut {
-    bool    valid = false;       /* some choice produced a token; nothing is reported otherwise */
+    bool    valid = false;       /* some choice produced a token; timing fields are 0/null otherwise (cache_n is still reported) */
     int64_t prompt_n = 0, cache_n = 0;
     double  prompt_ms = -1.0;    /* < 0: the engine did not report the admission */
     int64_t predicted_n = 0;

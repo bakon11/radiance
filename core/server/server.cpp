@@ -1177,11 +1177,14 @@ TimingsOut Server::timings_of(const Sink* const* sinks, size_t n, int64_t receiv
         t.predicted_n      += produced;
         t.draft_n          += s.n_drafted();
         t.draft_n_accepted += s.n_draft_accepted();
+        /* Before the first-token gate: a request a client aborts mid-prefill never places its
+         * prompt (set_prompt_stats), so its prefix hit is only in the progress stats; the closing
+         * log line reports it instead of a false 0. */
+        t.cache_n += s.cached_tokens();
         const int64_t tf = s.t_first_token_ns();
         if (tf < 0) continue;
         preempted = std::max(preempted, s.preempted_ns());   /* first: it orders t_last below */
         t.valid = true;
-        t.cache_n  += s.n_cached();
         t.prompt_n += s.n_prompt() - s.n_cached();
         if (produced > 1) t.decode_n += produced - 1;
         const int64_t t0 = s.t_start_ns(), ta = s.t_admitted_ns();
@@ -1281,7 +1284,7 @@ void Server::record(const OaiRequest& r, const std::vector<Generation>& gens, Fi
     RAD_LOG_AT(quiet ? Log::Debug : Log::Info,
                "req %s done%s finish=%s prompt=%lld (cache %lld) gen=%lld%s %s%s %.2fs",
                r.id.c_str(), from_peer(r.peer).c_str(), finish_reason_oai(overall),
-               (long long)n_prompt, (long long)(t.valid ? t.cache_n : 0), (long long)n_gen,
+               (long long)n_prompt, (long long)t.cache_n, (long long)n_gen,
                reason, ttft_s, rate_s, e2e);
 }
 

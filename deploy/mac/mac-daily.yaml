@@ -32,7 +32,7 @@ models:
     spec-ngram: 0
     draft-hybrid: on
     draft-expert-placement: auto   # Mac: drafter experts fit the card under expert_tiered; AMD daily pins them to host (host) for its full 4 cards
-    checkpoint-interval: 12288
+    checkpoint-interval: 6144   # one max-num-batched-tokens chunk: a prefill aborted before 12288 still keeps its last chunk's checkpoint (118)
     expert-profile: /Users/hlabs1/ai/models/radiance-ds41/xstats/expert-stats.json
     expert-pin-top: 0.20
     debug-placement: true  # Mac: same as the accepted mac86 config; prints the placement table at startup
