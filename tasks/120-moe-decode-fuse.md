@@ -31,3 +31,21 @@ Estimate **−3 to −5 ms/step**.
 - Commit as you go (cuts happen). Push: `GIT_ASKPASS=$HOME/.config/codeberg/git-askpass.sh GIT_TERMINAL_PROMPT=0 git push -u fork night/120-moe-decode-fuse`; Harbor denies `-f` — if non-ff, delete remote branch then push `-u`.
 - Gate: `cd <worktree> && CCACHE_BASEDIR=$PWD CCACHE_NOHASHDIR=1 CMAKE_ARGS="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache" bun /home/don/llms/research/harbor/workflow/src/cli.ts gate radiance-mac --json` (ccache `__FILE__` quirk: rebuild text/quant/recipe test objs with `CCACHE_DISABLE=1`).
 - Harness: `~/.hermes/skills/software-development/harbor-gate-workflow/references/mac-harness.md`.
+
+**Result:** landed TF's `gu_reduce` half as the gated gate_up slot GEMV (`gg_dec_moe_gated_iq2/iq3`
+in `libr4d/r4d_ds41_ggml_dec.metal`; op `moe_gemm_ggml_gated`, `M 1..6`, issued in `MoeQ::pass`
+when `rows <= 6 && rows*k < 4*ne`, i.e. the 116 sparse decode band, in place of `moe_gemm_ggml`
+(gate_up) + `swiglu_clamped`; the grid halves to `ceil(N/2/16)` and each threadgroup dots 16 gate
+and the 16 up rows of its slot, rounds both to bf16 and applies the clamped SwiGLU): **bit-exact**
+(row bench 0/82944 outputs differ for iq2 and iq3; six battery contents byte-identical to base,
+`draft_n`/`draft_n_accepted` 200/88 both sides, no re-pin). Row bench at T=36/ne=384 (6 cnt1 + 15
+cnt2): iq2 0.3180 → 0.2889 ms (**1.10×**), iq3 0.3443 → 0.3154 ms (**1.09×**) = **−1.16 ms/step**
+predicted (40 trunk calls); paired quiet battery (`~/m120/warm` b1/s1 b2/s2, `:8020` killed, daily
+`:8000` idle vq=0, TF q 0/0/0/0): doc 43.25 → 43.39 tok/s (predicted_ms −0.32 %, −9.4 ms over 44
+steps = −0.21 ms/step), code −0.24 %, haiku/17x23/hello flat, prefill parity — only the kernel
+delta lands because the removed launch was already overlapped. `down_reduce_combpost`
+(`gg_dec_down_combpost` + `moe_gather_combpost` row/schema) is landed and bit-exact (0/122880 out,
+0/30720 y) but **0.66×** at T=6 (one threadgroup a row = 6 TGs cannot hide the gather's memory
+latency) → recorded + dropped, not wired. kbench rows_ggml 22/22, rec78 40/40, rec91c_attn_m3
+56/56, rec91c_attn 144/144, rec113_dec256 8/8, rec116_slots 8/8 (worst 7.785e-05). Gate
+**`bc64cb96af46bae4` PASS** on `8c1f86e0`; report `docs/reports/120-moe-decode-fuse.md`; no merge.
