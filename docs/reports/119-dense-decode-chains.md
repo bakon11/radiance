@@ -128,8 +128,9 @@ and 20:35:14–20:35:53 (pair 2); `~/m119/warm/pair119.log`.
 
 ## Gate
 
-- Code gate **`9bff9912196b26ad` PASS** on `e026e198`;
-  report/task/MEMORY final gate `__REPORT_GATE__` PASS on `__REPORT_SHA__`.
+- Code gate **`9bff9912196b26ad` PASS** on `e026e198` (build-host 22.3 s, build-mac 5.8 s,
+  smoke-mac 0.15 s `radiance-on-mac-ok`); report/task/MEMORY final gate
+  **`f7937bea1948b8c4` PASS** on `09d96a0f` (27.1 s).
 - Host build + tests (177/177; the ccache `__FILE__` text/quant/recipe objects rebuilt with
   `CCACHE_DISABLE=1`, no repo change), Mac build (`scripts/mac/mac-build.sh`), smoke
   `radiance-on-mac-ok`.

@@ -52,5 +52,5 @@ and was dropped. kbench: rows_ggml 22/22, rec78 40/40, rec91c_attn_m3 56/56, rec
 -7.4 %)** on all six rows; 4 contents identical, `code`/`doc` re-pinned (`c2f6cbc4`,
 `45578d2c`) and deterministic, which moves DSpark acceptance (code steps 30->36) so raw tok/s
 is doc 43.02->44.06 (+2.4 %), code 61.62->55.49 (-10.0 %); prefill parity (doc 2495.8 vs
-2500.7 ms). Gate **GATE_PLACEHOLDER PASS**; report `docs/reports/119-dense-decode-chains.md`;
+2500.7 ms). Gate **`f7937bea1948b8c4` PASS** on `09d96a0f` (code gate `9bff9912196b26ad` PASS on `e026e198`); report `docs/reports/119-dense-decode-chains.md`;
 branch `night/119-dense-decode-chains`; no merge.
