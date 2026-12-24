@@ -105,6 +105,15 @@ the slab after the loan).
   drops "clean" entries without waiting for their host writeback; a host copy would make the
   later turn restore instead of recompute.
 
+## Gate
+
+`a95d591c31b346f4` **PASS** on `473f6669`: build-host 21.7 s (201 + 196 ctest cases, one
+skipped `declare_matrix_test`), build-mac 5.5 s, smoke-mac `radiance-on-mac-ok`. (The first
+run was cut mid-gate by the repo move to `/home/don/llms/models/research/radiance-mac`; the
+build-host CMake cache path was rewritten, then PASS. `CCACHE_DISABLE=1` used as in 117 to
+avoid the text/quant/recipe `__FILE__` failures.) Gate env: `CCACHE_BASEDIR=$PWD
+CCACHE_NOHASHDIR=1`.
+
 ## Artifacts
 
 `~/.hermes/cache/scratch/m118/`: `replay118.py`, `base.json`, `fix.json`, `a4.json`,

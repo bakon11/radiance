@@ -64,5 +64,5 @@ resident cache entries above the loan mark (`kv_dropped_tokens{from=vram,why=res
 tokens after that drop, A4 then hit **8384** again. Outputs unchanged (A ok, A2 done, B2 ok,
 A3 again both runs; 5/6 battery rows byte-identical to the Dec 22 golden, `doc` wording drift
 as 117/112). `rad_suite_server` 591516 checks / 472 cases, `rad_suite_sched` 568993 / 443;
-auto checkpoint slots 36 → 40 (227.96 → 253.28 MiB pinned host). Gate PASS on final tip;
+auto checkpoint slots 36 → 40 (227.96 → 253.28 MiB pinned host). Gate `a95d591c31b346f4` PASS on `473f6669` (final tip re-gated);
 report `docs/reports/118-prefix-cache.md`; branch `night/118-prefix-cache`; no merge.
