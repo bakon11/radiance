@@ -87,5 +87,5 @@ Code gate **`8dc8904350cb3ada` PASS** on `6b7c7593` (after recreating `build-hos
 path move; ccache `__FILE__` text/quant/recipe objects rebuilt `CCACHE_DISABLE=1`); final
 report/task/MEMORY gate **`7f4625b92bfdb41d` PASS** on `ff2a4783`. Review2: rebased onto
 `mac/metal` `e971d31d` (112/113/118 merged); code gate **`9603910390bf7ddd` PASS** on `06e07f87`;
-report/task/MEMORY final gate digest appended after the docs gate. Report
+report/task/MEMORY final gate **`c578999efeb56cfc` PASS** on `cb1d6e5a`. Report
 `docs/reports/117-attn-longctx.md`; branch `night/117-attn-longctx`; no merge.
