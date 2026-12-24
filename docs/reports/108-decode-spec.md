@@ -78,3 +78,10 @@ Haiku predicted_ms: baseline 1166.1 (base2 1130.7), ngram16 947.3, spec-off 957.
 - `MEMORY.md` (one slice line)
 - No change to `deploy/mac/mac-daily.yaml` (or any code); no kbench, no Mac rebuild for the A/B
   (binary sha256 `0a108b14…` = `~/ai/src/radiance-mac/build/bin/radiance`).
+
+## Gate
+
+Report/task/MEMORY commit `319355c1` gate **`6cb2880a741ce2fa` PASS** (174.3 s, 3 steps:
+build-host, build-mac, smoke-mac `radiance-on-mac-ok`; first attempt hit only the known ccache
+`__FILE__` tests text/quant/recipe, 4 objects incl. `front_test` rebuilt `CCACHE_DISABLE=1`,
+no repo change; fast 201 + unit 196 tests pass, `declare_matrix_test` skipped). No merge.

@@ -62,4 +62,7 @@ haiku 23.0 vs 18.9 but loses every other row (code 23.0, doc 20.9, 17x23 23.2, 2
 also gates doc at ewma 1.25 → 21.4; not committable without a longer warm. Verdict: no change.
 Report `docs/reports/108-decode-spec.md`; artifacts `~/m108` (Mac) and
 `~/.hermes/cache/scratch/m108` (host). No code/config touched → kbench not re-run; gate on the
-report commit: GATE_PENDING.
+report commit `319355c1`: **`6cb2880a741ce2fa` PASS** (174.3 s, 3 steps, smoke
+`radiance-on-mac-ok`; first attempt known ccache `__FILE__` tests, 4 objects incl. `front_test`
+rebuilt `CCACHE_DISABLE=1`, no repo change; 201 fast + 196 unit pass, `declare_matrix_test`
+skipped). No merge.
