@@ -8,7 +8,7 @@ this kernel mix. Three families landed, all exact: a fused `rmsnorm_rope_roundtr
 (3 launches → 1, −100), one-launch `moe_scatter` at decode T (−86) and the DS41
 `moe_scatter_inv` / `moe_gather_inv` path (−80). Branch `night/110-decode-launches`, base
 `night/109-decode-gemv` @ `3a44f7c8` (109 code `fdcd8d29`), code commit `718e4a92`, gate
-**`d9c82487c5caeaa1` PASS** on `718e4a92`; no merge.
+**`d9c82487c5caeaa1` PASS** on `718e4a92`, docs gate **`473d417652826736` PASS** on `fae809b3`; no merge.
 
 ## Launch audit (probe first)
 

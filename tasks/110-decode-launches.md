@@ -49,4 +49,4 @@ per-pass/advance probe + a `launch` column in `--profile-ops`; fused
 `mw.inv` / `moe_scatter_inv`+`moe_gather_inv` for DS41 (−80). kbench rows_ggml 22/22, rec78
 40/40, rec91c_attn_m3 56/56, rec91c_attn 144/144; paired quiet battery (TF frozen 91151, q
 0/0/0/0, held 179.22/179.35 GiB) bit-exact. Report `docs/reports/110-decode-launches.md`;
-gate **d9c82487c5caeaa1** PASS on `718e4a92`; stretch 44 tok/s NOT met; no merge.
+gate **d9c82487c5caeaa1** PASS on `718e4a92`, docs gate **473d417652826736** PASS on `fae809b3`; stretch 44 tok/s NOT met; no merge.
