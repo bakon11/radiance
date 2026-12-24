@@ -39,3 +39,27 @@ draft/verify split.
 
 - `:8020` only, killed after; AMD `:8010` untouched; TF stop/restore handle in
   `docs/reports/104-doc-drift.md`; ccache gate env as 103; codeberg 504 → retry push.
+
+**Result:** per-family decode wall at T=6 on 5c87c81b (profile counts × decode-geometry row
+bench, same-window step 78.2 ms): `moe_gemm_ggml` 24.03 ms / 80 calls (0.300 ms/call, 30.7 %) and
+`gemm_nt_ggml` 23.02 ms / 562 calls / 282 launches (0.041 ms/call, 29.4 %) are the co-biggest
+walls; `attn_sparse_sink` 5.62 / 43, `mhc_mix` 4.58 / 86 / 172 launches (0.053 ms/call, split
+part_q+fin beats single-launch 0.081), host `embed_lookup_planes` 3.82 / 2, `logits_gemm_ggml`
+3.09 / 2 (1.547 ms/call), `moe_gemm_q` 1.53 / 6, indexer 1.56 / 17; 798 calls = 67.2 ms (85.9 %),
+remaining 731 glue/tail+sync ≈ 11 ms. Draft/verify split (launch probe): verify 1,188 launches
+74.1–86.2 ms, context 11 / 0.5–0.8, drafter 135 / 7.0, advance 0 launches 0.13–0.38 ms. MoE
+bench candidates all lost: K-split warp 0.25×, 32-col block 0.70×, per-expert owner 0.46×
+(bitdiff 0), 109 tensor 0.51×, m96 count-split/tg ~1.0×; mhc fused slower; gg_mvb slower.
+Landed lever: `gg_col_m{2..6}_{bf16,f32}` in `r4d_ds41_ggml_dec.metal` (one thread an output
+column, all M rows in registers, gg_dot order), gated in `gg_gemm_m` to `N>=16384 && K<=2560`
+(32768×1280 engram_kv) and logits `N>=65536 && K<=5120`: row bench 32768×1280 q6 0.1313→0.0832
+(1.58×), q5 0.1430→0.0921 (1.55×), 129280×5120 logits 1.5468→1.2003 (1.29×), −2.65 ms/step
+predicted. Paired quiet battery b1/s1 (`:8020` killed, TF parked by 111, daily `:8000` resident,
+held 177.73/168.77 GiB, `vllm:num_requests_running` 0 endpoints; pairs 2/3 discarded — LAN
+requests): doc 3442.2→3304.3 ms (37.19→38.74 tok/s, −4.01 %), code 2481.8→2398.8 (−3.35 %),
+haiku 1140.8→1119.1, 17x23 144.1→142.9, hello 219.1→217.1, 29x37 68.6→68.7; six contents
+byte-identical (`390e9825`/`b9744b10`/`78fde286`/`9d9d58b4`/`c2f6cbc4`/`6aa2c7bc`), doc step
+78.23→75.10 ms. kbench `~/m112f/snap_slice`: rows_ggml 22/22 (1.824e-6), rec78 40/40 (4.418e-5),
+rec91c_attn_m3 56/56 (3.261e-9), rec91c_attn 144/144 (1.161e-4); no new row name/fixture.
+Report `docs/reports/112-decode-stepbench.md`; code gate **b9f42d24a8976c8a PASS** on 1a6f0743;
+no merge.
