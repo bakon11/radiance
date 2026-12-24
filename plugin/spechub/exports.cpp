@@ -14,7 +14,7 @@
 #include "spechub.h"
 #include "rad_abi_layout.h"
 
-#ifdef RAD_SPECHUB_WITH_DEVICE
+#if defined(RAD_SPECHUB_WITH_DEVICE) && !defined(RAD_SPECHUB_METAL)
 #include "../../libr4d/r4d_emit.h"   /* only for the three globals it declares */
 
 /* r4d_emit.h's dispatch recorder, defined here because plugins load RTLD_LOCAL and cannot
@@ -60,7 +60,8 @@ extern "C" int rad_kernel_reference(int i) {
 }
 
 extern "C" int rad_kernel_chain(int i) {
-#ifdef RAD_SPECHUB_WITH_DEVICE
+    /* The Metal rows are host arithmetic (spechub_metal.cpp): no r4d chain to wait on. */
+#if defined(RAD_SPECHUB_WITH_DEVICE) && !defined(RAD_SPECHUB_METAL)
     return (i >= 0 && i < RAD_SPECHUB_N_OPS) ? 2 : 0;
 #else
     (void)i;

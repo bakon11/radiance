@@ -24,7 +24,16 @@ set(SPECHUB_COMMON
 if(RAD_HIP_FOUND)
   rad_plugin_gpu_targets(SPECHUB_GPU_TARGETS "^gfx1[12]|^gfx908")
 endif()
-if(NOT RAD_HIP_FOUND OR NOT SPECHUB_GPU_TARGETS)
+if(NOT RAD_HIP_FOUND AND APPLE AND RAD_WITH_METAL)
+  # The Metal rows: the same arithmetic as the host reference over the card's buffers, because
+  # MSL has no double and the laws are FP64 (spechub_metal.cpp).
+  rad_add_plugin(spechub kernels SOURCES ${SPECHUB_COMMON}
+                 ${CMAKE_CURRENT_SOURCE_DIR}/spechub_metal.cpp)
+  target_compile_definitions(spechub PRIVATE
+    RAD_SPECHUB_WITH_DEVICE=1
+    RAD_SPECHUB_METAL=1
+    RAD_SPECHUB_BUILD_TARGET="metal")
+elseif(NOT RAD_HIP_FOUND OR NOT SPECHUB_GPU_TARGETS)
   message(STATUS "spechub: no device build for gfx11/gfx12 here -- only the host reference is built")
   rad_add_plugin(spechub kernels SOURCES ${SPECHUB_COMMON})
   target_compile_definitions(spechub PRIVATE RAD_SPECHUB_BUILD_TARGET="host")
