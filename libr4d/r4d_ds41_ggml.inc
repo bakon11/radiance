@@ -43,10 +43,10 @@ static const RadConstraint cDs41GgMoeGemv32[] = {
     C_GE("n_expert", 1), C_LE("n_expert", 1024), C_GE("top_k", 1), C_IN("a_order", "token sorted"),
     C_IN("type", R4D_DS41_GG_T32), C_IN("dtype", "bf16"),
 };
-/* Slice 109: Metal decode-band tensor GEMV row (moe_gemm_ggml_dec256): iq2/iq3, M<=6 tokens,
- * T >= 4*n_expert (dense routing). */
+/* Slice 109/113: Metal dense-routing tensor GEMV row (moe_gemm_ggml_dec256): iq2/iq3, M<=6
+ * tokens, T >= 4*n_expert (dense routing), N >= 3072; dormant on DS41's sparse decode. */
 static const RadConstraint cDs41GgMoeDec256[] = {
-    C_GE("M", 1), C_LE("M", 6), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
+    C_GE("M", 1), C_LE("M", 6), C_GE("N", 3072), C_GE("K", 256), C_DIV("K", 256),
     C_GE("n_expert", 1), C_LE("n_expert", 1024), C_GE("top_k", 1), C_IN("a_order", "token sorted"),
     C_IN("type", "iq2_xxs iq3_xxs"), C_IN("dtype", "bf16"),
 };
@@ -143,12 +143,12 @@ static const RadConstraint cDs41GgEmbed32[] = {
   nullptr, nullptr, r4d_rad_moe_gemm_ggml_tiled, nullptr, R4D_DS41_GG_HOOKS(r4d_shape_moe_gemm_ggml) },
 #if defined(RAD_WITH_METAL) && RAD_WITH_METAL
 { "moe_gemm_ggml_dec256", "moe_gemm_ggml", "moe",
-  "the grouped GEMM's decode band on the Metal 4 tensor path: one threadgroup per expert row block "
-  "(BM=8) x 128 columns, the expert's iq2/iq3 weight decoded once and shared by its routed rows, "
-  "matmul2d 8 x 128 x 32 strict f32 (bit-exact with gg_dot); dense routing band only (M<=6, "
-  "T >= 4*n_expert), sparse decode keeps the scalar kernel",
-  "M 1..6 tokens, T >= 4*n_expert, K a multiple of 256", "bf16 a and y; iq2_xxs or iq3_xxs "
-  "experts (table or stacked), i32 routing",
+  "the grouped GEMM's dense-routing band on the Metal 4 tensor path: one threadgroup per expert row "
+  "block (BM=8) x 128 columns, the expert's iq2/iq3 weight decoded once and shared by its routed "
+  "rows, matmul2d 8 x 128 x 32 strict f32 (bit-exact with gg_dot); dense routing only (M<=6, "
+  "T >= 4*n_expert, N >= 3072), dormant on DS41's sparse decode which keeps the scalar kernel",
+  "M 1..6 tokens, T >= 4*n_expert, N >= 3072, K a multiple of 256", "bf16 a and y; iq2_xxs or "
+  "iq3_xxs experts (table or stacked), i32 routing",
   RAD_DOMAIN_DEVICE, 59, ROW(cDs41GgMoeDec256), NOTUNE,
   nullptr, nullptr, r4d_rad_moe_gemm_ggml_gemv, nullptr, R4D_DS41_GG_HOOKS(r4d_shape_moe_gemm_ggml) },
 #endif

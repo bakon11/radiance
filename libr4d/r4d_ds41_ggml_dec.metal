@@ -947,18 +947,25 @@ static inline void gg_dec_moe(device const ushort* x, const device uchar* w,
     using Q = Gg<T>;
     typedef typename GgSt<HALF>::type ST;
     const int ne = (int)a->ne;
-    if ((long)s >= off[ne]) return;
-    int lo = 0, hi = ne;
-    while (lo + 1 < hi) {
-        const int mid = (lo + hi) >> 1;
-        if (off[mid] <= (long)s) lo = mid; else hi = mid;
-    }
-    if (off[lo] != (long)s) return;
-    const int e = lo;
-    const long o0 = off[e], o1 = off[e + 1];
     const int N = (int)a->N, K = (int)a->K;
     const int n0 = (int)gn * GG_DEC_BN;
     const int nv = (N - n0) < GG_DEC_BN ? (N - n0) : GG_DEC_BN;
+    const long sr = (long)s;
+    if (sr < off[0] || sr >= off[ne]) {
+        /* Dropped slots past the routed run are rows of zeros (gg_moe_bf16 zeroes sorted < 0);
+         * live rows outside the offsets stay untouched, as gg_moe_bf16 leaves them. */
+        if (sorted[s] < 0)
+            for (int i = (int)tid; i < nv; i += 256) y[sr * a->y_ld + n0 + i] = 0;
+        return;
+    }
+    int lo = 0, hi = ne;
+    while (lo + 1 < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (off[mid] <= sr) lo = mid; else hi = mid;
+    }
+    if (off[lo] != sr) return;
+    const int e = lo;
+    const long o0 = off[e], o1 = off[e + 1];
     const device uchar* wb = a->table ? (const device uchar*)(ulong)wtab[e]
                                       : w + (long)e * a->w_es;
     using namespace mpp::tensor_ops;
@@ -969,7 +976,6 @@ static inline void gg_dec_moe(device const ushort* x, const device uchar* w,
     threadgroup ST* sx = sw + GG_DEC_BN * SW;
     auto tW = tensor(sw, dextents<int32_t, 2>(BK, GG_DEC_BN), array<int, 2>{1, SW});
     auto tX = tensor(sx, dextents<int32_t, 2>(BK, BM), array<int, 2>{1, SW});
-    auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
     const int ns = K / 32;
     const int nt = SG * 32;
     const int nch = BK / 32;
@@ -988,6 +994,9 @@ static inline void gg_dec_moe(device const ushort* x, const device uchar* w,
             tok_s[tid] = tox;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        /* Fresh accumulator per BM-row chunk: an expert with >BM rows loops here, and cT keeps
+         * the prior chunk's sums (NAX gg_moe_tile32 does the same). */
+        auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
         for (int S0 = 0; S0 < ns; S0 += nch) {
             const int nch2 = nch * 2;
             for (int idx = (int)tid; idx < GG_DEC_BN * nch2; idx += nt) {

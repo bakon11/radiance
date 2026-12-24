@@ -532,11 +532,13 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
             return metal_launch("moe_gemm_ggml", metal_pipe(28 + mt), s, bufs, offs, 6, &ma,
                                 sizeof ma, (int)(ma.nslots * nb), 1, true, 256);
     }
-    /* Decode-band tensor GEMV (slice 109): iq2/iq3 experts, M<=6 tokens (T <= 6*top_k), and
-     * only when routing is dense (T >= 4*n_expert, avg >=4 routed rows/expert): at DS41's
-     * sparse decode routing (T=36, ne=384) the 8-row MMA tile is mostly padding and the bench
-     * shows the tensor path slower, so the scalar kernel stays for it. */
-    if (mt >= 0 && T <= 6LL * top_k && T >= 4LL * ne) {
+    /* Dense-routing tensor GEMV (slices 109/113): iq2/iq3 experts, M<=6 tokens (T <= 6*top_k),
+     * routing dense enough (T >= 4*n_expert, avg >=4 routed rows/expert) and wide enough N
+     * (N >= 3072: the tensor path only beats the scalar row from ~N=2560 at K=5120 and benches
+     * 0.62x/0.36x at the N=200 fixture). DS41's sparse decode (T=36, ne=384) never passes
+     * T >= 4*ne = 1536, so the row is dormant on the only served model and the scalar kernel keeps
+     * decode. */
+    if (mt >= 0 && T <= 6LL * top_k && T >= 4LL * ne && N >= 3072LL) {
         const long long nb = (N + 127) / 128;
         id<MTLComputePipelineState> pd = metal_pipe(53 + mt);
         if (pd && nb <= 0x7fffffffLL)
