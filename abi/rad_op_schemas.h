@@ -361,6 +361,7 @@ static const RadParamSpec kRadSp_307[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_
  * round trip and cache scatter in one launch (DeepSeek-V4.1 decode glue). */
 static const RadParamSpec kRadSp_gemm_nt_ggml2[] = { RAD_SP_I("M"), RAD_SP_I("K"), RAD_SP_I("N0"), RAD_SP_I("N1"), RAD_SP_S("type"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_norm_rope_store[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_F("eps"), RAD_SP_I("n_head"), RAD_SP_I("head_dim"), RAD_SP_I("rot"), RAD_SP_I("off"), RAD_SP_S("mode"), RAD_SP_I("inverse"), RAD_SP_I("block"), RAD_SP_S("format"), RAD_SP_S("scale"), RAD_SP_S("dtype"), RAD_SP_FO("wadd"), RAD_SP_FO("mult") };
+static const RadParamSpec kRadSp_gemm_nt_ggml8[] = { RAD_SP_I("M"), RAD_SP_I("K"), RAD_SP_I("N"), RAD_SP_S("type"), RAD_SP_S("dtype") };
 
 static const RadOperandSpec kRadSo_0[] = { RAD_SO_IN("a"), RAD_SO_IN("b"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_1[] = { RAD_SO_IO("x"), RAD_SO_IN("a"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
@@ -751,6 +752,7 @@ static const RadOperandSpec kRadSo_wres_w[] = { RAD_SO_IN("u"), RAD_SO_INO("u2")
 static const RadOperandSpec kRadSo_ar_wres_wr_hi8[] = { RAD_SO_IN("u"), RAD_SO_INO("u2"), RAD_SO_WGT("w"), RAD_SO_WGT("ret"), RAD_SO_IO("s"), RAD_SO_WGT("r0"), RAD_SO_WGT("w0"), RAD_SO_OUT("q0"), RAD_SO_OUT("s0"), RAD_SO_OUTO("y0"), RAD_SO_WGTO("r1"), RAD_SO_WGTO("w1"), RAD_SO_OUTO("q1"), RAD_SO_OUTO("s1"), RAD_SO_OUTO("y1") };
 static const RadOperandSpec kRadSo_gemm_nt_ggml2[] = { RAD_SO_IN("a"), RAD_SO_WGT("b0"), RAD_SO_WGT("b1"), RAD_SO_OUT("y0"), RAD_SO_OUT("y1") };
 static const RadOperandSpec kRadSo_norm_rope_store[] = { RAD_SO_IN("x"), RAD_SO_WGT("w"), RAD_SO_OUT("y"), RAD_SO_IN("cos_sin"), RAD_SO_IN("positions"), RAD_SO_IN("slot_mapping"), RAD_SO_IO("kv_cache") };
+static const RadOperandSpec kRadSo_gemm_nt_ggml8[] = { RAD_SO_IN("a0"), RAD_SO_IN("a1"), RAD_SO_IN("a2"), RAD_SO_IN("a3"), RAD_SO_IN("a4"), RAD_SO_IN("a5"), RAD_SO_IN("a6"), RAD_SO_IN("a7"), RAD_SO_WGT("b0"), RAD_SO_WGT("b1"), RAD_SO_WGT("b2"), RAD_SO_WGT("b3"), RAD_SO_WGT("b4"), RAD_SO_WGT("b5"), RAD_SO_WGT("b6"), RAD_SO_WGT("b7"), RAD_SO_OUT("y0"), RAD_SO_OUT("y1"), RAD_SO_OUT("y2"), RAD_SO_OUT("y3"), RAD_SO_OUT("y4"), RAD_SO_OUT("y5"), RAD_SO_OUT("y6"), RAD_SO_OUT("y7") };
 
 /* Anima flow_sampler op schema. */
 static const RadOperandSpec kRadSo_343[] = { RAD_SO_IN("v"), RAD_SO_IN("sigma"), RAD_SO_IN("sigma_next"), RAD_SO_IN("sigma_prev"), RAD_SO_IN("sigma_prev2"), RAD_SO_IN("cfg"), RAD_SO_IN("pair"), RAD_SO_IN("lane"), RAD_SO_IN("flags"), RAD_SO_IN("seed"), RAD_SO_IN("sampler"), RAD_SO_IN("step"), RAD_SO_IN("cu_seqlens"), RAD_SO_IO("state"), RAD_SO_IO("hist"), RAD_SO_IOO("preview") };
@@ -922,6 +924,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "gemm_nt_f32", RAD_SCH_ARR(kRadSp_87), RAD_SCH_ARR(kRadSo_98), "BF16 activations times F32 or BF16 weights, F32 accumulation and output; preserves routing and index gate precision." },
     { "gemm_nt_ggml", RAD_SCH_ARR(kRadSp_88), RAD_SCH_ARR(kRadSo_100), "y = a . w^T with w llama.cpp's own blocks of GGUF type `type` (\\\"iq1_s\\\", \\\"q6_K\\\", ...), relayouted from the type's planes at load: each row dequantised as llama.cpp does, f32 dot in index order, rounded once to dtype. A float [N, K] w is the logical form." },
     { "gemm_nt_ggml2", RAD_SCH_ARR(kRadSp_gemm_nt_ggml2), RAD_SCH_ARR(kRadSo_gemm_nt_ggml2), "two gemm_nt_ggml of one M, K and type in one launch: y0 = a . b0^T at N0 and y1 = a . b1^T at N1, each slice's bytes gemm_nt_ggml's row for it alone at that M. DeepSeek-V4.1 decode's q_a and wkv pair (slice 122)." },
+    { "gemm_nt_ggml8", RAD_SCH_ARR(kRadSp_gemm_nt_ggml8), RAD_SCH_ARR(kRadSo_gemm_nt_ggml8), "eight gemm_nt_ggml of one M, N, K and type in one launch: y<i> = a<i> . b<i>^T, each slice's bytes gemm_nt_ggml's row for it alone at that M. DeepSeek-V4.1 decode's eight attn_output_a groups (slice 122)." },
     { "gemm_nt_multi", RAD_SCH_ARR(kRadSp_254), RAD_SCH_ARR(kRadSo_286), "up to three gemm_nt at one M, K and dtype in one launch: y<i> = a<src<i>> @ b<i>^T, each slice's bytes those gemm_nt gives that linear alone at that M." },
     { "gemm_nt_q", RAD_SCH_ARR(kRadSp_89), RAD_SCH_ARR(kRadSo_101), "gemm_nt with quantised operands. The group sub-sum is accumulated from the raw codes and scaled once per group, which is what an int8 or fp8 WMMA kernel does. Scale streams are [rows, groups] or [rows]; an mxfp4 weight's u8 scale stream is read as OCP e8m0." },
     { "gemm_nt_q_bias", RAD_SCH_ARR(kRadSp_90), RAD_SCH_ARR(kRadSo_102), "gemm_nt_q with a per-column bias." },

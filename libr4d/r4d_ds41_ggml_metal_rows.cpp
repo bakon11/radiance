@@ -120,6 +120,9 @@ static const RadConstraint cMetalGgml2[] = {
     C_GE("M", 1), C_LE("M", 6), C_GE("K", 1), C_GE("N0", 1), C_GE("N1", 1),
     C_IN("dtype", "bf16"),
 };
+static const RadConstraint cMetalGgml8[] = {
+    C_GE("M", 1), C_LE("M", 6), C_GE("K", 1), C_GE("N", 1), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cMetalNormRopeStore[] = {
     C_GE("M", 1), C_GE("n", 1), C_LE("n", 16384), C_GE("n_head", 1), C_GE("head_dim", 2),
     C_GE("rot", 2), C_DIV("rot", 2), C_GE("off", 0), C_GE("inverse", 0), C_LE("inverse", 1),
@@ -376,6 +379,13 @@ static const RadKernelInfo kKernels[] = {
         "bf16 a and y0/y1, GGUF blocks or the float logical form",
         R4D_PRIO_ONLY, cMetalGgml2, r4d_rad_gemm_nt_ggml2, nullptr,
         r4d_ds41_ggml_layout, r4d_ds41_ggml_relayout, r4d_shape_gemm_nt_ggml2,
+        r4d_ds41_ggml_unrelayout),
+    ROW_DEV_NOTUNE("gemm_nt_ggml8_bf16", "gemm_nt_ggml8", "gemm",
+        "eight gemm_nt_ggml of one M, N, K and type in one launch, each slice its own a, w and y",
+        "M 2..6, K a ggml block multiple; N rows a slice (8 slices); bf16 out",
+        "bf16 a0..a7 and y0..y7, GGUF blocks or the float logical form",
+        R4D_PRIO_ONLY, cMetalGgml8, r4d_rad_gemm_nt_ggml8, nullptr,
+        r4d_ds41_ggml_layout, r4d_ds41_ggml_relayout, r4d_shape_gemm_nt_ggml8,
         r4d_ds41_ggml_unrelayout),
     ROW_DEV_NOTUNE("rmsnorm_rope_roundtrip_store_bf16", "rmsnorm_rope_roundtrip_store", "norm",
         "rmsnorm_rope_roundtrip then kv_store of the row it wrote, in one launch",

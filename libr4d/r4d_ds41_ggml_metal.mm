@@ -541,6 +541,66 @@ int gg_multi2_m(const RadArgs* a, RadStream s) {
                         (int)(N0 + N1), 1, true, 32);
 }
 
+/* `gemm_nt_ggml8`: eight GGUF linears of one M, N, K and type in one dispatch: each slice its
+ * own a, w and y. attn_output_a's eight output groups (decode wave, M 2..6); the same gg_g8
+ * kernel as gemm_nt_ggml2 and the 2-way path. */
+int gg_multi8_m(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 24) return RAD_E_INVAL;
+    const RadTensor* xs[8];
+    const RadTensor* ws[8];
+    const RadTensor* ys[8];
+    for (int i = 0; i < 8; ++i) {
+        xs[i] = r4d_opt(a, i);
+        ws[i] = r4d_opt(a, 8 + i);
+        ys[i] = r4d_opt(a, 16 + i);
+        if (!xs[i] || !ws[i] || !ys[i] || !xs[i]->data || !ws[i]->data || !ys[i]->data)
+            return RAD_E_INVAL;
+    }
+    const GgTypeM* gt = gg_type_m(r4d_gets(a, "type"));
+    if (!gt) return RAD_E_DTYPE;
+    const long long N = r4d_geti_or(a, "N", 0), K = r4d_geti_or(a, "K", 0);
+    if (N <= 0 || N > INT_MAX || K <= 0 || K % gt->qk) return RAD_E_SHAPE;
+    const int64_t M = xs[0]->shape[0];
+    if (M < 2 || M > 6) return RAD_E_SHAPE;
+    const long long x_ld = xs[0]->stride[0], wrb = K / gt->qk * gt->bb;
+    void* xb[8]; int64_t xo[8];
+    void* wb[8]; int64_t wo[8];
+    void* yb[8]; int64_t yo[8];
+    long long wl = 0, yl = 0;
+    for (int i = 0; i < 8; ++i) {
+        int ty = 0;
+        long long wli = 0;
+        if (gg_weight2_m(ws[i], gt, N, K, &ty, &wli) != RAD_OK || ty != gt->t) return RAD_E_SHAPE;
+        if (i == 0) wl = wli;
+        if (wli != wl) return RAD_E_SHAPE;
+        if (xs[i]->rank != 2 || xs[i]->dtype != RAD_BF16 || xs[i]->shape[1] != K ||
+            xs[i]->shape[0] != M || xs[i]->stride[0] != x_ld || !gg_inner1(xs[i]))
+            return RAD_E_SHAPE;
+        if (ys[i]->rank != 2 || ys[i]->dtype != RAD_BF16 || ys[i]->shape[1] != N ||
+            ys[i]->shape[0] < M || !gg_inner1(ys[i]))
+            return RAD_E_SHAPE;
+        if (i == 0) yl = ys[i]->stride[0];
+        if (ys[i]->stride[0] != yl) return RAD_E_SHAPE;
+        if (metal_slice(xs[i]->data, ((M - 1) * x_ld + K) * 2, &xb[i], &xo[i], "gemm_nt_ggml8 x") != RAD_OK ||
+            metal_slice(ws[i]->data, (N - 1) * wl + wrb, &wb[i], &wo[i], "gemm_nt_ggml8 w") != RAD_OK ||
+            metal_slice(ys[i]->data, ((M - 1) * yl + N) * 2, &yb[i], &yo[i], "gemm_nt_ggml8 y") != RAD_OK)
+            return RAD_E_STRIDE;
+    }
+    if (!g_init_ok) metal_init();
+    id<MTLComputePipelineState> pg = g_init_ok ? g_pipe_g8[M - 2] : nil;
+    if (!pg) return RAD_E_DEVICE;
+    GgG8ArgsM A{};
+    A.x_ld = x_ld; A.w_ld = wl; A.y_ld = yl;
+    A.M = M; A.N = 0; A.K = K; A.type = gt->t;
+    for (int i = 0; i < 8; ++i) {
+        A.nn[i] = N; A.yl[i] = yl;
+        A.xp[i] = gg_gpu_addr(xb[i], xo[i]); A.wp[i] = gg_gpu_addr(wb[i], wo[i]);
+        A.yp[i] = gg_gpu_addr(yb[i], yo[i]);
+    }
+    return metal_launch("gemm_nt_ggml8", pg, s, nullptr, nullptr, 0, &A, sizeof A,
+                        (int)(8 * N), 1, true, 32);
+}
+
 int gg_moe_m(const RadArgs* a, RadStream s, bool gated = false) {
     if (!a || a->n_t < 5) return RAD_E_INVAL;
     const RadTensor *A_ = r4d_opt(a, 0), *W = r4d_opt(a, 1), *so = r4d_opt(a, 2), *of = r4d_opt(a, 3),
@@ -826,6 +886,7 @@ extern "C" int r4d_rad_gemm_nt_ggml_tiled(const RadArgs* a, RadStream s) {
     return gg_gemm_m(a, s, "N", "K", false);
 }
 extern "C" int r4d_rad_gemm_nt_ggml2(const RadArgs* a, RadStream s) { return gg_multi2_m(a, s); }
+extern "C" int r4d_rad_gemm_nt_ggml8(const RadArgs* a, RadStream s) { return gg_multi8_m(a, s); }
 extern "C" int r4d_rad_logits_gemm_ggml_gemv(const RadArgs* a, RadStream s) {
     return gg_gemm_m(a, s, "n_vocab", "n_embd", true);
 }

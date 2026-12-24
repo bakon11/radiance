@@ -356,9 +356,10 @@ struct Layer {
      * col_f + norm_f, issued for post_a; pcn_a = the previous layer's post_f + this layer's col_a +
      * norm_a, issued for that post_f (so before this layer's Engram-free tap and mix_a). */
     rad_op pcn_f = 0, pcn_a = 0;
-    /* Slice 122: the fused window key (kv_f + kv_st, rmsnorm_rope_roundtrip_store) and the q_a /
-     * kv_g projection wave (gemm_nt_ggml2), both issued at the decode band only. */
-    rad_op kv_fs = 0, qkv_wave = 0;
+    /* Slice 122: the fused window key (kv_f + kv_st, rmsnorm_rope_roundtrip_store; all rows), and
+     * the projection waves gemm_nt_ggml2 (q_a / kv_g) and gemm_nt_ggml8 (wo_a's eight groups),
+     * issued at the decode band only. */
+    rad_op kv_fs = 0, qkv_wave = 0, oa_wave = 0;
     /* The four-rank fused form of pcn_a (ar_post_collapse_norm). Zero where the world is not
      * four (or three, opted in: ar_pcn_world). Declared beside pcn_a; the step takes it only
      * while the row count is inside its cap. */
@@ -911,6 +912,22 @@ static int output_group(RadBuilder* b, Model& m, Layer& L, int64_t rows, int64_t
 
 static void issue_output_groups(RadCtx* x, Model& m, const Layer& L, int64_t rows, int64_t width,
                                 rad_buf input, rad_buf output, rad_buf temp) {
+    /* Slice 122: the eight groups (one M, K and GGUF type) in one dispatch at the decode band. */
+    if (L.oa_wave && rows >= 2 && rows <= 6) {
+        const int64_t orank = m.c.o_rank;
+        RAD_ISSUE_N(x, L.oa_wave, rows,
+                    bcol(input, 0 * width, width, rows), bcol(input, 1 * width, width, rows),
+                    bcol(input, 2 * width, width, rows), bcol(input, 3 * width, width, rows),
+                    bcol(input, 4 * width, width, rows), bcol(input, 5 * width, width, rows),
+                    bcol(input, 6 * width, width, rows), bcol(input, 7 * width, width, rows),
+                    RAD_W(L.wo_a[0]), RAD_W(L.wo_a[1]), RAD_W(L.wo_a[2]), RAD_W(L.wo_a[3]),
+                    RAD_W(L.wo_a[4]), RAD_W(L.wo_a[5]), RAD_W(L.wo_a[6]), RAD_W(L.wo_a[7]),
+                    bcol(output, 0 * orank, orank, rows), bcol(output, 1 * orank, orank, rows),
+                    bcol(output, 2 * orank, orank, rows), bcol(output, 3 * orank, orank, rows),
+                    bcol(output, 4 * orank, orank, rows), bcol(output, 5 * orank, orank, rows),
+                    bcol(output, 6 * orank, orank, rows), bcol(output, 7 * orank, orank, rows));
+        return;
+    }
     for (size_t j = 0; j < L.o_a.size(); ++j) {
         const auto y = bcol(output, j * m.c.o_rank, m.c.o_rank, rows);
         lin_issue(x, m, L.o_a[j], rows, bcol(input, j * width, width, rows), L.wo_a[j],
@@ -1060,6 +1077,22 @@ static rad_op ggml_wave2(RadBuilder* b, const Model& m, int64_t rows, rad_buf x,
                 RAD_INT("N0", n0), RAD_INT("N1", n1), RAD_STR("type", t0->second),
                 RAD_STR("dtype", m.g.dtype) },
               { w0, w1 }, { x }, { y0, y1 });
+}
+
+/* gemm_nt_ggml8: this rank's eight wo_a groups (one M, K and GGUF type) in one launch. */
+static rad_op ggml_wave8(RadBuilder* b, Model& m, int64_t rows, int64_t gd,
+                         const std::vector<rad_weight>& w, rad_buf x, rad_buf y, int64_t orank) {
+    if (w.size() != 8 || rows < 2 || !rad_op_declared(b, "gemm_nt_ggml8")) return 0;
+    const auto t0 = m.wty.find(w[0]);
+    if (t0 == m.wty.end()) return 0;
+    for (size_t j = 1; j < 8; ++j) {
+        const auto tj = m.wty.find(w[j]);
+        if (tj == m.wty.end() || tj->second != t0->second) return 0;
+    }
+    return op(b, "gemm_nt_ggml8",
+              { RAD_RANGE("M", 1, std::min<int64_t>(rows, 6)), RAD_INT("K", gd), RAD_INT("N", orank),
+                RAD_STR("type", t0->second), RAD_STR("dtype", m.g.dtype) },
+              w, { x }, { y });
 }
 
 /* rmsnorm_rope_roundtrip_store: kv_f (rmsnorm, rope and round trip of the window key) and kv_st
@@ -2162,6 +2195,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             if (!L.wo_a.back()) return RAD_E_INVAL;
             DS_TRY(output_group(b, m, L, T, gd, L.wo_a.back(), m.o, m.oa, m.oa_group, "oa_group"));
         }
+        L.oa_wave = ggml_wave8(b, m, T, gd, L.wo_a, m.o, m.oa, c.o_rank);
         const int64_t ok = m.gr * c.o_rank;
         L.wo_b = lw(b, m, nm.f("blk.%d.attn_output_b.weight", l), D, ok, grp, RAD_SHARD_COL,
                     m.ar * ok, (m.ar + 1) * ok);
