@@ -156,6 +156,12 @@ smoke-mac `radiance-on-mac-ok`. An earlier gate on `3d319945` also passed (`4c0c
 hit the known ccache `__FILE__` quirk (text/quant/recipe — 4 test objects rebuilt with
 `CCACHE_DISABLE=1`, no repo change). No merge.
 
+**Review fix (`eec18afc`)**: branched on the `mac/metal` 52049b15 merge `0c07ecf4` (no rebase — the
+house pattern for a no-force push); host side only — `./build.sh --no-hip -b build-host` (gate step 1)
+**202 fast tests, 100 % pass** (`declare_matrix_test` and `dflash_couple_row_test` host-skipped);
+build-mac / smoke-mac not re-run (Mac busy with slice 119), so the Mac re-run of the edited
+`dflash_couple_row_test` is still pending the next Mac window.
+
 ## Risks / open items
 
 - **The row is host arithmetic, not an MSL kernel.** Correct and bit-exact, but it pays one
