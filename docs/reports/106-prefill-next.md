@@ -173,7 +173,8 @@ The MoE drop (−11.5 %) matches the bench 1.15–1.17× and the paired battery'
   `text_test`, 88 `quant_test`, 90 `recipe_test` (4 objects incl. `front_test` rebuilt with
   `CCACHE_DISABLE=1`, 177/177 pass, no repo change); rerun gate **`c5f14c750bb65f53` PASS**
   (29.3 s, 3 steps: build-host, build-mac, smoke-mac `radiance-on-mac-ok`).
-- Report/task/MEMORY commit final gate digest cited by the following citation commit
+- Report/task/MEMORY commit `0b5bd915` final gate **`03c3e1bfe8582394` PASS** (33.6 s, 3 steps;
+  build-host, build-mac, smoke-mac) — digest cited here by the following citation commit
   (pattern as 102/103). No merge.
 
 ## Risks / limits / next candidate

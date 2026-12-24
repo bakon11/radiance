@@ -70,7 +70,7 @@ killed, TF restored): base `b1` **901.79 tok/s** (2337/2591.51 ms) → slice `s1
 unchanged; six contents byte-identical base/slice, doc **393/`1ac81e4f`** (no new drift).
 Post profile MoE **970.6→859.1 ms (−11.5 %)**, others unchanged. Code commit `4963b02d`
 gate **`c5f14c750bb65f53` PASS** (4 `__FILE__` ccache objects rebuilt `CCACHE_DISABLE=1`);
-report/task/MEMORY commit final gate digest cited by the following citation commit. Stretch
+report/task/MEMORY commit `0b5bd915` final gate **`03c3e1bfe8582394` PASS** (33.6 s), cited here by the following citation commit. Stretch
 ≥1000 missed (943.58). Next candidate: `gemm_nt`+`gemm_nt_f32` 240.7 ms still warp-FMA
 (`dspark.fc` 78.7 ms, router 83.9 ms, indexer q_b 48.5 ms) — a bf16/f32 `matmul2d` dense
 path; omlx #5031 does not map (arena/batch allocated once).
