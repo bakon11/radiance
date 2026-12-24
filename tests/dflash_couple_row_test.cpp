@@ -133,10 +133,10 @@ const RadKernelInfo* row_of(const KernelPlugin& p, int domain) {
 }  /* namespace */
 
 TEST(dflash_couple_propose_device_row_matches_the_host_reference_bit_for_bit) {
-    KernelPlugin sp, r4d;
-    if (!sp.open_named("spechub") || !r4d.open_named("libr4d")) SKIP("no spechub/libr4d plugin");
+    KernelPlugin sp;
+    if (!sp.open_named("spechub")) SKIP("no spechub plugin");
     const RadKernelInfo* ref = row_of(sp, RAD_DOMAIN_HOST);
-    const RadKernelInfo* dev = row_of(r4d, RAD_DOMAIN_DEVICE);
+    const RadKernelInfo* dev = row_of(sp, RAD_DOMAIN_DEVICE);
     if (!ref || !dev) SKIP("no device row for dflash_couple_propose");
     if (!rad_has_device()) SKIP("no device backend");
 
