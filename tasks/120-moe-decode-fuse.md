@@ -48,4 +48,5 @@ delta lands because the removed launch was already overlapped. `down_reduce_comb
 0/30720 y) but **0.66×** at T=6 (one threadgroup a row = 6 TGs cannot hide the gather's memory
 latency) → recorded + dropped, not wired. kbench rows_ggml 22/22, rec78 40/40, rec91c_attn_m3
 56/56, rec91c_attn 144/144, rec113_dec256 8/8, rec116_slots 8/8 (worst 7.785e-05). Gate
-**`bc64cb96af46bae4` PASS** on `8c1f86e0`; report `docs/reports/120-moe-decode-fuse.md`; no merge.
+**`a347ed5a8b3ec42d` PASS** on the rebased tip (first: `bc64cb96af46bae4` on `8c1f86e0`, pre-rebase
+onto mac/metal `cafdb79e`); report `docs/reports/120-moe-decode-fuse.md`; no merge.

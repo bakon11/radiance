@@ -129,6 +129,15 @@ new row name for the gather+post (`moe_gather_combpost` has a row but is not iss
   pre-move path `/home/don/llms/research/radiance-mac`); `--repo "$PWD"` runs the gate on the
   worktree.
 
+## Rebase
+
+mac/metal advanced while this slice ran (117 indexer, 119 dense chains, 114 dflash row: `cafdb79e`).
+The branch is rebased onto it (clean except a MEMORY.md append conflict); the gated kernel re-benched
+on the rebased tree (iq2 0.3198 → 0.2883 ms, 1.11×, bitdiff 0/82944) and the gate re-run on the
+rebased tip: **`a347ed5a8b3ec42d` PASS**. The paired battery above was measured against the dispatch
+base `52049b15` (with its own `snap_base`/`snap_slice` builds); 119 moves the dense arm, not the
+MoE, so the slice delta stands, but it is not a battery against `cafdb79e`.
+
 ## Files
 
 - `libr4d/r4d_ds41_ggml_dec.metal` — `gg_swiglu`, `gg_slot_gated_emit`, `gg_slot_moe<T, G>`,
