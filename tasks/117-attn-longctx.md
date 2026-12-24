@@ -75,5 +75,5 @@ pair; a6 token-174 change, acc 86→85) and noise-level timing; new **long24k** 
 (5% win matches the topk 9.3→8.0 + score 2.1→0.37 ms ×8 per step); wider live widths show the
 22,000× serial gap in the bench. Code gate **`d1894663fe644410` PASS** on `ca6a7b45` (known
 ccache `__FILE__` text/quant/recipe objects rebuilt `CCACHE_DISABLE=1`); report/task/MEMORY
-gate digest appended after the final commit gate. Report `docs/reports/117-attn-longctx.md`;
+gate **`79a3e49b7a2a2b94` PASS** on `38324179`. Report `docs/reports/117-attn-longctx.md`;
 branch `night/117-attn-longctx`; no merge.

@@ -130,10 +130,9 @@ long24k are byte-identical. `doc` prefill 9.0 vs 11.1 s is page-cache noise.
 - Code gate **`d1894663fe644410` PASS** on `ca6a7b45` (94.6 s, 3 steps: build-host,
   build-mac, smoke-mac `radiance-on-mac-ok`; the known ccache `__FILE__` quirk hit `text_test`,
   `quant_test`, `recipe_test` on the first run — those three objects were rebuilt with
-  `CCACHE_DISABLE=1`, no repo change, then the gate passed). Report/task/MEMORY commit gate
-  digest in the final line below.
-- Gate: final commit (`radiance-mac`: build-host, build-mac, smoke-mac) — see final digest
-  appended after this commit's gate.
+  `CCACHE_DISABLE=1`, no repo change, then the gate passed). Report/task/MEMORY gate
+  **`79a3e49b7a2a2b94` PASS** on `38324179` (93.7 s, 3 steps: build-host, build-mac, smoke-mac
+  `radiance-on-mac-ok`).
 - TF `:8000` Radiance daily left untouched; AMD `:8010` untouched; `:8020` killed after every
   batch; no merge.
 - Remaining for a future slice: `index_score` prefill rows still use `grid.y = 1` (M>16 headroom
