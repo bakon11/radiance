@@ -39,8 +39,8 @@ struct Case {
     float   q_temp;
     uint32_t mode;    /* draw mode: 1 sampled (q_temp), 1|tm<<8 request temp, 0 greedy */
     bool    hp;
-    bool    card_ok;  /* the draw names the row's slot */
-    bool    nasty;    /* NaN unary, -inf, repeated and out-of-vocabulary ids, anchor out of vocab */
+    uint32_t card_bad;  /* bit i: row i's draw names another slot, so status -1 (the fallback) */
+    bool    nasty;      /* NaN unary, -inf, repeated and out-of-vocabulary ids, anchor out of vocab */
 };
 
 struct Bufs {
@@ -81,7 +81,7 @@ struct Bufs {
             d.seed = 0x1234000ull + (uint64_t)s * 7919ull;
             d.base = 17ull + (uint64_t)s;
             d.seq  = (uint64_t)s;
-            d.card = c.card_ok ? (int32_t)s : (int32_t)(s + 3);
+            d.card = ((c.card_bad >> (uint32_t)s) & 1u) ? (int32_t)(s + 3) : (int32_t)s;
             d.mode = c.mode;
             std::memcpy(dr + s * 8, &d, sizeof d);
         }
@@ -142,14 +142,14 @@ TEST(dflash_couple_propose_device_row_matches_the_host_reference_bit_for_bit) {
 
     RadStreamGuard stream;
     const std::vector<Case> cases = {
-        /* sampled rows, hp present, card of row 1 mismatched */
-        { 2, 5, 32, 256, 48, 5, 1.0f, 1u, true, true, false },
-        /* greedy rows: the walk's argmax stands (status 0) */
-        { 1, 5, 32, 256, 48, 5, 1.0f, 0u, true, true, false },
+        /* sampled rows, hp present, row 1's draw names another card: the status -1 fallback */
+        { 2, 5, 32, 256, 48, 5, 1.0f, 1u, true, 2u, false },
+        /* greedy rows: the walk keeps the selector's tokens (status 0) */
+        { 1, 5, 32, 256, 48, 5, 1.0f, 0u, true, 0u, false },
         /* the request's own temperature in the draw's high bits, hp absent */
-        { 1, 5, 32, 256, 48, 5, 1.0f, rad_mtp_couple_pack_mode(1, 0.7f), false, true, false },
+        { 1, 5, 32, 256, 48, 5, 1.0f, rad_mtp_couple_pack_mode(1, 0.7f), false, 0u, false },
         /* fallback shapes: NaN / -inf / repeated / out-of-vocabulary / anchor outside vocab */
-        { 2, 5, 32, 256, 48, 5, 0.8f, 1u, true, true, true },
+        { 2, 5, 32, 256, 48, 5, 0.8f, 1u, true, 0u, true },
     };
 
     for (const Case& k : cases) {
@@ -179,16 +179,26 @@ TEST(dflash_couple_propose_device_row_matches_the_host_reference_bit_for_bit) {
 
         CHECK_EQ(bitdiff(ref_tok.data(), dev_tok.data(), tok_bytes), 0);
         CHECK_EQ(bitdiff(ref_st.data(), dev_st.data(), st_bytes), 0);
-        /* not vacuous: a sampled row whose draw is bound wrote a law and a token */
-        if (k.mode != 0u && k.card_ok) {
-            int drafted = 0;
-            for (int64_t r = 0; r < k.M; ++r) {
-                const auto* st = (const RadMtpCoupleState*)(ref_st.data() +
-                    (size_t)(r * (int64_t)RAD_MTP_COUPLE_STATE_WORDS * 4));
-                drafted += st->status == 1 && st->count > 0;
+        /* not vacuous, and the fallback rows really are what they claim */
+        int drafted = 0, fallen = 0;
+        for (int64_t r = 0; r < k.M; ++r) {
+            const auto* st = (const RadMtpCoupleState*)(ref_st.data() +
+                (size_t)(r * (int64_t)RAD_MTP_COUPLE_STATE_WORDS * 4));
+            if (k.mode == 0u) {
+                /* greedy: no law, the selector's token stands */
+                CHECK_EQ(st->status, 0);
+            } else if ((k.card_bad >> (uint32_t)r) & 1u) {
+                /* the draw names another card: no law, status -1, the token is the scores' argmax */
+                ++fallen;
+                CHECK_EQ(st->status, -1);
+                CHECK_EQ(st->count, 0);
+                CHECK_EQ(st->x, ((const int32_t*)ref_tok.data())[r * k.steps]);
+            } else if (st->status == 1 && st->count > 0) {
+                ++drafted;
             }
-            CHECK(drafted >= 1);
         }
+        if (k.mode != 0u) CHECK(drafted >= 1);
+        if ((k.card_bad & 1u) || (k.M > 1 && (k.card_bad >> 1) & 1u)) CHECK(fallen >= 1);
     }
 }
 

@@ -3,8 +3,9 @@
 **Result:** `--draft-depth adaptive` (+ `--draft-depth-load on`) **starts and runs on Metal**. The
 Mac `spechub.so` now carries the four device rows (4 device + 4 host oracle rows,
 `RAD_SPECHUB_BUILD_TARGET="metal"`); the new `dflash_couple_row_test` holds the device row
-bit-exact against its host oracle (**bitdiff 0** on tokens and state, 39 checks, 4 shapes: sampled,
-greedy, request-temp + no hp, NaN/-inf/repeated/out-of-vocab/anchor-out-of-vocab). Adaptive depth is
+bit-exact against its host oracle (**bitdiff 0** on tokens and state, 39 checks, 4 shapes: sampled
+with row 1's card mismatched, greedy, request-temp + no hp,
+NaN/-inf/repeated/out-of-vocab/anchor-out-of-vocab). Adaptive depth is
 still a **no-win on the six-row battery**: the battery is temperature 0 (greedy) and a coupled block
 drafter's greedy rows keep the full depth (`--draft-depth-lawless N` is the knob for those), so
 draft counts (5/1, 80/6, 10/6, 20/6, 160/96, 205/86), hashes (m90) and tok/s (28.30 / 19.5–19.7 /
@@ -67,6 +68,16 @@ I device: Metal backend, 1 device(s) [0:metal]
 doubles) for every case; the sampled case also asserts a row with `status 1 && count > 0` so the
 compare is not vacuous. `ctest -R spechub_wiring_test` on the Mac passes too (4 device rows
 non-reference, 4 host rows reference, 0 reference-only ops).
+
+**Review fix (`review.json` 20:15 UTC — card mismatch claim):** the first case's comment said
+"row 1's card mismatched" but every case passed `card_ok = true`, so the `status -1` fallback never
+ran. `Case` now carries a per-row `card_bad` mask, the first case sets bit 1 (`card_bad = 2`:
+row 1's draw names card 4 while `card[1] = 1`), and the check block asserts the fallback
+(`status == -1`, `count == 0`, `x == tokens[row*steps]`) and `status == 0` on the greedy row —
+five more asserts (39 → 44 by the code). The edited test compiles and host-skips here (the host
+build has no device row); its Mac re-run is due with the next Mac window (Mac busy with 119) —
+the fallback path was checked on the host with the same data through `rad_dflash_couple_walk`
+(row 0 `status 1, count 8, x 3`; row 1 `status -1, count 0, x 16 == tokens[1*5]`).
 
 ## Adaptive starts on Metal (`~/m114/smoke.log`)
 
