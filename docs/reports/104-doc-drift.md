@@ -15,7 +15,10 @@ draft chain varies per step (`draft_n`/accepted 195/88, 205/89, 205/86, 210/85, 
 deterministic one. Paired quiet battery (TF `:8000` stopped for both rows, held **166.37 / 166.39
 GiB**): doc prefill base `b3` **2337/2595.3 ms = 900.5 tok/s** vs slice `s3` **2337/2607.6 ms =
 896.2 tok/s** (+12.3 ms, +0.47 %, inside 103's own `s1`/`s1b` 10 ms spread) → **no regression**; both
-rows doc **393/`1ac81e4f`**, five non-doc contents = m90. Gate on the report commit: (cited below).
+rows doc **393/`1ac81e4f`**, five non-doc contents = m90. Gate on the report commit `3d372924`: **`c393ae7c8f52169b` PASS** (193.9 s, 3 steps: build-host,
+build-mac, smoke-mac `radiance-on-mac-ok`; the first host step hit only the known ccache `__FILE__`
+tests `text_test`/`quant_test`/`recipe_test`, 3 objects rebuilt `CCACHE_DISABLE=1`, 177/177 pass, no
+repo change).
 
 ## Reproduce — same binary, same config, same request, one boot
 

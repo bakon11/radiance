@@ -90,4 +90,4 @@ predicted 128/3163.2; slice `s3` (mup13f) held 166.39/318.46 doc **2337/2607.6 =
 (−1.4 %); both rows doc **393/`1ac81e4f`**, five non-doc contents = m90 → **no regression**. First
 pair `b1`/`s1` (TF up, live zeros, held 316.49/320.11) superseded (window gap + cold noise 4080.6 vs
 6057.7). No code change → kbench not re-run (103 floors stand). Report `docs/reports/104-doc-drift.md`;
-report/task/MEMORY commit `PENDING`; gate **`PENDING`**.
+report/task/MEMORY commit `3d372924`; gate **`c393ae7c8f52169b` PASS** on it (193.9 s, 3 steps, smoke `radiance-on-mac-ok`; first host step hit only the known ccache `__FILE__` tests, 3 objects rebuilt `CCACHE_DISABLE=1`, 177/177).
