@@ -836,6 +836,7 @@ constant float kIq3xxsF[1024] = {
 struct GgMoeArgs { long x_ld; long w_ld; long w_es; long y_ld; long M; long N; long K;
                    long ne; long top_k; long a_sorted; long AR; long type; long table;
                    long nslots; };
+struct GgMatArgs { long x_ld; long w_ld; long y_ld; long M; long N; long K; long type; };
 
 /* Block and field offsets are 2-byte aligned: read 16 bits at a time, not bytes. */
 static inline uint gg_ld16(const device uchar* p) {
@@ -878,6 +879,72 @@ static inline uint gg_parity(uint sx) {
 }
 
 template <int T> struct Gg;
+
+/* Slice 112d dense decode-band types (0 q8_0, 1 q5_K, 2 q6_K), same structs as ggml.metal. */
+template <> struct Gg<0> {
+    enum { QK = 32, BB = 34, UPB = 1, NR = 9 };
+    static inline void load(const device uchar* b, int u, thread uint* r) {
+        r[0] = gg_ld16(b);
+        for (int i = 0; i < 8; ++i) r[1 + i] = gg_ld32(b + 2 + 4 * i);
+    }
+    static inline int goff(int u, int g) { return 8 * g; }
+    template <int G> static inline void dec(thread const uint* r, int u, thread float* w) {
+        const float d = gg_h2f(r[0]);
+        for (int t = 0; t < 8; ++t) w[t] = (float)gg_sbyte(r[1 + 2 * G + t / 4], t % 4) * d;
+    }
+};
+template <> struct Gg<1> {
+    enum { QK = 256, BB = 176, UPB = 8, NR = 10 };
+    static inline void load(const device uchar* b, int u, thread uint* r) {
+        const int jp = u >> 2, l0 = 8 * (u & 3);
+        r[0] = gg_ld32(b); r[1] = gg_ld32(b + 4); r[2] = gg_ld32(b + 8);
+        r[3] = gg_ld32(b + 12); r[4] = gg_ld32(b + 16 + l0); r[5] = gg_ld32(b + 20 + l0);
+        r[6] = gg_ld32(b + 48 + 64 * jp + l0); r[7] = gg_ld32(b + 52 + 64 * jp + l0);
+        r[8] = gg_ld32(b + 80 + 64 * jp + l0); r[9] = gg_ld32(b + 84 + 64 * jp + l0);
+    }
+    static inline int goff(int u, int g) {
+        return 128 * (u >> 2) + 64 * (g >> 1) + 32 * (g & 1) + 8 * (u & 3);
+    }
+    template <int G> static inline void dec(thread const uint* r, int u, thread float* w) {
+        constexpr int JL = G >> 1, HI = G & 1;
+        const int jp = u >> 2;
+        const float d = gg_h2f(r[0] & 0xffffu), dmin = gg_h2f(r[0] >> 16);
+        const uint qa = gg_byte(r[1], G), qb = gg_byte(r[2], G), qc = gg_byte(r[3], G);
+        const uint sc = jp ? ((qc & 0xFu) | ((qa >> 6) << 4)) : (qa & 63u);
+        const uint mn = jp ? ((qc >> 4) | ((qb >> 6) << 4)) : (qb & 63u);
+        const float d1 = d * (float)sc, m1 = dmin * (float)mn;
+        const int hs = 4 * jp + G;
+        for (int t = 0; t < 8; ++t) {
+            const uint qlb = gg_byte(r[6 + 2 * JL + t / 4], t % 4);
+            const uint q = HI ? (qlb >> 4) : (qlb & 0xFu);
+            const uint hb = (gg_byte(r[4 + t / 4], t % 4) >> hs) & 1u;
+            w[t] = d1 * (float)(int)(q + (hb << 4)) - m1;
+        }
+    }
+};
+template <> struct Gg<2> {
+    enum { QK = 256, BB = 210, UPB = 8, NR = 9 };
+    static inline void load(const device uchar* b, int u, thread uint* r) {
+        const int h = u >> 2, l0 = 8 * (u & 3);
+        r[0] = gg_ld32(b + 64 * h + l0); r[1] = gg_ld32(b + 64 * h + l0 + 4);
+        r[2] = gg_ld32(b + 64 * h + 32 + l0); r[3] = gg_ld32(b + 64 * h + 36 + l0);
+        r[4] = gg_ld32(b + 128 + 32 * h + l0); r[5] = gg_ld32(b + 132 + 32 * h + l0);
+        r[6] = gg_ld32(b + 192 + 8 * h); r[7] = gg_ld32(b + 196 + 8 * h);
+        r[8] = gg_ld16(b + 208);
+    }
+    static inline int goff(int u, int g) { return 128 * (u >> 2) + 32 * g + 8 * (u & 3); }
+    template <int G> static inline void dec(thread const uint* r, int u, thread float* w) {
+        const int is = (u & 3) >> 1;
+        const int sc = gg_sbyte(G < 2 ? r[6] : r[7], 2 * (G & 1) + is);
+        const float ds = gg_h2f(r[8]) * (float)sc;
+        for (int t = 0; t < 8; ++t) {
+            const uint qlb = gg_byte(r[(G & 1) * 2 + t / 4], t % 4);
+            const uint nib = G >= 2 ? (qlb >> 4) : (qlb & 0xFu);
+            const uint hb = (gg_byte(r[4 + t / 4], t % 4) >> (2 * G)) & 3u;
+            w[t] = ds * (float)((int)(nib | (hb << 4)) - 32);
+        }
+    }
+};
 
 /* IQ2_XXS. */
 template <> struct Gg<4> {
@@ -1084,3 +1151,79 @@ static inline void gg_dec_moe(device const ushort* x, const device uchar* w,
 
 GG_DEC_KERNEL(gg_dec_moe_iq2_bf16, 4, 8, 8, false, 33, 32, 0, 0, 256)
 GG_DEC_KERNEL(gg_dec_moe_iq3_bf16, 6, 8, 8, false, 33, 32, 0, 0, 256)
+
+/* Slice 112d: dense verify-band GEMV, one thread an output column, all M rows in registers.
+ * Same per-row scalar (block, unit, group) order as gg_dot (gg_warr_row's order) and the same
+ * weight-once-per-step traffic as gg_warr_m<M>, but all 32 lanes stay active through the whole
+ * dot (no per-chunk smem staging / 6-lane sum phase). */
+template <int T, int M, bool F32>
+static inline void gg_col_body(const device ushort* x, const device uchar* wr, device void* y,
+                               long n, long x_ld, long y_ld, int K) {
+    using Q = Gg<T>;
+    float acc[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) acc[m] = 0.0f;
+    const int nb = K / Q::QK;
+    for (int b = 0; b < nb; ++b) {
+        const device uchar* blk = wr + (long)b * Q::BB;
+        const int kb = b * Q::QK;
+        for (int u = 0; u < Q::UPB; ++u) {
+            uint raw[Q::NR];
+            Q::load(blk, u, raw);
+            float wv[8];
+#pragma unroll(1)
+            for (int G = 0; G < 4; ++G) {
+                if (G == 0)      Q::template dec<0>(raw, u, wv);
+                else if (G == 1) Q::template dec<1>(raw, u, wv);
+                else if (G == 2) Q::template dec<2>(raw, u, wv);
+                else             Q::template dec<3>(raw, u, wv);
+                const int bg = kb + Q::goff(u, G);
+#pragma unroll
+                for (int m = 0; m < M; ++m) {
+                    const device ushort* xm = x + (long)m * x_ld;
+                    float sv = 0.0f;
+#pragma unroll
+                    for (int t = 0; t < 8; ++t) sv += wv[t] * gg_bf2f(xm[bg + t]);
+                    acc[m] += sv;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        if (F32) ((device float*)y)[(long)m * y_ld + n] = acc[m];
+        else ((device ushort*)y)[(long)m * y_ld + n] = gg_bf16(acc[m]);
+    }
+}
+
+template <int M, bool F32>
+static inline void gg_col_type(int ty, const device ushort* x, const device uchar* wr,
+                               device void* y, long n, long x_ld, long y_ld, int K) {
+    switch (ty) {
+        case 0: gg_col_body<0, M, F32>(x, wr, y, n, x_ld, y_ld, K); break;
+        case 1: gg_col_body<1, M, F32>(x, wr, y, n, x_ld, y_ld, K); break;
+        case 2: gg_col_body<2, M, F32>(x, wr, y, n, x_ld, y_ld, K); break;
+        default: break;
+    }
+}
+
+#define GG_COL_KERNEL(NAME, M, F32)                                                           \
+[[kernel]] void NAME(device const ushort* x [[buffer(0)]], device const uchar* w [[buffer(1)]], \
+                     device void* y [[buffer(2)]], constant GgMatArgs* a [[buffer(3)]],         \
+                     uint tg [[threadgroup_position_in_grid]],                                 \
+                     uint tid [[thread_index_in_threadgroup]]) {                               \
+    const long n = (long)tg * 32 + (long)tid;                                                  \
+    if (n >= a->N) return;                                                                     \
+    gg_col_type<M, F32>((int)a->type, x, w + n * a->w_ld, y, n, a->x_ld, a->y_ld, (int)a->K);   \
+}
+
+GG_COL_KERNEL(gg_col_m2_bf16, 2, false)
+GG_COL_KERNEL(gg_col_m3_bf16, 3, false)
+GG_COL_KERNEL(gg_col_m4_bf16, 4, false)
+GG_COL_KERNEL(gg_col_m5_bf16, 5, false)
+GG_COL_KERNEL(gg_col_m6_bf16, 6, false)
+GG_COL_KERNEL(gg_col_m2_f32, 2, true)
+GG_COL_KERNEL(gg_col_m3_f32, 3, true)
+GG_COL_KERNEL(gg_col_m4_f32, 4, true)
+GG_COL_KERNEL(gg_col_m5_f32, 5, true)
+GG_COL_KERNEL(gg_col_m6_f32, 6, true)
