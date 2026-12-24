@@ -12,7 +12,8 @@ shapes — `32768×1280` engram_kv **1.58× q6_K / 1.55× q5_K** and the `129280
 **1.29×** — **−2.65 ms/step** predicted, **−4.01 % doc / −3.35 % code** in the paired quiet
 battery with all six contents byte-identical. kbench floors unchanged (rows_ggml 22/22, rec78
 40/40, rec91c_attn_m3 56/56, rec91c_attn 144/144). Branch `night/112-decode-stepbench`, base
-`mac/metal` @ `5c87c81b`, code commit `1a6f0743`, code gate **`b9f42d24a8976c8a` PASS**; no merge.
+`mac/metal` @ `5c87c81b`, code commit `1a6f0743`, code gate **`b9f42d24a8976c8a` PASS** on `1a6f0743`, report gate
+**`ce96ab96b5a85b35` PASS** on `90002ade`; no merge.
 
 ## Method (measure, not guess)
 

@@ -61,5 +61,5 @@ haiku 1140.8→1119.1, 17x23 144.1→142.9, hello 219.1→217.1, 29x37 68.6→68
 byte-identical (`390e9825`/`b9744b10`/`78fde286`/`9d9d58b4`/`c2f6cbc4`/`6aa2c7bc`), doc step
 78.23→75.10 ms. kbench `~/m112f/snap_slice`: rows_ggml 22/22 (1.824e-6), rec78 40/40 (4.418e-5),
 rec91c_attn_m3 56/56 (3.261e-9), rec91c_attn 144/144 (1.161e-4); no new row name/fixture.
-Report `docs/reports/112-decode-stepbench.md`; code gate **b9f42d24a8976c8a PASS** on 1a6f0743;
+Report `docs/reports/112-decode-stepbench.md`; code gate **b9f42d24a8976c8a PASS** on 1a6f0743, report gate **ce96ab96b5a85b35 PASS** on 90002ade;
 no merge.
