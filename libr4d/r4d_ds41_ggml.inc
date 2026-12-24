@@ -50,6 +50,12 @@ static const RadConstraint cDs41GgMoeDec256[] = {
     C_GE("n_expert", 1), C_LE("n_expert", 1024), C_GE("top_k", 1), C_IN("a_order", "token sorted"),
     C_IN("type", "iq2_xxs iq3_xxs"), C_IN("dtype", "bf16"),
 };
+/* Slice 120: the gated gate_up (moe_gemm_ggml_gated), Metal sparse decode band only. */
+static const RadConstraint cDs41GgMoeGated256[] = {
+    C_GE("M", 1), C_LE("M", 6), C_GE("N", 1), C_DIV("N", 2), C_GE("K", 256), C_DIV("K", 256),
+    C_GE("n_expert", 1), C_LE("n_expert", 1024), C_GE("top_k", 1), C_IN("a_order", "token"),
+    C_IN("type", "iq2_xxs iq3_xxs"), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cDs41GgMoeTiled256[] = {
     C_GE("M", 1), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
     C_GE("n_expert", 1), C_LE("n_expert", 1024), C_GE("top_k", 1), C_IN("a_order", "token sorted"),
@@ -152,6 +158,16 @@ static const RadConstraint cDs41GgEmbed32[] = {
   "experts (table or stacked), i32 routing",
   RAD_DOMAIN_DEVICE, 59, ROW(cDs41GgMoeDec256), NOTUNE,
   nullptr, nullptr, r4d_rad_moe_gemm_ggml_gemv, nullptr, R4D_DS41_GG_HOOKS(r4d_shape_moe_gemm_ggml) },
+{ "moe_gemm_ggml_gated_dec256", "moe_gemm_ggml_gated", "moe",
+  "the ggml gate_up's sparse decode band with the clamped SwiGLU in the slot GEMV's epilogue (slice "
+  "120): the same slot kernel (16 output rows/1-sg, 2 lanes a row, KS=8/6 in-TG split-K, cnt "
+  "templates) reads the gate rows and the up rows n + N/2, rounds both to bf16 and writes the "
+  "gated product the down GEMM reads, bit for bit as moe_gemm_ggml then swiglu_clamped",
+  "M 1..6 tokens, N even, K a multiple of 256", "bf16 a and y (half width); iq2_xxs or iq3_xxs "
+  "experts (table or stacked), i32 routing, f32 limit",
+  RAD_DOMAIN_DEVICE, 59, ROW(cDs41GgMoeGated256), NOTUNE,
+  nullptr, nullptr, r4d_rad_moe_gemm_ggml_gated, nullptr,
+  R4D_DS41_GG_HOOKS(r4d_shape_moe_gemm_ggml_gated) },
 #endif
 { "moe_gemm_ggml_qk32_tiled", "moe_gemm_ggml", "moe",
   "moe_gemm_ggml_qk256_tiled over the 32-value block types",

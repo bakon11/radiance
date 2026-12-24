@@ -54,6 +54,25 @@ extern "C" int r4d_shape_moe_gemm_ggml(const RadParam* p, int n_p, int operand, 
     R4D_PICK(l);
 }
 
+/* Slice 120: the gated gate_up writes the half-width bf16 product (down's input). */
+extern "C" int r4d_shape_moe_gemm_ggml_gated(const RadParam* p, int n_p, int operand,
+                                             RadOpdDesc* out) {
+    const int64_t blk = ds41_ggml_block(p, n_p);
+    const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"), K = pi(p, n_p, "K");
+    const int64_t ne = pi(p, n_p, "n_expert"), k = pi(p, n_p, "top_k");
+    if (blk <= 0 || M <= 0 || N <= 0 || (N & 1) || K <= 0 || K % blk || ne <= 0 || k <= 0)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, K),                                                    /* a, one row a token */
+        opd((uint32_t)RAD_F32, ne, N, K),                                /* w, the logical form */
+        opd_idx(M * k, 0, M * k, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE),    /* sorted_tok */
+        opd_idx(ne + 1, 0, M * k + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX), /* expert_offset */
+        opd(D, M * k, N / 2),                                            /* y, the gated product */
+    };
+    R4D_PICK(l);
+}
+
 extern "C" int r4d_shape_logits_gemm_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t blk = ds41_ggml_block(p, n_p);
     const int64_t M = pi(p, n_p, "M"), nv = pi(p, n_p, "n_vocab"), ne = pi(p, n_p, "n_embd");

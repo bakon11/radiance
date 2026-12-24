@@ -283,6 +283,16 @@ static int r4d_host_embed_planes(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* Slice 120: the two MoE decode fusions, Metal only (the gated gate_up and the gather+combpost). */
+static const RadConstraint cMetalGgGated[] = {
+    C_GE("M", 1), C_LE("M", 6), C_GE("N", 1), C_DIV("N", 2), C_GE("K", 256), C_DIV("K", 256),
+    C_GE("n_expert", 1), C_LE("n_expert", 1024), C_GE("top_k", 1), C_IN("a_order", "token"),
+    C_IN("type", "iq2_xxs iq3_xxs"), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalGatherCombpost[] = {
+    C_GE("M", 1), C_LE("M", 6), C_GE("n", 1), C_LE("n", 16384), C_GE("hc", 2), C_LE("hc", 8),
+    C_GE("top_k", 1), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cHostEmbedPlanes[] = {
     C_EQ("n_embd", 256), C_EQ("group", 32), C_IN("dtype", "bf16"),
 };
@@ -318,6 +328,13 @@ static const RadKernelInfo kKernels[] = {
         "bf16 in and out, f32 or bf16 routing weights",
         R4D_PRIO_ONLY, cMetalMoeGather, r4d_rad_moe_gather_inv, nullptr, nullptr, nullptr,
         r4d_shape_moe_gather_inv),
+    ROW_DEV_NOTUNE("moe_gather_combpost_bf16", "moe_gather_combpost", "moe",
+        "moe_gather_inv's weighted slot sum and shared fold, then mhc_post, collapse and rmsnorm, "
+        "one threadgroup a row: bit-identical to moe_gather + mhc_post_collapse_rmsnorm",
+        "M <= 6 rows, n <= 16384, hc 2..8; one threadgroup a row (Metal decode band); not wired: \nthe one-TG-per-row form benches 0.66x against the gather + pcn pair at T=6 (slice 120)",
+        "bf16 in and out, f32 post/comb/pre/eps, f32 or bf16 routing weights",
+        R4D_PRIO_ONLY, cMetalGatherCombpost, r4d_rad_moe_gather_combpost, nullptr, nullptr, nullptr,
+        r4d_shape_moe_gather_combpost),
     ROW_DEV_NOTUNE("moe_gemm_mxfp4a8", "moe_gemm_q", "moe",
         "canonical MXFP4 experts decoded into exact fused f32 products, scales folded per 32 values",
         "K multiple 128, parity tables, token and sorted order, parts and narrower odd experts, a_group 128 or 32",

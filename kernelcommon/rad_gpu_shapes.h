@@ -2108,6 +2108,31 @@ extern "C" int RAD_SHAPES_FN(shape_moe_gather)(const RadParam* p, int n_p, int o
     RAD_SHAPE_PICK(l);
 }
 
+/* Slice 120: moe_gather_inv + the shared fold, then mhc_post_collapse_rmsnorm's operands. */
+extern "C" int RAD_SHAPES_FN(shape_moe_gather_combpost)(const RadParam* p, int n_p, int operand,
+                                                        RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t k = pi(p, n_p, "top_k");
+    if (M <= 0 || n <= 0 || k <= 0 || hc <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M * k, n),
+        opd((uint32_t)RAD_F32, M, k),
+        opd_idx(M * k, 0, M * k, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE),
+        opd(D, M, n),
+        opd(D, M),
+        opd(D, M, hc * n),
+        opd((uint32_t)RAD_F32, M, hc),
+        opd((uint32_t)RAD_F32, M, hc * hc),
+        opd(D, M, hc * n),
+        opd((uint32_t)RAD_F32, M, hc),
+        opd(D, M, n),
+        opd((uint32_t)RAD_F32, n),
+        opd(D, M, n),
+    };
+    RAD_SHAPE_PICK(l);
+}
+
 /* moe_gather's list with the slot table in place of `sorted_tok`: the same draw, since a valid
  * table, like a valid sort, holds distinct rows of `y_expert` (and -1 for a dropped slot). */
 extern "C" int RAD_SHAPES_FN(shape_moe_gather_inv)(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

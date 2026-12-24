@@ -42,7 +42,14 @@ bool gg_inner1(const RadTensor* t) { return t->rank < 2 || t->shape[t->rank - 1]
 struct GgMatArgsM { long x_ld; long w_ld; long y_ld; long M; long N; long K; long type; };
 struct GgMoeArgsM { long x_ld; long w_ld; long w_es; long y_ld; long M; long N; long K;
                     long ne; long top_k; long a_sorted; long AR; long type; long table;
-                    long nslots; };
+                    long nslots; long nn; float limit; };
+/* Slice 120 down_reduce_combpost: the gather's pitches and the post/collapse/norm's. */
+struct GgCpArgsM {
+    long ye_ld, ew_ld, sh_ld, sg_ld;
+    long hp, ptp, cbp, op, pp, pst, x_ld, y_ld;
+    int M, n, top_k, hc, f32ew, has_sh, sig, wf32;
+    float eps, wadd, mult;
+};
 struct GgEmbedArgsM { long w_ld; long x_ld; long E; long V; long M; long voff; long type; long mult_bits; };
 
 static id<MTLLibrary> g_lib = nil;
@@ -64,6 +71,8 @@ static id<MTLComputePipelineState> g_pipe_nax_moe_i8[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_dec[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_col[5] = {};  /* slice 112 dense column GEMV, M 2..6 */
 static id<MTLComputePipelineState> g_pipe_slot[2] = {nil, nil};
+static id<MTLComputePipelineState> g_pipe_gated[2] = {nil, nil};
+static id<MTLComputePipelineState> g_pipe_cp = nil;
 static id<MTLComputePipelineState> g_pipe_warr[5][2] = {};
 static id<MTLComputePipelineState> g_pipe_g8[5] = {};
 static std::once_flag g_init_once;
@@ -188,9 +197,13 @@ static void metal_init() {
                     if (fb) g_pipe_col[m - 2] = [dev newComputePipelineStateWithFunction:fb error:nil];
                 }
                 const char* tn[2] = {"iq2", "iq3"};
-                for (int t = 0; t < 2; ++t)
+                for (int t = 0; t < 2; ++t) {
                     g_pipe_slot[t] = make_pipe_dec(dev, [NSString stringWithFormat:
                                                @"gg_dec_moe_slots_%s", tn[t]]);
+                    g_pipe_gated[t] = make_pipe_dec(dev, [NSString stringWithFormat:
+                                               @"gg_dec_moe_gated_%s", tn[t]]);
+                }
+                g_pipe_cp = make_pipe_dec(dev, @"gg_dec_down_combpost");
             }
             for (int m = 2; m <= 6; ++m) {
                 g_pipe_warr[m - 2][0] = make_pipe(dev, [NSString stringWithFormat:@"gg_warr_m%d_bf16", m]);
@@ -466,7 +479,7 @@ int gg_gemm_m(const RadArgs* a, RadStream s, const char* nN, const char* nK, boo
                         sizeof ma, (int)N, (int)M);
 }
 
-int gg_moe_m(const RadArgs* a, RadStream s) {
+int gg_moe_m(const RadArgs* a, RadStream s, bool gated = false) {
     if (!a || a->n_t < 5) return RAD_E_INVAL;
     const RadTensor *A_ = r4d_opt(a, 0), *W = r4d_opt(a, 1), *so = r4d_opt(a, 2), *of = r4d_opt(a, 3),
                     *Y = r4d_opt(a, 4);
@@ -483,7 +496,9 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
         N > 0x7fffffffLL || K > 0x7fffffffLL)
         return RAD_E_SHAPE;
     if (A_->rank != 2 || A_->dtype != RAD_BF16 || A_->shape[1] != K || !gg_inner1(A_)) return RAD_E_SHAPE;
-    if (Y->rank != 2 || Y->dtype != RAD_BF16 || Y->shape[1] != N || !gg_inner1(Y)) return RAD_E_SHAPE;
+    const long long Yw = gated ? N / 2 : N;
+    if (gated && (N & 1)) return RAD_E_SHAPE;
+    if (Y->rank != 2 || Y->dtype != RAD_BF16 || Y->shape[1] != Yw || !gg_inner1(Y)) return RAD_E_SHAPE;
     const long long T = Y->shape[0], AR = A_->shape[0];
     if (T <= 0 || AR <= 0 || T > 0x7fffffffLL || AR > 0x7fffffffLL) return RAD_E_SHAPE;
     if ((so->dtype != RAD_I32 && so->dtype != RAD_U32) ||
@@ -508,7 +523,7 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
     } else {
         return RAD_E_DTYPE;
     }
-    const long long x_ld = AR > 1 ? A_->stride[0] : K, y_ld = T > 1 ? Y->stride[0] : N;
+    const long long x_ld = AR > 1 ? A_->stride[0] : K, y_ld = T > 1 ? Y->stride[0] : Yw;
     /* 64-bit x extent of the A slice: AR, K cap at 0x7fffffff. */
     const long long xf_elems = r4d_gg_xf_elems(AR, K, x_ld);
     if (!xf_elems) return RAD_E_SHAPE;
@@ -519,7 +534,7 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
     int64_t offs[6] = {0, 0, 0, 0, 0, 0};
     const long long wrb = ty == 7 ? K * 4 : rb;
     const long long xbytes = xf_elems * 2;
-    const long long ybytes = ((T - 1) * y_ld + N) * 2;
+    const long long ybytes = ((T - 1) * y_ld + Yw) * 2;
     if (metal_slice(A_->data, xbytes, &bufs[0], &offs[0], "moe_gemm_ggml a") != RAD_OK ||
         metal_slice(so->data, T * 4, &bufs[3], &offs[3], "moe_gemm_ggml sorted") != RAD_OK ||
         metal_slice(of->data, (ne + 1) * 4, &bufs[4], &offs[4], "moe_gemm_ggml off") != RAD_OK ||
@@ -537,7 +552,18 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
     }
     GgMoeArgsM ma{(long)x_ld, (long)w_ld, (long)w_es, (long)y_ld, (long)T, (long)N, (long)K,
                   (long)ne, (long)top_k, (long)(a_sorted ? 1 : 0), (long)AR, (long)ty, (long)(table ? 1 : 0),
-                  (long)((T + 31) / 32 + ne)};
+                  (long)((T + 31) / 32 + ne), (long)Yw, (float)r4d_getf(a, "limit", 0.0)};
+    /* Slice 120: gate_up with the clamped SwiGLU epilogue (gg_dec_moe_gated_iq2/iq3) -- the
+     * arch issues this op only inside the 116 sparse decode band and only for iq2/iq3 experts. */
+    if (gated) {
+        const int mtg = ty == 4 ? 0 : ty == 6 ? 1 : -1;
+        const long long nb = (Yw + 15) / 16;
+        const long long nbc = K / 128;
+        const int ks = (nbc % 8 == 0) ? 8 : ((nbc % 6 == 0) ? 6 : 8);
+        if (mtg < 0 || !g_pipe_gated[mtg] || (K % 128) || nb > 0x7fffffffLL) return RAD_E_SHAPE;
+        return metal_launch("moe_gemm_ggml", g_pipe_gated[mtg], s, bufs, offs, 6, &ma, sizeof ma,
+                            (int)nb, (int)T, true, 32 * ks);
+    }
     /* Prefill band (>=16 source tokens' routed rows: T = AR*top_k; the doc 16/17-token tails are
      * T=96/102): NAX MoE kernel for ~q2/~q3 experts; slots past the last block scan off[] and
      * exit. Slice 98 lowered this from 24*ne; a gate in routed rows catches the 6-token decode verify
@@ -590,6 +616,94 @@ int gg_moe_m(const RadArgs* a, RadStream s) {
     }
     /* Decode band: the bf16 activation goes straight into the kernel (no f32 scratch pass). */
     return metal_launch("moe_gemm_ggml", g_pipe_moe, s, bufs, offs, 6, &ma, sizeof ma, (int)N, (int)T);
+}
+
+/* Slice 120 down_reduce_combpost: moe_gather (+ shared fold) + mhc_post + collapse + rmsnorm in
+ * one kernel (bit-exact to moe_gather + mhc_post_collapse_rmsnorm). Operands: ye, ew, inv, sh,
+ * sg, h, post, comb, out, pre, x, w, y. */
+int gg_gather_cp_m(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 13) return RAD_E_INVAL;
+    const long long n = r4d_geti_or(a, "n", 0), hc = r4d_geti_or(a, "hc", 0),
+                    top = r4d_geti_or(a, "top_k", 0);
+    if (n <= 0 || n > 16384 || hc < 2 || hc > 8 || top <= 0) return RAD_E_SHAPE;
+    const RadTensor *ye = r4d_opt(a, 0), *ew = r4d_opt(a, 1), *sl = r4d_opt(a, 2),
+                    *sh = r4d_opt(a, 3), *sg = r4d_opt(a, 4), *h = r4d_opt(a, 5),
+                    *po = r4d_opt(a, 6), *cb = r4d_opt(a, 7), *o = r4d_opt(a, 8),
+                    *pre = r4d_opt(a, 9), *x = r4d_opt(a, 10), *w = r4d_opt(a, 11),
+                    *Y = r4d_opt(a, 12);
+    if (!ye || !ew || !sl || !h || !po || !cb || !o || !pre || !x || !w || !Y) return RAD_E_INVAL;
+    if (!ye->data || !ew->data || !sl->data || !h->data || !po->data || !cb->data || !o->data ||
+        !pre->data || !x->data || !w->data || !Y->data) return RAD_E_INVAL;
+    if (x->rank != 2 || x->shape[0] < 1 || x->shape[0] > 65535 || x->shape[1] != n) return RAD_E_SHAPE;
+    const long long rows = x->shape[0], T = rows * top;
+    if (ye->dtype != RAD_BF16 || (ew->dtype != RAD_BF16 && ew->dtype != RAD_F32) ||
+        sl->dtype != RAD_I32 || h->dtype != RAD_BF16 || po->dtype != RAD_F32 ||
+        cb->dtype != RAD_F32 || o->dtype != RAD_BF16 || pre->dtype != RAD_F32 ||
+        x->dtype != RAD_BF16 || Y->dtype != RAD_BF16)
+        return RAD_E_DTYPE;
+    if (w->dtype != RAD_F32 && w->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (!gg_inner1(sl) || r4d_numel(sl) < T || !r4d_contig(w) || r4d_numel(w) < n) return RAD_E_SHAPE;
+    const bool has_sh = sh && sh->data && sg && sg->data;
+    if ((sh && sh->data) != (sg && sg->data)) return RAD_E_INVAL;
+    long long Mw = 0, Te = 0, My = 0, shrows = 0, sgrows = 0;
+    const long long ew_ld = r4d_rows_pitch(ew, top, &Mw);
+    const long long ye_ld = r4d_rows_pitch(ye, n, &Te);
+    const long long y_ld = r4d_rows_pitch(Y, n, &My);
+    if (ew_ld < 0 || ye_ld < 0 || y_ld < 0 || Mw < rows || Te < T || My < rows) return RAD_E_STRIDE;
+    if (h->rank != 2 || h->shape[0] < rows || h->shape[1] != hc * n ||
+        po->rank != 2 || po->shape[0] < rows || po->shape[1] != hc ||
+        cb->rank != 2 || cb->shape[0] < rows || cb->shape[1] != hc * hc ||
+        o->rank != 2 || o->shape[0] < rows || o->shape[1] != hc * n ||
+        pre->rank != 2 || pre->shape[0] < rows || pre->shape[1] != hc)
+        return RAD_E_SHAPE;
+    long long sh_ld = 0, sg_ld = 0;
+    int sig = 0;
+    if (has_sh) {
+        sh_ld = r4d_rows_pitch(sh, n, &shrows);
+        sg_ld = r4d_rows_pitch(sg, 1, &sgrows);
+        if (sh_ld < 0 || sg_ld < 0 || shrows < rows || sgrows < rows) return RAD_E_STRIDE;
+        const char* act = r4d_gets(a, "act");
+        if (act && !std::strcmp(act, "sigmoid")) sig = 1;
+        else if (act && std::strcmp(act, "none")) return RAD_E_UNSUPPORTED;
+    }
+    void* bufs[13] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    int64_t offs[13] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    if (metal_slice(ye->data, ((T > 0 ? T : 1) - 1) * ye_ld * 2 + n * 2, &bufs[0], &offs[0], "gather_combpost ye") != RAD_OK)
+        return RAD_E_STRIDE;
+    if (metal_slice(ew->data, (rows - 1) * ew_ld * (ew->dtype == RAD_F32 ? 4 : 2) + top * (ew->dtype == RAD_F32 ? 4 : 2), &bufs[1], &offs[1], "gather_combpost ew") != RAD_OK)
+        return RAD_E_STRIDE;
+    if (metal_slice(sl->data, T * 4, &bufs[2], &offs[2], "gather_combpost inv") != RAD_OK)
+        return RAD_E_STRIDE;
+    if (has_sh) {
+        if (metal_slice(sh->data, (rows - 1) * sh_ld * 2 + n * 2, &bufs[3], &offs[3], "gather_combpost sh") != RAD_OK ||
+            metal_slice(sg->data, (rows - 1) * sg_ld * 2 + 2, &bufs[4], &offs[4], "gather_combpost sg") != RAD_OK)
+            return RAD_E_STRIDE;
+    } else {
+        bufs[3] = bufs[0]; offs[3] = offs[0];
+        bufs[4] = bufs[0]; offs[4] = offs[0];
+    }
+    if (metal_slice(h->data, (rows - 1) * h->stride[0] * 2 + hc * n * 2, &bufs[5], &offs[5], "gather_combpost h") != RAD_OK ||
+        metal_slice(po->data, ((rows - 1) * po->stride[0] + hc) * 4, &bufs[6], &offs[6], "gather_combpost post") != RAD_OK ||
+        metal_slice(cb->data, ((rows - 1) * cb->stride[0] + hc * hc) * 4, &bufs[7], &offs[7], "gather_combpost comb") != RAD_OK ||
+        metal_slice(o->data, ((rows - 1) * o->stride[0] + hc * n) * 2, &bufs[8], &offs[8], "gather_combpost out") != RAD_OK ||
+        metal_slice(pre->data, ((rows - 1) * pre->stride[0] + (hc - 1) * pre->stride[1] + 1) * 4, &bufs[9], &offs[9], "gather_combpost pre") != RAD_OK ||
+        metal_slice(x->data, ((rows - 1) * x->stride[0] + n) * 2, &bufs[10], &offs[10], "gather_combpost x") != RAD_OK ||
+        metal_slice(w->data, r4d_numel(w) * (w->dtype == RAD_F32 ? 4 : 2), &bufs[11], &offs[11], "gather_combpost w") != RAD_OK ||
+        metal_slice(Y->data, ((rows - 1) * y_ld + n) * 2, &bufs[12], &offs[12], "gather_combpost y") != RAD_OK)
+        return RAD_E_STRIDE;
+    GgCpArgsM cp{};
+    cp.ye_ld = ye_ld; cp.ew_ld = ew_ld; cp.sh_ld = sh_ld; cp.sg_ld = sg_ld;
+    cp.hp = h->stride[0]; cp.ptp = po->stride[0]; cp.cbp = cb->stride[0]; cp.op = o->stride[0];
+    cp.pp = pre->stride[0]; cp.pst = pre->stride[1]; cp.x_ld = x->stride[0]; cp.y_ld = y_ld;
+    cp.M = (int)rows; cp.n = (int)n; cp.top_k = (int)top; cp.hc = (int)hc;
+    cp.f32ew = ew->dtype == RAD_F32 ? 1 : 0; cp.has_sh = has_sh ? 1 : 0; cp.sig = sig;
+    cp.wf32 = w->dtype == RAD_F32 ? 1 : 0;
+    cp.eps = (float)r4d_getf(a, "eps", 1e-6);
+    cp.wadd = (float)r4d_getf(a, "wadd", 0.0);
+    cp.mult = (float)r4d_getf(a, "mult", 1.0);
+    return metal_launch("moe_gather_combpost", g_pipe_cp, s, bufs, offs, 13, &cp, sizeof cp,
+                        (int)rows, 1, true, 256);
 }
 
 int gg_embed_m(const RadArgs* a, RadStream s) {
@@ -657,6 +771,8 @@ extern "C" int r4d_rad_logits_gemm_ggml_tiled(const RadArgs* a, RadStream s) {
 }
 extern "C" int r4d_rad_moe_gemm_ggml_gemv(const RadArgs* a, RadStream s) { return gg_moe_m(a, s); }
 extern "C" int r4d_rad_moe_gemm_ggml_tiled(const RadArgs* a, RadStream s) { return gg_moe_m(a, s); }
+extern "C" int r4d_rad_moe_gemm_ggml_gated(const RadArgs* a, RadStream s) { return gg_moe_m(a, s, true); }
+extern "C" int r4d_rad_moe_gather_combpost(const RadArgs* a, RadStream s) { return gg_gather_cp_m(a, s); }
 extern "C" int r4d_rad_embed_lookup_ggml(const RadArgs* a, RadStream s) { return gg_embed_m(a, s); }
 
 /* Slice 87: compile the ggml MSL library at plugin open (load) rather than on the first prefill. */

@@ -835,7 +835,9 @@ constant float kIq3xxsF[1024] = {
 
 struct GgMoeArgs { long x_ld; long w_ld; long w_es; long y_ld; long M; long N; long K;
                    long ne; long top_k; long a_sorted; long AR; long type; long table;
-                   long nslots; };
+                   long nslots;
+                   /* slice 120 gated kernel: half width and the SwiGLU clamp. */ long nn;
+                   float limit; };
 struct GgMatArgs { long x_ld; long w_ld; long y_ld; long M; long N; long K; long type; };
 
 /* Block and field offsets are 2-byte aligned: read 16 bits at a time, not bytes. */
@@ -1374,7 +1376,84 @@ static inline void gg_slot_emit(device const ushort* x, device const int* sorted
     }
 }
 
-template <int T>
+/* Slice 120: gate_up slot GEMV with the clamped SwiGLU as its epilogue. Output row n is
+ * swiglu(bf16(gate row n), bf16(up row n + nn)) over the slot's tokens, written straight into the
+ * down GEMM's bf16 input: bit-exact to the slot GEMV + swiglu_clamped pair, because both halves
+ * are rounded to bf16 before the activation as the two-kernel chain leaves them. */
+static inline ushort gg_swiglu(float g, float u, float limit) {
+    const float gc = g < limit ? g : limit;
+    const float uc = u < -limit ? -limit : (u > limit ? limit : u);
+    return gg_bf16((gc / (1.0f + precise::exp(-gc))) * uc);
+}
+
+template <int T, int NT>
+static inline void gg_slot_gated_emit(device const ushort* x, device const int* sorted,
+                                      constant GgMoeArgs* a, device ushort* y, threadgroup float4* sh,
+                                      device const uchar* wb, int nrow, long slot, int cnt,
+                                      bool valid, int rit, uint sg, uint p, int bc0, int bc1, int ks) {
+    const long yl = a->y_ld;
+    const int nn = (int)a->nn;
+    if constexpr (NT < 4) {
+        const long t0 = gg_slot_tok(sorted, a, slot);
+        const long t1 = NT > 1 ? gg_slot_tok(sorted, a, slot + 1) : t0;
+        const long t2 = NT > 2 ? gg_slot_tok(sorted, a, slot + 2) : t0;
+        const device ushort* X0 = x + (t0 >= 0 ? t0 : 0) * a->x_ld;
+        const device ushort* X1 = x + (t1 >= 0 ? t1 : 0) * a->x_ld;
+        const device ushort* X2 = x + (t2 >= 0 ? t2 : 0) * a->x_ld;
+        const float4 g = gg_slot_dot<T, NT>(wb, a->w_ld, nrow, X0, X1, X2, X0, bc0, bc1, p);
+        const float4 u = gg_slot_dot<T, NT>(wb, a->w_ld, nrow + nn, X0, X1, X2, X0, bc0, bc1, p);
+        const float4 tg = g + simd_shuffle_xor(g, 1);
+        const float4 tu = u + simd_shuffle_xor(u, 1);
+        if (p == 0u) { sh[sg * 16 + rit] = tg; sh[(sg + 8) * 16 + rit] = tu; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u && p == 0u && valid) {
+            float4 vg = sh[rit], vu = sh[8 * 16 + rit];
+            for (int s = 1; s < ks; ++s) { vg += sh[s * 16 + rit]; vu += sh[(s + 8) * 16 + rit]; }
+            const float lim = a->limit;
+            y[slot * yl + nrow] = t0 >= 0
+                ? gg_swiglu(gg_bf2f(gg_bf16(vg.x)), gg_bf2f(gg_bf16(vu.x)), lim) : (ushort)0;
+            if constexpr (NT > 1) y[(slot + 1) * yl + nrow] = t1 >= 0
+                ? gg_swiglu(gg_bf2f(gg_bf16(vg.y)), gg_bf2f(gg_bf16(vu.y)), lim) : (ushort)0;
+            if constexpr (NT > 2) y[(slot + 2) * yl + nrow] = t2 >= 0
+                ? gg_swiglu(gg_bf2f(gg_bf16(vg.z)), gg_bf2f(gg_bf16(vu.z)), lim) : (ushort)0;
+        }
+    } else {
+        for (long j0 = 0; j0 < cnt; j0 += 4) {
+            const int n_tok = (cnt - (int)j0) < 4 ? (cnt - (int)j0) : 4;
+            const long r0 = slot + j0;
+            const long t0 = gg_slot_tok(sorted, a, r0);
+            const long t1 = n_tok > 1 ? gg_slot_tok(sorted, a, r0 + 1) : t0;
+            const long t2 = n_tok > 2 ? gg_slot_tok(sorted, a, r0 + 2) : t0;
+            const long t3 = n_tok > 3 ? gg_slot_tok(sorted, a, r0 + 3) : t0;
+            const device ushort* X0 = x + (t0 >= 0 ? t0 : 0) * a->x_ld;
+            const device ushort* X1 = x + (t1 >= 0 ? t1 : 0) * a->x_ld;
+            const device ushort* X2 = x + (t2 >= 0 ? t2 : 0) * a->x_ld;
+            const device ushort* X3 = x + (t3 >= 0 ? t3 : 0) * a->x_ld;
+            const float4 g = gg_slot_dot<T, 4>(wb, a->w_ld, nrow, X0, X1, X2, X3, bc0, bc1, p);
+            const float4 u = gg_slot_dot<T, 4>(wb, a->w_ld, nrow + nn, X0, X1, X2, X3, bc0, bc1, p);
+            const float4 tg = g + simd_shuffle_xor(g, 1);
+            const float4 tu = u + simd_shuffle_xor(u, 1);
+            if (p == 0u) { sh[sg * 16 + rit] = tg; sh[(sg + 8) * 16 + rit] = tu; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u && p == 0u && valid) {
+                float4 vg = sh[rit], vu = sh[8 * 16 + rit];
+                for (int s = 1; s < ks; ++s) { vg += sh[s * 16 + rit]; vu += sh[(s + 8) * 16 + rit]; }
+                const float lim = a->limit;
+                y[r0 * yl + nrow] = t0 >= 0
+                    ? gg_swiglu(gg_bf2f(gg_bf16(vg.x)), gg_bf2f(gg_bf16(vu.x)), lim) : (ushort)0;
+                if (n_tok > 1) y[(r0 + 1) * yl + nrow] = t1 >= 0
+                    ? gg_swiglu(gg_bf2f(gg_bf16(vg.y)), gg_bf2f(gg_bf16(vu.y)), lim) : (ushort)0;
+                if (n_tok > 2) y[(r0 + 2) * yl + nrow] = t2 >= 0
+                    ? gg_swiglu(gg_bf2f(gg_bf16(vg.z)), gg_bf2f(gg_bf16(vu.z)), lim) : (ushort)0;
+                if (n_tok > 3) y[(r0 + 3) * yl + nrow] = t3 >= 0
+                    ? gg_swiglu(gg_bf2f(gg_bf16(vg.w)), gg_bf2f(gg_bf16(vu.w)), lim) : (ushort)0;
+            }
+            if (j0 + 4 < cnt) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+template <int T, bool G> 
 static inline void gg_slot_moe(device const ushort* x, device const uchar* w,
                                device const ulong* wtab, device const int* sorted,
                                device const int* off, device ushort* y,
@@ -1384,7 +1463,7 @@ static inline void gg_slot_moe(device const ushort* x, device const uchar* w,
     const uint sg = tid >> 5, lane = tid & 31u, p = lane & 1u;
     const int rit = (int)(lane >> 1);
     const int n_out = (int)tile_r * 16 + rit;
-    const bool valid = n_out < N;
+    const bool valid = n_out < (G ? (int)a->nn : N);
     const int nrow = valid ? n_out : 0;
     if ((long)slot >= off[ne]) {   /* dropped slot (sorted[] = -1): zero its row */
         if (sg == 0u && p == 0u && valid) y[(long)slot * a->y_ld + nrow] = 0;
@@ -1405,13 +1484,20 @@ static inline void gg_slot_moe(device const ushort* x, device const uchar* w,
     const int bc_per = (n_bc + ks - 1) / ks;
     const int bc0 = (int)sg * bc_per;
     const int bc1 = min(bc0 + bc_per, n_bc);
-    if (cnt == 1)      gg_slot_emit<T, 1>(x, sorted, a, y, sh, wb, nrow, (long)slot, 1, valid, rit, sg, p, bc0, bc1, ks);
-    else if (cnt == 2) gg_slot_emit<T, 2>(x, sorted, a, y, sh, wb, nrow, (long)slot, 2, valid, rit, sg, p, bc0, bc1, ks);
-    else if (cnt == 3) gg_slot_emit<T, 3>(x, sorted, a, y, sh, wb, nrow, (long)slot, 3, valid, rit, sg, p, bc0, bc1, ks);
-    else               gg_slot_emit<T, 4>(x, sorted, a, y, sh, wb, nrow, (long)slot, cnt, valid, rit, sg, p, bc0, bc1, ks);
+    if constexpr (G) {
+        if (cnt == 1)      gg_slot_gated_emit<T, 1>(x, sorted, a, y, sh, wb, nrow, (long)slot, 1, valid, rit, sg, p, bc0, bc1, ks);
+        else if (cnt == 2) gg_slot_gated_emit<T, 2>(x, sorted, a, y, sh, wb, nrow, (long)slot, 2, valid, rit, sg, p, bc0, bc1, ks);
+        else if (cnt == 3) gg_slot_gated_emit<T, 3>(x, sorted, a, y, sh, wb, nrow, (long)slot, 3, valid, rit, sg, p, bc0, bc1, ks);
+        else               gg_slot_gated_emit<T, 4>(x, sorted, a, y, sh, wb, nrow, (long)slot, cnt, valid, rit, sg, p, bc0, bc1, ks);
+    } else {
+        if (cnt == 1)      gg_slot_emit<T, 1>(x, sorted, a, y, sh, wb, nrow, (long)slot, 1, valid, rit, sg, p, bc0, bc1, ks);
+        else if (cnt == 2) gg_slot_emit<T, 2>(x, sorted, a, y, sh, wb, nrow, (long)slot, 2, valid, rit, sg, p, bc0, bc1, ks);
+        else if (cnt == 3) gg_slot_emit<T, 3>(x, sorted, a, y, sh, wb, nrow, (long)slot, 3, valid, rit, sg, p, bc0, bc1, ks);
+        else               gg_slot_emit<T, 4>(x, sorted, a, y, sh, wb, nrow, (long)slot, cnt, valid, rit, sg, p, bc0, bc1, ks);
+    }
 }
 
-#define GG_SLOT_KERNEL(NAME, TY)                                                               \
+#define GG_SLOT_KERNEL(NAME, TY, G)                                                            \
 [[kernel]] void NAME(device const ushort* x [[buffer(0)]], device const uchar* w [[buffer(1)]], \
                      device const ulong* wtab [[buffer(2)]],                                   \
                      device const int* sorted [[buffer(3)]],                                   \
@@ -1419,9 +1505,141 @@ static inline void gg_slot_moe(device const ushort* x, device const uchar* w,
                      constant GgMoeArgs* a [[buffer(6)]],                                      \
                      uint3 tg [[threadgroup_position_in_grid]],                                \
                      uint tid [[thread_index_in_threadgroup]]) {                               \
-    threadgroup float4 sh[8 * 16];                                                             \
-    gg_slot_moe<TY>(x, w, wtab, sorted, off, y, a, sh, tg.x, tg.y, tid);                       \
+    threadgroup float4 sh[16 * 16];                                                            \
+    gg_slot_moe<TY, G>(x, w, wtab, sorted, off, y, a, sh, tg.x, tg.y, tid);                    \
 }
 
-GG_SLOT_KERNEL(gg_dec_moe_slots_iq2, 4)
-GG_SLOT_KERNEL(gg_dec_moe_slots_iq3, 6)
+GG_SLOT_KERNEL(gg_dec_moe_slots_iq2, 4, false)
+GG_SLOT_KERNEL(gg_dec_moe_slots_iq3, 6, false)
+GG_SLOT_KERNEL(gg_dec_moe_gated_iq2, 4, true)
+GG_SLOT_KERNEL(gg_dec_moe_gated_iq3, 6, true)
+
+/* ---- Slice 120: down_reduce_combpost ------------------------------------------------ */
+/* moe_gather (+ the shared expert fold) followed by mhc_post + collapse + rmsnorm (the next
+ * layer's pcn_a), one threadgroup a row: bit-exact to the two-kernel chain. The chain's kernels are
+ * built -ffp-contract=off (r4d_ds41_attn.metal), so this one contracts nothing either. */
+#pragma clang fp contract(off)
+struct GgCpArgs {
+    long ye_ld, ew_ld, sh_ld, sg_ld;
+    long hp, ptp, cbp, op, pp, pst, x_ld, y_ld;
+    int M, n, top_k, hc, f32ew, has_sh, sig, wf32;
+    float eps, wadd, mult;
+};
+
+template <int HC>
+static inline void gg_cp_body(device const ushort* ye, device const void* ew,
+                              device const int* inv, device const ushort* sh, device const ushort* sg,
+                              device const ushort* h, device const float* post,
+                              device const float* comb, device ushort* out,
+                              device const float* pre, device ushort* x, device const void* w,
+                              device ushort* y, constant GgCpArgs* a, long m, uint tid,
+                              threadgroup float* wsum) {
+    const long n = a->n;
+    const device float* wf = (const device float*)w;
+    const device ushort* wb = (const device ushort*)w;
+    float pj[HC], pk[HC], cb[HC][HC];
+#pragma unroll
+    for (int k = 0; k < HC; ++k) {
+        pj[k] = pre[m * a->pp + (long)k * a->pst];
+        pk[k] = post[m * a->ptp + (long)k];
+#pragma unroll
+        for (int j = 0; j < HC; ++j) cb[j][k] = comb[m * a->cbp + (long)j * HC + k];
+    }
+    const device ushort* hr = h + m * a->hp;
+    device ushort* orow = out + m * a->op;
+    device ushort* xr = x + m * a->x_ld;
+    float ss = 0.0f;
+    for (long i = (long)tid; i < n; i += 256) {
+        /* moe_gather's ascending-slot f32 sum, then its bf16 round and shared fold. */
+        float acc = 0.0f;
+        for (int j = 0; j < a->top_k; ++j) {
+            const int idx = inv[m * a->top_k + j];
+            if (idx < 0) continue;
+            const float wv = a->f32ew ? ((const device float*)ew)[m * a->ew_ld + j]
+                                      : gg_bf2f(((const device ushort*)ew)[m * a->ew_ld + j]);
+            const float v = gg_bf2f(ye[(long)idx * a->ye_ld + i]);
+            if (a->f32ew) acc = fma(wv, v, acc);
+            else acc += wv * v;
+        }
+        const ushort g = gg_bf16(acc);
+        ushort xv = g;
+        if (a->has_sh) {
+            const float v0 = gg_bf2f(sg[m * a->sg_ld]);
+            const float gate = a->sig ? (1.0f / (1.0f + precise::exp(-v0))) : v0;
+            const ushort p = gg_bf16(gg_bf2f(sh[m * a->sh_ld + i]) * gate);
+            xv = gg_bf16(gg_bf2f(p) + gg_bf2f(g));
+        }
+        const float xfv = gg_bf2f(xv);
+        float u_col[HC];
+#pragma unroll
+        for (int k = 0; k < HC; ++k) u_col[k] = 0.0f;
+#pragma unroll
+        for (int k = 0; k < HC; ++k) {
+            float u = 0.0f;
+#pragma unroll
+            for (int j = 0; j < HC; ++j) {
+                const float prod = cb[j][k] * gg_bf2f(hr[(long)j * n + i]);
+                u = u + prod;
+            }
+            u = u + pk[k] * xfv;
+            const ushort o = gg_bf16(u);
+            orow[(long)k * n + i] = o;
+            u_col[k] = pj[k] * gg_bf2f(o);
+        }
+        float v = 0.0f;
+#pragma unroll
+        for (int k = 0; k < HC; ++k) v = v + u_col[k];
+        const ushort b = gg_bf16(v);
+        xr[i] = b;
+        const float bv = gg_bf2f(b);
+        ss = ss + bv * bv;
+    }
+    float wv = ss;
+    wv = wv + simd_shuffle_xor(wv, (ushort)16);
+    wv = wv + simd_shuffle_xor(wv, (ushort)8);
+    wv = wv + simd_shuffle_xor(wv, (ushort)4);
+    wv = wv + simd_shuffle_xor(wv, (ushort)2);
+    wv = wv + simd_shuffle_xor(wv, (ushort)1);
+    if ((tid & 31u) == 0) wsum[tid >> 5] = wv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (int q = 0; q < 8; ++q) total = total + wsum[q];
+    const float rstd = 1.0f / sqrt(total / (float)n + a->eps);
+    device ushort* yr = y + m * a->y_ld;
+    for (long i = (long)tid; i < n; i += 256) {
+        const float v2 = gg_bf2f(xr[i]);
+        const float gv = a->wf32 ? wf[i] : gg_bf2f(wb[i]);
+        const float o2 = v2 * rstd * (gv + a->wadd) * a->mult;
+        yr[i] = gg_bf16(o2);
+    }
+}
+
+[[kernel]] void gg_dec_down_combpost(device const ushort* ye [[buffer(0)]],
+                                     device const void* ew [[buffer(1)]],
+                                     device const int* inv [[buffer(2)]],
+                                     device const ushort* sh [[buffer(3)]],
+                                     device const ushort* sg [[buffer(4)]],
+                                     device const ushort* h [[buffer(5)]],
+                                     device const float* post [[buffer(6)]],
+                                     device const float* comb [[buffer(7)]],
+                                     device ushort* out [[buffer(8)]],
+                                     device const float* pre [[buffer(9)]],
+                                     device ushort* x [[buffer(10)]],
+                                     device const void* w [[buffer(11)]],
+                                     device ushort* y [[buffer(12)]],
+                                     constant GgCpArgs* a [[buffer(13)]],
+                                     uint rowg [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]]) {
+    const long m = (long)rowg;
+    if (m >= a->M) return;
+    threadgroup float wsum[8];
+    switch (a->hc) {
+        case 2: gg_cp_body<2>(ye, ew, inv, sh, sg, h, post, comb, out, pre, x, w, y, a, m, tid, wsum); break;
+        case 3: gg_cp_body<3>(ye, ew, inv, sh, sg, h, post, comb, out, pre, x, w, y, a, m, tid, wsum); break;
+        case 4: gg_cp_body<4>(ye, ew, inv, sh, sg, h, post, comb, out, pre, x, w, y, a, m, tid, wsum); break;
+        case 5: gg_cp_body<5>(ye, ew, inv, sh, sg, h, post, comb, out, pre, x, w, y, a, m, tid, wsum); break;
+        case 6: gg_cp_body<6>(ye, ew, inv, sh, sg, h, post, comb, out, pre, x, w, y, a, m, tid, wsum); break;
+        case 7: gg_cp_body<7>(ye, ew, inv, sh, sg, h, post, comb, out, pre, x, w, y, a, m, tid, wsum); break;
+        default: gg_cp_body<8>(ye, ew, inv, sh, sg, h, post, comb, out, pre, x, w, y, a, m, tid, wsum); break;
+    }
+}

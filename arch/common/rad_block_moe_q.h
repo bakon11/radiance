@@ -529,6 +529,9 @@ struct MoeQ {
      * no quantiser for it. Set before declare. */
     bool   hr_in = false;
     rad_op op_gu = 0, op_gu_gated = 0, op_gu_relu2_fp8 = 0, op_dn = 0, op_gather = 0;
+    /* Slice 120: the ggml gate_up with the clamped SwiGLU in its epilogue (moe_gemm_ggml_gated),
+     * issued instead of op_gu + gq_exp's swiglu_clamped in the 116 sparse decode band. */
+    rad_op op_gg_gated = 0;
     /* The routed arm's activations are int8: rotated codes with an f32 scale per (row, group),
      * which the grouped GEMMs meet with the iu8 WMMA (the `a8i8` and `i8a8h` dtypes). The
      * architecture asks for it by feeding `Wire::eff` int8 (ActQ::q8_fed with q8_rot); int8
@@ -1869,6 +1872,25 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         RAD_ARCH_TRY(gq_exp.declare(b, gx, w.egu, w.eff, c.n_ff_exp, gact, c.rows * c.top_k,
                                     true, false, act_limit, c.swiglu_step != 0,
                                     c.swiglu_alpha));
+        /* Slice 120: the gated ggml gate_up (`moe_gemm_ggml_gated`): the slot GEMV's epilogue runs
+         * the clamped SwiGLU and writes the down GEMM's bf16 input, dropping the separate
+         * swiglu_clamped launch and the `egu` round trip in the 116 sparse decode band. Only where
+         * the pair it replaces is exactly op_gu + clamped swiglu; unfused op_gu and gq_exp stay
+         * declared for every other band. */
+        op_gg_gated = 0;
+        if (gg && gu == 2 && !split && !c.calib && c.swiglu_limit > 0.0 && !c.swiglu_step &&
+            c.swiglu_alpha == 0.0 && c.situ_gate_cap == 0.0 && c.situ_up_cap == 0.0 &&
+            !src.experts_gate_up_bias && !std::strcmp(gact, "silu") &&
+            rad_op_declared(b, "moe_gemm_ggml_gated")) {
+            const RadParam gpar[] = { RAD_RANGE("M", 1, 6), RAD_INT("N", gu * c.n_ff_exp),
+                                      RAD_INT("K", g.n_embd), RAD_INT("n_expert", ne),
+                                      RAD_INT("top_k", c.top_k), RAD_STR("a_order", "token"),
+                                      RAD_STR("type", ggml_ty[0]), RAD_STR("dtype", "bf16"),
+                                      RAD_F64("limit", act_limit) };
+            rad_op hg = rad_decl_op(b, "moe_gemm_ggml_gated", gpar,
+                                    (int)(sizeof gpar / sizeof gpar[0]), w_gu.data(), (int)ne);
+            if (hg) op_gg_gated = rw(b, hg, {w.h.x, w.sorted, w.eoff}, {w.eff.x});
+        }
         op_dn = rw(b, grouped(1, g.n_embd, c.n_ff_exp, "sorted", w_dn.data()),
                    {w.eff.x, w.sorted, w.eoff}, {w.edn});
         if (!op_gu || !op_dn) return RAD_E_INVAL;
@@ -2993,7 +3015,14 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     const bool use_gu_relu2_fp8 = !use_gu_gated && op_gu_relu2_fp8 && !ct_posted && !split_on &&
                                   !op_gu_bias;
     const bool use_gu_fused = use_gu_gated || use_gu_relu2_fp8;
-    if (act_bf16())
+    /* Slice 120: the 116 sparse decode band's gate_up is the gated form (clamped SwiGLU in the slot
+     * GEMV's epilogue) where it was declared; the same predicate the launcher gates on. */
+    const bool gg_gated = op_gg_gated && rows <= 6 && rows * k < 4LL * ne;
+    if (act_bf16() && gg_gated)
+        RAD_ISSUE_N(c_, op_gg_gated, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
+                    RAD_WTAB(w_gu[0], ne), brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
+                    brows(w.eff.x, rows * k));
+    else if (act_bf16())
         RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     RAD_WTAB(w_gu[0], ne), brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
                     brows(w.egu, rows * k));
@@ -3031,7 +3060,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         shared_up(c_, T, r0, rows,
                   (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
     if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
-    if (!use_gu_fused) gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
+    if (!use_gu_fused && !gg_gated) gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
     if (shared && !(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
     /* The shared arm's down projection in front of the routed down GEMM on a step of
      * [sh_down_first_lo, sh_down_first_hi] rows. Behind it (below) the two still run together,
