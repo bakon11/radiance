@@ -14,7 +14,7 @@ decode **−0.17 to −0.47 ms/token (−1.0 to −1.2 %)** on all six prompts (
 2484.8→2479.5 doc). Graph 1842→1962 declared ops (+40 each of the three new ops), **0** device
 bands unresolved. kbench unchanged from base (824 checked, 821 passed, the same 3 pre-existing
 failures). Gate PASS
-(`2488b015c1b3bf13`). Far short of the plan's −6..−8 ms/step estimate: measured −1.1 %.
+(`20873e0297eafd33`, rebased tip). Far short of the plan's −6..−8 ms/step estimate: measured −1.1 %.
 
 ## What changed
 
@@ -98,5 +98,6 @@ is tensorfold==0 only and maxv is recorded (1).
   `tokenizer_perf_test` under parallel ctest load; it passes alone and on the re-run.
 - kbench: 824 checked, 821 passed, 3 failed (`rope_table_f32` rel 3.25e-1, `sample_penalties` ×2
   exact) — the same three on base; libr4d 456→459 declared rows.
-- Gate: PASS `2488b015c1b3bf13` on `51743799` (`build-host`, `build-mac`, `smoke-mac`); this file and
-  the task's Result are the only commits after it.
+- Gate: PASS `20873e0297eafd33` on `1bdd9bdc`, the rebased tip (base `mac/metal` @ `9a034c2f`, 120
+  merged); the same tree before the rebase was `2488b015c1b3bf13` on `51743799`. `build-host`,
+  `build-mac`, `smoke-mac`.
