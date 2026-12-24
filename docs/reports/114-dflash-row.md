@@ -138,7 +138,12 @@ fixture declares it): its exactness rests on `dflash_couple_row_test`.
 
 ## Gate
 
-TBD
+Gate on `83541423` (report + Result + MEMORY): **`2ac2be9f44ff5b66` PASS** — 34.4 s, 3 steps:
+build-host 28.6 s (`./build.sh --no-hip -b build-host`: fast suite incl. `dflash_couple_row_test`,
+skipped on the host build, and `spechub_wiring_test`), build-mac 5.7 s (`scripts/mac/mac-build.sh`),
+smoke-mac `radiance-on-mac-ok`. An earlier gate on `3d319945` also passed (`4c0c65d14d07f36e`) but
+hit the known ccache `__FILE__` quirk (text/quant/recipe — 4 test objects rebuilt with
+`CCACHE_DISABLE=1`, no repo change). No merge.
 
 ## Risks / open items
 

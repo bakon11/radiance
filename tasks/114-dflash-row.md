@@ -77,5 +77,5 @@ because the battery is greedy and a coupled block drafter's greedy rows keep the
 unchanged (22/22, 40/40, 56/56, 144/144, 29/30 pre-existing mhc_mix, `--op index` 10/10, 16/16,
 4/4). No config change (`deploy/mac/mac-daily.yaml` untouched, `api-key-env` still commented).
 Report `docs/reports/114-dflash-row.md`; artifacts `~/m114` (Mac) / `~/.hermes/cache/scratch/m114`
-(host). Gate **`GATEDIGEST` PASS** on `GATECOMMIT` (3 steps: build-host, build-mac, smoke-mac
+(host). Gate **`2ac2be9f44ff5b66` PASS** on `83541423` (3 steps: build-host, build-mac, smoke-mac
 `radiance-on-mac-ok`). No merge.
