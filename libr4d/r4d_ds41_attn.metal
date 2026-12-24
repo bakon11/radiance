@@ -449,15 +449,18 @@ struct DsTopkA {
     device float* srow = sc + m * a->sr;
     device const int* krow = a->has_keep ? (keep + m * a->kr) : nullptr;
     device int* srowsel = sel + m * a->selr;
-    /* Threadgroup memory: the bitonic path's packed key/position arrays (24 KiB) + the
-     * reduction's rk/rj (~64 B). */
+    /* Threadgroup memory: fk is the bitonic keys; fi_store packs the bitonic positions
+     * (ushort[4096]) or the chosen positions (u32[K]). */
     threadgroup u32 fk[4096];
-    threadgroup ushort fi[4096];
+    threadgroup u32 fi_store[2048];
+    threadgroup ushort* fi = (threadgroup ushort*)fi_store;
+    threadgroup uint* selpos = fi_store;
     threadgroup u32 rk[8];
     threadgroup int rj[8];
-    /* A short candidate list (a context of a few thousand entries) is one bitonic sort of
-     * (key desc, position asc) followed by a position-ascending sort of the top K, producing
-     * the same ascending-position selection list as the pass-per-rank search. */
+    threadgroup u32 nsel_s;
+    /* A short candidate list is one bitonic sort of (key desc, position asc) followed by a
+     * position-ascending sort of the top K. Both paths end in the same ascending-position
+     * selection list the op contract and libref produce. */
     if (C <= 4096 && K <= 4096) {
         const uint R = (uint)(K < C ? K : C);
         uint N = 1u;
@@ -527,10 +530,13 @@ struct DsTopkA {
             return;
         }
     }
-    /* Past 4096 positions: the pass-per-rank selection over 256 threads, marking each chosen
-     * score -inf (index_topk is the score plane's last reader, index_runs() note). Rank order,
-     * ties and the list order are the old serial pass's. */
-    long rank = 0;
+    /* Past 4096 positions: 256-thread pass-per-rank. Each chosen score is overwritten with
+     * -inf so later ranks skip it in O(1): the score plane is per-run scratch re-scored by
+     * index_score before its next reader (see index_runs() in arch/deepseek41/deepseek41.cpp,
+     * and the index_topk schema note). Chosen positions are sorted position-ascending before
+     * the store, so the list order is the base bitset path's and the op contract's. */
+    if (t == 0) nsel_s = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     for (long r = 0; r < K; ++r) {
         u32 top = 0;
         int topj = -1;
@@ -565,15 +571,37 @@ struct DsTopkA {
             rk[0] = bk;
             rj[0] = bj;
             if (bk != 0 && bj >= 0) {
-                srowsel[rank * a->selc] = bj;
+                selpos[nsel_s++] = (u32)bj;
                 srow[(long)bj * a->scs] = -INFINITY;
             }
         }
-        threadgroup_barrier(mem_flags::mem_device);
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
         if (rk[0] == 0 || rj[0] < 0) break;
-        ++rank;
     }
-    for (long rr = rank + (long)t; rr < K; rr += 256) srowsel[rr * a->selc] = -1;
+    const uint nsel = nsel_s;
+    if (nsel > 1u) {
+        uint S = 1u;
+        while (S < nsel) S <<= 1;
+        for (uint i = t; i < S; i += 256u)
+            if (i >= nsel) selpos[i] = 0xffffffffu;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 2u; k <= S; k <<= 1) {
+            for (uint j = k >> 1; j > 0; j >>= 1) {
+                for (uint i = t; i < S; i += 256u) {
+                    const uint ixj = i ^ j;
+                    if (ixj > i) {
+                        const u32 pa = selpos[i], pb = selpos[ixj];
+                        const bool up = (i & k) == 0;
+                        const bool sw = up ? (pa > pb) : (pa < pb);
+                        if (sw) { selpos[i] = pb; selpos[ixj] = pa; }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+    for (long rr = (long)t; rr < K; rr += 256)
+        srowsel[rr * a->selc] = (rr < (long)nsel) ? (int)selpos[rr] : -1;
 }
 
 /* ===================================================== attn_sparse_sink (512 threads a (row, head)) */

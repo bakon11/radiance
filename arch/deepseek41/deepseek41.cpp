@@ -1236,7 +1236,9 @@ static int64_t keep_words(int64_t width, int64_t block) {
  * whole step's plane would be 8 GiB, and the candidates' mask (live from the candidate layer to the
  * last that reads it) as much again. So a step is scored in runs of rows into one plane of at most
  * kScorePlane bytes (but never fewer than kScoreRunMin rows), each run selected from before the next
- * overwrites it, and the mask is a bit a block (index_candidates).
+ * overwrites it, and the mask is a bit a block (index_candidates). The plane is per-run scratch:
+ * index_topk is its last reader and may overwrite chosen entries (libr4d marks them -inf), and
+ * index_score rewrites every row it needs before the next reader.
  *
  * A step of T rows takes n = ceil(T / irows) runs of R = ceil(T / n) rows. Rows are independent,
  * so every run is the unsplit op's rows bit for bit, provided each run is scored by the kernel the

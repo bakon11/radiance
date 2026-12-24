@@ -329,7 +329,7 @@ int index_score_m(const RadArgs* a, RadStream s) {
     /* Decode rows are few: split each row's reach over extra threadgroups (grid.y). */
     const uint32_t M = (uint32_t)sc->shape[0];
     const int want = M > 0 ? (int)(64 / M) : 1;
-    const int parts = (part < 0 && M > 0 && M <= 16) ? (want > 8 ? 8 : want) : 1;
+    const int parts = (part <= 0 && M > 0 && M <= 16) ? (want > 8 ? 8 : want) : 1;
     args.parts = parts;
     return mrun(P_SCORE, "index_score", s, bufs, offs, 7, &args, sizeof args, true, M,
                 (uint32_t)parts, 256);
