@@ -450,7 +450,8 @@ struct DsTopkA {
     device const int* krow = a->has_keep ? (keep + m * a->kr) : nullptr;
     device int* srowsel = sel + m * a->selr;
     /* Threadgroup memory: fk is the bitonic keys; fi_store packs the bitonic positions
-     * (ushort[4096]) or the chosen positions (u32[K]). */
+     * (ushort[4096]) or up to 2048 chosen positions (u32[2048]); when min(K,C) > 2048 the
+     * pass-per-rank path writes its chosen positions straight to device sel and sorts there. */
     threadgroup u32 fk[4096];
     threadgroup u32 fi_store[2048];
     threadgroup ushort* fi = (threadgroup ushort*)fi_store;
@@ -535,6 +536,7 @@ struct DsTopkA {
      * index_score before its next reader (see index_runs() in arch/deepseek41/deepseek41.cpp,
      * and the index_topk schema note). Chosen positions are sorted position-ascending before
      * the store, so the list order is the base bitset path's and the op contract's. */
+    const bool tg_sel = (K < C ? K : C) <= 2048;
     if (t == 0) nsel_s = 0u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (long r = 0; r < K; ++r) {
@@ -571,7 +573,9 @@ struct DsTopkA {
             rk[0] = bk;
             rj[0] = bj;
             if (bk != 0 && bj >= 0) {
-                selpos[nsel_s++] = (u32)bj;
+                if (tg_sel) selpos[nsel_s] = (u32)bj;
+                else srowsel[(long)nsel_s * a->selc] = bj;
+                ++nsel_s;
                 srow[(long)bj * a->scs] = -INFINITY;
             }
         }
@@ -579,29 +583,48 @@ struct DsTopkA {
         if (rk[0] == 0 || rj[0] < 0) break;
     }
     const uint nsel = nsel_s;
-    if (nsel > 1u) {
-        uint S = 1u;
-        while (S < nsel) S <<= 1;
-        for (uint i = t; i < S; i += 256u)
-            if (i >= nsel) selpos[i] = 0xffffffffu;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint k = 2u; k <= S; k <<= 1) {
-            for (uint j = k >> 1; j > 0; j >>= 1) {
-                for (uint i = t; i < S; i += 256u) {
-                    const uint ixj = i ^ j;
-                    if (ixj > i) {
-                        const u32 pa = selpos[i], pb = selpos[ixj];
-                        const bool up = (i & k) == 0;
-                        const bool sw = up ? (pa > pb) : (pa < pb);
-                        if (sw) { selpos[i] = pb; selpos[ixj] = pa; }
+    if (tg_sel) {
+        if (nsel > 1u) {
+            uint S = 1u;
+            while (S < nsel) S <<= 1;
+            for (uint i = t; i < S; i += 256u)
+                if (i >= nsel) selpos[i] = 0xffffffffu;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint k = 2u; k <= S; k <<= 1) {
+                for (uint j = k >> 1; j > 0; j >>= 1) {
+                    for (uint i = t; i < S; i += 256u) {
+                        const uint ixj = i ^ j;
+                        if (ixj > i) {
+                            const u32 pa = selpos[i], pb = selpos[ixj];
+                            const bool up = (i & k) == 0;
+                            const bool sw = up ? (pa > pb) : (pa < pb);
+                            if (sw) { selpos[i] = pb; selpos[ixj] = pa; }
+                        }
                     }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
+        for (long rr = (long)t; rr < K; rr += 256)
+            srowsel[rr * a->selc] = (rr < (long)nsel) ? (int)selpos[rr] : -1;
+    } else {
+        /* min(K, C) > 2048 (rare: topk > 2048): the chosen positions are already in
+         * device sel in rank order; t0 insertion-sorts them ascending in place. */
+        if (nsel > 1u && t == 0) {
+            for (uint i = 1; i < nsel; ++i) {
+                const int v = srowsel[(long)i * a->selc];
+                long j = (long)i;
+                while (j > 0 && srowsel[(j - 1) * a->selc] > v) {
+                    srowsel[j * a->selc] = srowsel[(j - 1) * a->selc];
+                    --j;
+                }
+                srowsel[j * a->selc] = v;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+        for (long rr = (long)nsel + (long)t; rr < K; rr += 256)
+            srowsel[rr * a->selc] = -1;
     }
-    for (long rr = (long)t; rr < K; rr += 256)
-        srowsel[rr * a->selc] = (rr < (long)nsel) ? (int)selpos[rr] : -1;
 }
 
 /* ===================================================== attn_sparse_sink (512 threads a (row, head)) */
