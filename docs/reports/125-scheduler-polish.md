@@ -48,9 +48,9 @@ chunk 3072): single 22k **TTFT 17.7 s, 36.1 tok/s, 2.16 tok/step, step 59.8 ms**
 
 ## 2. `index_score` grid.y for prefill rows
 
-`libr4d/r4d_ds41_attn_metal.mm` `index_score_m`: `parts = clamp(2048 / M, 1, 8)` when
-`row_part <= 0` (was `M <= 16` only, so prefill runs — M = 256, the `index_runs` plane height —
-launched `grid.y = 1`). The kernel already writes every column from one part and fills the
+`libr4d/r4d_ds41_attn_metal.mm` `index_score_m`: `parts = clamp(2048 / M, 1, 8)` for every
+`row_part` run (the first version gated it on `row_part <= 0` and left the p≥1 prefill runs at
+`grid.y = 1`; the review fix `54817c03` removed the guard). The kernel already writes every column from one part and fills the
 `-inf` tail only at `row.y == 0`, so the score is the single-group kernel's bit for bit.
 
 Row bench on the Mac (`~/m125/bench_score`, the tree's `r4d_ds41_attn.metal`, M=256 prefill rows,
