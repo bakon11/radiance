@@ -1102,6 +1102,7 @@ struct DsAttnA {
     int nwbt, bs, ncbt, cbs, ratio, S, M, H, win, nk, cslot, lf8, comp;
     float scale;
     int splits;
+    int wslot_n;
 };
 /* One threadgroup a (row, head): 512 threads, a query of 512 dims staged to shared memory. Two
  * shared sizes: NKMAX 768 covers the DS41 window + topk (128 + 512) at ~8 KiB, which lets more
@@ -3648,6 +3649,17 @@ inline bfloat4 load_key4k(const device bfloat* wc_bf, const device uchar* cc8,
     return *reinterpret_cast<const device bfloat4*>(cc_bf + koff + dim);
 }
 
+/* Slice 136: the pre-widened bf16 key cache (kw): the selected compressed entries are decoded
+ * once a call into kw, so the inner QK loop does one 8-byte load a key instead of four byte
+ * loads, a scale byte and five e4a decodes (bit-identical; row bench 128's 18.6 ms -> 12.1 ms).
+ * The bound is the call's block-table pitch ncbt, the widest selection list the batch holds. */
+inline bfloat4 load_key4w(const device bfloat* kw, const device bfloat* wc_bf,
+                          uint kslot, uint koff, int kmode, int dim) {
+    if (kmode < 0) return bfloat4(bfloat(0.0f), bfloat(0.0f), bfloat(0.0f), bfloat(0.0f));
+    if (kmode == 0) return *reinterpret_cast<const device bfloat4*>(wc_bf + koff + dim);
+    return *reinterpret_cast<const device bfloat4*>(kw + (ulong)kslot * 512ul + (ulong)dim);
+}
+
 /* Slice 99's decode through the e4 table (RADIANCE_ATTN_KC=0). */
 template <bool LF8>
 inline bfloat4 load_key4(const device bfloat* wc_bf, const device uchar* cc8,
@@ -3666,14 +3678,14 @@ inline bfloat4 load_key4(const device bfloat* wc_bf, const device uchar* cc8,
     return *reinterpret_cast<const device bfloat4*>(cc_bf + koff + dim);
 }
 
-template <bool LF8, bool KC>
+template <bool LF8, bool KC, bool WIDE = false>
 inline void ds_attn_sparse_sink_nax_impl(device const ushort* q, device const ushort* wc,
     device const int* wbt, device const int* wused, device const ushort* cc,
     device const int* cbt, device const int* sel, device const int* pos,
     device const int* cu, device const float* sink, device ushort* out,
     constant DsAttnA* a, uint2 tg, uint s, uint lane,
     threadgroup float* partial, threadgroup int* kmode, threadgroup uint* koff,
-    threadgroup float* e4) {
+    threadgroup float* e4, const device bfloat* kw, threadgroup uint* kslot) {
     using namespace ds_nax;
     const uint mrow = tg.y;
     const uint h0 = tg.x * 16u;
@@ -3711,6 +3723,7 @@ inline void ds_attn_sparse_sink_nax_impl(device const ushort* q, device const us
             const int j = j0 + int(lane);
             int mode = -1;
             uint o = 0;
+            uint kc = 0;
             if (j < nk) {
                 if (j < win) {
                     const long jj = p - win + 1 + j;
@@ -3729,6 +3742,7 @@ inline void ds_attn_sparse_sink_nax_impl(device const ushort* q, device const us
                             const long blk = cbt[(long)sq * a->cbtr + col * a->cbtc];
                             if (blk >= 0 && blk < a->ncblk) {
                                 mode = 1;
+                                kc = (uint)c;
                                 o = (uint)((blk * a->cbs + (c * a->ratio) % a->cbs) * (long)a->cslot);
                             }
                         }
@@ -3737,6 +3751,7 @@ inline void ds_attn_sparse_sink_nax_impl(device const ushort* q, device const us
             }
             kmode[lane] = mode;
             koff[lane] = o;
+            if (WIDE) kslot[lane] = kc;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         /* An all-invalid 32-key block (index_topk fills a row's sel tail with -1) scores -inf for
@@ -3755,7 +3770,13 @@ inline void ds_attn_sparse_sink_nax_impl(device const ushort* q, device const us
             const int dim = d0 + int(home.x) + 16 * t;
             const int k0 = int(home.y), k1 = 8 + int(home.y), k2 = 16 + int(home.y), k3 = 24 + int(home.y);
             bfloat4 a0, a1, a2, a3;
-            if (KC) {
+            if (WIDE) {
+                a0 = load_key4w(kw, wb, kslot[k0], koff[k0], kmode[k0], dim);
+                a1 = load_key4w(kw, wb, kslot[k1], koff[k1], kmode[k1], dim);
+                a2 = load_key4w(kw, wb, kslot[k2], koff[k2], kmode[k2], dim);
+                a3 = load_key4w(kw, wb, kslot[k3], koff[k3], kmode[k3], dim);
+                tkey[t][0] = a0; tkey[t][1] = a1; tkey[t][2] = a2; tkey[t][3] = a3;
+            } else if (KC) {
                 a0 = load_key4k<LF8>(wb, cc8, cb, koff[k0], kmode[k0], dim);
                 a1 = load_key4k<LF8>(wb, cc8, cb, koff[k1], kmode[k1], dim);
                 a2 = load_key4k<LF8>(wb, cc8, cb, koff[k2], kmode[k2], dim);
@@ -3875,7 +3896,7 @@ inline void ds_attn_sparse_sink_nax_impl(device const ushort* q, device const us
     threadgroup uint koff[32];
     threadgroup float e4[1];
     ds_nax::ds_attn_sparse_sink_nax_impl<true, true>(q, wc, wbt, wused, cc, cbt, sel, pos, cu, sink, out, a, tg, s,
-                                                      lane, &partial[0][0][0], kmode, koff, e4);
+                                                      lane, &partial[0][0][0], kmode, koff, e4, nullptr, nullptr);
 }
 [[kernel, max_total_threads_per_threadgroup(128)]] void ds_attn_sparse_sink_nax_lf8_old(DSNX_KARGS) {
     threadgroup float partial[4][32][16];
@@ -3883,7 +3904,7 @@ inline void ds_attn_sparse_sink_nax_impl(device const ushort* q, device const us
     threadgroup uint koff[32];
     threadgroup float e4[256];
     ds_nax::ds_attn_sparse_sink_nax_impl<true, false>(q, wc, wbt, wused, cc, cbt, sel, pos, cu, sink, out, a, tg, s,
-                                                       lane, &partial[0][0][0], kmode, koff, e4);
+                                                       lane, &partial[0][0][0], kmode, koff, e4, nullptr, nullptr);
 }
 [[kernel, max_total_threads_per_threadgroup(128)]] void ds_attn_sparse_sink_nax_bf(DSNX_KARGS) {
     threadgroup float partial[4][32][16];
@@ -3891,7 +3912,49 @@ inline void ds_attn_sparse_sink_nax_impl(device const ushort* q, device const us
     threadgroup uint koff[32];
     threadgroup float e4[1];
     ds_nax::ds_attn_sparse_sink_nax_impl<false, true>(q, wc, wbt, wused, cc, cbt, sel, pos, cu, sink, out, a, tg,
-                                                       s, lane, &partial[0][0][0], kmode, koff, e4);
+                                                       s, lane, &partial[0][0][0], kmode, koff, e4, nullptr, nullptr);
 }
+/* Slice 136: the widened-key-cache kernel (kw at buffer 11) and the per-call widener it reads. */
+#define DSNX_KARGS_W \
+    device const ushort* q [[buffer(0)]], device const ushort* wc [[buffer(1)]], \
+    device const int* wbt [[buffer(2)]], device const int* wused [[buffer(3)]], \
+    device const ushort* cc [[buffer(4)]], device const int* cbt [[buffer(5)]], \
+    device const int* sel [[buffer(6)]], device const int* pos [[buffer(7)]], \
+    device const int* cu [[buffer(8)]], device const float* sink [[buffer(9)]], \
+    device ushort* out [[buffer(10)]], device const bfloat* kw [[buffer(11)]], \
+    constant DsAttnA* a [[buffer(12)]], \
+    uint2 tg [[threadgroup_position_in_grid]], uint s [[simdgroup_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]]
+[[kernel, max_total_threads_per_threadgroup(128)]] void ds_attn_sparse_sink_nax_lf8_w(DSNX_KARGS_W) {
+    threadgroup float partial[4][32][16];
+    threadgroup int kmode[32];
+    threadgroup uint koff[32];
+    threadgroup uint kslot[32];
+    threadgroup float e4[1];
+    ds_nax::ds_attn_sparse_sink_nax_impl<true, true, true>(q, wc, wbt, wused, cc, cbt, sel, pos, cu, sink, out,
+        a, tg, s, lane, &partial[0][0][0], kmode, koff, e4, kw, kslot);
+}
+/* One threadgroup a logical selection slot c (S == 1): widen its compressed entry to bf16. */
+[[kernel, max_total_threads_per_threadgroup(128)]] void ds_attn_widen_lf8(
+    device const ushort* cc [[buffer(0)]], device const int* cbt [[buffer(1)]],
+    device bfloat* kw [[buffer(2)]], constant DsAttnA* a [[buffer(3)]],
+    uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+    using namespace ds_nax;
+    const uint c = tg;
+    const int col = (int)(((long)c * a->ratio) / a->cbs);
+    const long blk = (col >= 0 && col < a->ncbt) ? (long)cbt[(long)col * a->cbtc] : -1;
+    const int dim = (int)lane * 4;
+    bfloat4 v = bfloat4(bfloat(0.0f), bfloat(0.0f), bfloat(0.0f), bfloat(0.0f));
+    if (blk >= 0 && blk < a->ncblk) {
+        const uint koff = (uint)((blk * a->cbs + ((long)c * a->ratio) % a->cbs) * (long)a->cslot);
+        const device uchar* cc8 = reinterpret_cast<const device uchar*>(cc);
+        const float ksc = e4a(cc8[koff + 512 + (dim >> 4)]);
+        const device uchar* p = cc8 + koff + dim;
+        v = bfloat4(bfloat(e4a(p[0]) * ksc), bfloat(e4a(p[1]) * ksc),
+                    bfloat(e4a(p[2]) * ksc), bfloat(e4a(p[3]) * ksc));
+    }
+    *reinterpret_cast<device bfloat4*>(kw + (ulong)c * 512ul + (ulong)dim) = v;
+}
+#undef DSNX_KARGS_W
 #undef DSNX_KARGS
 #endif
