@@ -68,6 +68,9 @@ static id<MTLComputePipelineState> g_pipe_moe_tile[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_nax_tile[4] = {nil, nil, nil, nil};
 static id<MTLComputePipelineState> g_pipe_nax_moe[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_nax_moe_i8[2] = {nil, nil};
+static id<MTLComputePipelineState> g_pipe_unpack[3] = {nil, nil, nil};
+static id<MTLComputePipelineState> g_pipe_qx = nil;
+static id<MTLComputePipelineState> g_pipe_dense_i8 = nil;
 static id<MTLComputePipelineState> g_pipe_dec[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_col[5] = {};  /* slice 112 dense column GEMV, M 2..6 */
 static id<MTLComputePipelineState> g_pipe_slot[2] = {nil, nil};
@@ -186,6 +189,11 @@ static void metal_init() {
             g_pipe_nax_moe[1] = make_pipe(dev, @"gg_nax_moe_iq3_bf16");
             g_pipe_nax_moe_i8[0] = make_pipe_i8(dev, @"gg_nax_moe_i8_iq2");
             g_pipe_nax_moe_i8[1] = make_pipe_i8(dev, @"gg_nax_moe_i8_iq3");
+            g_pipe_unpack[0] = make_pipe(dev, @"gg_unpack_i8_q8");
+            g_pipe_unpack[1] = make_pipe(dev, @"gg_unpack_i8_q5");
+            g_pipe_unpack[2] = make_pipe(dev, @"gg_unpack_i8_q6");
+            g_pipe_qx = make_pipe_i8(dev, @"gg_quant_x_i8");
+            g_pipe_dense_i8 = make_pipe_i8(dev, @"gg_nax_dense_i8");
             if (g_lib_dec) {
                 id<MTLFunction> fd0 = [g_lib_dec newFunctionWithName:@"gg_dec_moe_iq2_bf16"];
                 id<MTLFunction> fd1 = [g_lib_dec newFunctionWithName:@"gg_dec_moe_iq3_bf16"];
@@ -369,6 +377,78 @@ static int gg_g8_flush(GgG8Pend& p, RadStream s) {
     return rc;
 }
 
+/* Slice 126: dense W4A8 scratch. One set per stream (the prefill step issues sequential calls on
+ * one stream); buffers grow monotonically and the old one is kept alive, never freed (leak bounded
+ * by the largest call this process ever makes). shortcut: per-stream scratch + no free, upgrade
+ * if streams run concurrently or memory accounting must see these few hundred MiB. */
+struct GgI8Scr {
+    void* x = nullptr;  long xcap = 0;
+    void* xs = nullptr; long xscap = 0;
+    void* w = nullptr;  long wcap = 0;
+    void* ws = nullptr; long wscap = 0;
+};
+static std::map<RadStream, GgI8Scr> g_i8scr;
+static std::mutex g_i8scr_mu;
+
+static void* gg_i8_buf(void** slot, long* cap, long need) {
+    if (*slot && *cap >= need) return *slot;
+    id<MTLDevice> d = (__bridge id<MTLDevice>)rad_metal_device();
+    if (!d) return nullptr;
+    const long len = (need + 255) & ~255L;
+    id<MTLBuffer> b = nil;
+    @autoreleasepool {
+        b = [d newBufferWithLength:(NSUInteger)len options:MTLResourceStorageModeShared];
+    }
+    if (!b) return nullptr;
+    *slot = (void*)CFBridgingRetain(b);
+    *cap = need;
+    return *slot;
+}
+
+struct GgQxArgsM { long x_ld, K, M, Mp, ns; };
+struct GgUnpackArgsM { long w_ld, N, K, ns; };
+struct GgI8MatArgsM { long x_ld, w_ld, y_ld, M, N, K, type; };
+
+static int gg_dense_i8_m(RadStream s, void* const* bufs, const int64_t* offs,
+                         const GgMatArgsM& ma, int ty, long M, long N, long K) {
+    if (!g_pipe_dense_i8 || !g_pipe_qx || ty < 0 || ty > 2 || !g_pipe_unpack[ty]) return RAD_E_DEVICE;
+    const long Mp = (M + 63) & ~63L;
+    const long ns = K / 32;
+    void *xb = nullptr, *xsb = nullptr, *wb = nullptr, *wsb = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_i8scr_mu);
+        GgI8Scr& sc = g_i8scr[s];
+        xb = gg_i8_buf(&sc.x, &sc.xcap, Mp * K);
+        xsb = gg_i8_buf(&sc.xs, &sc.xscap, Mp * ns * 4);
+        wb = gg_i8_buf(&sc.w, &sc.wcap, N * K);
+        wsb = gg_i8_buf(&sc.ws, &sc.wscap, ns * N * 4);
+    }
+    if (!xb || !xsb || !wb || !wsb) return RAD_E_DEVICE;
+    {
+        GgQxArgsM qa{ma.x_ld, K, M, Mp, ns};
+        void* qb[3] = {bufs[0], xb, xsb};
+        int64_t qo[3] = {offs[0], 0, 0};
+        const int rc = metal_launch("gg_quant_x_i8", g_pipe_qx, s, qb, qo, 3, &qa, sizeof qa,
+                                    (int)ns, (int)(Mp / 32), true, 128);
+        if (rc < 0) return rc;
+    }
+    {
+        GgUnpackArgsM ua{ma.w_ld, N, K, ns};
+        void* ub[3] = {bufs[1], wb, wsb};
+        int64_t uo[3] = {offs[1], 0, 0};
+        const long tot = N * ns;
+        const int rc = metal_launch("gg_unpack_i8", g_pipe_unpack[ty], s, ub, uo, 3, &ua, sizeof ua,
+                                    (int)((tot + 255) / 256), 1, true, 256);
+        if (rc < 0) return rc;
+    }
+    GgI8MatArgsM ga{K, K, ma.y_ld, M, N, K, ty};
+    void* gb[5] = {xb, xsb, wb, wsb, bufs[2]};
+    int64_t go[5] = {0, 0, 0, 0, offs[2]};
+    const long nm = (M + 63) / 64, nb = (N + 127) / 128;
+    return metal_launch("gg_nax_dense_i8", g_pipe_dense_i8, s, gb, go, 5, &ga, sizeof ga,
+                        (int)nm, (int)nb, true, 256);
+}
+
 int gg_gemm_m(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool logits) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
     const RadTensor *x = r4d_opt(a, 0), *w = r4d_opt(a, 1), *y = r4d_opt(a, 2);
@@ -464,6 +544,14 @@ int gg_gemm_m(const RadArgs* a, RadStream s, const char* nN, const char* nK, boo
     /* M >= 64 prefill: BM=64 x 128-col tiled kernels (gg_tile_*), same arithmetic as gg_dot.
      * Only q8_0 / q5_K / q6_K have a tiled instantiation (q6_K f32 writes logits). */
     if (M >= 64) {
+        static const bool dense_i8 = [] {
+            const char* e = std::getenv("RADIANCE_DENSE_I8");
+            return !(e && e[0] == '0' && e[1] == 0);
+        }();
+        if (dense_i8 && !logits && ty >= 0 && ty <= 2 && (K % 128) == 0 && (N % 128) == 0) {
+            const int r8 = gg_dense_i8_m(s, bufs, offs, ma, ty, (long)M, (long)N, (long)K);
+            if (r8 == RAD_OK) return RAD_OK;
+        }
         const int which = ty == 0 ? 24 : ty == 1 ? 25 : ty == 2 ? (logits ? 27 : 26) : -1;
         const int nax = ty == 0 ? 0 : ty == 1 ? 1 : ty == 2 ? (logits ? 3 : 2) : -1;
         const long long nm = (M + 63) / 64, nb = (N + 127) / 128;

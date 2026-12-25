@@ -433,3 +433,118 @@ static inline void gg_nax_moe_i8(const device ushort* x, const device uchar* w,
 }
 GG_NAX_MOE_I8_KERNEL(gg_nax_moe_i8_iq2, 4)
 GG_NAX_MOE_I8_KERNEL(gg_nax_moe_i8_iq3, 6)
+
+/* ================================ slice 126: dense W4A8 prefill ================================
+ * x is quantized per 32-K block to int8 (gg_quant_x_i8); the weights are unpacked once per call
+ * (gg_unpack_i8_*) into an int8 [N,K] buffer with per-32-K scales [K/32][N]. The GEMM is one plain
+ * int8 x int8 matmul2d per 32-K slice reading both operands from device memory, scales applied in
+ * registers (same probed layout as gg_nax_moe_i8<64>), bf16 store once. */
+struct GgMatArgs { long x_ld; long w_ld; long y_ld; long M; long N; long K; long type; };
+struct GgQxArgs { long x_ld; long K; long M; long Mp; long ns; };
+
+[[kernel]] void gg_quant_x_i8(device const ushort* x [[buffer(0)]],
+                              device signed char* xq [[buffer(1)]],
+                              device float* xs [[buffer(2)]],
+                              constant GgQxArgs* a [[buffer(3)]],
+                              uint2 tg [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]]) {
+    const int M = (int)a->M, K = (int)a->K, ns = (int)a->ns;
+    const int row = (int)tg.y * 32 + (int)(tid >> 2);
+    const int sub = (int)(tid & 3);
+    const int S = (int)tg.x;
+    const int col = S * 32 + sub * 8;
+    float vv[8];
+    if (row < M) {
+        const device ushort* xr = x + (long)row * a->x_ld + col;
+        if (((a->x_ld & 7) == 0) && ((((ulong)x) & 15ul) == 0)) {
+            const uint4 u = *(const device uint4*)xr;
+            vv[0] = gg_bf2f((ushort)u.x);       vv[1] = gg_bf2f((ushort)(u.x >> 16));
+            vv[2] = gg_bf2f((ushort)u.y);       vv[3] = gg_bf2f((ushort)(u.y >> 16));
+            vv[4] = gg_bf2f((ushort)u.z);       vv[5] = gg_bf2f((ushort)(u.z >> 16));
+            vv[6] = gg_bf2f((ushort)u.w);       vv[7] = gg_bf2f((ushort)(u.w >> 16));
+        } else {
+            for (int t = 0; t < 8; ++t) vv[t] = gg_bf2f(xr[t]);
+        }
+    } else {
+        for (int t = 0; t < 8; ++t) vv[t] = 0.0f;
+    }
+    float amax = 0.0f;
+    for (int t = 0; t < 8; ++t) amax = max(amax, fabs(vv[t]));
+    amax = max(amax, simd_shuffle_xor(amax, (ushort)1));
+    amax = max(amax, simd_shuffle_xor(amax, (ushort)2));
+    const float sc = amax > 0.0f ? precise::divide(amax, 127.0f) : 0.0f;
+    const float inv = amax > 0.0f ? precise::divide(127.0f, amax) : 0.0f;
+    const float4 q0 = clamp(rint(float4(vv[0], vv[1], vv[2], vv[3]) * inv), -127.0f, 127.0f);
+    const float4 q1 = clamp(rint(float4(vv[4], vv[5], vv[6], vv[7]) * inv), -127.0f, 127.0f);
+    *(device uint2*)(xq + (long)row * K + col) =
+        uint2(as_type<uint>(char4(q0)), as_type<uint>(char4(q1)));
+    if (sub == 0) xs[(long)row * ns + S] = sc;
+}
+
+[[kernel]] void gg_nax_dense_i8(device signed char* xq [[buffer(0)]],
+                                device const float* xs [[buffer(1)]],
+                                device signed char* wq [[buffer(2)]],
+                                device const float* ws [[buffer(3)]],
+                                device ushort* y [[buffer(4)]],
+                                constant GgMatArgs* a [[buffer(5)]],
+                                uint2 tg [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    const int M = (int)a->M, N = (int)a->N, K = (int)a->K;
+    const int ns = K / 32;
+    const int m0 = (int)tg.x * 64, n0 = (int)tg.y * 128;
+    const int mv = gg_tile_min(64, M - m0);
+    if (mv <= 0) return;
+    using namespace mpp::tensor_ops;
+    constexpr auto D = matmul2d_descriptor(64, 128, 32, false, true, false,
+                                           matmul2d_descriptor::mode::multiply);
+    matmul2d<D, execution_simdgroups<8>> op;
+    auto tA0 = tensor(xq + (long)m0 * K, dextents<int32_t, 2>(32, 64), array<int, 2>{1, K});
+    auto tB0 = tensor(wq + (long)n0 * K, dextents<int32_t, 2>(32, 128), array<int, 2>{1, K});
+    auto cg0 = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), int32_t>();
+    const short z0 = 0;
+    const auto co0 = cg0.get_multidimensional_index(z0);
+    const int nbase0 = (int)co0[0], mbase0 = (int)co0[1];
+    float4 acc[8];
+#pragma unroll
+    for (int G = 0; G < 8; ++G) acc[G] = float4(0.0f);
+    for (int S = 0; S < ns; ++S) {
+        const int k0 = S * 32;
+        auto tA = tensor(xq + (long)m0 * K + k0, dextents<int32_t, 2>(32, 64), array<int, 2>{1, K});
+        auto tB = tensor(wq + (long)n0 * K + k0, dextents<int32_t, 2>(32, 128), array<int, 2>{1, K});
+        auto cg = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
+        op.run(tA, tB, cg);
+        const device float* wsr = ws + (long)S * N + n0;
+        const float4 wv0 = *(const device float4*)(wsr + nbase0);
+        const float4 wv1 = *(const device float4*)(wsr + nbase0 + 64);
+#define GG_D8_APPLY(G)                                                                        \
+        {                                                                                     \
+            const int _m = ((G) >> 2) * 32 + mbase0 + 8 * ((G) & 1);                          \
+            const float _xs = xs[(long)(m0 + _m) * ns + S];                                   \
+            const float4 _wv = (((G) >> 1) & 1) ? wv1 : wv0;                                  \
+            acc[G] = fma(float4((float)cg[4 * (G)], (float)cg[4 * (G) + 1],                   \
+                                (float)cg[4 * (G) + 2], (float)cg[4 * (G) + 3]),              \
+                         _wv * _xs, acc[G]);                                                  \
+        }
+        GG_D8_APPLY(0) GG_D8_APPLY(1) GG_D8_APPLY(2) GG_D8_APPLY(3)
+        GG_D8_APPLY(4) GG_D8_APPLY(5) GG_D8_APPLY(6) GG_D8_APPLY(7)
+#undef GG_D8_APPLY
+    }
+    device bfloat* yb = (device bfloat*)y;
+#define GG_D8_STORE(G)                                                                        \
+    {                                                                                         \
+        const int _m = ((G) >> 2) * 32 + mbase0 + 8 * ((G) & 1);                              \
+        const int _nb = nbase0 + 64 * (((G) >> 1) & 1);                                       \
+        if (_m < mv) {                                                                        \
+            const long _row = (long)(m0 + _m) * a->y_ld + n0 + _nb;                           \
+            yb[_row + 0] = bfloat(acc[G].x);                                                  \
+            yb[_row + 1] = bfloat(acc[G].y);                                                  \
+            yb[_row + 2] = bfloat(acc[G].z);                                                  \
+            yb[_row + 3] = bfloat(acc[G].w);                                                  \
+        }                                                                                     \
+    }
+    GG_D8_STORE(0) GG_D8_STORE(1) GG_D8_STORE(2) GG_D8_STORE(3)
+    GG_D8_STORE(4) GG_D8_STORE(5) GG_D8_STORE(6) GG_D8_STORE(7)
+#undef GG_D8_STORE
+}
