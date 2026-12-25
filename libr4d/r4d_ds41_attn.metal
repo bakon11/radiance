@@ -2475,15 +2475,12 @@ DS_ATTN_MH_KERNEL(ds_attn_sparse_sink_mh4_768, 4, 768, 640)
 DS_ATTN_MH8_KERNEL(ds_attn_sparse_sink_mh8_640, 640)
 
 /* ========================= slice 121: decode attention on simdgroup MMA =========================
- * TF's csa2 decode shapes over our block-table caches:
- *   ds_attn_dec_swa   one simdgroup a head over the window only (ratio 0): q and each key's 16-dim
- *                     lane slice in registers, no threadgroup memory or barrier. Two keys a step
- *                     share one max update (TF tf_attn_batch); the key order is the row's.
- *   ds_attn_dec_sgmm  four simdgroups (128 threads) a (row, 8 heads): 8x8 bfloat QK^T and f32 PV
- *                     over the window + selected keys, window/selected block-8 gather through the
- *                     block table; split-K writes f32 (m, l, 512) parts, ds_attn_dec_sgmm_merge
- *                     joins them (one threadgroup a (row, head, 128 dims)). Single split stores
- *                     straight to out. */
+ * TF's csa2_sgmm shape over our block-table caches: ds_attn_dec_sgmm is four simdgroups (128
+ * threads) a (row, 8 heads): 8x8 bfloat QK^T and f32 PV over the window + selected keys,
+ * window/selected block-8 gather through the block table; split-K writes f32 (m, l, 512) parts,
+ * ds_attn_dec_sgmm_merge joins them (one threadgroup a (row, head, 128 dims)). Single split stores
+ * straight to out. (TF's csa2_attn_dec one-simdgroup-a-head swa kernel was benched and dropped:
+ * 4-5x slower than this one at M <= 32; its numbers are in docs/reports/121-attn-decode-sgmm.md.) */
 #if __METAL_VERSION__ >= 310
 static inline u32 ds_attn_dec_koff(device const int* wbt, device const int* cbt,
                                    device const int* sel, constant DsAttnA* a,
@@ -2514,113 +2511,6 @@ static inline u32 ds_attn_dec_koff(device const int* wbt, device const int* cbt,
     }
     *src = -1;
     return DS_ATTN_INVALID;
-}
-
-static inline void ds_attn_dec_win16(device const ushort* wc, u32 off, uint lane, thread float* x) {
-    const device uint4* kp = (const device uint4*)(wc + off) + 2u * lane;
-    const uint4 k0 = kp[0], k1 = kp[1];
-    x[0] = ds_bf_lo(k0.x);  x[1] = ds_bf_hi(k0.x);  x[2] = ds_bf_lo(k0.y);  x[3] = ds_bf_hi(k0.y);
-    x[4] = ds_bf_lo(k0.z);  x[5] = ds_bf_hi(k0.z);  x[6] = ds_bf_lo(k0.w);  x[7] = ds_bf_hi(k0.w);
-    x[8] = ds_bf_lo(k1.x);  x[9] = ds_bf_hi(k1.x);  x[10] = ds_bf_lo(k1.y); x[11] = ds_bf_hi(k1.y);
-    x[12] = ds_bf_lo(k1.z); x[13] = ds_bf_hi(k1.z); x[14] = ds_bf_lo(k1.w); x[15] = ds_bf_hi(k1.w);
-}
-
-static inline float ds_attn_dec_reduce2(float v0, float v1, uint lane) {
-    const bool b0 = (lane & 1u) != 0;
-    float w = (b0 ? v1 : v0) + simd_shuffle_xor(b0 ? v0 : v1, (ushort)1);
-    w += simd_shuffle_xor(w, (ushort)2);
-    w += simd_shuffle_xor(w, (ushort)4);
-    w += simd_shuffle_xor(w, (ushort)8);
-    w += simd_shuffle_xor(w, (ushort)16);
-    return w;
-}
-
-static inline void ds_attn_dec_upd(thread float& mx, thread float& l, thread float* acc,
-                                   float sc, thread const float* x) {
-    if (sc > mx) {
-        const float a = precise::exp(mx - sc);
-        l = l * a;
-#pragma unroll
-        for (int i = 0; i < 16; ++i) acc[i] = acc[i] * a;
-        mx = sc;
-    }
-    const float p = precise::exp(sc - mx);
-    l = l + p;
-#pragma unroll
-    for (int i = 0; i < 16; ++i) acc[i] = fma(p, x[i], acc[i]);
-}
-
-[[kernel, max_total_threads_per_threadgroup(32)]]
-void ds_attn_dec_swa(device const ushort* q [[buffer(0)]], device const ushort* wc [[buffer(1)]],
-                     device const int* wbt [[buffer(2)]], device const int* wused [[buffer(3)]],
-                     device const ushort* cc [[buffer(4)]], device const int* cbt [[buffer(5)]],
-                     device const int* sel [[buffer(6)]], device const int* pos [[buffer(7)]],
-                     device const int* cu [[buffer(8)]], device const float* sink [[buffer(9)]],
-                     device ushort* out [[buffer(10)]], constant DsAttnA* a [[buffer(11)]],
-                     uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    const uint hh = tg.x, m = tg.y;
-    if (hh >= (uint)a->H || m >= (uint)a->M) return;
-    (void)cc; (void)cbt; (void)sel;
-    const long lm = (long)m;
-    const int s = ds_seq_of_row(cu, a->cs, a->S, lm);
-    const long p = pos[lm * a->ps];
-    long lr = (long)cu[(long)(s + 1) * a->cs] - 1;
-    lr = lr < 0 ? 0 : (lr >= a->M ? a->M - 1 : lr);
-    const long first = pos[lr * a->ps] + 1 - (long)wused[(long)s * a->wus];
-    const int nk = a->nk;
-    const long qbase = lm * a->qr + (long)hh * 512L + 16L * (long)lane;
-    float qv[16];
-#pragma unroll
-    for (int i = 0; i < 16; ++i) qv[i] = ds_bf(q[qbase + i]);
-    float mx = -1e30f, l = 0.0f, acc[16];
-#pragma unroll
-    for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
-    for (int k = 0; k < nk; k += 2) {
-        int src0 = -1, src1 = -1;
-        const u32 off0 = ds_attn_dec_koff(wbt, cbt, sel, a, lm, s, p, first, k, &src0);
-        const u32 off1 = ds_attn_dec_koff(wbt, cbt, sel, a, lm, s, p, first, k + 1, &src1);
-        const uint valid = (src0 >= 0 ? 1u : 0u) | (src1 >= 0 ? 2u : 0u);
-        if (valid == 0u) continue;
-        float x0[16], x1[16];
-#pragma unroll
-        for (int i = 0; i < 16; ++i) x0[i] = x1[i] = 0.0f;
-        if (src0 >= 0) ds_attn_dec_win16(wc, off0, lane, x0);
-        if (src1 >= 0) ds_attn_dec_win16(wc, off1, lane, x1);
-        float d0 = 0.0f, d1 = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            d0 = fma(qv[i], x0[i], d0);
-            d1 = fma(qv[i], x1[i], d1);
-        }
-        const float w = ds_attn_dec_reduce2(d0, d1, lane) * a->scale;
-        const bool mine = ((valid >> (lane & 1u)) & 1u) != 0;
-        if (!simd_any(mine && w > mx)) {
-            const float pq = precise::exp(w - mx);
-            if (valid & 1u) {
-                const float pu = simd_broadcast(pq, (ushort)0);
-                l = l + pu;
-#pragma unroll
-                for (int i = 0; i < 16; ++i) acc[i] = fma(pu, x0[i], acc[i]);
-            }
-            if (valid & 2u) {
-                const float pu = simd_broadcast(pq, (ushort)1);
-                l = l + pu;
-#pragma unroll
-                for (int i = 0; i < 16; ++i) acc[i] = fma(pu, x1[i], acc[i]);
-            }
-        } else {
-            if (valid & 1u) ds_attn_dec_upd(mx, l, acc, simd_broadcast(w, (ushort)0), x0);
-            if (valid & 2u) ds_attn_dec_upd(mx, l, acc, simd_broadcast(w, (ushort)1), x1);
-        }
-    }
-    const float sk = sink[(long)hh * a->sks];
-    const float top = sk > mx ? sk : mx;
-    const float af = precise::exp(mx - top);
-    const float e = precise::exp(sk - top);
-    const float den = fma(l, af, e);
-    const long obase = lm * a->outr + (long)hh * 512L + 16L * (long)lane;
-#pragma unroll
-    for (int i = 0; i < 16; ++i) out[obase + i] = ds_bf16((acc[i] * af) / den);
 }
 
 #define DS_SGMM_GRP 8u

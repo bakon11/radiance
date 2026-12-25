@@ -435,7 +435,8 @@ int index_topk_m(const RadArgs* a, RadStream s) {
 /* Split-K parts for the decode band's simdgroup-matrix attention (slice 121). The kernel
  * ds_attn_dec_sgmm has M * (heads/8) threadgroups that sweep window + selected keys; M5U runs one
  * threadgroup per core, so the sweep is always split (4, or 2 past 192 groups) and the f32
- * (m, l, 512) parts are joined by ds_attn_dec_sgmm_merge. Row bench: 1.7-2.4x over mh4. */
+ * (m, l, 512) parts are joined by ds_attn_dec_sgmm_merge. Row bench: 1.70-2.61x over mh4 at the
+ * selected split (M 1..40; M=32 g=256 picks s2 2.08x, M=40 s2 2.20x). */
 static int attn_dec_splits(long long rows, long long H) {
     const long long g = rows * (H / 8);
     return g >= 192 ? 2 : 4;
@@ -546,8 +547,8 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
     /* Prefill rows (M >= 64): 16 heads per threadgroup on Metal 4 tensor units (slice 99). */
     if (!g_init_ok) metal_init();
     /* Decode band (M < 64): TF's csa2_sgmm shape (slice 121), four simdgroup-matrix simdgroups a
-     * threadgroup (128 threads, 8 heads), split-K parts + merge (the csa2_attn_dec window-only
-     * kernel is 1.5-2x slower than this one at M <= 19, so it is benched but not selected). */
+     * threadgroup (128 threads, 8 heads), split-K parts + merge; window-only rows (ratio 0) run the
+     * same kernel over the window. */
     if (small && q->shape[0] < 64 && (H % 8) == 0 && (!lf8 || (args.cslot & 15) == 0)) {
         if (g_pipe_dec_sgmm) {
             const uint64_t groups = (uint64_t)q->shape[0] * (uint64_t)(H / 8);

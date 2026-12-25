@@ -33,9 +33,9 @@ static const RadConstraint cDs41IndexTopk[] = {
   "latent attention (key = value) over the window keys and the selected compressed entries, "
   "per-head sinks; libref's key order and roundings (glibc expf algorithm), so libref's bits, "
   "up to 48 rows; taller passes on WMMA (online softmax, P as bf16 hi + lo), not bit-exact; "
-  "Metal's decode band (M < 64) runs one simdgroup a head over the window (ratio 0) or four "
-  "simdgroups a (row, 8 heads) on 8x8 simdgroup matrices with split-K parts and a merge "
-  "(compressed), not bit-exact",
+  "Metal's decode band (M < 64) runs four simdgroups a (row, 8 heads) on 8x8 simdgroup matrices "
+  "over the window and the selected entries, with split-K parts and a merge (ratio 0 rows run the "
+  "same kernel over the window), not bit-exact",
   "dim 512, any heads, window <= 1024, topk <= 2048, ratio 0..64; one workgroup a (d half, head "
   "group of 2/4/8, row), the group picked by row count; > 48 rows a (16-head tile, row), four "
   "waves of 128 latent columns, 16 keys a step",
