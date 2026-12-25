@@ -30,7 +30,9 @@ comparisons; `rec74 --op index` 10/10 exact both arms; main five 276/275 (pre-ex
 128): profiled spec-ON step 55.4 → 55.0 / 59.6 → 56.6 / 67.4 → **61.9 ms**; unprofiled spec-ON
 46.2 → 43.8 / 53.7 → 51.2 / 62.4 → **55.0 ms (−11.9 % at 130k)**; profiled spec-OFF 46.9 → 44.6 /
 48.9 → 45.7 / 55.0 → **48.6 ms (−11.6 %)**; prefill unchanged. Report
-`docs/reports/129-decode-longctx.md`; gate PASS; fork `night/129-decode-longctx`; no merge.
+`docs/reports/129-decode-longctx.md`; code gate `06878538f1fab7d9` PASS (working tree),
+final gate **`c6eae5c71f849f39` PASS** on `6751f0de`; fork `night/129-decode-longctx`;
+no merge.
 
 ## What
 

@@ -231,7 +231,8 @@ matrices (would need a new bit-exact order/fixture). Leave for a future slice.
   build-mac, smoke-mac; the initial gate on the task commit hit the known ccache `__FILE__` trap
   — `text_test`/`quant_test`/`recipe_test` objects rebuilt with `CCACHE_DISABLE=1` and re-gated;
   `build/bin/radiance` relinked after the gate per the harness note). Final gate on this
-  commit: **cited below**.
+  commit: **`c6eae5c71f849f39` PASS** on `6751f0de` (29.3 s: build-host 202 tests green,
+  build-mac 5.8 s, smoke-mac ok).
 - Artifacts host `~/.hermes/cache/scratch/m129/`: `run129.py`, `prof129.sh`, `probe129.sh`,
   `probe245.py`/`p245.sh`, `analyze129.py`, `bench129.mm`, `bench129b.mm`, `kb129.sh`, `mac/`
   (quiet logs `prof_on8q.log`, `prof_off8q.log`, `prof_on128q.log`, `prof_off128q.log`,
