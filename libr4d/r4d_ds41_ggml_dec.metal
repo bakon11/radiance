@@ -1643,3 +1643,103 @@ static inline void gg_cp_body(device const ushort* ye, device const void* ew,
         default: gg_cp_body<8>(ye, ew, inv, sh, sg, h, post, comb, out, pre, x, w, y, a, m, tid, wsum); break;
     }
 }
+
+/* ---- Slice 132: q8_0 decode-band (M=6) GEMV on the simdgroup tensor path ---------------- */
+/* One lane decodes a full 32-value unit of one output row (1x weight read), stages the exact
+ * int8 codes as bfloat in threadgroup memory, then 8 warps (split-K) run 8x8x8 bf16 MMAs
+ * against x and apply the unit's fp32 scale once. Row bench 5120x2304 M=6 vs gg_warr_m6_bf16:
+ * 0.0311 -> 0.0234 ms (1.32x); 5/30720 bf16 outputs differ <=4 ulp (deterministic re-baseline:
+ * the fp32 unit sum is an MMA tree then one fma instead of per-group thread sums). */
+#if __METAL_VERSION__ >= 310
+#include <metal_simdgroup_matrix>
+static inline void gg_mmawq8_stage(const thread uint* raw, int r, int ul,
+                                   threadgroup bfloat* sw, threadgroup float* ss) {
+    const int base = r * 136 + ul * 32;
+#pragma unroll
+    for (int G = 0; G < 4; ++G)
+#pragma unroll
+        for (int t = 0; t < 8; t += 2) {
+            const uint w = raw[1 + 2 * G + (t >> 2)];
+            const int tb = t & 3;
+            *(threadgroup bfloat2*)(sw + base + G * 8 + t) =
+                bfloat2((bfloat)(float)gg_sbyte(w, tb), (bfloat)(float)gg_sbyte(w, tb + 1));
+        }
+    ss[ul * 8 + r] = gg_h2f(raw[0]);
+}
+kernel void gg_mmawk8_q8_bf16(device const ushort* x [[buffer(0)]],
+                              device const uchar* w [[buffer(1)]],
+                              device void* y [[buffer(2)]],
+                              constant GgMatArgs* a [[buffer(3)]],
+                              uint tg [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]]) {
+    using Q = Gg<0>;
+    threadgroup bfloat sw[8][8 * 136];
+    threadgroup float ss[8][4 * 8];
+    threadgroup float red[8 * 64];
+    const uint n0 = tg * 8u;
+    if (n0 >= (uint)a->N) return;
+    const uint warp = tid >> 5u, lane = tid & 31u;
+    const uint quad = lane >> 2u;
+    const uint fm = (quad & 4u) + ((lane >> 1u) & 3u);
+    const uint fn = ((quad & 2u) << 1u) + ((lane & 1u) << 1u);
+    const int M = (int)a->M, N = (int)a->N;
+    const int r = (int)(lane & 7u), ul = (int)(lane >> 3u);
+    const int nrow = (int)n0 + (int)fm;
+    const int tok0 = (int)fn, tok1 = tok0 + 1;
+    const bool tok0_ok = tok0 < M, tok1_ok = tok1 < M;
+    const device bfloat* x0 = (const device bfloat*)(x + (long)(tok0_ok ? tok0 : 0) * a->x_ld);
+    const device bfloat* x1 = (const device bfloat*)(x + (long)(tok1_ok ? tok1 : 0) * a->x_ld);
+    const device uchar* wr = w + (long)((int)n0 + r) * a->w_ld;
+    const int nu = (int)a->K / 32;
+    const int u0 = (nu * (int)warp) / 8, u1 = (nu * (int)(warp + 1)) / 8;
+    float2 acc = float2(0.0f);
+    for (int it = u0; it < u1; it += 4) {
+        const int U = it + ul;
+        if (U < u1) {
+            uint raw[Q::NR];
+            Q::load(wr + (long)U * Q::BB, 0, raw);
+            gg_mmawq8_stage(raw, r, ul, sw[warp], ss[warp]);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+        for (int ul2 = 0; ul2 < 4; ++ul2) {
+            const int U2 = it + ul2;
+            if (U2 >= u1) break;
+            const int kb = U2 * 32;
+            float2 dot = float2(0.0f);
+#pragma unroll
+            for (int G = 0; G < 4; ++G) {
+                const int kbase = kb + 8 * G;
+                simdgroup_matrix<bfloat, 8, 8> Am;
+                simdgroup_load(Am, sw[warp] + ul2 * 32 + G * 8, 136);
+                bfloat b0 = bfloat(0.0f), b1 = bfloat(0.0f);
+                if (tok0_ok) b0 = x0[kbase + (int)fm];
+                if (tok1_ok) b1 = x1[kbase + (int)fm];
+                simdgroup_matrix<bfloat, 8, 8> Bm;
+                Bm.thread_elements()[0] = b0; Bm.thread_elements()[1] = b1;
+                simdgroup_matrix<float, 8, 8> C0, D0;
+                C0.thread_elements()[0] = dot.x; C0.thread_elements()[1] = dot.y;
+                simdgroup_multiply_accumulate(D0, Am, Bm, C0);
+                dot = float2(D0.thread_elements()[0], D0.thread_elements()[1]);
+            }
+            const float s = ss[warp][ul2 * 8 + (int)fm];
+            acc = float2(fma(dot.x, s, acc.x), fma(dot.y, s, acc.y));
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    red[warp * 64u + fm * 8u + fn] = acc.x;
+    red[warp * 64u + fm * 8u + fn + 1u] = acc.y;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (warp == 0u) {
+        if (nrow >= N) return;
+        float v0 = 0.0f, v1 = 0.0f;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            v0 += red[s * 64u + fm * 8u + fn];
+            v1 += red[s * 64u + fm * 8u + fn + 1u];
+        }
+        if (tok0_ok) ((device ushort*)y)[(long)tok0 * a->y_ld + (long)nrow] = gg_bf16(v0);
+        if (tok1_ok) ((device ushort*)y)[(long)tok1 * a->y_ld + (long)nrow] = gg_bf16(v1);
+    }
+}
+#endif
