@@ -54,5 +54,8 @@ and re-pins doc (`6aa2c7bc`, 447 chars), same misfire as 108. Report
 `docs/reports/123-spec-acceptance.md`; artifacts `~/m123` (Mac) + `~/.hermes/cache/scratch/m123`
 (host). Gate: see the final gate line below; no merge.
 
-**Gate:** `gate radiance-mac --repo <worktree> --json` PASS on the final tip — build-host
-(202 fast tests, 100 %), build-mac, smoke-mac. Digest and commit in the hand-off note.
+**Gate:** `gate radiance-mac --repo <worktree> --json` on the rebased tip `314e9856` (base
+`mac/metal` @ `9a034c2f`, 120 merged): **`bb8d021b3368c840` PASS** — 94.3 s, 3 steps:
+build-host 40.6 s (202 fast tests, 100 %, `declare_matrix_test` / `dflash_couple_row_test` skipped),
+build-mac 53.5 s, smoke-mac 103 ms. Branch `night/123-spec-acceptance` rebased onto `mac/metal`
+(the only conflict was the `MEMORY.md` tail: 120's line and this slice's line both kept); no merge.

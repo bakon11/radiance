@@ -150,5 +150,7 @@ drafts are the low-probability ones; the smaller verify (4 rows instead of 6) cu
 
 ## Gate
 
-Final gate: see Result in `tasks/123-spec-acceptance.md` for the digest of the pushed tip
-(`gate radiance-mac --repo <worktree> --json`, build-host + build-mac + smoke-mac).
+**`bb8d021b3368c840` PASS** on `314e9856` (rebased tip on `mac/metal` `9a034c2f`; 3 steps:
+build-host 40.6 s / 202 fast tests 100 %, build-mac 53.5 s, smoke-mac `radiance-on-mac-ok`).
+The earlier base-tree gate `fffe3f29499ca866` PASS on `759721d0`/`bbbd114b` hit the known ccache
+`__FILE__` quirk first (text/quant/recipe test objects rebuilt `CCACHE_DISABLE=1`; 202/202 then).
