@@ -1,8 +1,24 @@
 # 125 — scheduler policy on the fixed indexer + `index_score` grid.y + `ngram_ids` M=6 crash
 
-**Status:** ready
+**Status:** done
 **Size:** M · **Base:** `mac/metal` @ `17e96dee` · **Branch:** `night/125-scheduler-polish`
 **Deadline: report + push by 01:30 CST.**
+
+## Result
+
+`ref_ngram_ids` refused `num_accepted` values its window admits (0 after a fresh
+`StepSlot::n_acc` → the M=2 `invalid argument` at log:46214; `M+1` when a verify kept every row
+→ the M=6 `shape` crash at log:44264 that killed the daily): it now reads `num_accepted` 0 at
+offset 0 and clamps the offset to `W - ctx`, keeping the window-write refusal; test row
+`op_ngram_ids_ds41_verify_window` (heads 24 / ngram 4 / eos 2, `[4,1,8]`, M=6 at nacc 6, 0, 7 +
+general M=7) passes (775 checks). `index_score` splits each row's reach over `grid.y` for
+prefill runs (`parts = clamp(2048/M, 1, 8)`): row bench M=256 5.57→4.73 ms @22k, 25.5→20.8 ms
+@112k (−15/−18 %), kbench `rec74 --op index` 10/10 exact 0.000. `--prefill-interleave auto`
+floors to 1 while a decoder waits (`sched_test` updated). `:8020` fixed build, chunk 3072: 22k
+single TTFT 17.74 s / 36.1 tok/s / step 59.8 ms; 112k single 95.80 s / 43.8 tok/s / 68.0 ms;
+22k beside 112k 9.4 tok/s, 45 held steps; 4×22k 4.5/23.3/21.3/41.4 tok/s, held 26/48/64/64.
+Chunk 6144 gives no single-row win (TTFT within 1 %) and its concurrent pair hit an expert-slab arena device error, so 3072 stays; `auto` beats fixed `--prefill-interleave 1` (22k-beside-112k 9.4 vs 1.2 tok/s; 4×22k 4.5/23.3/21.3/41.4 vs 1.4/5.6/9.9/13.8). Gate `e8c1446edfcf0093`
+PASS (code `02026992`), report gate below; no merge.
 
 ## What
 
