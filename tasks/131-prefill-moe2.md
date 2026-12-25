@@ -25,7 +25,8 @@ hot), 256 KB combo table 0.89× (const cache), prefetch =, isum/sum-apply slower
 Kbench floors identical to 127/128/129 (rows_ggml 22/22 1.824e-6, rec78 40/40, rec91c_m3 56/56,
 rec91c_attn 144/144, rec74 29/30 + index 10/10 pre-existing mhc_mix, rec93b 16/16 7.390e-3,
 rec97 4/4, rec113 8/8, rec116 8/8; same with M2=0). Report
-`docs/reports/131-prefill-moe2.md`; gate PASS; fork `night/131-prefill-moe2`; no merge.
+`docs/reports/131-prefill-moe2.md`; code gate `19c5ac9ca75cb590` PASS (working tree), final gate
+**`b555fdd2195acb34` PASS** on `c39f081e`; fork `night/131-prefill-moe2`; no merge.
 
 ## What
 

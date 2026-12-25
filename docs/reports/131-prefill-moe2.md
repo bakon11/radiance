@@ -131,4 +131,8 @@ in this slice (no battery content comparison — risk noted below).
 - Mac state left: shared tree `~/ai/src/radiance-mac` synced with the branch and built
   (`build/radiance_home/kernels/libr4d.so` 13:49, `build/bin/radiance` 13:32); `:8020` dead;
   `:8000` daily untouched; no broad pkill; `mac_free_131` touched after the last Mac command.
-- Code gate **PASS** on the branch working tree; final gate on this commit: **cited below**.
+- Code gate **`19c5ac9ca75cb590` PASS** on the branch working tree (build-host 202 tests green after the
+  known ccache `__FILE__` trap: `text_test`/`quant_test`/`recipe_test` objects rebuilt with
+  `CCACHE_DISABLE=1`; build-mac, smoke-mac). Final gate on this commit:
+  **`b555fdd2195acb34` PASS** on `c39f081e` (27.9 s: build-host 202 tests, build-mac 5.1 s,
+  smoke-mac ok).
