@@ -15,6 +15,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <mutex>
@@ -119,6 +120,7 @@ static const char* const kPipeNames[P_COUNT] = {
 static id<MTLLibrary> g_lib = nil;
 static id<MTLComputePipelineState> g_pipes[P_COUNT];
 static id<MTLComputePipelineState> g_pipe_nax_lf8 = nil;
+static id<MTLComputePipelineState> g_pipe_nax_lf8_old = nil;
 static id<MTLComputePipelineState> g_pipe_nax_bf = nil;
 static id<MTLComputePipelineState> g_pipe_dec_sgmm = nil;
 static id<MTLComputePipelineState> g_pipe_dec_merge = nil;
@@ -167,6 +169,12 @@ static void metal_init() {
                 if (fl) {
                     g_pipe_nax_lf8 = [dev newComputePipelineStateWithFunction:fl error:&e3];
                     if (!g_pipe_nax_lf8) mlog_err(e3);
+                }
+                e3 = nil;
+                id<MTLFunction> fo = [g_lib newFunctionWithName:@"ds_attn_sparse_sink_nax_lf8_old"];
+                if (fo) {
+                    g_pipe_nax_lf8_old = [dev newComputePipelineStateWithFunction:fo error:&e3];
+                    if (!g_pipe_nax_lf8_old) mlog_err(e3);
                 }
                 e3 = nil;
                 id<MTLFunction> fb = [g_lib newFunctionWithName:@"ds_attn_sparse_sink_nax_bf"];
@@ -463,6 +471,17 @@ static int64_t attn_dec_parts_max(long long rows_cap, long long H) {
     return best * H * 514 * (long long)sizeof(float);
 }
 
+/* Slice 128: the NAX prefill tile reads each block's 32 keys once (KC) instead of once for QK
+ * and again for PV. RADIANCE_ATTN_KC=0 runs slice 99's two-read kernel (the A/B and rollback);
+ * read once, like RADIANCE_MOE_QXQ. */
+static bool attn_kc_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_ATTN_KC");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    return on;
+}
+
 int attn_sparse_m(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 11 || !a->t) return RAD_E_INVAL;
     const RadTensor *q = r4d_opt(a, 0), *wc = r4d_opt(a, 1), *wbt = r4d_opt(a, 2),
@@ -591,6 +610,7 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
         }
     }
     id<MTLComputePipelineState> pn = lf8 ? g_pipe_nax_lf8 : g_pipe_nax_bf;
+    if (lf8 && !attn_kc_on() && g_pipe_nax_lf8_old) pn = g_pipe_nax_lf8_old;
     if (small && pn && q->shape[0] >= 64 && (H % 16) == 0) {
         const int rc = rad_metal_dispatch(s, (__bridge void*)pn, bufs, offs, 11, &args,
                                           sizeof args, (uint32_t)(H / 16),
