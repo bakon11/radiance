@@ -229,6 +229,88 @@ static inline void gg_w_tile_i8_2u(const device uchar* blk, int u0, threadgroup 
     }
 }
 
+/* Slice 131: parity-folded sign table for iq2/iq3 (bit0..6 = signs; 8th = even-parity sign,
+ * folded into kSign7P so the per-unit decode drops the parity load/shift/or). */
+constant uint2 kSign7P[128] = {
+    {0x00000000u, 0x00000000u}, {0x000000ffu, 0xff000000u}, {0x0000ff00u, 0xff000000u}, {0x0000ffffu, 0x00000000u},
+    {0x00ff0000u, 0xff000000u}, {0x00ff00ffu, 0x00000000u}, {0x00ffff00u, 0x00000000u}, {0x00ffffffu, 0xff000000u},
+    {0xff000000u, 0xff000000u}, {0xff0000ffu, 0x00000000u}, {0xff00ff00u, 0x00000000u}, {0xff00ffffu, 0xff000000u},
+    {0xffff0000u, 0x00000000u}, {0xffff00ffu, 0xff000000u}, {0xffffff00u, 0xff000000u}, {0xffffffffu, 0x00000000u},
+    {0x00000000u, 0xff0000ffu}, {0x000000ffu, 0x000000ffu}, {0x0000ff00u, 0x000000ffu}, {0x0000ffffu, 0xff0000ffu},
+    {0x00ff0000u, 0x000000ffu}, {0x00ff00ffu, 0xff0000ffu}, {0x00ffff00u, 0xff0000ffu}, {0x00ffffffu, 0x000000ffu},
+    {0xff000000u, 0x000000ffu}, {0xff0000ffu, 0xff0000ffu}, {0xff00ff00u, 0xff0000ffu}, {0xff00ffffu, 0x000000ffu},
+    {0xffff0000u, 0xff0000ffu}, {0xffff00ffu, 0x000000ffu}, {0xffffff00u, 0x000000ffu}, {0xffffffffu, 0xff0000ffu},
+    {0x00000000u, 0xff00ff00u}, {0x000000ffu, 0x0000ff00u}, {0x0000ff00u, 0x0000ff00u}, {0x0000ffffu, 0xff00ff00u},
+    {0x00ff0000u, 0x0000ff00u}, {0x00ff00ffu, 0xff00ff00u}, {0x00ffff00u, 0xff00ff00u}, {0x00ffffffu, 0x0000ff00u},
+    {0xff000000u, 0x0000ff00u}, {0xff0000ffu, 0xff00ff00u}, {0xff00ff00u, 0xff00ff00u}, {0xff00ffffu, 0x0000ff00u},
+    {0xffff0000u, 0xff00ff00u}, {0xffff00ffu, 0x0000ff00u}, {0xffffff00u, 0x0000ff00u}, {0xffffffffu, 0xff00ff00u},
+    {0x00000000u, 0x0000ffffu}, {0x000000ffu, 0xff00ffffu}, {0x0000ff00u, 0xff00ffffu}, {0x0000ffffu, 0x0000ffffu},
+    {0x00ff0000u, 0xff00ffffu}, {0x00ff00ffu, 0x0000ffffu}, {0x00ffff00u, 0x0000ffffu}, {0x00ffffffu, 0xff00ffffu},
+    {0xff000000u, 0xff00ffffu}, {0xff0000ffu, 0x0000ffffu}, {0xff00ff00u, 0x0000ffffu}, {0xff00ffffu, 0xff00ffffu},
+    {0xffff0000u, 0x0000ffffu}, {0xffff00ffu, 0xff00ffffu}, {0xffffff00u, 0xff00ffffu}, {0xffffffffu, 0x0000ffffu},
+    {0x00000000u, 0xffff0000u}, {0x000000ffu, 0x00ff0000u}, {0x0000ff00u, 0x00ff0000u}, {0x0000ffffu, 0xffff0000u},
+    {0x00ff0000u, 0x00ff0000u}, {0x00ff00ffu, 0xffff0000u}, {0x00ffff00u, 0xffff0000u}, {0x00ffffffu, 0x00ff0000u},
+    {0xff000000u, 0x00ff0000u}, {0xff0000ffu, 0xffff0000u}, {0xff00ff00u, 0xffff0000u}, {0xff00ffffu, 0x00ff0000u},
+    {0xffff0000u, 0xffff0000u}, {0xffff00ffu, 0x00ff0000u}, {0xffffff00u, 0x00ff0000u}, {0xffffffffu, 0xffff0000u},
+    {0x00000000u, 0x00ff00ffu}, {0x000000ffu, 0xffff00ffu}, {0x0000ff00u, 0xffff00ffu}, {0x0000ffffu, 0x00ff00ffu},
+    {0x00ff0000u, 0xffff00ffu}, {0x00ff00ffu, 0x00ff00ffu}, {0x00ffff00u, 0x00ff00ffu}, {0x00ffffffu, 0xffff00ffu},
+    {0xff000000u, 0xffff00ffu}, {0xff0000ffu, 0x00ff00ffu}, {0xff00ff00u, 0x00ff00ffu}, {0xff00ffffu, 0xffff00ffu},
+    {0xffff0000u, 0x00ff00ffu}, {0xffff00ffu, 0xffff00ffu}, {0xffffff00u, 0xffff00ffu}, {0xffffffffu, 0x00ff00ffu},
+    {0x00000000u, 0x00ffff00u}, {0x000000ffu, 0xffffff00u}, {0x0000ff00u, 0xffffff00u}, {0x0000ffffu, 0x00ffff00u},
+    {0x00ff0000u, 0xffffff00u}, {0x00ff00ffu, 0x00ffff00u}, {0x00ffff00u, 0x00ffff00u}, {0x00ffffffu, 0xffffff00u},
+    {0xff000000u, 0xffffff00u}, {0xff0000ffu, 0x00ffff00u}, {0xff00ff00u, 0x00ffff00u}, {0xff00ffffu, 0xffffff00u},
+    {0xffff0000u, 0x00ffff00u}, {0xffff00ffu, 0xffffff00u}, {0xffffff00u, 0xffffff00u}, {0xffffffffu, 0x00ffff00u},
+    {0x00000000u, 0xffffffffu}, {0x000000ffu, 0x00ffffffu}, {0x0000ff00u, 0x00ffffffu}, {0x0000ffffu, 0xffffffffu},
+    {0x00ff0000u, 0x00ffffffu}, {0x00ff00ffu, 0xffffffffu}, {0x00ffff00u, 0xffffffffu}, {0x00ffffffu, 0x00ffffffu},
+    {0xff000000u, 0x00ffffffu}, {0xff0000ffu, 0xffffffffu}, {0xff00ff00u, 0xffffffffu}, {0xff00ffffu, 0x00ffffffu},
+    {0xffff0000u, 0xffffffffu}, {0xffff00ffu, 0x00ffffffu}, {0xffffff00u, 0x00ffffffu}, {0xffffffffu, 0xffffffffu},
+};
+
+template <int T>
+static inline void gg_w_grp_s7(const thread uint* raw, threadgroup signed char* dst, int G) {
+    if constexpr (T == 4) {
+        const uint gi = gg_byte(raw[1], G);
+        const uint sx = (raw[2] >> (7 * G)) & 127u;
+        const uint2 gb = *(const constant uint2*)(kIq2xxsGrid + 2 * gi);
+        const uint2 m = kSign7P[sx];
+        const uint2 v = { (gb.x ^ m.x) + (m.x & 0x01010101u),
+                          (gb.y ^ m.y) + (m.y & 0x01010101u) };
+        *(threadgroup uint2*)(dst + 8 * G) = v;
+    } else {
+        const uint cw = raw[1 + (G >> 1)];
+        const uint gi0 = gg_byte(cw, 2 * (G & 1)), gi1 = gg_byte(cw, 2 * (G & 1) + 1);
+        const uint sx = (raw[3] >> (7 * G)) & 127u;
+        const uint2 gb = { kIq3xxsGrid[gi0], kIq3xxsGrid[gi1] };
+        const uint2 m = kSign7P[sx];
+        const uint2 v = { (gb.x ^ m.x) + (m.x & 0x01010101u),
+                          (gb.y ^ m.y) + (m.y & 0x01010101u) };
+        *(threadgroup uint2*)(dst + 8 * G) = v;
+    }
+}
+
+template <int T>
+static inline void gg_w_tile_s7_2u(const device uchar* blk, int u0, threadgroup signed char* dst,
+                                   threadgroup float* wsc) {
+    const uint d = gg_ld16(blk);
+    for (int du = 0; du < 2; ++du) {
+        const int u = u0 + du;
+        uint raw[4];
+        raw[1] = gg_ld32(blk + 2 + 8 * u);
+        raw[2] = gg_ld32(blk + 6 + 8 * u);
+        raw[0] = d;
+        if constexpr (T != 4) raw[3] = gg_ld32(blk + 66 + 4 * u);
+        float db;
+        if constexpr (T == 4) db = gg_h2f(raw[0]) * (0.5f + (float)(raw[2] >> 28)) * 0.25f;
+        else db = gg_h2f(raw[0]) * (0.5f + (float)(raw[3] >> 28)) * 0.5f;
+        threadgroup signed char* d2 = dst + 32 * du;
+        gg_w_grp_s7<T>(raw, d2, 0);
+        gg_w_grp_s7<T>(raw, d2, 1);
+        gg_w_grp_s7<T>(raw, d2, 2);
+        gg_w_grp_s7<T>(raw, d2, 3);
+        wsc[du * 128] = db;
+    }
+}
+
 /* TF tile: 256 threads / 8 sg, N=128; K=32 MMA slices per GGUF per-32 db, per-128 xsc;
  * scale apply in registers on the probed cooperative layout (no sm.c round-trip):
  * BM/8 groups g of 4 cols, n = nbase + 64*((g>>1)&1) + j, m = mbase + 8*(g&1) + 32*(g>>2).
@@ -678,6 +760,321 @@ static inline void gg_nax_moe_dev_tile(device signed char* xq, const device floa
 }
 GG_NAX_MOE_DEV_KERNEL(gg_nax_moe_dev_iq2, 4)
 GG_NAX_MOE_DEV_KERNEL(gg_nax_moe_dev_iq3, 6)
+
+/* Slice 131: 22k prefill MoE tile (m2). Routing is Pareto: on the 6144-token chunk most rows
+ * sit in a few hot experts (97..thousands of rows) beside ~100 experts with <=64 rows, so the
+ * slice-127 palette re-staged weights every 64 rows and staged small experts twice. m2:
+ *  - pair<T,BM1>: head BM64 + tail BM1 (16/32) share ONE weight staging pass per 128-K block;
+ *    >96 rows loop pair32 chunks (96 rows/pass) -> 1.5x fewer staging passes on hot experts;
+ *  - every tile (single BM 8/16/32/64 and pair) decodes with the parity-folded s7 signs, applies
+ *    x in the slice FMA (acc += cg*(wv*xs): no sum[] array, fits the 128-reg budget) and stores
+ *    via 8-byte bf16x4 vectors on full tiles.
+ * Association differs from the slice-127 sum path -> <=1 bf16 ULP on ~0.02% of outputs. */
+template <int T, int BM>
+static inline void gg_nax_moe_dev_m2_tile(device signed char* xq, const device float* xs,
+                                          const device uchar* w, const device ulong* wtab,
+                                          device ushort* y, constant GgMoeArgs* a,
+                                          threadgroup signed char* sm_b,
+                                          threadgroup float* sm_xsc, threadgroup float* sm_wsc,
+                                          uint tid, uint sg, uint lane, uint gn, uint e,
+                                          long m0, int rows) {
+    constexpr int NG = BM / 8;
+    const int N = (int)a->N, K = (int)a->K;
+    const int n0 = (int)gn * 128, nv = gg_tile_min(128, N - n0);
+    const device uchar* wb = a->table ? (const device uchar*)(ulong)wtab[e]
+                                      : w + (long)e * a->w_es;
+    const int n_bc = K / 128;
+    using namespace mpp::tensor_ops;
+    constexpr auto D = matmul2d_descriptor(BM, 128, 32, false, true, false,
+                                           matmul2d_descriptor::mode::multiply);
+    matmul2d<D, execution_simdgroups<8>> op;
+    auto tAd = tensor(xq, dextents<int32_t, 2>(32, BM), array<int, 2>{1, K});
+    auto tBd = tensor(sm_b, dextents<int32_t, 2>(32, 128), array<int, 2>{1, 128});
+    auto cgd = op.template get_destination_cooperative_tensor<decltype(tAd), decltype(tBd), int32_t>();
+    const short z0 = 0;
+    const auto co0 = cgd.get_multidimensional_index(z0);
+    const int nb0 = (int)co0[0], mb0 = (int)co0[1];
+    float4 acc[NG];
+#pragma unroll
+    for (int G = 0; G < NG; ++G) acc[G] = float4(0.0f);
+#define GG_M2_SUM(CG, ACC, G)                                                                 \
+    do {                                                                                      \
+        const float4 _wv = NG > 2 && (((G) >> 1) & 1) ? wv1 : wv0;                            \
+        (ACC) = fma(float4((float)(CG)[4*(G)], (float)(CG)[4*(G)+1], (float)(CG)[4*(G)+2],   \
+                           (float)(CG)[4*(G)+3]),                                             \
+                    _wv * sm_xsc[((G) >> 2) * 32 + mb0 + 8 * ((G) & 1)], (ACC));              \
+    } while (0)
+#define GG_M2_ST(ACC, G)                                                                      \
+    do {                                                                                      \
+        const int _m = ((G) >> 2) * 32 + mb0 + 8 * ((G) & 1);                                 \
+        if (_m < rows) {                                                                      \
+            const int _nb = nb0 + 64 * (((G) >> 1) & 1);                                      \
+            const long _row = (long)(m0 + _m) * a->y_ld + n0;                                 \
+            const float4 _av = (ACC);                                                         \
+            if (nv == 128 && (a->y_ld & 3) == 0) {                                            \
+                uint2 wv2 = { (uint)gg_bf16(_av.x) | ((uint)gg_bf16(_av.y) << 16),            \
+                              (uint)gg_bf16(_av.z) | ((uint)gg_bf16(_av.w) << 16) };          \
+                *(device uint2*)(yb + _row + _nb) = wv2;                                      \
+            } else {                                                                          \
+                if (_nb + 0 < nv) yb[_row + _nb + 0] = bfloat(_av.x);                         \
+                if (_nb + 1 < nv) yb[_row + _nb + 1] = bfloat(_av.y);                         \
+                if (_nb + 2 < nv) yb[_row + _nb + 2] = bfloat(_av.z);                         \
+                if (_nb + 3 < nv) yb[_row + _nb + 3] = bfloat(_av.w);                         \
+            }                                                                                 \
+        }                                                                                     \
+    } while (0)
+    for (int bc = 0; bc < n_bc; ++bc) {
+        const int c0 = bc * 128;
+        if ((int)tid < BM)
+            sm_xsc[tid] = ((int)tid < rows) ? xs[(long)(m0 + tid) * n_bc + bc] : 0.0f;
+        {
+            const int rw = (int)tid >> 1, par = (int)tid & 1;
+            const int u0 = 2 * par;
+            threadgroup signed char* brow = sm_b + rw * 128;
+            if (rw < nv) {
+                const long b = (long)(c0 / 256);
+                const int bu = (c0 % 256) / 32 + u0;
+                const device uchar* blk = wb + (long)(n0 + rw) * a->w_ld + b * ((T == 4) ? 66 : 98);
+                gg_w_tile_s7_2u<T>(blk, bu, brow + 32 * u0, sm_wsc + u0 * 128 + rw);
+            } else {
+                for (int k = 0; k < 8; ++k) {
+                    ((threadgroup uint*)(brow + 32 * u0))[k] = 0u;
+                    ((threadgroup uint*)(brow + 32 * (u0 + 1)))[k] = 0u;
+                }
+                sm_wsc[u0 * 128 + rw] = 0.0f;
+                sm_wsc[(u0 + 1) * 128 + rw] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int u = 0; u < 4; ++u) {
+            const int wu = u * 128;
+            const float4 wv0 = *(threadgroup const float4*)(sm_wsc + wu + nb0);
+            float4 wv1 = wv0;
+            if constexpr (NG > 2) wv1 = *(threadgroup const float4*)(sm_wsc + wu + nb0 + 64);
+            auto tB = tensor(sm_b + u * 32, dextents<int32_t, 2>(32, 128), array<int, 2>{1, 128});
+            auto tA = tensor(xq + (long)m0 * K + c0 + u * 32, dextents<int32_t, 2>(32, BM),
+                             array<int, 2>{1, K});
+            auto cg = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
+            op.run(tA, tB, cg);
+            GG_M2_SUM(cg, acc[0], 0);
+            if constexpr (NG > 1) GG_M2_SUM(cg, acc[1], 1);
+            if constexpr (NG > 2) { GG_M2_SUM(cg, acc[2], 2); GG_M2_SUM(cg, acc[3], 3); }
+            if constexpr (NG > 4) {
+                GG_M2_SUM(cg, acc[4], 4); GG_M2_SUM(cg, acc[5], 5);
+                GG_M2_SUM(cg, acc[6], 6); GG_M2_SUM(cg, acc[7], 7);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    device bfloat* yb = (device bfloat*)y;
+    GG_M2_ST(acc[0], 0);
+    if constexpr (NG > 1) GG_M2_ST(acc[1], 1);
+    if constexpr (NG > 2) { GG_M2_ST(acc[2], 2); GG_M2_ST(acc[3], 3); }
+    if constexpr (NG > 4) {
+        GG_M2_ST(acc[4], 4); GG_M2_ST(acc[5], 5);
+        GG_M2_ST(acc[6], 6); GG_M2_ST(acc[7], 7);
+    }
+#undef GG_M2_SUM
+#undef GG_M2_ST
+}
+
+template <int T, int BM1>
+static inline void gg_nax_moe_dev_m2_pair(device signed char* xq, const device float* xs,
+                                          const device uchar* w, const device ulong* wtab,
+                                          device ushort* y, constant GgMoeArgs* a,
+                                          threadgroup signed char* sm_b,
+                                          threadgroup float* sm_xsc, threadgroup float* sm_wsc,
+                                          uint tid, uint sg, uint lane, uint gn, uint e,
+                                          long m0, int rows0, int rows1) {
+    constexpr int NG1 = BM1 / 8;
+    const int N = (int)a->N, K = (int)a->K;
+    const int n0 = (int)gn * 128, nv = gg_tile_min(128, N - n0);
+    const device uchar* wb = a->table ? (const device uchar*)(ulong)wtab[e]
+                                      : w + (long)e * a->w_es;
+    const int n_bc = K / 128;
+    using namespace mpp::tensor_ops;
+    constexpr auto D0 = matmul2d_descriptor(64, 128, 32, false, true, false,
+                                            matmul2d_descriptor::mode::multiply);
+    constexpr auto D1 = matmul2d_descriptor(BM1, 128, 32, false, true, false,
+                                            matmul2d_descriptor::mode::multiply);
+    matmul2d<D0, execution_simdgroups<8>> op0;
+    matmul2d<D1, execution_simdgroups<8>> op1;
+    auto tAd0 = tensor(xq, dextents<int32_t, 2>(32, 64), array<int, 2>{1, K});
+    auto tAd1 = tensor(xq, dextents<int32_t, 2>(32, BM1), array<int, 2>{1, K});
+    auto tBd = tensor(sm_b, dextents<int32_t, 2>(32, 128), array<int, 2>{1, 128});
+    auto cgd0 = op0.template get_destination_cooperative_tensor<decltype(tAd0), decltype(tBd), int32_t>();
+    auto cgd1 = op1.template get_destination_cooperative_tensor<decltype(tAd1), decltype(tBd), int32_t>();
+    const short z0 = 0;
+    const auto co0 = cgd0.get_multidimensional_index(z0);
+    const auto co1 = cgd1.get_multidimensional_index(z0);
+    const int nb0 = (int)co0[0], mb0 = (int)co0[1];
+    const int nb1 = (int)co1[0], mb1 = (int)co1[1];
+    const long tail0 = m0 + rows0;
+    float4 acc0[8], acc1[NG1];
+#pragma unroll
+    for (int G = 0; G < 8; ++G) acc0[G] = float4(0.0f);
+#pragma unroll
+    for (int G = 0; G < NG1; ++G) acc1[G] = float4(0.0f);
+#define GG_M2_APPLY(CG, ACC, G, MB, WV0, WV1, ROWS, XOFF)                                     \
+    do {                                                                                      \
+        const int _m = ((G) >> 2) * 32 + (MB) + 8 * ((G) & 1);                                \
+        if (_m < (ROWS)) {                                                                    \
+            const float4 _wv = ((G) >> 1) & 1 ? (WV1) : (WV0);                                \
+            (ACC) = fma(float4((float)(CG)[4*(G)], (float)(CG)[4*(G)+1], (float)(CG)[4*(G)+2],\
+                               (float)(CG)[4*(G)+3]),                                         \
+                        _wv * sm_xsc[(XOFF) + _m], (ACC));                                    \
+        }                                                                                     \
+    } while (0)
+#define GG_M2_STORE(ACC, G, MB, NB, ROW0, ROWS)                                               \
+    do {                                                                                      \
+        const int _m = ((G) >> 2) * 32 + (MB) + 8 * ((G) & 1);                                \
+        if (_m < (ROWS)) {                                                                    \
+            const int _nb = (NB) + 64 * (((G) >> 1) & 1);                                     \
+            const long _row = (long)((ROW0) + _m) * a->y_ld + n0;                             \
+            const float4 _av = (ACC);                                                         \
+            if (nv == 128 && (a->y_ld & 3) == 0) {                                            \
+                uint2 wv2 = { (uint)gg_bf16(_av.x) | ((uint)gg_bf16(_av.y) << 16),            \
+                              (uint)gg_bf16(_av.z) | ((uint)gg_bf16(_av.w) << 16) };          \
+                *(device uint2*)(yb + _row + _nb) = wv2;                                      \
+            } else {                                                                          \
+                if (_nb + 0 < nv) yb[_row + _nb + 0] = bfloat(_av.x);                         \
+                if (_nb + 1 < nv) yb[_row + _nb + 1] = bfloat(_av.y);                         \
+                if (_nb + 2 < nv) yb[_row + _nb + 2] = bfloat(_av.z);                         \
+                if (_nb + 3 < nv) yb[_row + _nb + 3] = bfloat(_av.w);                         \
+            }                                                                                 \
+        }                                                                                     \
+    } while (0)
+    for (int bc = 0; bc < n_bc; ++bc) {
+        const int c0 = bc * 128;
+        if ((int)tid < 64)
+            sm_xsc[tid] = ((int)tid < rows0) ? xs[(long)(m0 + tid) * n_bc + bc] : 0.0f;
+        else if ((int)tid < 64 + BM1) {
+            const int j = (int)tid - 64;
+            sm_xsc[tid] = (j < rows1) ? xs[(long)(tail0 + j) * n_bc + bc] : 0.0f;
+        }
+        {
+            const int rw = (int)tid >> 1, par = (int)tid & 1;
+            const int u0 = 2 * par;
+            threadgroup signed char* brow = sm_b + rw * 128;
+            if (rw < nv) {
+                const long b = (long)(c0 / 256);
+                const int bu = (c0 % 256) / 32 + u0;
+                const device uchar* blk = wb + (long)(n0 + rw) * a->w_ld + b * ((T == 4) ? 66 : 98);
+                gg_w_tile_s7_2u<T>(blk, bu, brow + 32 * u0, sm_wsc + u0 * 128 + rw);
+            } else {
+                for (int k = 0; k < 8; ++k) {
+                    ((threadgroup uint*)(brow + 32 * u0))[k] = 0u;
+                    ((threadgroup uint*)(brow + 32 * (u0 + 1)))[k] = 0u;
+                }
+                sm_wsc[u0 * 128 + rw] = 0.0f;
+                sm_wsc[(u0 + 1) * 128 + rw] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int u = 0; u < 4; ++u) {
+            const int wu = u * 128;
+            const float4 wv00 = *(threadgroup const float4*)(sm_wsc + wu + nb0);
+            const float4 wv01 = *(threadgroup const float4*)(sm_wsc + wu + nb0 + 64);
+            const float4 wv10 = *(threadgroup const float4*)(sm_wsc + wu + nb1);
+            float4 wv11 = wv10;
+            if constexpr (BM1 > 16)
+                wv11 = *(threadgroup const float4*)(sm_wsc + wu + nb1 + 64);
+            auto tB = tensor(sm_b + u * 32, dextents<int32_t, 2>(32, 128), array<int, 2>{1, 128});
+            auto tA0 = tensor(xq + (long)m0 * K + c0 + u * 32, dextents<int32_t, 2>(32, 64),
+                              array<int, 2>{1, K});
+            auto cg0 = op0.template get_destination_cooperative_tensor<decltype(tA0), decltype(tB), int32_t>();
+            op0.run(tA0, tB, cg0);
+            GG_M2_APPLY(cg0, acc0[0], 0, mb0, wv00, wv01, rows0, 0);
+            GG_M2_APPLY(cg0, acc0[1], 1, mb0, wv00, wv01, rows0, 0);
+            GG_M2_APPLY(cg0, acc0[2], 2, mb0, wv00, wv01, rows0, 0);
+            GG_M2_APPLY(cg0, acc0[3], 3, mb0, wv00, wv01, rows0, 0);
+            GG_M2_APPLY(cg0, acc0[4], 4, mb0, wv00, wv01, rows0, 0);
+            GG_M2_APPLY(cg0, acc0[5], 5, mb0, wv00, wv01, rows0, 0);
+            GG_M2_APPLY(cg0, acc0[6], 6, mb0, wv00, wv01, rows0, 0);
+            GG_M2_APPLY(cg0, acc0[7], 7, mb0, wv00, wv01, rows0, 0);
+            auto tA1 = tensor(xq + tail0 * K + c0 + u * 32, dextents<int32_t, 2>(32, BM1),
+                              array<int, 2>{1, K});
+            auto cg1 = op1.template get_destination_cooperative_tensor<decltype(tA1), decltype(tB), int32_t>();
+            op1.run(tA1, tB, cg1);
+            GG_M2_APPLY(cg1, acc1[0], 0, mb1, wv10, wv11, rows1, 64);
+            GG_M2_APPLY(cg1, acc1[1], 1, mb1, wv10, wv11, rows1, 64);
+            if constexpr (NG1 > 2) {
+                GG_M2_APPLY(cg1, acc1[2], 2, mb1, wv10, wv11, rows1, 64);
+                GG_M2_APPLY(cg1, acc1[3], 3, mb1, wv10, wv11, rows1, 64);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    device bfloat* yb = (device bfloat*)y;
+    GG_M2_STORE(acc0[0], 0, mb0, nb0, m0, rows0);
+    GG_M2_STORE(acc0[1], 1, mb0, nb0, m0, rows0);
+    GG_M2_STORE(acc0[2], 2, mb0, nb0, m0, rows0);
+    GG_M2_STORE(acc0[3], 3, mb0, nb0, m0, rows0);
+    GG_M2_STORE(acc0[4], 4, mb0, nb0, m0, rows0);
+    GG_M2_STORE(acc0[5], 5, mb0, nb0, m0, rows0);
+    GG_M2_STORE(acc0[6], 6, mb0, nb0, m0, rows0);
+    GG_M2_STORE(acc0[7], 7, mb0, nb0, m0, rows0);
+    GG_M2_STORE(acc1[0], 0, mb1, nb1, tail0, rows1);
+    GG_M2_STORE(acc1[1], 1, mb1, nb1, tail0, rows1);
+    if constexpr (NG1 > 2) {
+        GG_M2_STORE(acc1[2], 2, mb1, nb1, tail0, rows1);
+        GG_M2_STORE(acc1[3], 3, mb1, nb1, tail0, rows1);
+    }
+#undef GG_M2_APPLY
+#undef GG_M2_STORE
+}
+
+#define GG_NAX_MOE_DEV_M2_KERNEL(NAME, T)                                                   \
+[[kernel]] void NAME(device signed char* xq [[buffer(0)]],                                 \
+                     device const float* xs [[buffer(1)]],                                  \
+                     device const uchar* w [[buffer(2)]],                                   \
+                     device const ulong* wtab [[buffer(3)]],                                \
+                     device const int* off [[buffer(4)]], device ushort* y [[buffer(5)]],   \
+                     constant GgMoeArgs* a [[buffer(6)]],                                   \
+                     uint2 tg [[threadgroup_position_in_grid]],                             \
+                     uint tid [[thread_index_in_threadgroup]],                              \
+                     uint sg [[simdgroup_index_in_threadgroup]],                            \
+                     uint lane [[thread_index_in_simdgroup]]) {                             \
+    threadgroup signed char sm_b[128 * 128];                                                \
+    threadgroup float sm_xsc[128];                                                          \
+    threadgroup float sm_wsc[4 * 128];                                                      \
+    const long hrows = ((int)tg.y < (int)a->ne) ? (off[tg.y + 1] - off[tg.y]) : 0;          \
+    long m0 = off[tg.y < (int)a->ne ? (int)tg.y : 0];                                       \
+    long rem = hrows;                                                                       \
+    while (rem > 0) {                                                                       \
+        if (rem > 96) {                                                                     \
+            gg_nax_moe_dev_m2_pair<T, 32>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,      \
+                                          tid, sg, lane, tg.x, tg.y, m0, 64, 32);           \
+            m0 += 96; rem -= 96;                                                            \
+        } else if (rem > 80) {                                                              \
+            gg_nax_moe_dev_m2_pair<T, 32>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,      \
+                                          tid, sg, lane, tg.x, tg.y, m0, 64, (int)rem - 64);\
+            rem = 0;                                                                        \
+        } else if (rem > 64) {                                                              \
+            gg_nax_moe_dev_m2_pair<T, 16>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,      \
+                                          tid, sg, lane, tg.x, tg.y, m0, 64, (int)rem - 64);\
+            rem = 0;                                                                        \
+        } else if (rem > 32) {                                                              \
+            gg_nax_moe_dev_m2_tile<T, 64>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,      \
+                                          tid, sg, lane, tg.x, tg.y, m0, (int)rem);         \
+            rem = 0;                                                                        \
+        } else if (rem > 16) {                                                              \
+            gg_nax_moe_dev_m2_tile<T, 32>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,      \
+                                          tid, sg, lane, tg.x, tg.y, m0, (int)rem);         \
+            rem = 0;                                                                        \
+        } else if (rem > 8) {                                                               \
+            gg_nax_moe_dev_m2_tile<T, 16>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,      \
+                                          tid, sg, lane, tg.x, tg.y, m0, (int)rem);         \
+            rem = 0;                                                                        \
+        } else {                                                                            \
+            gg_nax_moe_dev_m2_tile<T, 8>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,       \
+                                         tid, sg, lane, tg.x, tg.y, m0, (int)rem);          \
+            rem = 0;                                                                        \
+        }                                                                                   \
+    }                                                                                       \
+}
+GG_NAX_MOE_DEV_M2_KERNEL(gg_nax_moe_dev_iq2_m2, 4)
+GG_NAX_MOE_DEV_M2_KERNEL(gg_nax_moe_dev_iq3_m2, 6)
 
 /* ================================ slice 126: dense W4A8 prefill ================================
  * x is quantized per 32-K block to int8 (gg_quant_x_i8); the weights are unpacked once per call

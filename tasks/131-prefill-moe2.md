@@ -1,6 +1,31 @@
 # 131 — prefill MoE round 2: `gg_nax_moe_dev_iq2/iq3` (997 ms, ~32 % of the 22k chunk)
 
-**Status:** open · **Size:** L · **Base:** `mac/metal` @ `55b168b4` (129 merged) · **Branch:** `night/131-prefill-moe2`
+**Status:** done · **Size:** L · **Base:** `mac/metal` @ `55b168b4` (129 merged) · **Branch:** `night/131-prefill-moe2`
+
+## Result
+
+Landed `gg_nax_moe_dev_iq2_m2` / `_iq3_m2` (`libr4d/r4d_ds41_ggml_i8.metal` +281,
+`r4d_ds41_ggml_metal.mm` +15, rollback `RADIANCE_MOE_M2=0`): head BM64 + tail BM1 (16/32)
+share one weight staging pass per 128-K block, >96-row experts loop `pair32` chunks (96
+rows/pass), every tile (8/16/32/64 and pair) uses the parity-folded `kSign7P` s7 decode,
+slice-FMA `acc += cg*(wv*xs)` apply and 8-byte bf16×4 stores. Row bench 127 shape (gate_up iq2,
+5550 tok × 6 / 384): dev **17.62 → 14.14 ms (1.246×**, total incl quant 18.21→14.73, −19.2 %),
+bitdiff 26 937/153 446 400 = 0.0176 % ≤1 bf16 ULP, 0 non-finite. Real 22k chunk is 6144 tokens
+(T=36 864) with **Pareto routing** (MOHIST: 43 zero / 81 ≤8 / 29 9–16 / 48 17–32 / 52 33–64 /
+32 65–96 / 44 97–160 / 55 >160, 67 % rows in 55 hot experts ~402–500 rows; the 127 bench LCG
+is degenerate 65–108) — realistic-skew bench base 18.43 → m2 17.09 ms (1.078×) matches the
+engine. Engine A/B same binary (`:8020`, profile-ops, doc then 22k, `:8000` untouched): 4 big
+chunk moe **1005.8/971.9/980.4/885.7 → 918.6/898.8/894.1/802.9 ms, mean 961.0→878.6 (−8.6 %)**;
+gate_up −7.4/−9.1 %, down −8.9/−9.3 %, iq3 −9.3/−9.9 %; chunk pos-sum −2.6 %/chunk,
+prompt_ms 12 813.9→12 493.5 (−2.5 %), doc 2002.9→1931.6 (−3.6 %), tail flat. **Goal ≥25 %
+family / ≥8 % chunk missed** (only 32/384 experts hit the 65–96 merge band; >96-row pair64
+spills registers, 0.53–0.68×; 210/384 small experts get only the s7/vec delta). Rejected probes:
+BM96 1.09×, 16-sg 512-thread MMA 0.78×, warp-level 512-thread 1.01–1.15× mixed (1.39× pure
+hot), 256 KB combo table 0.89× (const cache), prefetch =, isum/sum-apply slower/spill.
+Kbench floors identical to 127/128/129 (rows_ggml 22/22 1.824e-6, rec78 40/40, rec91c_m3 56/56,
+rec91c_attn 144/144, rec74 29/30 + index 10/10 pre-existing mhc_mix, rec93b 16/16 7.390e-3,
+rec97 4/4, rec113 8/8, rec116 8/8; same with M2=0). Report
+`docs/reports/131-prefill-moe2.md`; gate PASS; fork `night/131-prefill-moe2`; no merge.
 
 ## What
 
