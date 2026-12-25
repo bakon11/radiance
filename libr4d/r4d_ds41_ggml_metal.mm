@@ -68,6 +68,8 @@ static id<MTLComputePipelineState> g_pipe_moe_tile[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_nax_tile[4] = {nil, nil, nil, nil};
 static id<MTLComputePipelineState> g_pipe_nax_moe[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_nax_moe_i8[2] = {nil, nil};
+static id<MTLComputePipelineState> g_pipe_moe_dev[2] = {nil, nil};
+static id<MTLComputePipelineState> g_pipe_moe_qm = nil;
 static id<MTLComputePipelineState> g_pipe_unpack[3] = {nil, nil, nil};
 static id<MTLComputePipelineState> g_pipe_qx = nil;
 static id<MTLComputePipelineState> g_pipe_dense_i8 = nil;
@@ -189,6 +191,9 @@ static void metal_init() {
             g_pipe_nax_moe[1] = make_pipe(dev, @"gg_nax_moe_iq3_bf16");
             g_pipe_nax_moe_i8[0] = make_pipe_i8(dev, @"gg_nax_moe_i8_iq2");
             g_pipe_nax_moe_i8[1] = make_pipe_i8(dev, @"gg_nax_moe_i8_iq3");
+            g_pipe_moe_dev[0] = make_pipe_i8(dev, @"gg_nax_moe_dev_iq2");
+            g_pipe_moe_dev[1] = make_pipe_i8(dev, @"gg_nax_moe_dev_iq3");
+            g_pipe_moe_qm = make_pipe_i8(dev, @"gg_quant_moesort_i8");
             g_pipe_unpack[0] = make_pipe(dev, @"gg_unpack_i8_q8");
             g_pipe_unpack[1] = make_pipe(dev, @"gg_unpack_i8_q5");
             g_pipe_unpack[2] = make_pipe(dev, @"gg_unpack_i8_q6");
@@ -274,6 +279,7 @@ static id<MTLComputePipelineState> metal_pipe(int which) {
         case 52: return g_pipe_nax_moe_i8[1];
         case 53: return g_pipe_dec[0];
         case 54: return g_pipe_dec[1];
+        case 55: return g_pipe_moe_qm;
         case 30: case 31: case 32: case 33: case 34: return g_pipe_warr[which - 30][0];
         case 35: case 36: case 37: case 38: case 39: return g_pipe_warr[which - 35][1];
         case 40: case 41: case 42: case 43: case 44: return g_pipe_g8[which - 40];
@@ -408,6 +414,7 @@ static void* gg_i8_buf(void** slot, long* cap, long need) {
 struct GgQxArgsM { long x_ld, K, M, Mp, ns; };
 struct GgUnpackArgsM { long w_ld, N, K, ns; };
 struct GgI8MatArgsM { long x_ld, w_ld, y_ld, M, N, K, type; };
+struct GgQmArgsM { long x_ld, K, T, Tp, ns, top_k, a_sorted; };
 
 static int gg_dense_i8_m(RadStream s, void* const* bufs, const int64_t* offs,
                          const GgMatArgsM& ma, int ty, long M, long N, long K) {
@@ -793,9 +800,46 @@ int gg_moe_m(const RadArgs* a, RadStream s, bool gated = false) {
     if (mt >= 0 && T >= 16LL * ne) {
         const long long nb = (N + 127) / 128;
         id<MTLComputePipelineState> pi8 = metal_pipe(51 + mt);
-        if (pi8 && (K % 256) == 0 && nb <= 0x7fffffffLL && ne <= 0x7fffffffLL)
+        if (pi8 && (K % 256) == 0 && nb <= 0x7fffffffLL && ne <= 0x7fffffffLL) {
+            /* Slice 127: quantize activation rows once into the expert-sorted order (per 128-K
+             * block, the same arithmetic the tile duplicated per expert and output tile) and run
+             * the tile on device int8 A with the x scale applied once per 128-K block.
+             * RADIANCE_MOE_QXQ=0 keeps the per-tile bf16 path (A/B and rollback). */
+            static const bool moe_qxq = [] {
+                const char* e = std::getenv("RADIANCE_MOE_QXQ");
+                return !(e && e[0] == '0' && e[1] == 0);
+            }();
+            const long long nbc = K / 128, Tp = T + 128;
+            id<MTLComputePipelineState> pq = metal_pipe(55);
+            const bool useq = moe_qxq && pq && g_pipe_moe_dev[mt] &&
+                              (long long)((Tp + 7) / 8) * nb <= 0xffffffffLL;
+            if (useq) {
+                void *xb = nullptr, *xsb = nullptr;
+                {
+                    std::lock_guard<std::mutex> lk(g_i8scr_mu);
+                    GgI8Scr& sc = g_i8scr[s];
+                    xb = gg_i8_buf(&sc.x, &sc.xcap, Tp * K);
+                    xsb = gg_i8_buf(&sc.xs, &sc.xscap, Tp * nbc * 4);
+                }
+                if (xb && xsb) {
+                    GgQmArgsM qa{(long)x_ld, (long)K, (long)T, (long)Tp, (long)nbc,
+                                 (long)top_k, (long)(a_sorted ? 1 : 0)};
+                    void* qb[5] = {bufs[0], bufs[3], xb, xsb, nullptr};
+                    int64_t qo[5] = {offs[0], offs[3], 0, 0, 0};
+                    const int rc = metal_launch("gg_quant_moesort_i8", pq, s, qb, qo, 4, &qa,
+                                                sizeof qa, (int)nbc, (int)((Tp + 7) / 8),
+                                                true, 128);
+                    if (rc == RAD_OK) {
+                        void* mb[6] = {xb, xsb, bufs[1], bufs[2], bufs[4], bufs[5]};
+                        int64_t mo[6] = {0, 0, offs[1], offs[2], offs[4], offs[5]};
+                        return metal_launch("moe_gemm_ggml", g_pipe_moe_dev[mt], s, mb, mo, 6,
+                                            &ma, sizeof ma, (int)nb, (int)ne, true, 256);
+                    }
+                }
+            }
             return metal_launch("moe_gemm_ggml", pi8, s, bufs, offs, 6, &ma, sizeof ma,
                                 (int)nb, (int)ne, true, 256);
+        }
     }
     if (mt >= 0 && T >= 16LL * top_k) {
         const long long nb = (N + 127) / 128;
