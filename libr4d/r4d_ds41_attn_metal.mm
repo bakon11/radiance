@@ -40,6 +40,7 @@ struct AttnA {
     int64_t qr, outr, wbtr, wbtc, nwblk, cbtr, cbtc, ncblk, selr, selc, wus, ps, cs, sks;
     int32_t nwbt, bs, ncbt, cbs, ratio, S, M, H, win, nk, cslot, lf8, comp;
     float scale;
+    int32_t splits;
 };
 struct RopeA {
     int64_t xp, cp, cst, ps, M, tab_rows;
@@ -119,6 +120,8 @@ static id<MTLLibrary> g_lib = nil;
 static id<MTLComputePipelineState> g_pipes[P_COUNT];
 static id<MTLComputePipelineState> g_pipe_nax_lf8 = nil;
 static id<MTLComputePipelineState> g_pipe_nax_bf = nil;
+static id<MTLComputePipelineState> g_pipe_dec_sgmm = nil;
+static id<MTLComputePipelineState> g_pipe_dec_merge = nil;
 static std::once_flag g_init_once;
 static bool g_init_ok = false;
 
@@ -170,6 +173,20 @@ static void metal_init() {
                 if (fb) {
                     g_pipe_nax_bf = [dev newComputePipelineStateWithFunction:fb error:&e3];
                     if (!g_pipe_nax_bf) mlog_err(e3);
+                }
+                /* Slice 121 decode-band kernels: optional like nax, so an MSL < 3.1 library keeps
+                 * the mh4 path. */
+                e3 = nil;
+                id<MTLFunction> fd = [g_lib newFunctionWithName:@"ds_attn_dec_sgmm"];
+                if (fd) {
+                    g_pipe_dec_sgmm = [dev newComputePipelineStateWithFunction:fd error:&e3];
+                    if (!g_pipe_dec_sgmm) mlog_err(e3);
+                }
+                e3 = nil;
+                fd = [g_lib newFunctionWithName:@"ds_attn_dec_sgmm_merge"];
+                if (fd) {
+                    g_pipe_dec_merge = [dev newComputePipelineStateWithFunction:fd error:&e3];
+                    if (!g_pipe_dec_merge) mlog_err(e3);
                 }
             }
         }
@@ -421,6 +438,31 @@ int index_topk_m(const RadArgs* a, RadStream s) {
 }
 
 /* ---------------------------------------------------------------- attn_sparse_sink */
+
+/* Split-K parts for the decode band's simdgroup-matrix attention (slice 121). The kernel
+ * ds_attn_dec_sgmm has M * (heads/8) threadgroups that sweep window + selected keys; M5U runs one
+ * threadgroup per core, so the sweep is always split (4, or 2 past 192 groups) and the f32
+ * (m, l, 512) parts are joined by ds_attn_dec_sgmm_merge. Row bench: 1.70-2.61x over mh4 at the
+ * selected split (M 1..40; M=32 g=256 picks s2 2.08x, M=40 s2 2.20x). */
+static int attn_dec_splits(long long rows, long long H) {
+    const long long g = rows * (H / 8);
+    return g >= 192 ? 2 : 4;
+}
+
+/* Largest parts buffer any decode-band launch of `rows_cap` rows and `H` heads needs. The scratch
+ * hook sees the band's upper bound (RAD_RANGE M), so it sizes for every row count the gate admits
+ * (M < 64); the launcher falls back to one split, which needs no parts, if its live M overruns. */
+static int64_t attn_dec_parts_max(long long rows_cap, long long H) {
+    if (H < 8 || (H % 8) != 0 || rows_cap < 1) return 0;
+    if (rows_cap > 63) rows_cap = 63;
+    long long best = 0;
+    for (long long r = 1; r <= rows_cap; ++r) {
+        const long long s = attn_dec_splits(r, H);
+        if (s > 1 && r * s > best) best = r * s;
+    }
+    return best * H * 514 * (long long)sizeof(float);
+}
+
 int attn_sparse_m(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 11 || !a->t) return RAD_E_INVAL;
     const RadTensor *q = r4d_opt(a, 0), *wc = r4d_opt(a, 1), *wbt = r4d_opt(a, 2),
@@ -507,10 +549,47 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
     args.S = (int32_t)S; args.M = (int32_t)q->shape[0]; args.H = (int32_t)H;
     args.win = (int32_t)win; args.nk = (int32_t)(win + (comp ? topk : 0));
     args.cslot = comp ? (int32_t)(cslots / ratio) : 0;
-    args.lf8 = lf8 ? 1 : 0; args.comp = comp ? 1 : 0; args.scale = scale;
+    args.lf8 = lf8 ? 1 : 0; args.comp = comp ? 1 : 0; args.scale = scale; args.splits = 1;
     const bool small = args.nk <= 768;
     /* Prefill rows (M >= 64): 16 heads per threadgroup on Metal 4 tensor units (slice 99). */
     if (!g_init_ok) metal_init();
+    /* Decode band (M < 64): TF's csa2_sgmm shape (slice 121), four simdgroup-matrix simdgroups a
+     * threadgroup (128 threads, 8 heads), split-K parts + merge; window-only rows (ratio 0) run the
+     * same kernel over the window. */
+    if (small && q->shape[0] < 64 && (H % 8) == 0 && (!lf8 || (args.cslot & 15) == 0)) {
+        if (g_pipe_dec_sgmm) {
+            const uint64_t groups = (uint64_t)q->shape[0] * (uint64_t)(H / 8);
+            if (groups > UINT32_MAX || H > INT32_MAX / 4) return RAD_E_SHAPE;
+            int splits = attn_dec_splits(q->shape[0], H);
+            const int64_t need = (int64_t)q->shape[0] * splits * H * 514 * (int64_t)sizeof(float);
+            if (splits > 1 && (!g_pipe_dec_merge || !a->scratch || a->scratch_bytes < need ||
+                               !mspan(a->scratch, need, &bufs[11], &offs[11],
+                                      "attn_sparse_sink parts")))
+                splits = 1;
+            if (splits == 1) { bufs[11] = bufs[0]; offs[11] = offs[0]; }
+            args.splits = splits;
+            const int rc = rad_metal_dispatch(s, (__bridge void*)g_pipe_dec_sgmm, bufs, offs, 12,
+                                              &args, sizeof args, (uint32_t)groups,
+                                              (uint32_t)splits, 128, 1);
+            if (rc < 0) {
+                std::fprintf(stderr, "[libr4d metal] attn_sparse_sink: launch %s", rad_strerror(rc));
+                return rc;
+            }
+            if (splits > 1) {
+                void* mb[3] = { bufs[11], bufs[9], bufs[10] };
+                int64_t mo[3] = { offs[11], offs[9], offs[10] };
+                const int mr = rad_metal_dispatch(s, (__bridge void*)g_pipe_dec_merge, mb, mo, 3,
+                                                  &args, sizeof args, (uint32_t)(H * 4),
+                                                  (uint32_t)q->shape[0], 32, 1);
+                if (mr < 0) {
+                    std::fprintf(stderr, "[libr4d metal] attn_sparse_sink: launch %s",
+                                 rad_strerror(mr));
+                    return mr;
+                }
+            }
+            return rc;
+        }
+    }
     id<MTLComputePipelineState> pn = lf8 ? g_pipe_nax_lf8 : g_pipe_nax_bf;
     if (small && pn && q->shape[0] >= 64 && (H % 16) == 0) {
         const int rc = rad_metal_dispatch(s, (__bridge void*)pn, bufs, offs, 11, &args,
@@ -1146,6 +1225,13 @@ extern "C" int64_t r4d_rad_ds41_index_topk_scratch(const RadArgs* a) {
     const long long nch = (C + 8192 - 1) / 8192;
     if (nch < 4 || topk > 2048) return 0;
     return (int64_t)M * nch * topk * 8 + (int64_t)M * nch * 4 + 16;
+}
+extern "C" int64_t r4d_rad_ds41_attn_sparse_sink_scratch(const RadArgs* a) {
+    if (!a) return 0;
+    const long long H = r4d_geti_or(a, "heads", 0);
+    const long long M = r4d_geti_or(a, "M", 0);
+    if (H < 8 || (H % 8) != 0 || M < 1) return 0;
+    return attn_dec_parts_max(M, H);
 }
 extern "C" int r4d_rad_ds41_attn_sparse_sink(const RadArgs* a, RadStream s) {
     return attn_sparse_m(a, s);

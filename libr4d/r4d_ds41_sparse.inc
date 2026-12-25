@@ -32,7 +32,10 @@ static const RadConstraint cDs41IndexTopk[] = {
 { "ds41_attn_sparse_sink_d512_bf16", "attn_sparse_sink", "attn",
   "latent attention (key = value) over the window keys and the selected compressed entries, "
   "per-head sinks; libref's key order and roundings (glibc expf algorithm), so libref's bits, "
-  "up to 48 rows; taller passes on WMMA (online softmax, P as bf16 hi + lo), not bit-exact",
+  "up to 48 rows; taller passes on WMMA (online softmax, P as bf16 hi + lo), not bit-exact; "
+  "Metal's decode band (M < 64) runs four simdgroups a (row, 8 heads) on 8x8 simdgroup matrices "
+  "over the window and the selected entries, with split-K parts and a merge (ratio 0 rows run the "
+  "same kernel over the window), not bit-exact",
   "dim 512, any heads, window <= 1024, topk <= 2048, ratio 0..64; one workgroup a (d half, head "
   "group of 2/4/8, row), the group picked by row count; > 48 rows a (16-head tile, row), four "
   "waves of 128 latent columns, 16 keys a step",
@@ -40,8 +43,8 @@ static const RadConstraint cDs41IndexTopk[] = {
   "read to the bf16 cache's words, its bits in every form; the decode band on the tiled PV); f32 "
   "sinks; i32 tables, positions, selections",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41AttnSparseSink), NOTUNE,
-  nullptr, nullptr, r4d_rad_ds41_attn_sparse_sink, nullptr, nullptr, nullptr,
-  r4d_shape_attn_sparse_sink },
+  nullptr, nullptr, r4d_rad_ds41_attn_sparse_sink, r4d_rad_ds41_attn_sparse_sink_scratch, nullptr,
+  nullptr, r4d_shape_attn_sparse_sink },
 { "ds41_index_score_d128_bf16", "index_score", "attn",
   "indexer score sum_h relu(q_h.k_j) w_h over a paged index cache, libref's roundings and order "
   "(> 48 rows: the dot on WMMA, its summation order the only change)",
