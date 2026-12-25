@@ -2100,6 +2100,105 @@ GG_UNPACK_KERNEL(gg_unpack_i8_q8, 0)
 GG_UNPACK_KERNEL(gg_unpack_i8_q5, 1)
 GG_UNPACK_KERNEL(gg_unpack_i8_q6, 2)
 
+/* ================================ slice 135: dense W4A8 128-K block ================================
+ * The K=128 int8 matmul2d does four 32-K blocks in one destination sum, so x and w carry one
+ * scale per 128-K block and the register scale apply runs once per block (4x fewer applies; the
+ * apply was ~75 % of the slice-126 kernel). Not bit-exact to the per-32 path: rel_l2 7.5e-3 vs
+ * the half-NAX output (per-32 was 6.3e-3). q8_0 rescales its four int8 blocks to one scale. */
+#define GG_UNPACK128_KERNEL(NAME, T)                                                          \
+[[kernel]] void NAME(device const uchar* w [[buffer(0)]], device signed char* wq [[buffer(1)]], \
+                     device float* ws [[buffer(2)]], constant GgUnpackArgs* a [[buffer(3)]],   \
+                     uint gid [[thread_position_in_grid]]) {                                  \
+    using Q = Gg<T>;                                                                          \
+    const long ns = a->ns;                                                                    \
+    const long idx = (long)gid;                                                               \
+    if (idx >= a->N * ns) return;                                                             \
+    const long n = idx / ns, B = idx - n * ns;                                                \
+    const long b256 = B >> 1;                                                                 \
+    const int h = (int)(B & 1);                                                               \
+    const device uchar* blk = w + n * a->w_ld + b256 * Q::BB;                                 \
+    float amax = 0.0f;                                                                        \
+    for (int up = 0; up < 4; ++up) {                                                          \
+        const int u = 4 * h + up;                                                             \
+        uint raw[Q::NR];                                                                      \
+        Q::load(blk, u, raw);                                                                 \
+        float wv[8];                                                                          \
+        Q::template dec<0>(raw, u, wv);                                                       \
+        for (int t = 0; t < 8; ++t) amax = max(amax, fabs(wv[t]));                            \
+        Q::template dec<1>(raw, u, wv);                                                       \
+        for (int t = 0; t < 8; ++t) amax = max(amax, fabs(wv[t]));                            \
+        Q::template dec<2>(raw, u, wv);                                                       \
+        for (int t = 0; t < 8; ++t) amax = max(amax, fabs(wv[t]));                            \
+        Q::template dec<3>(raw, u, wv);                                                       \
+        for (int t = 0; t < 8; ++t) amax = max(amax, fabs(wv[t]));                            \
+    }                                                                                         \
+    const float sc = amax > 0.0f ? amax / 127.0f : 0.0f;                                      \
+    const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;                                     \
+    device signed char* dst = wq + n * a->K + B * 128;                                        \
+    for (int up = 0; up < 4; ++up) {                                                          \
+        const int u = 4 * h + up;                                                             \
+        uint raw[Q::NR];                                                                      \
+        Q::load(blk, u, raw);                                                                 \
+        float wv[8];                                                                          \
+        for (int G = 0; G < 4; ++G) {                                                         \
+            if (G == 0) Q::template dec<0>(raw, u, wv);                                       \
+            else if (G == 1) Q::template dec<1>(raw, u, wv);                                  \
+            else if (G == 2) Q::template dec<2>(raw, u, wv);                                  \
+            else Q::template dec<3>(raw, u, wv);                                              \
+            const float4 f0 = clamp(rint(float4(wv[0], wv[1], wv[2], wv[3]) * inv), -127.0f, 127.0f); \
+            const float4 f1 = clamp(rint(float4(wv[4], wv[5], wv[6], wv[7]) * inv), -127.0f, 127.0f); \
+            *(device uint2*)(dst + 32 * G + 8 * up) =                                         \
+                uint2(as_type<uint>(char4(f0)), as_type<uint>(char4(f1)));                    \
+        }                                                                                     \
+    }                                                                                         \
+    ws[B * a->N + n] = sc;                                                                    \
+}
+GG_UNPACK128_KERNEL(gg_unpack_i8_128_q5, 1)
+GG_UNPACK128_KERNEL(gg_unpack_i8_128_q6, 2)
+
+/* q8_0: four int8 blocks (f16 scale at +0, codes at +2) -> one symmetric-scale int8 128-block. */
+[[kernel]] void gg_unpack_i8_128_q8(device const uchar* w [[buffer(0)]],
+                                    device signed char* wq [[buffer(1)]],
+                                    device float* ws [[buffer(2)]],
+                                    constant GgUnpackArgs* a [[buffer(3)]],
+                                    uint gid [[thread_position_in_grid]]) {
+    const long ns = a->ns;
+    const long idx = (long)gid;
+    if (idx >= a->N * ns) return;
+    const long n = idx / ns, B = idx - n * ns;
+    const device uchar* blk = w + n * a->w_ld + B * 136;
+    float amax = 0.0f;
+    for (int sb = 0; sb < 4; ++sb) {
+        const device uchar* p = blk + sb * 34;
+        const float d = gg_h2f(gg_ld16(p));
+        for (int i = 0; i < 32; ++i) {
+            const int c = (int)(signed char)p[2 + i];
+            amax = max(amax, fabs((float)c * d));
+        }
+    }
+    const float sc = amax > 0.0f ? amax / 127.0f : 0.0f;
+    const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+    device signed char* dst = wq + n * a->K + B * 128;
+    for (int sb = 0; sb < 4; ++sb) {
+        const device uchar* p = blk + sb * 34;
+        const float d = gg_h2f(gg_ld16(p));
+        for (int g = 0; g < 4; ++g) {
+            const int b0 = g * 8;
+            const float4 f0 = clamp(rint(float4((float)(signed char)p[2 + b0 + 0] * d,
+                                                  (float)(signed char)p[2 + b0 + 1] * d,
+                                                  (float)(signed char)p[2 + b0 + 2] * d,
+                                                  (float)(signed char)p[2 + b0 + 3] * d) * inv), -127.0f, 127.0f);
+            const float4 f1 = clamp(rint(float4((float)(signed char)p[2 + b0 + 4] * d,
+                                                  (float)(signed char)p[2 + b0 + 5] * d,
+                                                  (float)(signed char)p[2 + b0 + 6] * d,
+                                                  (float)(signed char)p[2 + b0 + 7] * d) * inv), -127.0f, 127.0f);
+            *(device uint2*)(dst + sb * 32 + b0) =
+                uint2(as_type<uint>(char4(f0)), as_type<uint>(char4(f1)));
+        }
+    }
+    ws[B * a->N + n] = sc;
+}
+
 /* ================================ slice 93: Metal 4 matmul2d prefill GEMM ================================ */
 #if __METAL_VERSION__ >= 400
 #include <metal_tensor>

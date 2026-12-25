@@ -74,8 +74,11 @@ static id<MTLComputePipelineState> g_pipe_moe_dev_m2[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_moe_dev_hot[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_moe_qm = nil;
 static id<MTLComputePipelineState> g_pipe_unpack[3] = {nil, nil, nil};
+static id<MTLComputePipelineState> g_pipe_unp128[3] = {nil, nil, nil};
 static id<MTLComputePipelineState> g_pipe_qx = nil;
+static id<MTLComputePipelineState> g_pipe_qx128 = nil;
 static id<MTLComputePipelineState> g_pipe_dense_i8 = nil;
+static id<MTLComputePipelineState> g_pipe_dense_i8_q128 = nil;
 static id<MTLComputePipelineState> g_pipe_dec[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_col[5] = {};  /* slice 112 dense column GEMV, M 2..6 */
 static id<MTLComputePipelineState> g_pipe_slot[2] = {nil, nil};
@@ -204,8 +207,13 @@ static void metal_init() {
             g_pipe_unpack[0] = make_pipe(dev, @"gg_unpack_i8_q8");
             g_pipe_unpack[1] = make_pipe(dev, @"gg_unpack_i8_q5");
             g_pipe_unpack[2] = make_pipe(dev, @"gg_unpack_i8_q6");
+            g_pipe_unp128[0] = make_pipe(dev, @"gg_unpack_i8_128_q8");
+            g_pipe_unp128[1] = make_pipe(dev, @"gg_unpack_i8_128_q5");
+            g_pipe_unp128[2] = make_pipe(dev, @"gg_unpack_i8_128_q6");
             g_pipe_qx = make_pipe_i8(dev, @"gg_quant_x_i8");
+            g_pipe_qx128 = make_pipe_i8(dev, @"gg_quant_x_i8_128");
             g_pipe_dense_i8 = make_pipe_i8(dev, @"gg_nax_dense_i8");
+            g_pipe_dense_i8_q128 = make_pipe_i8(dev, @"gg_nax_dense_i8_q128");
             if (g_lib_dec) {
                 id<MTLFunction> fd0 = [g_lib_dec newFunctionWithName:@"gg_dec_moe_iq2_bf16"];
                 id<MTLFunction> fd1 = [g_lib_dec newFunctionWithName:@"gg_dec_moe_iq3_bf16"];
@@ -424,11 +432,59 @@ struct GgUnpackArgsM { long w_ld, N, K, ns; };
 struct GgI8MatArgsM { long x_ld, w_ld, y_ld, M, N, K, type; };
 struct GgQmArgsM { long x_ld, K, T, Tp, ns, top_k, a_sorted, AR; };
 
+/* Slice 135: the 128-K block W4A8 path (per-128 x/w scales, K=128 int8 MMA, one apply per
+ * block). RADIANCE_DENSE_K128=0 restores the slice-126 per-32 path (A/B arm and rollback). */
+static bool gg_dense_k128_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_DENSE_K128");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    return on;
+}
+
 static int gg_dense_i8_m(RadStream s, void* const* bufs, const int64_t* offs,
                          const GgMatArgsM& ma, int ty, long M, long N, long K) {
     if (!g_pipe_dense_i8 || !g_pipe_qx || ty < 0 || ty > 2 || !g_pipe_unpack[ty]) return RAD_E_DEVICE;
     const long Mp = (M + 63) & ~63L;
     const long ns = K / 32;
+    if (gg_dense_k128_on() && g_pipe_qx128 && g_pipe_dense_i8_q128 && g_pipe_unp128[ty]) {
+        const long ns4 = K / 128;
+        void *xb4 = nullptr, *xsb4 = nullptr, *wb4 = nullptr, *wsb4 = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(g_i8scr_mu);
+            GgI8Scr& sc = g_i8scr[s];
+            xb4 = gg_i8_buf(&sc.x, &sc.xcap, Mp * K);
+            xsb4 = gg_i8_buf(&sc.xs, &sc.xscap, Mp * ns4 * 4);
+            wb4 = gg_i8_buf(&sc.w, &sc.wcap, N * K);
+            wsb4 = gg_i8_buf(&sc.ws, &sc.wscap, ns4 * N * 4);
+        }
+        if (xb4 && xsb4 && wb4 && wsb4) {
+            int rc = RAD_OK;
+            {
+                GgQxArgsM qa{ma.x_ld, K, M, Mp, ns4};
+                void* qb[3] = {bufs[0], xb4, xsb4};
+                int64_t qo[3] = {offs[0], 0, 0};
+                rc = metal_launch("gg_quant_x_i8_128", g_pipe_qx128, s, qb, qo, 3, &qa, sizeof qa,
+                                  (int)ns4, (int)(Mp / 16), true, 256);
+            }
+            if (rc == RAD_OK) {
+                GgUnpackArgsM ua{ma.w_ld, N, K, ns4};
+                void* ub[3] = {bufs[1], wb4, wsb4};
+                int64_t uo[3] = {offs[1], 0, 0};
+                const long tot = N * ns4;
+                rc = metal_launch("gg_unpack_i8_128", g_pipe_unp128[ty], s, ub, uo, 3, &ua, sizeof ua,
+                                  (int)((tot + 255) / 256), 1, true, 256);
+            }
+            if (rc == RAD_OK) {
+                GgI8MatArgsM ga{K, K, ma.y_ld, M, N, K, ty};
+                void* gb[5] = {xb4, xsb4, wb4, wsb4, bufs[2]};
+                int64_t go[5] = {0, 0, 0, 0, offs[2]};
+                const long nm = (M + 63) / 64, nb = (N + 127) / 128;
+                return metal_launch("gg_nax_dense_i8_q128", g_pipe_dense_i8_q128, s, gb, go, 5, &ga,
+                                    sizeof ga, (int)nm, (int)nb, true, 256);
+            }
+        }
+    }
     void *xb = nullptr, *xsb = nullptr, *wb = nullptr, *wsb = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_i8scr_mu);
