@@ -1,6 +1,7 @@
 #pragma clang fp contract(off)
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#include <metal_atomic>
 using namespace metal;
 
 typedef ushort u16;
@@ -356,6 +357,8 @@ struct DsCandA {
     const long pin = (reach >= 1 && (reach - 1) / block < nb) ? (reach - 1) / block : -1;
     device const float* srow = sc + m * a->sr;
     threadgroup u32 taken[2048];
+    threadgroup u32 selb[2048];
+    threadgroup atomic_uint hist[256];
     threadgroup u32 rk[8];
     threadgroup int rb[8];
     if (nw > 2048) {   /* blocks past 65536: one thread, the original decode path */
@@ -385,47 +388,125 @@ struct DsCandA {
         return;
     }
     for (long w = (long)t; w < nw; w += 256) taken[w] = 0;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int r = 0; r < a->KB; ++r) {
-        u32 top = 0;
-        int topb = -1;
-        for (long b = (long)t; b < nb; b += 256) {
-            if ((taken[b >> 5] >> (b & 31)) & 1u) continue;
+    /* Radix threshold select over the block keys (same order as the rank loop: key desc, block
+     * index asc), 4 byte passes over the per-block max key: O(5*C) score reads instead of
+     * KB passes. The block max is recomputed each pass (cheap: block floats) so no nb-key store
+     * is needed. Valid blocks are those whose max is not -inf; the pin block keys +inf. */
+    const long chunk = (nb + 255) / 256;
+    const long j0 = (long)t * chunk;
+    const long j1 = (j0 + chunk < nb) ? (j0 + chunk) : nb;
+    long need = (long)a->KB;
+    u32 prefix = 0u, mask = 0u;
+    bool take_all = false;
+    for (int pass = 3; pass >= 0; --pass) {
+        for (uint i = t; i < 256u; i += 256u)
+            atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const int sh = pass * 8;
+        for (long b = j0; b < j1; ++b) {
+            u32 k;
+            if (b == pin) k = 0xFF800000u;
+            else {
+                float bs = -INFINITY;
+                const long q0 = b * block;
+                const long q1 = q0 + block < C ? q0 + block : C;
+                for (long j = q0; j < q1; ++j) {
+                    const float v = srow[j * a->scs];
+                    if (bs < v) bs = v;
+                }
+                k = (bs > -INFINITY) ? ds_key(bs) : 0u;
+            }
+            if (k == 0u) continue;
+            if ((k & mask) != prefix) continue;
+            atomic_fetch_add_explicit(&hist[(k >> sh) & 0xffu], 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t == 0) {
+            u32 acc = 0u, total = 0u, above = 0u;
+            int bsel = -1;
+            for (int b = 255; b >= 0; --b) {
+                const u32 c = atomic_load_explicit(&hist[b], memory_order_relaxed);
+                if (bsel < 0 && (long)acc + (long)c >= need) { bsel = b; above = acc; }
+                acc += c;
+                total += c;
+            }
+            rk[0] = (u32)bsel;
+            rk[1] = total;
+            rk[2] = above;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (pass == 3 && (long)rk[1] < need) { take_all = true; break; }
+        need -= (long)rk[2];
+        prefix |= ((u32)rk[0] << sh);
+        mask |= (0xffu << sh);
+    }
+    if (take_all) { prefix = 0u; mask = 0u; need = 0; }
+    u32 ac = 0u, tc = 0u;
+    for (long b = j0; b < j1; ++b) {
+        u32 k;
+        if (b == pin) k = 0xFF800000u;
+        else {
             float bs = -INFINITY;
-            const long j0 = b * block;
-            const long j1 = j0 + block < C ? j0 + block : C;
-            for (long j = j0; j < j1; ++j) {
+            const long q0 = b * block;
+            const long q1 = q0 + block < C ? q0 + block : C;
+            for (long j = q0; j < q1; ++j) {
                 const float v = srow[j * a->scs];
                 if (bs < v) bs = v;
             }
-            if (b == pin) bs = INFINITY;
-            const u32 k = (bs > -INFINITY) ? ds_key(bs) : 0u;
-            if (k > top) { top = k; topb = (int)b; }
+            k = (bs > -INFINITY) ? ds_key(bs) : 0u;
         }
-        for (ushort off = 16; off > 0; off >>= 1) {
-            const u32 ok = simd_shuffle_xor(top, off);
-            const int ob = simd_shuffle_xor(topb, off);
-            if (ok > top || (ok == top && ob >= 0 && (topb < 0 || ob < topb))) {
-                top = ok; topb = ob;
-            }
-        }
-        if ((t & 31u) == 0) { rk[t >> 5] = top; rb[t >> 5] = topb; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (t == 0) {
-            u32 bk = rk[0];
-            int bb = rb[0];
-            for (int w = 1; w < 8; ++w) {
-                const u32 k2 = rk[w];
-                const int b2 = rb[w];
-                if (k2 > bk || (k2 == bk && b2 >= 0 && (bb < 0 || b2 < bb))) { bk = k2; bb = b2; }
-            }
-            rk[0] = bk;
-            rb[0] = bb;
-            if (bk != 0 && bb >= 0) taken[bb >> 5] |= (1u << (bb & 31));
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (rk[0] == 0 || rb[0] < 0) break;
+        if (k == 0u) continue;
+        if (k < prefix) continue;
+        if (k > prefix) ++ac; else ++tc;
     }
+    selb[t] = ac;
+    selb[256u + t] = tc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t == 0) {
+        u32 sa = 0u, st = 0u;
+        for (uint i = 0u; i < 256u; ++i) {
+            const u32 ca = selb[i], cc = selb[256u + i];
+            selb[i] = sa;
+            selb[256u + i] = st;
+            sa += ca;
+            st += cc;
+        }
+        rk[3] = sa;
+        rk[4] = st;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const u32 aoff = selb[t], toff = selb[256u + t];
+    const u32 totalA = rk[3], totalT = rk[4];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const long rem = need;
+    long nt = (long)toff < rem ? ((rem - (long)toff) < (long)tc ? (rem - (long)toff) : (long)tc) : 0;
+    u32 ai = aoff, ti = totalA + toff;
+    for (long b = j0; b < j1; ++b) {
+        u32 k;
+        if (b == pin) k = 0xFF800000u;
+        else {
+            float bs = -INFINITY;
+            const long q0 = b * block;
+            const long q1 = q0 + block < C ? q0 + block : C;
+            for (long j = q0; j < q1; ++j) {
+                const float v = srow[j * a->scs];
+                if (bs < v) bs = v;
+            }
+            k = (bs > -INFINITY) ? ds_key(bs) : 0u;
+        }
+        if (k == 0u) continue;
+        if (k < prefix) continue;
+        if (k > prefix) selb[ai++] = (u32)b;
+        else if (nt > 0) { selb[ti++] = (u32)b; --nt; }
+    }
+    const uint nsel = totalA + (uint)((long)totalT < rem ? (long)totalT : rem);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t == 0)
+        for (uint i = 0u; i < nsel; ++i) {
+            const u32 b = selb[i];
+            taken[b >> 5] |= (1u << (b & 31));
+        }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     for (long w = (long)t; w < nw; w += 256) krow[w * a->kcs] = (int)taken[w];
 }
 
@@ -459,6 +540,7 @@ struct DsTopkA {
     threadgroup u32 rk[8];
     threadgroup int rj[8];
     threadgroup u32 nsel_s;
+    threadgroup atomic_uint hist[256];
     /* A short candidate list is one bitonic sort of (key desc, position asc) followed by a
      * position-ascending sort of the top K. Both paths end in the same ascending-position
      * selection list the op contract and libref produce. */
@@ -531,18 +613,65 @@ struct DsTopkA {
             return;
         }
     }
-    /* Past 4096 positions: 256-thread pass-per-rank. Each chosen score is overwritten with
-     * -inf so later ranks skip it in O(1): the score plane is per-run scratch re-scored by
-     * index_score before its next reader (see index_runs() in arch/deepseek41/deepseek41.cpp,
-     * and the index_topk schema note). Chosen positions are sorted position-ascending before
-     * the store, so the list order is the base bitset path's and the op contract's. */
+    /* Past 4096 positions: radix threshold select (K <= 2048, the decode/prefill case): four byte
+     * passes over ds_key(v) narrow the K-th key T, entries above T are taken, then the lowest
+     * positions among key == T -- the same (key desc, position asc) selection the pass-per-rank
+     * path produces, at O(4C) reads instead of O(K*C). The score plane is left unmodified;
+     * index_topk is its last reader (see index_runs() in arch/deepseek41/deepseek41.cpp, and the
+     * index_topk schema note). Chosen positions are sorted position-ascending before the store,
+     * so the list order is the base bitset path's and the op contract's. When min(K, C) > 2048
+     * the 256-thread pass-per-rank loop stays (it marks chosen scores -inf so later ranks skip
+     * them, then the caller insertion-sorts the device sel list). */
     const bool tg_sel = (K < C ? K : C) <= 2048;
     if (t == 0) nsel_s = 0u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (long r = 0; r < K; ++r) {
-        u32 top = 0;
-        int topj = -1;
-        for (long j = (long)t; j < C; j += 256) {
+    if (tg_sel) {
+        long need = K;
+        u32 prefix = 0u, mask = 0u;
+        bool take_all = false;
+        for (int pass = 3; pass >= 0; --pass) {
+            for (uint i = t; i < 256u; i += 256u)
+                atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const int sh = pass * 8;
+            for (long j = (long)t; j < C; j += 256) {
+                if (a->has_keep) {
+                    const u32 b = a->bshift >= 0 ? ((u32)j >> a->bshift) : ((u32)j / (u32)a->block);
+                    if (!(((u32)krow[((long)(b >> 5)) * a->kcs] >> (b & 31)) & 1u)) continue;
+                }
+                const float v = srow[j * a->scs];
+                if (!(v > -INFINITY)) continue;
+                const u32 k = ds_key(v);
+                if ((k & mask) != prefix) continue;
+                atomic_fetch_add_explicit(&hist[(k >> sh) & 0xffu], 1u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (t == 0) {
+                u32 acc = 0u, total = 0u, above = 0u;
+                int bsel = -1;
+                for (int b = 255; b >= 0; --b) {
+                    const u32 c = atomic_load_explicit(&hist[b], memory_order_relaxed);
+                    if (bsel < 0 && (long)acc + (long)c >= need) { bsel = b; above = acc; }
+                    acc += c;
+                    total += c;
+                }
+                rk[0] = (u32)bsel;
+                rk[1] = total;
+                rk[2] = above;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (pass == 3 && (long)rk[1] < need) { take_all = true; break; }
+            need -= (long)rk[2];
+            prefix |= ((u32)rk[0] << sh);
+            mask |= (0xffu << sh);
+        }
+        if (take_all) { prefix = 0u; mask = 0u; need = 0; }
+        /* Contiguous slices: the tie list must take the lowest positions in order. */
+        const long chunk = (C + 255) / 256;
+        const long j0 = (long)t * chunk;
+        const long j1 = (j0 + chunk < C) ? (j0 + chunk) : C;
+        u32 ac = 0u, tc = 0u;
+        for (long j = j0; j < j1; ++j) {
             if (a->has_keep) {
                 const u32 b = a->bshift >= 0 ? ((u32)j >> a->bshift) : ((u32)j / (u32)a->block);
                 if (!(((u32)krow[((long)(b >> 5)) * a->kcs] >> (b & 31)) & 1u)) continue;
@@ -550,37 +679,89 @@ struct DsTopkA {
             const float v = srow[j * a->scs];
             if (!(v > -INFINITY)) continue;
             const u32 k = ds_key(v);
-            if (k > top) { top = k; topj = (int)j; }
+            if (k < prefix) continue;
+            if (k > prefix) ++ac; else ++tc;
         }
-        for (ushort off = 16; off > 0; off >>= 1) {
-            const u32 ok = simd_shuffle_xor(top, off);
-            const int oj = simd_shuffle_xor(topj, off);
-            if (ok > top || (ok == top && oj >= 0 && (topj < 0 || oj < topj))) {
-                top = ok;
-                topj = oj;
-            }
-        }
-        if ((t & 31u) == 0) { rk[t >> 5] = top; rj[t >> 5] = topj; }
+        fi_store[t] = ac;
+        fi_store[256u + t] = tc;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (t == 0) {
-            u32 bk = rk[0];
-            int bj = rj[0];
-            for (int w = 1; w < 8; ++w) {
-                const u32 k2 = rk[w];
-                const int j2 = rj[w];
-                if (k2 > bk || (k2 == bk && j2 >= 0 && (bj < 0 || j2 < bj))) { bk = k2; bj = j2; }
+            u32 sa = 0u, st = 0u;
+            for (uint i = 0u; i < 256u; ++i) {
+                const u32 ca = fi_store[i], cc = fi_store[256u + i];
+                fi_store[i] = sa;
+                fi_store[256u + i] = st;
+                sa += ca;
+                st += cc;
             }
-            rk[0] = bk;
-            rj[0] = bj;
-            if (bk != 0 && bj >= 0) {
-                if (tg_sel) selpos[nsel_s] = (u32)bj;
-                else srowsel[(long)nsel_s * a->selc] = bj;
-                ++nsel_s;
-                srow[(long)bj * a->scs] = -INFINITY;
-            }
+            rk[3] = sa;
+            rk[4] = st;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-        if (rk[0] == 0 || rj[0] < 0) break;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const u32 aoff = fi_store[t], toff = fi_store[256u + t];
+        const u32 totalA = rk[3], totalT = rk[4];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const long rem = need;
+        long nt = (long)toff < rem ? ((rem - (long)toff) < (long)tc ? (rem - (long)toff) : (long)tc) : 0;
+        u32 ai = aoff, ti = totalA + toff;
+        for (long j = j0; j < j1; ++j) {
+            if (a->has_keep) {
+                const u32 b = a->bshift >= 0 ? ((u32)j >> a->bshift) : ((u32)j / (u32)a->block);
+                if (!(((u32)krow[((long)(b >> 5)) * a->kcs] >> (b & 31)) & 1u)) continue;
+            }
+            const float v = srow[j * a->scs];
+            if (!(v > -INFINITY)) continue;
+            const u32 k = ds_key(v);
+            if (k < prefix) continue;
+            if (k > prefix) selpos[ai++] = (u32)j;
+            else if (nt > 0) { selpos[ti++] = (u32)j; --nt; }
+        }
+        if (t == 0)
+            nsel_s = totalA + (uint)((long)totalT < rem ? (long)totalT : rem);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        for (long r = 0; r < K; ++r) {
+            u32 top = 0;
+            int topj = -1;
+            for (long j = (long)t; j < C; j += 256) {
+                if (a->has_keep) {
+                    const u32 b = a->bshift >= 0 ? ((u32)j >> a->bshift) : ((u32)j / (u32)a->block);
+                    if (!(((u32)krow[((long)(b >> 5)) * a->kcs] >> (b & 31)) & 1u)) continue;
+                }
+                const float v = srow[j * a->scs];
+                if (!(v > -INFINITY)) continue;
+                const u32 k = ds_key(v);
+                if (k > top) { top = k; topj = (int)j; }
+            }
+            for (ushort off = 16; off > 0; off >>= 1) {
+                const u32 ok = simd_shuffle_xor(top, off);
+                const int oj = simd_shuffle_xor(topj, off);
+                if (ok > top || (ok == top && oj >= 0 && (topj < 0 || oj < topj))) {
+                    top = ok;
+                    topj = oj;
+                }
+            }
+            if ((t & 31u) == 0) { rk[t >> 5] = top; rj[t >> 5] = topj; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (t == 0) {
+                u32 bk = rk[0];
+                int bj = rj[0];
+                for (int w = 1; w < 8; ++w) {
+                    const u32 k2 = rk[w];
+                    const int j2 = rj[w];
+                    if (k2 > bk || (k2 == bk && j2 >= 0 && (bj < 0 || j2 < bj))) { bk = k2; bj = j2; }
+                }
+                rk[0] = bk;
+                rj[0] = bj;
+                if (bk != 0 && bj >= 0) {
+                    srowsel[(long)nsel_s * a->selc] = bj;
+                    ++nsel_s;
+                    srow[(long)bj * a->scs] = -INFINITY;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+            if (rk[0] == 0 || rj[0] < 0) break;
+        }
     }
     const uint nsel = nsel_s;
     if (tg_sel) {
