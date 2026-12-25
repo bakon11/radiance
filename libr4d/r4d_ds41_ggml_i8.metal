@@ -434,6 +434,250 @@ static inline void gg_nax_moe_i8(const device ushort* x, const device uchar* w,
 GG_NAX_MOE_I8_KERNEL(gg_nax_moe_i8_iq2, 4)
 GG_NAX_MOE_I8_KERNEL(gg_nax_moe_i8_iq3, 6)
 
+/* ================================ slice 127: prefill MoE i8, sorted device activations ======
+ * gg_quant_moesort_i8 quantizes the activation rows once per call (per 128-K block, the same
+ * arithmetic the old tile repeated per expert and per output tile) directly into the expert-sorted
+ * row order: gate_up gathers token rows via sorted[] (flat / top_k), down's rows already are the
+ * sorted slots. The MoE tile then reads A from device memory (no sm_a staging, no per-tile quant)
+ * and accumulates the four 32-K weight-scale slices of a 128-K block in f32 registers before
+ * applying the per-128 x scale once (was four times). Same per-slice arithmetic; only the x-scale
+ * multiply is applied after the four-slice sum instead of inside each slice. */
+struct GgQmArgs { long x_ld; long K; long T; long Tp; long ns; long top_k; long a_sorted; };
+
+[[kernel]] void gg_quant_moesort_i8(device const ushort* x [[buffer(0)]],
+                                    device const int* sorted [[buffer(1)]],
+                                    device signed char* xq [[buffer(2)]],
+                                    device float* xs [[buffer(3)]],
+                                    constant GgQmArgs* a [[buffer(4)]],
+                                    uint2 tg [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]]) {
+    const long row = (long)tg.y * 8 + (long)(tid >> 4);
+    if (row >= a->Tp) return;
+    const int K = (int)a->K, ns = (int)a->ns;
+    const int l16 = (int)(tid & 15);
+    const int col = (int)tg.x * 128 + l16 * 8;
+    int tok = -1;
+    if (row < a->T) {
+        if (a->a_sorted) tok = (int)row;
+        else {
+            const int flat = sorted[row];
+            tok = flat < 0 ? -1 : (int)(flat / a->top_k);
+        }
+    }
+    const device ushort* xr = x + (long)tok * a->x_ld + col;
+    float v0, v1, v2, v3, v4, v5, v6, v7;
+    if (tok >= 0) {
+        if (((a->x_ld & 7) == 0) && ((((ulong)x) & 15ul) == 0)) {
+            const uint4 u = *(const device uint4*)xr;
+            v0 = gg_bf2f((ushort)u.x); v1 = gg_bf2f((ushort)(u.x >> 16));
+            v2 = gg_bf2f((ushort)u.y); v3 = gg_bf2f((ushort)(u.y >> 16));
+            v4 = gg_bf2f((ushort)u.z); v5 = gg_bf2f((ushort)(u.z >> 16));
+            v6 = gg_bf2f((ushort)u.w); v7 = gg_bf2f((ushort)(u.w >> 16));
+        } else {
+            v0 = gg_bf2f(xr[0]); v1 = gg_bf2f(xr[1]);
+            v2 = gg_bf2f(xr[2]); v3 = gg_bf2f(xr[3]);
+            v4 = gg_bf2f(xr[4]); v5 = gg_bf2f(xr[5]);
+            v6 = gg_bf2f(xr[6]); v7 = gg_bf2f(xr[7]);
+        }
+    } else {
+        for (int t = 0; t < 8; ++t) { v0 = v1 = v2 = v3 = v4 = v5 = v6 = v7 = 0.0f; }
+    }
+    float amax = max(max(max(fabs(v0), fabs(v1)), max(fabs(v2), fabs(v3))),
+                     max(max(fabs(v4), fabs(v5)), max(fabs(v6), fabs(v7))));
+    amax = max(amax, simd_shuffle_xor(amax, (ushort)1));
+    amax = max(amax, simd_shuffle_xor(amax, (ushort)2));
+    amax = max(amax, simd_shuffle_xor(amax, (ushort)4));
+    amax = max(amax, simd_shuffle_xor(amax, (ushort)8));
+    const float xsc = (amax > 0.0f) ? precise::divide(amax, 127.0f) : 0.0f;
+    const float inv = (amax > 0.0f) ? precise::divide(1.0f, xsc) : 0.0f;
+    const float4 q0 = rint(float4(v0, v1, v2, v3) * inv);
+    const float4 q1 = rint(float4(v4, v5, v6, v7) * inv);
+    const char4 c0v = char4(q0), c1v = char4(q1);
+    *(device uint2*)(xq + row * K + col) = uint2(as_type<uint>(c0v), as_type<uint>(c1v));
+    if (l16 == 0) xs[row * ns + (int)tg.x] = xsc;
+}
+
+template <int T, int BM>
+static inline void gg_nax_moe_dev_tile(device signed char* xq, const device float* xs,
+                                       const device uchar* w, const device ulong* wtab,
+                                       device ushort* y, constant GgMoeArgs* a,
+                                       threadgroup signed char* sm_b, threadgroup float* sm_xsc,
+                                       threadgroup float* sm_wsc, uint tid, uint sg, uint lane,
+                                       uint gn, uint e, long m0, int rows) {
+    constexpr int NG = BM / 8;
+    const int N = (int)a->N, K = (int)a->K;
+    const int n0 = (int)gn * 128, nv = gg_tile_min(128, N - n0);
+    const device uchar* wb = a->table ? (const device uchar*)(ulong)wtab[e]
+                                      : w + (long)e * a->w_es;
+    const int n_bc = K / 128;
+    using namespace mpp::tensor_ops;
+    constexpr auto D = matmul2d_descriptor(BM, 128, 32, false, true, false,
+                                           matmul2d_descriptor::mode::multiply);
+    matmul2d<D, execution_simdgroups<8>> op;
+    auto tAd = tensor(xq, dextents<int32_t, 2>(32, BM), array<int, 2>{1, K});
+    auto tBd = tensor(sm_b, dextents<int32_t, 2>(32, 128), array<int, 2>{1, 128});
+    auto cgd = op.template get_destination_cooperative_tensor<decltype(tAd), decltype(tBd), int32_t>();
+    const short z0 = 0;
+    const auto co0 = cgd.get_multidimensional_index(z0);
+    const int nbase0 = (int)co0[0], mbase0 = (int)co0[1];
+#define GG_DV_SUM(CG, SUM, G)                                                                 \
+    do {                                                                                      \
+        const int _m = ((G) >> 2) * 32 + mbase0 + 8 * ((G) & 1);                              \
+        if (_m < rows) {                                                                      \
+            const float4 _wv = ((G) >> 1) & 1 ? wv1 : wv0;                                    \
+            (SUM) = fma(float4((float)(CG)[4 * (G)], (float)(CG)[4 * (G) + 1],                \
+                               (float)(CG)[4 * (G) + 2], (float)(CG)[4 * (G) + 3]),           \
+                       _wv, (SUM));                                                           \
+        }                                                                                     \
+    } while (0)
+#define GG_DV_SC(ACC, SUM, G)                                                                 \
+    do {                                                                                      \
+        const int _m = ((G) >> 2) * 32 + mbase0 + 8 * ((G) & 1);                              \
+        if (_m < rows) {                                                                      \
+            const float _xs = sm_xsc[_m];                                                     \
+            (ACC) = fma((SUM), float4(_xs, _xs, _xs, _xs), (ACC));                            \
+        }                                                                                     \
+    } while (0)
+#define GG_DV_STORE(ACC, G)                                                                   \
+    do {                                                                                      \
+        const int _m = ((G) >> 2) * 32 + mbase0 + 8 * ((G) & 1);                              \
+        if (_m < rows) {                                                                      \
+            const int _nb = nbase0 + 64 * (((G) >> 1) & 1);                                   \
+            const long _row = (long)(m0 + _m) * a->y_ld + n0;                                 \
+            const float4 _av = (ACC);                                                         \
+            if (_nb + 0 < nv) yb[_row + _nb + 0] = bfloat(_av.x);                             \
+            if (_nb + 1 < nv) yb[_row + _nb + 1] = bfloat(_av.y);                             \
+            if (_nb + 2 < nv) yb[_row + _nb + 2] = bfloat(_av.z);                             \
+            if (_nb + 3 < nv) yb[_row + _nb + 3] = bfloat(_av.w);                             \
+        }                                                                                     \
+    } while (0)
+    {
+        float4 acc[NG];
+#pragma unroll
+        for (int G = 0; G < NG; ++G) acc[G] = float4(0.0f);
+        for (int bc = 0; bc < n_bc; ++bc) {
+            const int c0 = bc * 128;
+            if ((int)tid < BM)
+                sm_xsc[tid] = ((int)tid < rows) ? xs[(long)(m0 + tid) * n_bc + bc] : 0.0f;
+            {
+                const int rw = (int)tid >> 1, par = (int)tid & 1;
+                const int u0 = 2 * par;
+                threadgroup signed char* brow = sm_b + rw * 128;
+                if (rw < nv) {
+                    const long b = (long)(c0 / 256);
+                    const int bu = (c0 % 256) / 32 + u0;
+                    const device uchar* blk = wb + (long)(n0 + rw) * a->w_ld + b * ((T == 4) ? 66 : 98);
+                    gg_w_tile_i8_2u<T>(blk, bu, brow + 32 * u0, sm_wsc + u0 * 128 + rw);
+                } else {
+                    for (int k = 0; k < 8; ++k) {
+                        ((threadgroup uint*)(brow + 32 * u0))[k] = 0u;
+                        ((threadgroup uint*)(brow + 32 * (u0 + 1)))[k] = 0u;
+                    }
+                    sm_wsc[u0 * 128 + rw] = 0.0f;
+                    sm_wsc[(u0 + 1) * 128 + rw] = 0.0f;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float4 sum[NG];
+#pragma unroll
+            for (int G = 0; G < NG; ++G) sum[G] = float4(0.0f);
+            for (int u = 0; u < 4; ++u) {
+                const int wu = u * 128;
+                const float4 wv0 = *(threadgroup const float4*)(sm_wsc + wu + nbase0);
+                float4 wv1 = wv0;
+                if constexpr (BM > 16)
+                    wv1 = *(threadgroup const float4*)(sm_wsc + wu + nbase0 + 64);
+                auto tB = tensor(sm_b + u * 32, dextents<int32_t, 2>(32, 128), array<int, 2>{1, 128});
+                auto tA = tensor(xq + (long)m0 * K + c0 + u * 32, dextents<int32_t, 2>(32, BM),
+                                 array<int, 2>{1, K});
+                auto cg = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
+                op.run(tA, tB, cg);
+                GG_DV_SUM(cg, sum[0], 0);
+                GG_DV_SUM(cg, sum[1], 1);
+                if constexpr (NG > 2) {
+                    GG_DV_SUM(cg, sum[2], 2);
+                    GG_DV_SUM(cg, sum[3], 3);
+                }
+                if constexpr (NG > 4) {
+                    GG_DV_SUM(cg, sum[4], 4);
+                    GG_DV_SUM(cg, sum[5], 5);
+                    GG_DV_SUM(cg, sum[6], 6);
+                    GG_DV_SUM(cg, sum[7], 7);
+                }
+            }
+            GG_DV_SC(acc[0], sum[0], 0);
+            GG_DV_SC(acc[1], sum[1], 1);
+            if constexpr (NG > 2) {
+                GG_DV_SC(acc[2], sum[2], 2);
+                GG_DV_SC(acc[3], sum[3], 3);
+            }
+            if constexpr (NG > 4) {
+                GG_DV_SC(acc[4], sum[4], 4);
+                GG_DV_SC(acc[5], sum[5], 5);
+                GG_DV_SC(acc[6], sum[6], 6);
+                GG_DV_SC(acc[7], sum[7], 7);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        device bfloat* yb = (device bfloat*)y;
+        GG_DV_STORE(acc[0], 0);
+        GG_DV_STORE(acc[1], 1);
+        if constexpr (NG > 2) {
+            GG_DV_STORE(acc[2], 2);
+            GG_DV_STORE(acc[3], 3);
+        }
+        if constexpr (NG > 4) {
+            GG_DV_STORE(acc[4], 4);
+            GG_DV_STORE(acc[5], 5);
+            GG_DV_STORE(acc[6], 6);
+            GG_DV_STORE(acc[7], 7);
+        }
+    }
+#undef GG_DV_SUM
+#undef GG_DV_SC
+#undef GG_DV_STORE
+}
+
+#define GG_NAX_MOE_DEV_KERNEL(NAME, T)                                                      \
+[[kernel]] void NAME(device signed char* xq [[buffer(0)]],                                 \
+                     device const float* xs [[buffer(1)]],                                  \
+                     device const uchar* w [[buffer(2)]],                                   \
+                     device const ulong* wtab [[buffer(3)]],                                \
+                     device const int* off [[buffer(4)]], device ushort* y [[buffer(5)]],   \
+                     constant GgMoeArgs* a [[buffer(6)]],                                   \
+                     uint2 tg [[threadgroup_position_in_grid]],                             \
+                     uint tid [[thread_index_in_threadgroup]],                              \
+                     uint sg [[simdgroup_index_in_threadgroup]],                            \
+                     uint lane [[thread_index_in_simdgroup]]) {                             \
+    threadgroup signed char sm_b[128 * 128];                                                \
+    threadgroup float sm_xsc[64];                                                           \
+    threadgroup float sm_wsc[4 * 128];                                                      \
+    const long hrows = ((int)tg.y < (int)a->ne) ? (off[tg.y + 1] - off[tg.y]) : 0;          \
+    long m0 = off[tg.y < (int)a->ne ? (int)tg.y : 0];                                       \
+    long rem = hrows;                                                                       \
+    while (rem > 0) {                                                                       \
+        if (rem > 64) {                                                                     \
+            gg_nax_moe_dev_tile<T, 64>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,         \
+                                       tid, sg, lane, tg.x, tg.y, m0, 64);                  \
+            m0 += 64; rem -= 64;                                                            \
+        } else if (rem <= 16) {                                                             \
+            gg_nax_moe_dev_tile<T, 16>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,         \
+                                       tid, sg, lane, tg.x, tg.y, m0, (int)rem);            \
+            rem = 0;                                                                        \
+        } else if (rem <= 32) {                                                             \
+            gg_nax_moe_dev_tile<T, 32>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,         \
+                                       tid, sg, lane, tg.x, tg.y, m0, (int)rem);            \
+            rem = 0;                                                                        \
+        } else {                                                                            \
+            gg_nax_moe_dev_tile<T, 64>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,         \
+                                       tid, sg, lane, tg.x, tg.y, m0, (int)rem);            \
+            rem = 0;                                                                        \
+        }                                                                                   \
+    }                                                                                       \
+}
+GG_NAX_MOE_DEV_KERNEL(gg_nax_moe_dev_iq2, 4)
+GG_NAX_MOE_DEV_KERNEL(gg_nax_moe_dev_iq3, 6)
+
 /* ================================ slice 126: dense W4A8 prefill ================================
  * x is quantized per 32-K block to int8 (gg_quant_x_i8); the weights are unpacked once per call
  * (gg_unpack_i8_*) into an int8 [N,K] buffer with per-32-K scales [K/32][N]. The GEMM is one plain
