@@ -37,6 +37,14 @@ struct TopkA {
     int64_t sr, scs, kr, kcs, ps, selr, selc;
     int32_t M, C, K, ratio, block, bshift, has_keep;
 };
+struct TopkPartA {
+    int64_t sr, scs, kr, kcs, ps, selr;
+    int32_t M, C, K, ratio, block, bshift, has_keep, parts;
+};
+struct TopkMergeA {
+    int64_t sr, scs, selr, selc, candr;
+    int32_t M, K, parts;
+};
 struct AttnA {
     int64_t qr, outr, wbtr, wbtc, nwblk, cbtr, cbtc, ncblk, selr, selc, wus, ps, cs, sks;
     int32_t nwbt, bs, ncbt, cbs, ratio, S, M, H, win, nk, cslot, lf8, comp;
@@ -105,7 +113,7 @@ struct WalkA {
 enum { P_SCORE, P_CAND, P_TOPK, P_ATTN, P_ATTN_S, P_ATTN_MH, P_ATTN_MH8, P_ROPE, P_ROPE_RT, P_POOL, P_COLLAPSE, P_MIX,
        P_NORM, P_QUANT, P_POST, P_POSTN, P_WALK, P_TOKMAP, P_GATE, P_QRT, P_ENTB, P_ENTF, P_RTR,
        P_VIT, P_PACK, P_SPAN, P_EMB, P_SWIGLU, P_MIX_PART, P_MIX_PART_Q, P_MIX_FIN, P_MIX2,
-       P_NRR, P_NRS, P_COUNT };
+       P_NRR, P_NRS, P_TOPK_PART, P_TOPK_MERGE, P_COUNT };
 static const char* const kPipeNames[P_COUNT] = {
     "ds_index_score", "ds_index_candidates", "ds_index_topk", "ds_attn_sparse_sink",
     "ds_attn_sparse_sink_768", "ds_attn_sparse_sink_mh4_768", "ds_attn_sparse_sink_mh8_640", "ds_rope_rows", "ds_rope_rows_roundtrip", "ds_softmax_pool",
@@ -115,6 +123,7 @@ static const char* const kPipeNames[P_COUNT] = {
     "ds41_vit_rope2d", "ds41_pack3x3", "ds41_span_rows", "ds_embed_lookup_planes",
     "ds_swiglu_clamped", "ds_mhc_mix_part", "ds_mhc_mix_part_q", "ds_mhc_mix_fin", "ds_mhc_mix_r2",
     "ds_norm_rope_rows_roundtrip", "ds_norm_rope_store",
+    "ds_index_topk_part", "ds_index_topk_merge",
 };
 
 static id<MTLLibrary> g_lib = nil;
@@ -421,6 +430,30 @@ int index_candidates_m(const RadArgs* a, RadStream s) {
 }
 
 /* ---------------------------------------------------------------- index_topk */
+/* Slice 130: the radix select is one threadgroup a row and sequential in its four passes (M=4 ->
+ * 4 TGs on 80 cores), so a long reach (0.46 ms/call x 8 at 130k) is split over `parts`
+ * threadgroups: each part writes its local top-K positions to scratch and ds_index_topk_merge
+ * selects the same global K (tie order by position, sel tail -1) as the single-group kernel.
+ * RADIANCE_INDEX_TOPK_SPLIT=N caps the parts (0 = the old kernel: the same-binary A/B and
+ * rollback). */
+static int index_topk_parts_cap() {
+    static const int cap = [] {
+        const char* e = std::getenv("RADIANCE_INDEX_TOPK_SPLIT");
+        const int v = (e && *e) ? std::atoi(e) : 8;
+        return (v >= 0 && v <= 32) ? v : 8;
+    }();
+    return cap;
+}
+
+static int index_topk_parts(long long M, long long K) {
+    const int cap = index_topk_parts_cap();
+    if (cap < 2 || M < 1 || M > 32 || K < 1 || K > 2048) return 1;
+    long long p = cap;
+    if (8192 / K < p) p = 8192 / K;       /* candidate list bound for the merge */
+    if (2048 / M < p) p = 2048 / M;       /* grid bound */
+    return p >= 2 ? (int)p : 1;
+}
+
 int index_topk_m(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 4 || !a->t) return RAD_E_INVAL;
     const RadTensor *sc = r4d_opt(a, 0), *pos = r4d_opt(a, 2), *sel = r4d_opt(a, 3);
@@ -460,8 +493,35 @@ int index_topk_m(const RadArgs* a, RadStream s) {
     for (int sh = 0; sh < 31; ++sh)
         if ((1LL << sh) == (long long)args.block) args.bshift = sh;
     args.has_keep = keep ? 1 : 0;
+    const uint32_t M = (uint32_t)args.M;
+    const int parts = index_topk_parts(sc->shape[0], topk);
+    const int64_t need = (int64_t)args.M * parts * topk * 4;
+    if (parts > 1 && a->scratch && a->scratch_bytes >= need) {
+        void* sb = bufs[3];
+        int64_t so = offs[3];
+        if (mspan(a->scratch, need, &bufs[3], &offs[3], "index_topk cand")) {
+            TopkPartA pa{};
+            pa.sr = args.sr; pa.scs = args.scs; pa.kr = args.kr; pa.kcs = args.kcs;
+            pa.ps = args.ps; pa.selr = (int64_t)parts * topk;
+            pa.M = args.M; pa.C = args.C; pa.K = args.K; pa.ratio = args.ratio;
+            pa.block = args.block; pa.bshift = args.bshift; pa.has_keep = args.has_keep;
+            pa.parts = parts;
+            const int rc = mrun(P_TOPK_PART, "index_topk", s, bufs, offs, 4, &pa, sizeof pa, true,
+                                M, (uint32_t)parts, 256);
+            if (rc != RAD_OK) return rc;
+            TopkMergeA ma{};
+            ma.sr = args.sr; ma.scs = args.scs;
+            ma.selr = args.selr; ma.selc = args.selc;
+            ma.candr = (int64_t)parts * topk;
+            ma.M = args.M; ma.K = args.K; ma.parts = parts;
+            void* mb[3] = { bufs[0], sb, bufs[3] };
+            int64_t mo[3] = { offs[0], so, offs[3] };
+            return mrun(P_TOPK_MERGE, "index_topk", s, mb, mo, 3, &ma, sizeof ma, true,
+                        M, 1, 256);
+        }
+    }
     return mrun(P_TOPK, "index_topk", s, bufs, offs, 4, &args, sizeof args, true,
-                (uint32_t)args.M, 1, 256);
+                M, 1, 256);
 }
 
 /* ---------------------------------------------------------------- attn_sparse_sink */
@@ -1259,11 +1319,11 @@ extern "C" int64_t r4d_rad_ds41_index_topk_scratch(const RadArgs* a) {
     long long topk = r4d_geti_or(a, "topk", 0), ratio = r4d_geti_or(a, "ratio", 0);
     if (topk < 1 || ratio < 1) return 0;
     long long M = r4d_geti_or(a, "M", 16);
-    if (M < 1 || M > 16) M = 16;
-    const long long C = r4d_geti_or(a, "width", 0);
-    const long long nch = (C + 8192 - 1) / 8192;
-    if (nch < 4 || topk > 2048) return 0;
-    return (int64_t)M * nch * topk * 8 + (int64_t)M * nch * 4 + 16;
+    if (M < 1) M = 16;
+    if (M > 32) M = 32;   /* prefill rows (M > 32) run the single-group kernel */
+    const int parts = index_topk_parts(M, topk);
+    if (parts < 2) return 0;
+    return M * parts * topk * 4;
 }
 extern "C" int64_t r4d_rad_ds41_attn_sparse_sink_scratch(const RadArgs* a) {
     if (!a) return 0;

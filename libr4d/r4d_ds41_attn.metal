@@ -347,7 +347,7 @@ struct DsCandA {
 [[kernel]] void ds_index_candidates(device const float* sc [[buffer(0)]], device const int* pos [[buffer(1)]],
                                     device int* keep [[buffer(2)]], constant DsCandA* a [[buffer(3)]],
                                     uint row [[threadgroup_position_in_grid]],
-                                    uint t [[thread_position_in_threadgroup]]) {
+                                    uint t [[thread_index_in_threadgroup]]) {
     if (row >= (uint)a->M) return;
     const long m = (long)row;
     const long C = a->C, block = a->block;
@@ -808,6 +808,292 @@ struct DsTopkA {
         for (long rr = (long)nsel + (long)t; rr < K; rr += 256)
             srowsel[rr * a->selc] = -1;
     }
+}
+
+/* ================================================ index_topk multi-part (slice 130) */
+/* One threadgroup a row is sequential in its four radix passes (M=4 -> 4 TGs on 80 cores), so a
+ * long reach is split over `parts` threadgroups (grid.y): each runs the same radix select on its
+ * slice and writes its local top-K positions (-1 padded) to the candidate buffer; merge then
+ * selects the global K by (key desc, position asc) and sorts them ascending -- the same set and
+ * list order ds_index_topk produces, so the two kernels are bit-identical. */
+struct DsTopkPartA {
+    long sr, scs, kr, kcs, ps, selr;
+    int M, C, K, ratio, block, bshift, has_keep, parts;
+};
+[[kernel]] void ds_index_topk_part(device const float* sc [[buffer(0)]],
+                                   device const int* keep [[buffer(1)]],
+                                   device const int* pos [[buffer(2)]],
+                                   device int* cand [[buffer(3)]],
+                                   constant DsTopkPartA* a [[buffer(4)]],
+                                   uint2 g [[threadgroup_position_in_grid]],
+                                   uint t [[thread_index_in_threadgroup]]) {
+    const long m = (long)g.x;
+    if (m >= a->M) return;
+    long reach = (((long)pos[m * a->ps] + 1) / a->ratio);
+    if (reach > a->C) reach = a->C;
+    if (reach < 0) reach = 0;
+    const long C = reach;
+    const long K = a->K;
+    const int parts = a->parts > 0 ? a->parts : 1;
+    const long chunk = (C + parts - 1) / parts;
+    const long jb = (long)g.y * chunk < C ? (long)g.y * chunk : C;
+    const long je = (jb + chunk < C) ? (jb + chunk) : C;
+    device const float* srow = sc + m * a->sr;
+    device const int* krow = a->has_keep ? (keep + m * a->kr) : nullptr;
+    device int* srowsel = cand + m * a->selr + (long)g.y * K;
+    threadgroup atomic_uint hist[256];
+    threadgroup u32 cnt[512];
+    threadgroup u32 rk[8];
+    long need = K;
+    u32 prefix = 0u, mask = 0u;
+    bool take_all = false;
+    for (int pass = 3; pass >= 0; --pass) {
+        for (uint i = t; i < 256u; i += 256u)
+            atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const int sh = pass * 8;
+        for (long j = jb + (long)t; j < je; j += 256) {
+            if (a->has_keep) {
+                const u32 b = a->bshift >= 0 ? ((u32)j >> a->bshift) : ((u32)j / (u32)a->block);
+                if (!(((u32)krow[((long)(b >> 5)) * a->kcs] >> (b & 31)) & 1u)) continue;
+            }
+            const float v = srow[j * a->scs];
+            if (!(v > -INFINITY)) continue;
+            const u32 k = ds_key(v);
+            if ((k & mask) != prefix) continue;
+            atomic_fetch_add_explicit(&hist[(k >> sh) & 0xffu], 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t == 0) {
+            u32 acc = 0u, total = 0u, above = 0u;
+            int bsel = -1;
+            for (int b = 255; b >= 0; --b) {
+                const u32 c = atomic_load_explicit(&hist[b], memory_order_relaxed);
+                if (bsel < 0 && (long)acc + (long)c >= need) { bsel = b; above = acc; }
+                acc += c;
+                total += c;
+            }
+            rk[0] = (u32)bsel;
+            rk[1] = total;
+            rk[2] = above;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (pass == 3 && (long)rk[1] < need) { take_all = true; break; }
+        need -= (long)rk[2];
+        prefix |= ((u32)rk[0] << sh);
+        mask |= (0xffu << sh);
+    }
+    if (take_all) { prefix = 0u; mask = 0u; need = 0; }
+    const long ch2 = (je - jb + 255) / 256;
+    const long ja = jb + (long)t * ch2;
+    const long jz = (ja + ch2 < je) ? (ja + ch2) : je;
+    u32 ac = 0u, tc = 0u;
+    for (long j = ja; j < jz; ++j) {
+        if (a->has_keep) {
+            const u32 b = a->bshift >= 0 ? ((u32)j >> a->bshift) : ((u32)j / (u32)a->block);
+            if (!(((u32)krow[((long)(b >> 5)) * a->kcs] >> (b & 31)) & 1u)) continue;
+        }
+        const float v = srow[j * a->scs];
+        if (!(v > -INFINITY)) continue;
+        const u32 k = ds_key(v);
+        if (k < prefix) continue;
+        if (k > prefix) ++ac; else ++tc;
+    }
+    cnt[t] = ac;
+    cnt[256u + t] = tc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t == 0) {
+        u32 sa = 0u, st = 0u;
+        for (uint i = 0u; i < 256u; ++i) {
+            const u32 ca = cnt[i], cc = cnt[256u + i];
+            cnt[i] = sa;
+            cnt[256u + i] = st;
+            sa += ca;
+            st += cc;
+        }
+        rk[3] = sa;
+        rk[4] = st;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const u32 aoff = cnt[t], toff = cnt[256u + t];
+    const u32 totalA = rk[3], totalT = rk[4];
+    const long rem = need;
+    long nt = (long)toff < rem ? ((rem - (long)toff) < (long)tc ? (rem - (long)toff) : (long)tc) : 0;
+    u32 ai = aoff, ti = totalA + toff;
+    for (long j = ja; j < jz; ++j) {
+        if (a->has_keep) {
+            const u32 b = a->bshift >= 0 ? ((u32)j >> a->bshift) : ((u32)j / (u32)a->block);
+            if (!(((u32)krow[((long)(b >> 5)) * a->kcs] >> (b & 31)) & 1u)) continue;
+        }
+        const float v = srow[j * a->scs];
+        if (!(v > -INFINITY)) continue;
+        const u32 k = ds_key(v);
+        if (k < prefix) continue;
+        if (k > prefix) srowsel[ai++] = (int)j;
+        else if (nt > 0) { srowsel[ti++] = (int)j; --nt; }
+    }
+    const uint ns = totalA + (uint)((long)totalT < rem ? (long)totalT : rem);
+    for (long rr = (long)ns + (long)t; rr < K; rr += 256) srowsel[rr] = -1;
+}
+
+struct DsTopkMergeA {
+    long sr, scs, selr, selc, candr;
+    int M, K, parts;
+};
+[[kernel]] void ds_index_topk_merge(device const float* sc [[buffer(0)]],
+                                    device int* sel [[buffer(1)]],
+                                    device const int* cand [[buffer(2)]],
+                                    constant DsTopkMergeA* a [[buffer(3)]],
+                                    uint row [[threadgroup_position_in_grid]],
+                                    uint t [[thread_index_in_threadgroup]]) {
+    if (row >= (uint)a->M) return;
+    const long m = (long)row;
+    const long K = a->K;
+    const long N = a->candr;
+    device const float* srow = sc + m * a->sr;
+    device const int* crow = cand + m * a->candr;
+    device int* srowsel = sel + m * a->selr;
+    threadgroup atomic_uint hist[256];
+    threadgroup u32 cnt[512];
+    threadgroup u32 rk[8];
+    threadgroup uint selpos[2048];
+    long need = K;
+    u32 prefix = 0u, mask = 0u;
+    u32 pt = 0xffffffffu;
+    bool take_all = false;
+    for (int pass = 3; pass >= 0; --pass) {
+        for (uint i = t; i < 256u; i += 256u)
+            atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const int sh = pass * 8;
+        for (long i = (long)t; i < N; i += 256) {
+            const int p = crow[i];
+            if (p < 0) continue;
+            const float v = srow[(long)p * a->scs];
+            if (!(v > -INFINITY)) continue;
+            const u32 k = ds_key(v);
+            if ((k & mask) != prefix) continue;
+            atomic_fetch_add_explicit(&hist[(k >> sh) & 0xffu], 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t == 0) {
+            u32 acc = 0u, total = 0u, above = 0u;
+            int bsel = -1;
+            for (int b = 255; b >= 0; --b) {
+                const u32 c = atomic_load_explicit(&hist[b], memory_order_relaxed);
+                if (bsel < 0 && (long)acc + (long)c >= need) { bsel = b; above = acc; }
+                acc += c;
+                total += c;
+            }
+            rk[0] = (u32)bsel;
+            rk[1] = total;
+            rk[2] = above;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (pass == 3 && (long)rk[1] < need) { take_all = true; break; }
+        need -= (long)rk[2];
+        prefix |= ((u32)rk[0] << sh);
+        mask |= (0xffu << sh);
+    }
+    if (take_all) { prefix = 0u; mask = 0u; need = 0; }
+    /* Ties at the threshold key: the `need` lowest positions (positions are unique per row). */
+    if (need > 0) {
+        u32 ppre = 0u, pmask = 0u;
+        long pneed = need;
+        for (int pass = 3; pass >= 0; --pass) {
+            for (uint i = t; i < 256u; i += 256u)
+                atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const int sh = pass * 8;
+            for (long i = (long)t; i < N; i += 256) {
+                const int p = crow[i];
+                if (p < 0) continue;
+                const float v = srow[(long)p * a->scs];
+                if (!(v > -INFINITY)) continue;
+                if (ds_key(v) != prefix) continue;
+                const u32 pk = (u32)p;
+                if ((pk & pmask) != ppre) continue;
+                atomic_fetch_add_explicit(&hist[(pk >> sh) & 0xffu], 1u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (t == 0) {
+                u32 acc = 0u, total = 0u, above = 0u;
+                int bsel = -1;
+                for (int b = 0; b < 256; ++b) {
+                    const u32 c = atomic_load_explicit(&hist[b], memory_order_relaxed);
+                    if (bsel < 0 && (long)acc + (long)c >= pneed) { bsel = b; above = acc; }
+                    acc += c;
+                    total += c;
+                }
+                rk[0] = (u32)bsel;
+                rk[1] = total;
+                rk[2] = above;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            pneed -= (long)rk[2];
+            ppre |= ((u32)rk[0] << sh);
+            pmask |= (0xffu << sh);
+        }
+        pt = ppre;
+    }
+    const long ch2 = (N + 255) / 256;
+    const long ia = (long)t * ch2;
+    const long iz = (ia + ch2 < N) ? ia + ch2 : N;
+    u32 scnt = 0u;
+    for (long i = ia; i < iz; ++i) {
+        const int p = crow[i];
+        if (p < 0) continue;
+        const float v = srow[(long)p * a->scs];
+        if (!(v > -INFINITY)) continue;
+        const u32 k = ds_key(v);
+        if ((k > prefix) || (need > 0 && k == prefix && (u32)p <= pt)) ++scnt;
+    }
+    cnt[t] = scnt;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t == 0) {
+        u32 s = 0u;
+        for (uint i = 0u; i < 256u; ++i) {
+            const u32 c = cnt[i];
+            cnt[i] = s;
+            s += c;
+        }
+        rk[3] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    u32 off = cnt[t];
+    const uint ns = rk[3];
+    for (long i = ia; i < iz; ++i) {
+        const int p = crow[i];
+        if (p < 0) continue;
+        const float v = srow[(long)p * a->scs];
+        if (!(v > -INFINITY)) continue;
+        const u32 k = ds_key(v);
+        if ((k > prefix) || (need > 0 && k == prefix && (u32)p <= pt)) selpos[off++] = (uint)p;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ns > 1u) {
+        uint S = 1u;
+        while (S < ns) S <<= 1;
+        for (uint i = t; i < S; i += 256u)
+            if (i >= ns) selpos[i] = 0xffffffffu;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 2u; k <= S; k <<= 1) {
+            for (uint j = k >> 1; j > 0; j >>= 1) {
+                for (uint i = t; i < S; i += 256u) {
+                    const uint ixj = i ^ j;
+                    if (ixj > i) {
+                        const u32 pa = selpos[i], pb = selpos[ixj];
+                        const bool up = (i & k) == 0;
+                        const bool sw = up ? (pa > pb) : (pa < pb);
+                        if (sw) { selpos[i] = pb; selpos[ixj] = pa; }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+    for (long rr = (long)t; rr < K; rr += 256)
+        srowsel[rr * a->selc] = (rr < (long)ns) ? (int)selpos[rr] : -1;
 }
 
 /* ===================================================== attn_sparse_sink (512 threads a (row, head)) */
