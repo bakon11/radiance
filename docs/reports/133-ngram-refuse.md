@@ -113,8 +113,10 @@ engine stops (`core/runtime/issue.cpp:1550`, `core/engine.cpp:2191`).
   `tests/ref_test.cpp` (same content) and re-gating rebuilt `libref.so` at 14:52:45 and the Mac's
   `build/tests/ref_test`; its `op_ngram_ids_ds41_verify_m3` passes on the Mac-built libref
   (378 checks, 0.19 s). `build/bin/radiance` was relinked (`rm -f build/bin/radiance && make -C
-  build -j8 radiance`, 14:53:49) and `--help` still passes; `:8000` never touched.
-- Mac `:8000` daily (pid 5991 / 130 build) never killed; the fix is host-only (`libref`), no
+  build -j8 radiance`, 14:53:49) and `--help` still passes.
+- Mac `:8000` daily: never killed by this slice (the pid 5991 process had already exited on the
+  step-171 stop); the lab brought it back up on pid 24258 at 14:52:30 during our Mac build, ready
+  at 14:52:44 holding 157.65 GiB a card, `/v1/models` 200 at 14:55. The fix is host-only (`libref`), no
   `:8020` serve needed, no ABI/kernel/config change. The live log's two in-flight requests both
   ended with `finish=error` after step 171 failed — `chatcmpl-2c646b27…` (226 579 tok, cache
   116 736, gen 131) and `chatcmpl-64218de6…` (26 519 tok, 35 tools, gen 0) — then `E model
