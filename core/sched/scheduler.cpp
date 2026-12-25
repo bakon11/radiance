@@ -2187,9 +2187,9 @@ int64_t Scheduler::busy_cap(int64_t n_computed, int64_t n_target, int64_t budget
  * (--prefill-interleave). N as given; under auto, as many as fit in Config::prefill_interleave_share of a chunk
  * step's measured time at a decode step's, so the prefill gives up at most a fifth of its rate
  * (a quarter of a chunk step) however many sequences decode, and the decoders get the steps that
- * share buys: several where decode steps are cheap beside the chunk, none where one costs more
- * than a quarter of it (they still ride every chunk). One until both costs are measured, which
- * takes the first decode-only step. Both are wall times read off step_finished, so under auto
+ * share buys: several where decode steps are cheap beside the chunk, at least one where one costs
+ * more than a quarter of it (a decoder waiting never rides every chunk step). One until both costs
+ * are measured, which takes the first decode-only step. Both are wall times read off step_finished, so under auto
  * which steps carry a chunk follows the device's timing and differs from run to run; a number
  * schedules the same steps every time. */
 void Scheduler::step_cost_locked(bool chunk, double seconds) {

@@ -156,6 +156,7 @@ int ref_ngram_ids(const RadArgs* a, RadStream) {
             return RAD_E_INVAL;          /* negative num_accepted is a caller bug */
         const int64_t bos = cu_at(cu, s), eot = cu_at(cu, s + 1);
         if (bos < 0 || eot < bos || eot > M) return RAD_E_SHAPE;
+        if (nacc && eot > bos && ctx - 1 + (eot - bos) > W) return RAD_E_SHAPE;
     }
 
     const int64_t ids_ld = rowoff(ids, 1, heads);
