@@ -1,8 +1,27 @@
 # 126 — prefill parity: 1.25k → 5k tok/s (mlx-serve does 4.7–5.4k on the same chip)
 
-**Status:** ready
+**Status:** done
 **Size:** L · **Base:** `mac/metal` @ `17e96dee` · **Branch:** `night/126-prefill-parity`
 **Deadline: report + push by 04:00 CST (review + merge have to happen by 07:00).**
+
+## Result
+
+Lever (a) dense `gemm_nt_ggml` W4A8 landed. Fresh post-124/125 profile: one 22k chunk 4061.7 ms
+(`moe_gemm_ggml` 1359.7 / `gemm_nt_ggml` 1151.8 / `attn_sparse_sink` 810.9 / `gemm_nt_f32`
+203.2 / `mhc_mix` 124.6 / `gemm_nt` 100.6; doc dump 7792.6 with `token_map` 4077.8 noise).
+MLX's W4A8 pattern (int8 x + int8 weight `matmul2d`, int32 cooperative dest, scales outside the
+MMA) applied to dense q8_0/q5_K/q6_K: `gg_quant_x_i8`, `gg_unpack_i8_q8/q5/q6` (once per
+call), `gg_nax_dense_i8` (BM64×BN128×BK32, 8 SG), `gg_dense_i8_m` + per-stream scratch,
+`RADIANCE_DENSE_I8=0` off switch, fallback to half NAX on any error. Row bench old vs new:
+1.74–2.51× on the large q6/q5 rows (q8 1.28×), rel_l2 4.5e-3–6.3e-3. Same-binary engine A/B
+(`RADIANCE_DENSE_I8` 0/1, fresh serve, `:8020`, TF `:8000` live q=1): 22k **1271→1432 tok/s
+(+12.7 %)**, **1270→1428 (+12.5 %)** (third pair 1121→1426, +27 %), doc-2337 **830→987
+(+18.9 %, −447 ms)** with identical doc text. Kbench floors unchanged (rows_ggml 22/22 … rec97
+4/4); fixtures are N=200 so the new path is covered by the row bench, not kbench. ≥20 % met on
+dense rows and doc, not on the quiet 22k row (dense family 28 % → chunk −13.5 %); next: MoE
+prefill (b), `attn_sparse_sink` NAX (c), dense BM=128 / unpack redundancy. Report
+`docs/reports/126-prefill-parity.md`; code gate `fd2ebf07e63a2523` PASS on `bd5fe799`; final
+gate GATE_FINAL on DOCS; fork `night/126-prefill-parity`; no merge.
 
 ## What
 
