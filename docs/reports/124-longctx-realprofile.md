@@ -18,14 +18,16 @@ O(4C)/O(5C) reads instead of the O(K·C) / O(KB·C·block) rank loops — row be
 K=512: **5.18→0.82 ms @24.3k, 39.0→0.68 @131k, 81.4→1.29 @275k** (2–63×);
 `index_candidates` M=6 block 8 KB 2048: **15.2→0.32 ms @24.3k, 87.8→0.54 @131k** (47–164×);
 bit-exact against the base kernels (topk list diff **0/1024** at 5k/12k/24.3k/25.7k/40k/131k,
-72 tie/keep cases 0 failed, 40 candidate cases 0 failed, 30-rep repeat 0), kbench `rec74 --op
+72 tie/keep cases 0 failed, 44 candidate cases 0 failed (incl. KB 2049), 30-rep repeat 0), kbench `rec74 --op
 index` **10/10 exact 0.000**, main **276/275** (only the pre-existing `rec74 mhc_mix hc=8`
 exact mismatch, rel 1.055e-08), 93b 16/16, 97 4/4. Engine before → after (`:8020` only, same
 prompts, fresh serve): single 22k **TTFT 24.2→18.4 s, decode step 127.0→70.4 ms**; 30k **29.2→22.8 s,
 144.5→72.2 ms**; 112k **200.7→97.9 s, 357.6→80.9 ms, 10.2→45.4 tok/s**; 22k beside 112k: 22k
 decode **3.45→7.08 tok/s**, mixed chunk step **6.83→5.00 s**, 112k TTFT **255→138 s**; 4×22k
-per-stream decode **2.2/4.7/10.7/20.4 → 4.4/10.0/25.1/31.3 tok/s**. GATE_PLACEHOLDER; report
-`docs/reports/124-longctx-realprofile.md`; branch `night/124-longctx-realprofile`; no merge.
+per-stream decode **2.2/4.7/10.7/20.4 → 4.4/10.0/25.1/31.3 tok/s**. Gate
+**`ae4e957bb200bb02` PASS** on `777c1332` (27.4 s) and this report commit's gate
+**`44f90c8cb1c06424` PASS** (34.6 s); report `docs/reports/124-longctx-realprofile.md`;
+branch `night/124-longctx-realprofile`; no merge.
 
 ## Live traffic and log
 
@@ -253,7 +255,9 @@ decode-step EMA that floored n to 0 on the daily is cut ~4× at 112k.
   build-mac 7.6 s, smoke-mac 0.1 s); docs-tip gate **`ea7d9b1a38e307d5` PASS** on `52681d26` (27.8 s); the next docs tip
   `018d3bdd` gate **`2dec354b0de2f054` PASS** (29.8 s; one earlier gate on that same tip
   failed only the host `device_test`, 1/202, and passed on immediate re-gate — not this
-  diff). Branch `night/124-longctx-realprofile`; no merge.
+  diff), `777c1332` gate **`ae4e957bb200bb02` PASS**; this report commit's gate
+  **`44f90c8cb1c06424` PASS** (34.6 s: build-host 26.8 s, build-mac 7.7 s, smoke-mac 0.1 s).
+  Branch `night/124-longctx-realprofile`; no merge.
 - Worktree `night/124-longctx-realprofile`; base `cafdb79e`; code change
   `libr4d/r4d_ds41_attn.metal` (+ docs/report, task Result, MEMORY); no merge.
 - Artifacts host `~/.hermes/cache/scratch/m124/`: `probe124.py`, `parse_profile.py`,
