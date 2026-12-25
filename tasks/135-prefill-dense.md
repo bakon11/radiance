@@ -1,6 +1,27 @@
 # 135 — prefill dense: `gemm_nt_ggml` (≈580 ms, ~18 % of the 22k chunk) + `gemm_nt_f32` (≈200 ms)
 
-**Status:** open · **Size:** L · **Base:** `mac/metal` @ `cb8bdc93` (133 merged) · **Branch:** `night/135-prefill-dense`
+**Status:** done · **Size:** L · **Base:** `mac/metal` @ `cb8bdc93` (133 merged) · **Branch:** `night/135-prefill-dense`
+
+## Result
+
+Landed the 128-K block W4A8 dense path (`libr4d/r4d_ds41_ggml.metal` `gg_unpack_i8_128_q5/q6/q8`,
+`r4d_ds41_ggml_i8.metal` `gg_quant_x_i8_128` + `gg_nax_dense_i8_q128`, `r4d_ds41_ggml_metal.mm`
+pipes + dispatch): per-128 x/w scales and one K=128 int8 `matmul2d` per block, so the scale apply
+runs once per 128 K instead of four times (probe: apply was ~70–75 % of the slice-126 gemm; `vhoist`
+bit-exact was only 1.05–1.19×; `sum128` only −20.8 % predicted). Row bench M=6144 chain old→new:
+5120×8192 q6 5.406→3.199 (1.69×), 25600×6144 engram 20.389→13.080 (1.56×), 4608×5120 q6
+2.809→1.813 (1.55×), 1024×4096 q6 0.587→0.406 (1.45×), 32768×1280 q6 3.901→2.833 (1.38×), q8
+1.40–1.51×; rel_l2 vs old half 7.49e-3 (slice-126 6.30e-3), nonfinite 0. Quiet `:8020` profile A/B
+(`RADIANCE_DENSE_K128=0/1`, pair a0/b1; `:8000` untouched, max requests_running 0): `gemm_nt_ggml`
+590.8→**388.1 ms (−34.3 %)**, chunk 2807.3→2605.8 (**−7.2 %**; pair c0/d1 594.0→391.1, chunk 2/3
+−7.0/−6.8 %), 22k `prompt_ms` 12444.0→11621.5 (**−6.61 %**), doc 1929.6→1811.6 (−6.11 %); second
+pair dense rows 594.0→391.1. Unprofiled spec-OFF 22k `prompt_ms` 12182.0→11391.2 (−6.49 %), doc and
+22k 16-token continuations byte-identical (`60676ab8`/`17b28504`); spec ON doc identical, 22k
+per-boot as 132. Kbench floors same as 131 (rows_ggml 22/22, rec78 40/40, rec91c 56/56+144/144,
+rec74 29/30 + index 10/10, rec93b 16/16, rec97 4/4, rec113 8/8, rec116 8/8); no fixture hits dense
+W4A8 (N=200). Rollback `RADIANCE_DENSE_K128=0` (old per-32 kernels kept); `RADIANCE_DENSE_I8=0`
+still off. Report `docs/reports/135-prefill-dense.md`; gate PASS; fork `night/135-prefill-dense`;
+no merge.
 
 ## What
 
