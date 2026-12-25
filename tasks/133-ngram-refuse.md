@@ -14,8 +14,9 @@ staged `e.n_accepted`) was negative. Fix: dropped the negative refusal; `read_of
 any `num_accepted <= 0` as offset 0 and clamps `o` to `W - ctx`, so a geometry-selected live step is
 never refused on data. Repro `op_ngram_ids_ds41_verify_m3` replays the exact shapes with
 `num_accepted` -1/0/1 (old code: `invalid argument`; fixed: 378 checks over 1 case green). `ref_test`
-186152 checks / 450 cases, 0 failed; fast suite 202/202. Report
-`docs/reports/133-ngram-refuse.md`; fork `night/133-ngram-refuse`; no merge.
+186152 checks / 450 cases, 0 failed; fast suite 202/202. Code gate `364ccd7f4812815a` PASS on
+`e2438399` (citation commits are docs-only). Report `docs/reports/133-ngram-refuse.md`; fork
+`night/133-ngram-refuse`; no merge.
 
 ## What
 

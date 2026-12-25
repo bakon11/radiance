@@ -11,7 +11,8 @@ negative refusal so any `num_accepted <= 0` reads at offset 0 like 0 (the op is 
 alone, so a data refusal stops the engine). Repro test `op_ngram_ids_ds41_verify_m3` replays the
 exact shapes with `num_accepted` -1, 0 and 1; it returns `invalid argument` on the old code and
 passes with the fix (378 checks over 1 case). `ref_test` 186152 checks / 450 cases, 0 failed; host
-fast suite 202/202. Code gate and branch `night/133-ngram-refuse`; no merge.
+fast suite 202/202. Code gate `364ccd7f4812815a` PASS on `e2438399` (citation commits are
+docs-only); branch `night/133-ngram-refuse`; no merge.
 
 ## 1. The return that fired (operand map)
 
@@ -105,7 +106,14 @@ engine stops (`core/runtime/issue.cpp:1550`, `core/engine.cpp:2191`).
 
 ## 4. Gate / notes
 
-- Gate: placeholder (filled after the Mac gate).
+- Gate: code gate **`364ccd7f4812815a` PASS** on `e2438399` (56.0 s: build-host 22.2 s / 202 tests,
+  build-mac 33.7 s, smoke-mac 0.1 s). A first attempt (`7a19378123dab90f`) passed but the Mac's
+  persisted `build/` still had 132's newer `ref_ngram.cpp.o` / `libref.so` (mtime newer than the
+  `rsync -a` source), so make skipped the file; touching `libref/ref_ngram.cpp` and
+  `tests/ref_test.cpp` (same content) and re-gating rebuilt `libref.so` at 14:52:45 and the Mac's
+  `build/tests/ref_test`; its `op_ngram_ids_ds41_verify_m3` passes on the Mac-built libref
+  (378 checks, 0.19 s). `build/bin/radiance` was relinked (`rm -f build/bin/radiance && make -C
+  build -j8 radiance`, 14:53:49) and `--help` still passes; `:8000` never touched.
 - Mac `:8000` daily (pid 5991 / 130 build) never killed; the fix is host-only (`libref`), no
   `:8020` serve needed, no ABI/kernel/config change. The live log's two in-flight requests both
   ended with `finish=error` after step 171 failed — `chatcmpl-2c646b27…` (226 579 tok, cache
