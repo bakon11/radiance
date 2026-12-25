@@ -101,20 +101,25 @@ g <= 152, s2 at g = 256; M=40 shows s1/s2/s4 within noise (0.29 ms), so the 192-
      skipped a block with valid keys (M=16..40 attractor cases at 2-9e-2 rel_l2, different splits per
      run). Every block now runs and absent keys are masked in the softmax.
 
-## kbench (Mac build of the final tip)
+## kbench (re-run on the Mac build of `9658a9b8`, gate `50264c554fd23bac`; its code is the tree of
+`820c2f74`, the review-3 commit changes report/task/MEMORY text only)
 
 - **`rec121_attn_dec.rkb`** (new 4-case decode-band fixture, `data/kbench_rows/`): **8 checked, 8
-  passed, 0 failed, 0 skipped; worst rel_l2 = 5.311e-05** (4 cases x libr4d + libref, `ds41_attn_sparse_sink_d512_bf16`
+  passed, 0 failed, 0 skipped; worst rel_l2 = 5.306e-05** on the final-code build (5.311e-05 on the
+  pre-rebase build) (4 cases x libr4d + libref, `ds41_attn_sparse_sink_d512_bf16`
   and `ref_attn_sparse_sink` reached, 4 cases in guarded allocations, 0 overruns). Cases: ratio 0
   M=6 (window-only sgmm, 4 splits), lf8 ratio 2 M=6, lf8 ratio 2 M=1, bf16 ratio 2 M=6 (all with
   window 16, topk 16). Libref answers were re-recorded on the Mac build (a host-recorded rerecord
   failed libref's own-answer exact check at rel 2.062e-06 on case 1).
-- Main five fixtures (`rows_ggml`, `rec78`, `rec91c_attn_m3`, `rec91c_attn`, `rec74`): **276 checked,
-  275 passed, 1 failed** — the pre-existing `rec74` `mhc_mix hc=8` libref own-answer exact mismatch
-  (rel 1.055e-08, tol 0; same as 99/102/112/113/117), 236 capped, 8 vacuous, worst rel_l2 2.740e-03.
-  This run replays `rec91c_attn`'s `M <= 40` window-133 cases through the decode path too.
-- `rec74 --op index`: **10/10** (0.000e+00). `rec93b_prefill`: **16/16** (7.390e-03).
-  `rec97_nax_i8`: **4/4** (7.390e-03). `rec113_dec256`: **8/8** (1.652e-05). `rec116_slots`: **8/8** (7.785e-05).
+- Main five fixtures (`rows_ggml`, `rec78`, `rec91c_attn_m3`, `rec91c_attn`, `rec74`), **re-run after
+  the rebase and the swa deletion on the Mac build of `9658a9b8`** (the earlier pre-rebase run, build
+  of `f3a28881`, gave the same counts with worst 2.740e-03): **276 checked, 275 passed, 1 failed** —
+  the pre-existing `rec74` `mhc_mix hc=8` libref own-answer exact mismatch (rel 1.055e-08, tol 0;
+  same as 99/102/112/113/117), 236 capped, 8 vacuous, worst rel_l2 2.626e-03. This run replays
+  `rec91c_attn`'s `M <= 40` window-133 cases through the decode path too.
+- Same final-code build: `rec74 --op index`: **10/10** (0.000e+00). `rec93b_prefill`: **16/16**
+  (7.390e-03). `rec97_nax_i8`: **4/4** (7.390e-03). `rec113_dec256`: **8/8** (1.652e-05).
+  `rec116_slots`: **8/8** (7.785e-05).
 
 ## Paired battery (:8020, base = `~/m120/snap_base` cafdb79e snapshot)
 
@@ -172,8 +177,9 @@ over the clean base rows (b1, b3) and all three slice rows.
   Rebased onto `mac/metal` @ `75192474` (123): `d9fa7fefd05a2228` on `0429a48f` (review-1 fix, 98.4 s
   — the metal changed) and `97bb7319d8978648` on `f98ec2c0` (rebase note). Review-2 fix:
   `5ad5a01835abf261` on `820c2f74` (33.4 s).
-  Review-3 text fixes (this report revision): GATE3_PLACEHOLDER.
-  The commit after `GATE3_TIP` only writes this citation into the report.
+  Review-3 text fixes: **`50264c554fd23bac` PASS** on `9658a9b8` (33.1 s: `build-host` 25.5 s,
+  `build-mac` 7.5 s, `smoke-mac` ok) — the build the kbench section above was re-run on.
+  The commit after `9658a9b8` only writes this citation and those fresh counts into the report.
 - The first `build-host` attempt hit the known ccache `__FILE__` quirk (`text_test`, `quant_test`,
   `recipe_test`); those three objects were rebuilt with `CCACHE_DISABLE=1`.
 - Row-bench / kbench artifacts: host `~/.hermes/cache/scratch/m121` (`bench121.mm`, `b1.mm`,
