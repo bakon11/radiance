@@ -233,7 +233,12 @@ decode-step EMA that floored n to 0 on the daily is cut ~4× at 112k.
 
 ## Gate / artifacts
 
-GATE_PLACEHOLDER
+- Code + report/task/MEMORY gate **`c5b461f41e15458d` PASS** on `0b22dcae` (92.5 s, 3 steps:
+  build-host 38.1 s / 202 tests green, build-mac 54.3 s, smoke-mac 0.1 s `radiance-on-mac-ok`).
+  The first gate on this worktree failed exactly `text_test / quant_test / recipe_test` in
+  build-host under `CCACHE_BASEDIR` (`__FILE__` made relative in ccache hits): deleted those 4
+  test objects and rebuilt with `CCACHE_DISABLE=1`, re-gated — no repo change (harness note).
+  Rebased onto `mac/metal` `75192474` (121–123 merged) before gating; docs cite commit follows.
 - Worktree `night/124-longctx-realprofile`; base `cafdb79e`; code change
   `libr4d/r4d_ds41_attn.metal` (+ docs/report, task Result, MEMORY); no merge.
 - Artifacts host `~/.hermes/cache/scratch/m124/`: `probe124.py`, `parse_profile.py`,
