@@ -47,17 +47,28 @@ Selected gain is the split `attn_dec_splits` picks (`M*(H/8) < 192` -> 4, else 2
 M=32 g=256 s2, M=40 g=320 s2), so the M=32 rows quote s2 (2.08x ratio 1, 1.77x ratio 2), not the
 faster-but-unselected s4 next to it.
 
-Window only (ratio 0, `b1` harness on the final kernel at the same geometry; base mh4; `swa` =
+Window only (ratio 0, `b1` harness on the final kernel at the same geometry unless noted; `swa` =
 TF's csa2_attn_dec, benched before it was dropped; sgmm total = the **paired kernel+merge dispatch**):
 
-| M | base mh4 | swa (dropped) | sgmm kern | merge alone | sgmm total | policy | gain (base/total) |
+| M | old-path base | swa (dropped) | sgmm kern | merge alone | sgmm total | policy | gain |
 |---:|---:|---:|---:|---:|---:|---|---:|
-| 1 | 0.0854 | 0.1208 | 0.0259 | 0.0133 | **0.0316** | s4 | 2.70x |
-| 6 | 0.0467 | 0.0990 | 0.0256 | 0.0135 | **0.0317** | s4 | 1.47x |
-| 32 | 0.0977 | 0.1731 | 0.0445 | 0.0154 | **0.0527** | s2 | 1.85x |
+| 1 | 0.0375 (single) | 0.1208 | 0.0259 | 0.0133 | **0.0316** (repeat 0.0327) | s4 | **1.19x** |
+| 6 | 0.0468 (mh4) | 0.0990 | 0.0256 | 0.0135 | **0.0320** | s4 | 1.46x |
+| 32 | 0.0981 (mh4) | 0.1731 | 0.0448 | 0.0154 | **0.0529** | s2 | 1.85x |
 
-`swa` was timed without a merge (it is a single self-contained kernel), so its margin is against the
-sgmm total: 3.8x / 3.1x / 3.3x at M = 1 / 6 / 32.
+- **M=1 baseline is the single kernel**, not mh4: the host's old path at M=1 is
+  `ds_attn_sparse_sink_768` (`mh` is only chosen from M >= 2). `bench121_final.log` times that
+  window-only row at 0.0375 ms, so the true M=1 gain is **1.19x** (0.0375 -> 0.0316). `b1` calls
+  `ds_attn_sparse_sink_mh4_768` for every M and at M=1 read 0.040-0.085 ms across runs — that
+  column is not the host path at M=1, so the earlier 2.70x was wrong. At M=6/32 the old path is mh4
+  and the table's own same-run mh4 numbers apply.
+- `kern` and `merge alone` are 20-repeat medians of a **single** dispatch each. `sgmm total` is a
+  separate measurement: the kernel then the merge dispatched back-to-back per repeat in one encoder
+  (the host's launch order), so it is not `kern + merge alone` (0.0316 vs 0.0259 + 0.0133 = 0.0392):
+  the back-to-back pair overlaps across the two dispatches and each single-kernel column pays its
+  own inter-dispatch gap. The gain column uses the paired total, as the host launches the pair.
+- `swa` was timed without a merge (it is a single self-contained kernel), so its margin is against
+  the sgmm total: 3.8x / 3.1x / 3.3x at M = 1 / 6 / 32.
 
 Accuracy vs the mh4 baseline on the same buffers: `rel_l2` 1.1e-05 .. 6.2e-05, 8-609 bf16
 rounding diffs per call, 0 NaN/nonfinite mismatches (same online-softmax order, not bit-exact).
@@ -79,7 +90,8 @@ g <= 152, s2 at g = 256; M=40 shows s1/s2/s4 within noise (0.29 ms), so the 192-
    kernel+merge total, 3.1-3.8x): one warp a head cannot hide the 128-key serial FMA/exp loop while
    the 4-sg matrix shape spreads the sweep over 4 cores. It was dropped (not in the metal; numbers
    above), and the host selects `ds_attn_dec_sgmm` for window-only rows too (ratio 0 rows get the
-   same split-K + merge: 1.47-2.70x over mh4 on the rows measured).
+   same split-K + merge: 1.19-1.85x over the old path on the rows measured — 1.19x at M=1 where the
+   old path is the single kernel, 1.46x/1.85x at M=6/32 where it is mh4).
 4. **Two correctness bugs caught by the kbench fixture and the row bench** (both fixed, see commits):
    - lf8 key decode indexed the e4m3 table with the *byte offset* (`e4[off + 512 + (dim >> 4)]`) instead
      of the table's byte value (`e4[cc8[off + 512 + (dim >> 4)]]`) — every compressed key decoded from
@@ -154,17 +166,16 @@ over the clean base rows (b1, b3) and all three slice rows.
 
 ## Gate / notes
 
-- **Rebased onto `mac/metal` @ `75192474` (123) after review**; the commit shas quoted below are
-  the pre-rebase ones. On the rebased tip: gate **`d9fa7fefd05a2228` PASS** on `0429a48f`
-  (98.4 s: `build-host` 43.2 s, `build-mac` 55.1 s — the metal changed, `smoke-mac` ok) and the
-  rec121 replay re-run on that Mac build: **8 checked, 8 passed, worst rel_l2 5.311e-05**.
-
-- Code gate **`4a3b3d04e58512fd` PASS** on `3ac1c0b8` (before the race fix: 202 host tests, build-mac,
-  smoke-mac), re-gated after the race fix: **`a9226a991d65bb00` PASS** on `f3a28881` (`build-host` 0
-  failures/202, `build-mac` 6.1 s, `smoke-mac` `radiance-on-mac-ok`). The first `build-host` attempt
-  hit the known ccache `__FILE__` quirk (`text_test`, `quant_test`, `recipe_test`); those three
-  objects were rebuilt with `CCACHE_DISABLE=1`.
-- Final report/task/MEMORY gate on `09be8da0`: **`c939033adbc6e3a9` PASS on `09be8da0`** (33.5 s: `build-host` 27.2 s, `build-mac` 6.1 s, `smoke-mac` ok); the only change after it is this report note.
+- **Gate history** (all PASS, three steps each — `build-host` 202 tests, `build-mac`, `smoke-mac`):
+  `4a3b3d04e58512fd` on `3ac1c0b8` (first code, pre-race-fix); `a9226a991d65bb00` on `f3a28881`
+  (code + rec121 fixture); `c939033adbc6e3a9` on `09be8da0` (report/Result/MEMORY, all pre-rebase).
+  Rebased onto `mac/metal` @ `75192474` (123): `d9fa7fefd05a2228` on `0429a48f` (review-1 fix, 98.4 s
+  — the metal changed) and `97bb7319d8978648` on `f98ec2c0` (rebase note). Review-2 fix:
+  `5ad5a01835abf261` on `820c2f74` (33.4 s).
+  Review-3 text fixes (this report revision): GATE3_PLACEHOLDER.
+  The commit after `GATE3_TIP` only writes this citation into the report.
+- The first `build-host` attempt hit the known ccache `__FILE__` quirk (`text_test`, `quant_test`,
+  `recipe_test`); those three objects were rebuilt with `CCACHE_DISABLE=1`.
 - Row-bench / kbench artifacts: host `~/.hermes/cache/scratch/m121` (`bench121.mm`, `b1.mm`,
   `craft121.py`, `kbfinal121.sh`, `pair121.sh`), Mac `~/m121` (`attn.metal`, `bench121`, `bench121_final.log`,
   `kbfinal121.sh`, `snap/`). `rec121_attn_dec.rkb` uses RKB1 v7, 1024 samples, sha256
