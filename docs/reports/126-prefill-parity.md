@@ -200,4 +200,4 @@ After this lever the chunk is ~3.51 s: `moe_gemm_ggml` 1360 ms (33.5 %), `attn_s
 Code gate **`fd2ebf07e63a2523` PASS** on `bd5fe799` (build-host 22.5 s + build-mac 5.6 s +
 smoke-mac; the first attempt failed the known ccache `__FILE__` tests text/quant/recipe — the
 3 objects rebuilt with `CCACHE_DISABLE=1`, then green). Report/task/MEMORY final gate
-**GATE_FINAL** on `DOCS_COMMIT`. Fork `night/126-prefill-parity` pushed; no merge.
+**`c04e45fce17c8711` PASS** on `6238e00d`. Fork `night/126-prefill-parity` pushed; no merge.
