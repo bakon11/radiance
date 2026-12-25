@@ -137,15 +137,25 @@ int ref_ngram_ids(const RadArgs* a, RadStream) {
     if (n_seq <= 0) return RAD_E_SHAPE;
     const int64_t W = st->rank >= 2 ? st->shape[st->rank - 1] : ctx;
     if (W < ctx) return RAD_E_SHAPE;
-    /* Check every sequence before writing any state: its rows, the read window, and the window a
-     * decode step leaves (`ctx - 1` ids of history plus every id of the step). */
+    /* The window is the engine's `conv_width - 1 + n_spec` = ctx + n_spec entries, so a verify of
+     * 1 + n_spec rows fills it exactly. Live steps still hand a `num_accepted` outside that fit:
+     * the card's StepSlot::n_acc is 0 before its first sampled step, and a step that verified
+     * every row reports one past the deepest offset a ctx-deep read fits. Read the deepest window
+     * that fits rather than refuse the step (the op is selected by geometry, not by data, so a
+     * refusal here stops the engine). */
+    auto read_off = [&](int64_t s) -> int64_t {
+        int64_t o = nacc ? ld_int(nacc->dtype, nacc->data, offlin(nacc, s)) - 1 : 0;
+        if (o < 0) o = 0;                /* num_accepted 0 = nothing committed yet: offset zero */
+        if (o + ctx > W) o = W - ctx;    /* clamp to the last ctx entries of the window */
+        return o;
+    };
+    /* Check every sequence before writing any state: its rows and the window a decode step leaves
+     * (`ctx - 1` ids of history plus every id of the step; the write clips to W). */
     for (int64_t s = 0; s < n_seq; ++s) {
-        const int64_t o = nacc ? ld_int(nacc->dtype, nacc->data, offlin(nacc, s)) - 1 : 0;
-        if (o < 0) return RAD_E_INVAL;
-        if (o + ctx > W) return RAD_E_SHAPE;
+        if (nacc && ld_int(nacc->dtype, nacc->data, offlin(nacc, s)) < 0)
+            return RAD_E_INVAL;          /* negative num_accepted is a caller bug */
         const int64_t bos = cu_at(cu, s), eot = cu_at(cu, s + 1);
         if (bos < 0 || eot < bos || eot > M) return RAD_E_SHAPE;
-        if (nacc && eot > bos && ctx - 1 + (eot - bos) > W) return RAD_E_SHAPE;
     }
 
     const int64_t ids_ld = rowoff(ids, 1, heads);
@@ -158,7 +168,7 @@ int ref_ngram_ids(const RadArgs* a, RadStream) {
         const int64_t slot = sidx ? ld_int(sidx->dtype, sidx->data, offlin(sidx, s)) : s;
         if (slot < 0) continue;
         const bool warm = !hini || ld_int(hini->dtype, hini->data, offlin(hini, s)) != 0;
-        const int64_t o = nacc ? ld_int(nacc->dtype, nacc->data, offlin(nacc, s)) - 1 : 0;
+        const int64_t o = read_off(s);
 
         /* The `ctx` committed ids before this step. A cold slot's window is eos, not a recycled
          * slot's previous contents (and not zero, a real token). */
@@ -215,9 +225,9 @@ int ref_ngram_ids(const RadArgs* a, RadStream) {
          * commits everything leaves its last `ctx` ids at offset zero. */
         const int64_t base = rowoff(st, slot, W);
         if (nacc) {
-            for (int64_t i = 0; i + 1 < ctx; ++i)
+            for (int64_t i = 0; i + 1 < ctx && i < W; ++i)
                 st_int(st->dtype, st->data, base + i, prev[i + 1]);
-            for (int64_t t = 0; t < T; ++t)
+            for (int64_t t = 0; t < T && ctx - 1 + t < W; ++t)
                 st_int(st->dtype, st->data, base + ctx - 1 + t,
                        ld_int(tok->dtype, tok->data, offlin(tok, bos + t)));
         } else {

@@ -2206,6 +2206,10 @@ int64_t Scheduler::interleave_steps_for(double chunk_s) const {
     if (cfg_.prefill_interleave >= 0) return cfg_.prefill_interleave;
     if (chunk_s <= 0.0 || ema_decode_s_ <= 0.0) return 1;
     const double n = cfg_.prefill_interleave_share * chunk_s / ema_decode_s_;
+    /* At least one decode-only step while a decoder waits (both callers only ask then): a decode
+     * step costing more than the share of a chunk still gets its own step instead of riding every
+     * mixed chunk step with one token. */
+    if (n < 1.0) return 1;
     return n >= (double)kInterleaveAutoMax ? kInterleaveAutoMax : (int64_t)n;
 }
 

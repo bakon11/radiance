@@ -331,10 +331,12 @@ int index_score_m(const RadArgs* a, RadStream s) {
     args.M = (int32_t)sc->shape[0]; args.Mv = (int32_t)Mv; args.C = (int32_t)sc->shape[1];
     args.H = (int32_t)H; args.ratio = (int32_t)ratio; args.slot = (int32_t)(kslots / ratio);
     args.kf8 = kf8 ? 1 : 0; args.wscale = wscale;
-    /* Decode rows are few: split each row's reach over extra threadgroups (grid.y). */
+    /* Split each row's reach over extra threadgroups (grid.y): few rows (decode) and the prefill
+     * runs' 256-row plane alike, so the reach is shared while the grid has headroom. Every column
+     * is written by one part, so the score is the single-group kernel's bit for bit. */
     const uint32_t M = (uint32_t)sc->shape[0];
-    const int want = M > 0 ? (int)(64 / M) : 1;
-    const int parts = (part <= 0 && M > 0 && M <= 16) ? (want > 8 ? 8 : want) : 1;
+    const int want = M > 0 ? (int)(2048 / M) : 1;
+    const int parts = (part <= 0 && M > 0) ? (want > 8 ? 8 : want < 1 ? 1 : want) : 1;
     args.parts = parts;
     return mrun(P_SCORE, "index_score", s, bufs, offs, 7, &args, sizeof args, true, M,
                 (uint32_t)parts, 256);
