@@ -1076,6 +1076,196 @@ static inline void gg_nax_moe_dev_m2_pair(device signed char* xq, const device f
 GG_NAX_MOE_DEV_M2_KERNEL(gg_nax_moe_dev_iq2_m2, 4)
 GG_NAX_MOE_DEV_M2_KERNEL(gg_nax_moe_dev_iq3_m2, 6)
 
+/* Slice 134: hot-expert tile. The m2 pair stages 96 rows per 128-K weight pass, so hot experts
+ * (on the 22k chunk ~67% of routed rows sit in 134 experts) re-decode their 128-row weight
+ * block once per 96 rows. Here 8 warps (256 threads, same staging as m2 via gg_w_tile_s7_2u)
+ * each run two execution_simdgroup 32x32x32 tiles -- rows 0..63 on tile 0, 64..127 on tile 1 --
+ * so one staging pass covers 128 rows. The 32x32 warp layout was probed against the cooperative
+ * cgd index (bn = nstrip*32 + 4*(lane&1) + 8*((lane>>3)&1), bm = mstrip*32 + ((lane>>1)&3) +
+ * 4*((lane>>4)&1)). Same per-slice FMA as m2 -> bit-identical outputs. The >96-row branch is the
+ * only difference from gg_nax_moe_dev_*_m2; <=96 rows fall through to the m2 palette. */
+template <int T>
+static inline void gg_nax_moe_dev_hot_tile(device signed char* xq, const device float* xs,
+                                           const device uchar* w, const device ulong* wtab,
+                                           device ushort* y, constant GgMoeArgs* a,
+                                           threadgroup signed char* sm_b,
+                                           threadgroup float* sm_xsc, threadgroup float* sm_wsc,
+                                           uint tid, uint warp, uint lane, uint gn, uint e,
+                                           long m0, int rows) {
+    const int N = (int)a->N, K = (int)a->K;
+    const int n0 = (int)gn * 128, nv = gg_tile_min(128, N - n0);
+    const device uchar* wb = a->table ? (const device uchar*)(ulong)wtab[e]
+                                      : w + (long)e * a->w_es;
+    const int n_bc = K / 128;
+    using namespace mpp::tensor_ops;
+    constexpr auto D = matmul2d_descriptor(32, 32, 32, false, true, false,
+                                           matmul2d_descriptor::mode::multiply);
+    matmul2d<D, execution_simdgroup> op;
+    const int nstrip = (int)(warp & 3), mstrip0 = (int)(warp >> 2);
+    const bool act0 = (mstrip0 * 32) < rows;
+    const bool act1 = ((mstrip0 + 2) * 32) < rows;
+    const int bn = nstrip * 32 + 4 * (int)(lane & 1) + 8 * (int)((lane >> 3) & 1);
+    const int bm0 = mstrip0 * 32 + ((int)(lane >> 1) & 3) + 4 * (int)((lane >> 4) & 1);
+    const int bm1 = bm0 + 64;
+    auto tA = tensor(xq, dextents<int32_t, 2>(32, 32), array<int, 2>{1, K});
+    auto tB = tensor(sm_b, dextents<int32_t, 2>(32, 32), array<int, 2>{1, 128});
+    auto cgd = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
+    float4 acc0[8], acc1[8];
+#pragma unroll
+    for (int G = 0; G < 8; ++G) { acc0[G] = float4(0.0f); acc1[G] = float4(0.0f); }
+#define GG_HOT_APPLY(CG, ACC, G, WV, XS)                                                    \
+    do {                                                                                    \
+        (ACC) = fma(float4((float)(CG)[4*(G)], (float)(CG)[4*(G)+1], (float)(CG)[4*(G)+2],  \
+                           (float)(CG)[4*(G)+3]), (WV) * (XS), (ACC));                      \
+    } while (0)
+    for (int bc = 0; bc < n_bc; ++bc) {
+        const int c0 = bc * 128;
+        if ((int)tid < 128)
+            sm_xsc[tid] = ((int)tid < rows) ? xs[(long)(m0 + tid) * n_bc + bc] : 0.0f;
+        {
+            const int rw = (int)tid >> 1, par = (int)tid & 1;
+            const int u0 = 2 * par;
+            threadgroup signed char* brow = sm_b + rw * 128;
+            if (rw < nv) {
+                const long b = (long)(c0 / 256);
+                const int bu = (c0 % 256) / 32 + u0;
+                const device uchar* blk = wb + (long)(n0 + rw) * a->w_ld + b * ((T == 4) ? 66 : 98);
+                gg_w_tile_s7_2u<T>(blk, bu, brow + 32 * u0, sm_wsc + u0 * 128 + rw);
+            } else {
+                for (int k = 0; k < 8; ++k) {
+                    ((threadgroup uint*)(brow + 32 * u0))[k] = 0u;
+                    ((threadgroup uint*)(brow + 32 * (u0 + 1)))[k] = 0u;
+                }
+                sm_wsc[u0 * 128 + rw] = 0.0f;
+                sm_wsc[(u0 + 1) * 128 + rw] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int u = 0; u < 4; ++u) {
+            const int wu = u * 128;
+            const float4 w0 = *(threadgroup const float4*)(sm_wsc + wu + bn);
+            const float4 w1 = *(threadgroup const float4*)(sm_wsc + wu + bn + 16);
+            auto tBu = tensor(sm_b + nstrip * 32 * 128 + u * 32, dextents<int32_t, 2>(32, 32),
+                              array<int, 2>{1, 128});
+            if (act0) {
+                auto tAu = tensor(xq + (m0 + mstrip0 * 32) * K + c0 + u * 32,
+                                  dextents<int32_t, 2>(32, 32), array<int, 2>{1, K});
+                auto cg = op.template get_destination_cooperative_tensor<decltype(tAu), decltype(tBu), int32_t>();
+                op.run(tAu, tBu, cg);
+                const float xs0 = sm_xsc[bm0 + 0], xs1 = sm_xsc[bm0 + 8];
+                const float xs2 = sm_xsc[bm0 + 16], xs3 = sm_xsc[bm0 + 24];
+                GG_HOT_APPLY(cg, acc0[0], 0, w0, xs0);
+                GG_HOT_APPLY(cg, acc0[1], 1, w0, xs1);
+                GG_HOT_APPLY(cg, acc0[2], 2, w1, xs0);
+                GG_HOT_APPLY(cg, acc0[3], 3, w1, xs1);
+                GG_HOT_APPLY(cg, acc0[4], 4, w0, xs2);
+                GG_HOT_APPLY(cg, acc0[5], 5, w0, xs3);
+                GG_HOT_APPLY(cg, acc0[6], 6, w1, xs2);
+                GG_HOT_APPLY(cg, acc0[7], 7, w1, xs3);
+            }
+            if (act1) {
+                auto tAu = tensor(xq + (m0 + mstrip0 * 32 + 64) * K + c0 + u * 32,
+                                  dextents<int32_t, 2>(32, 32), array<int, 2>{1, K});
+                auto cg = op.template get_destination_cooperative_tensor<decltype(tAu), decltype(tBu), int32_t>();
+                op.run(tAu, tBu, cg);
+                const float xs0 = sm_xsc[bm1 + 0], xs1 = sm_xsc[bm1 + 8];
+                const float xs2 = sm_xsc[bm1 + 16], xs3 = sm_xsc[bm1 + 24];
+                GG_HOT_APPLY(cg, acc1[0], 0, w0, xs0);
+                GG_HOT_APPLY(cg, acc1[1], 1, w0, xs1);
+                GG_HOT_APPLY(cg, acc1[2], 2, w1, xs0);
+                GG_HOT_APPLY(cg, acc1[3], 3, w1, xs1);
+                GG_HOT_APPLY(cg, acc1[4], 4, w0, xs2);
+                GG_HOT_APPLY(cg, acc1[5], 5, w0, xs3);
+                GG_HOT_APPLY(cg, acc1[6], 6, w1, xs2);
+                GG_HOT_APPLY(cg, acc1[7], 7, w1, xs3);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+#undef GG_HOT_APPLY
+    device bfloat* yb = (device bfloat*)y;
+    const int bbase = mstrip0 * 32 + ((int)(lane >> 1) & 3) + 4 * (int)((lane >> 4) & 1);
+    const int nbase = nstrip * 32 + 4 * (int)(lane & 1) + 8 * (int)((lane >> 3) & 1);
+    const int rt0[4] = { bbase, bbase + 8, bbase + 16, bbase + 24 };
+    const int nnat[2] = { nbase, nbase + 16 };
+    for (int t = 0; t < 2; ++t) {
+        if (t == 0 ? !act0 : !act1) continue;
+        const long rb = m0 + 64 * t;
+#pragma unroll
+        for (int G = 0; G < 8; ++G) {
+            const int rt = rt0[(G & 1) + 2 * ((G >> 2) & 1)];
+            if (64 * t + rt < rows) {
+                const int nb = nnat[(G >> 1) & 1];
+                const long yrow = (rb + rt) * a->y_ld + n0;
+                const float4 av = t ? acc1[G] : acc0[G];
+                if (nv == 128 && (a->y_ld & 3) == 0) {
+                    uint2 v = { (uint)gg_bf16(av.x) | ((uint)gg_bf16(av.y) << 16),
+                                (uint)gg_bf16(av.z) | ((uint)gg_bf16(av.w) << 16) };
+                    *(device uint2*)(yb + yrow + nb) = v;
+                } else {
+                    if (nb + 0 < nv) yb[yrow + nb + 0] = bfloat(av.x);
+                    if (nb + 1 < nv) yb[yrow + nb + 1] = bfloat(av.y);
+                    if (nb + 2 < nv) yb[yrow + nb + 2] = bfloat(av.z);
+                    if (nb + 3 < nv) yb[yrow + nb + 3] = bfloat(av.w);
+                }
+            }
+        }
+    }
+}
+/* hot walk: >96 rows -> 128-row hot tile, remainder -> the m2 palette (identical to m2's walk). */
+#define GG_NAX_MOE_DEV_HOT_KERNEL(NAME, T)                                                  \
+[[kernel]] void NAME(device signed char* xq [[buffer(0)]],                                 \
+                     device const float* xs [[buffer(1)]],                                  \
+                     const device uchar* w [[buffer(2)]],                                   \
+                     const device ulong* wtab [[buffer(3)]],                                \
+                     const device int* off [[buffer(4)]], device ushort* y [[buffer(5)]],   \
+                     constant GgMoeArgs* a [[buffer(6)]],                                   \
+                     uint2 tg [[threadgroup_position_in_grid]],                             \
+                     uint tid [[thread_index_in_threadgroup]],                              \
+                     uint sg [[simdgroup_index_in_threadgroup]],                            \
+                     uint lane [[thread_index_in_simdgroup]]) {                             \
+    threadgroup signed char sm_b[128 * 128];                                                \
+    threadgroup float sm_xsc[128];                                                          \
+    threadgroup float sm_wsc[4 * 128];                                                      \
+    const long hrows = ((int)tg.y < (int)a->ne) ? (off[tg.y + 1] - off[tg.y]) : 0;          \
+    long m0 = off[tg.y < (int)a->ne ? (int)tg.y : 0];                                       \
+    long rem = hrows;                                                                       \
+    while (rem > 0) {                                                                       \
+        if (rem > 96) {                                                                     \
+            const int nr = rem > 128 ? 128 : (int)rem;                                      \
+            gg_nax_moe_dev_hot_tile<T>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,         \
+                                       tid, sg, lane, tg.x, tg.y, m0, nr);                  \
+            m0 += nr; rem -= nr;                                                            \
+        } else if (rem > 80) {                                                              \
+            gg_nax_moe_dev_m2_pair<T, 32>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,      \
+                                          tid, sg, lane, tg.x, tg.y, m0, 64, (int)rem - 64);\
+            rem = 0;                                                                        \
+        } else if (rem > 64) {                                                              \
+            gg_nax_moe_dev_m2_pair<T, 16>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,      \
+                                          tid, sg, lane, tg.x, tg.y, m0, 64, (int)rem - 64);\
+            rem = 0;                                                                        \
+        } else if (rem > 32) {                                                              \
+            gg_nax_moe_dev_m2_tile<T, 64>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,      \
+                                          tid, sg, lane, tg.x, tg.y, m0, (int)rem);         \
+            rem = 0;                                                                        \
+        } else if (rem > 16) {                                                              \
+            gg_nax_moe_dev_m2_tile<T, 32>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,      \
+                                          tid, sg, lane, tg.x, tg.y, m0, (int)rem);         \
+            rem = 0;                                                                        \
+        } else if (rem > 8) {                                                               \
+            gg_nax_moe_dev_m2_tile<T, 16>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,      \
+                                          tid, sg, lane, tg.x, tg.y, m0, (int)rem);         \
+            rem = 0;                                                                        \
+        } else {                                                                            \
+            gg_nax_moe_dev_m2_tile<T, 8>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,       \
+                                         tid, sg, lane, tg.x, tg.y, m0, (int)rem);          \
+            rem = 0;                                                                        \
+        }                                                                                   \
+    }                                                                                       \
+}
+GG_NAX_MOE_DEV_HOT_KERNEL(gg_nax_moe_dev_iq2_hot, 4)
+GG_NAX_MOE_DEV_HOT_KERNEL(gg_nax_moe_dev_iq3_hot, 6)
+
 /* ================================ slice 126: dense W4A8 prefill ================================
  * x is quantized per 32-K block to int8 (gg_quant_x_i8); the weights are unpacked once per call
  * (gg_unpack_i8_*) into an int8 [N,K] buffer with per-32-K scales [K/32][N]. The GEMM is one plain

@@ -71,6 +71,7 @@ static id<MTLComputePipelineState> g_pipe_nax_moe_i8[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_mma_q8 = nil;
 static id<MTLComputePipelineState> g_pipe_moe_dev[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_moe_dev_m2[2] = {nil, nil};
+static id<MTLComputePipelineState> g_pipe_moe_dev_hot[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_moe_qm = nil;
 static id<MTLComputePipelineState> g_pipe_unpack[3] = {nil, nil, nil};
 static id<MTLComputePipelineState> g_pipe_qx = nil;
@@ -197,6 +198,8 @@ static void metal_init() {
             g_pipe_moe_dev[1] = make_pipe_i8(dev, @"gg_nax_moe_dev_iq3");
             g_pipe_moe_dev_m2[0] = make_pipe_i8(dev, @"gg_nax_moe_dev_iq2_m2");
             g_pipe_moe_dev_m2[1] = make_pipe_i8(dev, @"gg_nax_moe_dev_iq3_m2");
+            g_pipe_moe_dev_hot[0] = make_pipe_i8(dev, @"gg_nax_moe_dev_iq2_hot");
+            g_pipe_moe_dev_hot[1] = make_pipe_i8(dev, @"gg_nax_moe_dev_iq3_hot");
             g_pipe_moe_qm = make_pipe_i8(dev, @"gg_quant_moesort_i8");
             g_pipe_unpack[0] = make_pipe(dev, @"gg_unpack_i8_q8");
             g_pipe_unpack[1] = make_pipe(dev, @"gg_unpack_i8_q5");
@@ -836,8 +839,15 @@ int gg_moe_m(const RadArgs* a, RadStream s, bool gated = false) {
                 const char* e = std::getenv("RADIANCE_MOE_M2");
                 return !(e && e[0] == '0' && e[1] == 0);
             }();
-            id<MTLComputePipelineState> pmoe = (moe_m2 && g_pipe_moe_dev_m2[mt]) ? g_pipe_moe_dev_m2[mt]
-                                                                                : g_pipe_moe_dev[mt];
+            /* Slice 134: hot-expert tile (128 rows per weight-staging pass, >96 rows). Bit-identical
+             * to m2; RADIANCE_MOE_HOT=0 rolls back to the slice-131 m2 kernel. */
+            static const bool moe_hot = [] {
+                const char* e = std::getenv("RADIANCE_MOE_HOT");
+                return !(e && e[0] == '0' && e[1] == 0);
+            }();
+            id<MTLComputePipelineState> pmoe = (moe_hot && g_pipe_moe_dev_hot[mt]) ? g_pipe_moe_dev_hot[mt]
+                                              : (moe_m2 && g_pipe_moe_dev_m2[mt]) ? g_pipe_moe_dev_m2[mt]
+                                                                                  : g_pipe_moe_dev[mt];
             const bool useq = moe_qxq && pq && pmoe &&
                               (long long)((Tp + 7) / 8) * nb <= 0xffffffffLL;
             if (useq) {
