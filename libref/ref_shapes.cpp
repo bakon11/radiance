@@ -119,7 +119,7 @@ static uint32_t act_dt(const RadParam* p, int n_p) {
 /* ================================================================== the operand list
  * Each function builds the whole list and hands out the requested entry, so the count can be
  * checked against the schema (see the header). */
-enum { REF_MAX_OPD = 24 };   /* the widest schema here is gdn_conv_prep's sixteen */
+enum { REF_MAX_OPD = 24 };   /* the widest schema here is gemm_nt_ggml8's twenty-four */
 
 struct Opd {
     RadOpdDesc v[REF_MAX_OPD];
@@ -2022,7 +2022,48 @@ SHAPE_FN(gemm_nt_ggml) {
     const uint32_t D = act_dt(p, n_p);
     return Opd().t(D, { M, K }).f32({ N, K }).t(D, { M, N }).finish("gemm_nt_ggml", operand, out);
 }
+/* Two llama.cpp native-block linears of one M, K and type (gemm_nt_ggml2): a, b0, b1, y0, y1. */
+SHAPE_FN(gemm_nt_ggml2) {
+    const RadParam* t = rad_param_find(p, n_p, "type");
+    const int64_t blk = ref_ggml_block(t && t->kind == RAD_P_STR ? t->sval : nullptr);
+    const int64_t M = G("M"), N0 = G("N0"), N1 = G("N1"), K = G("K");
+    if (blk <= 0 || M < 2 || M > 6 || N0 <= 0 || N1 <= 0 || K <= 0 || K % blk)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M, K }).f32({ N0, K }).f32({ N1, K }).t(D, { M, N0 })
+        .t(D, { M, N1 }).finish("gemm_nt_ggml2", operand, out);
+}
+
+/* Eight llama.cpp native-block linears of one M, N, K and type (gemm_nt_ggml8): a0..a7, b0..b7,
+ * y0..y7. */
+SHAPE_FN(gemm_nt_ggml8) {
+    const RadParam* t = rad_param_find(p, n_p, "type");
+    const int64_t blk = ref_ggml_block(t && t->kind == RAD_P_STR ? t->sval : nullptr);
+    const int64_t M = G("M"), N = G("N"), K = G("K");
+    if (blk <= 0 || M < 2 || M > 6 || N <= 0 || K <= 0 || K % blk) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t_n(D, { M, K }, 8).t_n((uint32_t)RAD_F32, { N, K }, 8).t_n(D, { M, N }, 8);
+    return o.finish("gemm_nt_ggml8", operand, out);
+}
 #endif
+
+/* rmsnorm_rope_roundtrip_store: x, w, y, cos_sin, positions, slot_mapping, kv_cache -- one head
+ * (n == head_dim), block 32, fp8_e4m3/ue8m0, the cache's block size its shape[2]. */
+SHAPE_FN(rmsnorm_rope_roundtrip_store) {
+    const int64_t M = G("M"), n = G("n"), nh = G("n_head"), hd = G("head_dim");
+    const int64_t rot = G("rot"), off = G("off"), block = G("block"), bs = G("block_size");
+    if (M <= 0 || nh != 1 || hd < 2 || n != nh * hd || rot < 2 || (rot & 1) || off < 0 ||
+        off + rot > hd || block != 32 || n > 16384 || n % block || bs <= 0)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = (uint32_t)RAD_BF16;
+    const int64_t nb = (M + bs - 1) / bs + 2;
+    Opd o;
+    o.t(D, { M, n }).f32({ n }).t(D, { M, n }).f32({ M, rot }).idx({ M }, M);
+    /* The cache's head_dim is n/2: the row's first half is k, its second v. */
+    o.idx_u({ M }, nb * bs).t((uint32_t)RAD_BF16, { nb, 1, bs, rad_kv_row_elems((uint32_t)RAD_BF16, n / 2) });
+    return o.finish("rmsnorm_rope_roundtrip_store", operand, out);
+}
 
 SHAPE_FN(token_map) {
     const int64_t M = G("M"), nv = G("n_vocab");

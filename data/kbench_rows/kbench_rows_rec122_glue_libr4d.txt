@@ -1,0 +1,6 @@
+# Kernel rows a replay of this fixture reaches (rad-kbench --coverage).
+# A row listed here and not reached fails the replay; regenerate with
+# --coverage-write when a row is added or deliberately retired.
+gemm_nt_ggml2_qk256_bf16
+gemm_nt_ggml8_qk256_bf16
+rmsnorm_rope_roundtrip_store_bf16

@@ -36,19 +36,30 @@
 ## Result
 
 **Result:** the window key's `rmsnorm_rope_roundtrip` + `kv_store` now run as one Metal launch
-(`ds_norm_rope_store` / op `rmsnorm_rope_roundtrip_store`, 43/step, all rows) and two GGUF
-projection waves ride the existing `gg_g8_m*` kernel: `gemm_nt_ggml2` (q_a + wkv, one M/K/type,
-two N — the pair replaces the two `q_a()`/`kv_g()` issues at T 2..6) and `gemm_nt_ggml8` (wo_a's
-eight output groups, per-slot a0..a7/b0..b7/y0..y7, issued in `issue_output_groups` at T 2..6),
-with `gg_check` relaxed to any weight operand and `r4d_shape_gemm_nt_ggml2/8` operand
-descriptions. **Bit-exact**: all six battery prompts' content byte-identical to base. Row bench
-(M=6, GPU-only, 5×50): kv chain 0.0097 → 0.0071 ms (1.36×, −0.11 ms/step), 2-way wave 0.0399 →
-0.0256 (1.56×, −0.57), 8-way wave 0.1341 → 0.0667 (2.01×, −2.69; its bench readback hit a
-`gpuAddress` vs `contents` harness quirk, engine content is the bit-exact evidence). Paired quiet
-battery (pairs 5–7 at the tip): per-token decode −0.17..−0.47 ms/token (−1.0..−1.2 %) on all six
-prompts (code 2302.2→2275.8, doc 2857.9→2826.0, haiku 953.1→942.4), prefill prompt_ms flat
-(150.1→150.0 code, 2484.8→2479.5 doc). Graph 1842→1962 ops (+40 of each new op), 0 unresolved
-bands. kbench: 824 checked, 821 passed, the same 3 pre-existing failures as base (rope_table,
-sample_penalties ×2). Gate PASS `20873e0297eafd33` on `1bdd9bdc`, the rebased tip on `mac/metal` `9a034c2f` (pre-rebase `2488b015c1b3bf13` on `51743799`; build-host, build-mac, smoke-mac). Measured −1.1 % vs the plan's −6..−8 ms/step estimate: in a saturated step the
-removed launches overlap and merging recovers only the queue gaps (120 saw the same). Report
-`docs/reports/122-decode-glue-waves.md`; fork `night/122-decode-glue-waves` pushed; no merge.
+(`ds_norm_rope_store` / op `rmsnorm_rope_roundtrip_store`, issued on the **40 trunk layers** — the
+three DSpark `d_kv_f` chains still issue `kv_f` + `kv_st`) and two GGUF projection waves ride the
+existing `gg_g8_m*` kernel: `gemm_nt_ggml2` (q_a + wkv, one M/K/type, two N — the pair replaces the
+two `q_a()`/`kv_g()` issues at T 2..6) and `gemm_nt_ggml8` (wo_a's eight output groups, per-slot
+a0..a7/b0..b7/y0..y7, issued in `issue_output_groups` at T 2..6), with `gg_check` relaxed to any
+weight operand, `r4d_shape_gemm_nt_ggml2/8` operand descriptions, and the row contracts matched to
+the launchers: M 2..6, the qk256 / qk32 block-size split with its `type` lists, the f32 logical
+weight accepted (`ty == 7`), and the store row's constraints = its band (n_head 1, n a multiple of
+32 ≤ 16384, rot and off even, off + rot <= head_dim, block 32, gptj, fp8_e4m3/ue8m0,
+`block_size` = the cache's shape[2]). **In-repo value check**: `libref` references
+(`ref_gemm_nt_ggml2`, `ref_gemm_nt_ggml8`, `ref_rmsnorm_rope_roundtrip_store` + shape hooks) and
+the new fixture `data/kbench_rows/rec122_glue.rkb` (+ `.md`, ratchets): **64 checked, 64 passed**,
+worst rel_l2 6.821e-04, 6 rows reached (`gemm_nt_ggml2_qk256_bf16`, `gemm_nt_ggml8_qk256_bf16`,
+`rmsnorm_rope_roundtrip_store_bf16` and their `ref_` rows); the two qk32 rows are declared and not
+reached by it (the model's weights are q5_K/q6_K). **Bit-exact**: all six battery prompts' content
+byte-identical to base; bench bytes bitdiff 0 (kv y 0/3072 cache 0/65536; wave 0/7680 + 0/3072;
+wave8 0/49152 with per-slot y). Row bench (M=6, GPU-only, 5×50): kv chain 0.0097 → 0.0071 ms
+(1.36×, 40 trunk layers −0.10 ms/step), 2-way wave 0.0399 → 0.0256 (1.56×, −0.57), 8-way wave 0.1341 → 0.0667
+(2.01×, −2.69). Paired quiet battery (pairs 5–7, base `cafdb79e`): per-token decode −0.17..−0.47
+ms/token (−1.0..−1.2 %) on all six prompts (code 2302.2→2275.8, doc 2857.9→2826.0, haiku
+953.1→942.4), prefill prompt_ms flat (150.1→150.0 code, 2484.8→2479.5 doc). Graph 1842→1962 ops
+(+40 of each new op), 0 unresolved bands. kbench main unchanged: 824 checked, 821 passed, the same
+3 pre-existing failures as base (rope_table, sample_penalties ×2). Gate PASS `<digest>` on
+`<tip>` (see the report); measured −1.1 % vs the plan's −6..−8 ms/step estimate: in a saturated
+step the removed launches overlap and merging recovers only the queue gaps (120 saw the same).
+Report `docs/reports/122-decode-glue-waves.md`; fork `night/122-decode-glue-waves` pushed; no
+merge.

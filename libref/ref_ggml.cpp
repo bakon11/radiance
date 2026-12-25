@@ -69,12 +69,8 @@ extern "C" int ref_ggml_unrelayout(const RadParam* p, int n_p, int operand, cons
  * [N, K] (core/runtime/ctx.cpp: a re-laying kernel derives its own stride), so the row stride is
  * computed here, never read from the operand; [N, row bytes] (a tool holding the stored bytes) is
  * read the same way. */
-static int gemm_ggml_impl(const RadArgs* a, const char* nN, const char* nK) {
-    if (!have(a, 3)) return RAD_E_INVAL;
-    const RadTensor &x = a->t[0], &w = a->t[1], &y = a->t[2];
-    const lq::ggml::PlaneKind* k = kind_of(a->p, a->n_p);
-    const int64_t M = band_rows(x.rank >= 1 ? x.shape[0] : 0, p_int(a, "M", 0));
-    const int64_t N = p_int(a, nN, 0), K = p_int(a, nK, 0);
+static int gemm_ggml_one(const RadTensor& x, const RadTensor& w, const RadTensor& y,
+                         const lq::ggml::PlaneKind* k, int64_t M, int64_t N, int64_t K) {
     if (!k || M <= 0 || N <= 0 || K <= 0 || K % k->block || x.rank != 2 || x.shape[1] != K ||
         y.rank != 2 || y.shape[1] != N || y.shape[0] < M || w.rank != 2 || w.shape[0] != N)
         return RAD_E_SHAPE;
@@ -103,7 +99,47 @@ static int gemm_ggml_impl(const RadArgs* a, const char* nN, const char* nK) {
     return RAD_OK;
 }
 
+static int gemm_ggml_impl(const RadArgs* a, const char* nN, const char* nK) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor &x = a->t[0], &w = a->t[1], &y = a->t[2];
+    const int64_t M = band_rows(x.rank >= 1 ? x.shape[0] : 0, p_int(a, "M", 0));
+    return gemm_ggml_one(x, w, y, kind_of(a->p, a->n_p), M, p_int(a, nN, 0), p_int(a, nK, 0));
+}
+
 int ref_gemm_nt_ggml(const RadArgs* a, RadStream s) { (void)s; return gemm_ggml_impl(a, "N", "K"); }
+
+/* gemm_nt_ggml2: two gemm_nt_ggml of one M, K and type in one launch (operands a, b0, b1, y0, y1;
+ * N0 and N1 rows). Each slice is gemm_ggml_one, the row above's own dot. */
+int ref_gemm_nt_ggml2(const RadArgs* a, RadStream s) {
+    (void)s;
+    if (!have(a, 5)) return RAD_E_INVAL;
+    const RadTensor& x = a->t[0];
+    const int64_t M = band_rows(x.rank >= 1 ? x.shape[0] : 0, p_int(a, "M", 0));
+    const int64_t K = p_int(a, "K", 0);
+    const int64_t Ns[2] = { p_int(a, "N0", 0), p_int(a, "N1", 0) };
+    const lq::ggml::PlaneKind* k = kind_of(a->p, a->n_p);
+    for (int i = 0; i < 2; ++i) {
+        const int rc = gemm_ggml_one(x, a->t[1 + i], a->t[3 + i], k, M, Ns[i], K);
+        if (rc != RAD_OK) return rc;
+    }
+    return RAD_OK;
+}
+
+/* gemm_nt_ggml8: eight gemm_nt_ggml of one M, N, K and type in one launch (operands a0..a7,
+ * b0..b7, y0..y7; N rows a slice). */
+int ref_gemm_nt_ggml8(const RadArgs* a, RadStream s) {
+    (void)s;
+    if (!have(a, 24)) return RAD_E_INVAL;
+    const lq::ggml::PlaneKind* k = kind_of(a->p, a->n_p);
+    const int64_t N = p_int(a, "N", 0), K = p_int(a, "K", 0);
+    for (int i = 0; i < 8; ++i) {
+        const RadTensor& x = a->t[i];
+        const int64_t M = band_rows(x.rank >= 1 ? x.shape[0] : 0, p_int(a, "M", 0));
+        const int rc = gemm_ggml_one(x, a->t[8 + i], a->t[16 + i], k, M, N, K);
+        if (rc != RAD_OK) return rc;
+    }
+    return RAD_OK;
+}
 
 /* logits_gemm over a head in llama.cpp's blocks: gemm_nt_ggml's arithmetic with N and K spelled
  * n_vocab and n_embd, the logits f32 (the head is its own access class, so its own op). */

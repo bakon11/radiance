@@ -502,8 +502,10 @@ int gg_multi2_m(const RadArgs* a, RadStream s) {
     if (M < 2 || M > 6) return RAD_E_SHAPE;
     int ty0 = 0, ty1 = 0;
     long long wl0 = 0, wl1 = 0;
-    if (gg_weight2_m(w0, gt, N0, K, &ty0, &wl0) != RAD_OK || ty0 != gt->t ||
-        gg_weight2_m(w1, gt, N1, K, &ty1, &wl1) != RAD_OK || ty1 != gt->t)
+    /* One kind across the slot: both native blocks of `type`, or both the [N, K] f32 form (ty 7). */
+    if (gg_weight2_m(w0, gt, N0, K, &ty0, &wl0) != RAD_OK ||
+        gg_weight2_m(w1, gt, N1, K, &ty1, &wl1) != RAD_OK || ty1 != ty0 ||
+        (ty0 != gt->t && ty0 != 7))
         return RAD_E_SHAPE;
     if (y0->rank != 2 || y0->dtype != RAD_BF16 || y0->shape[1] != N0 || y0->shape[0] < M ||
         !gg_inner1(y0))
@@ -512,7 +514,7 @@ int gg_multi2_m(const RadArgs* a, RadStream s) {
         !gg_inner1(y1))
         return RAD_E_SHAPE;
     const long long x_ld = M > 1 ? x->stride[0] : K;
-    const long long wrb = K / gt->qk * gt->bb;
+    const long long wrb = ty0 == 7 ? K * 4 : K / gt->qk * gt->bb;
     void* xb = nullptr; int64_t xo = 0;
     void* w0b = nullptr; int64_t w0o = 0;
     void* w1b = nullptr; int64_t w1o = 0;
@@ -531,7 +533,7 @@ int gg_multi2_m(const RadArgs* a, RadStream s) {
     if (!pg) return RAD_E_DEVICE;
     GgG8ArgsM A{};
     A.x_ld = x_ld; A.w_ld = wl0; A.y_ld = y0->stride[0];
-    A.M = M; A.N = 0; A.K = K; A.type = gt->t;
+    A.M = M; A.N = 0; A.K = K; A.type = ty0;
     A.nn[0] = N0; A.yl[0] = y0->stride[0];
     A.nn[1] = N1; A.yl[1] = y1->stride[0];
     A.xp[0] = gg_gpu_addr(xb, xo); A.wp[0] = gg_gpu_addr(w0b, w0o);
@@ -562,16 +564,21 @@ int gg_multi8_m(const RadArgs* a, RadStream s) {
     if (N <= 0 || N > INT_MAX || K <= 0 || K % gt->qk) return RAD_E_SHAPE;
     const int64_t M = xs[0]->shape[0];
     if (M < 2 || M > 6) return RAD_E_SHAPE;
-    const long long x_ld = xs[0]->stride[0], wrb = K / gt->qk * gt->bb;
+    const long long x_ld = xs[0]->stride[0];
     void* xb[8]; int64_t xo[8];
     void* wb[8]; int64_t wo[8];
     void* yb[8]; int64_t yo[8];
-    long long wl = 0, yl = 0;
+    long long wl = 0, wrb = 0, yl = 0;
+    int ty = -1;
     for (int i = 0; i < 8; ++i) {
-        int ty = 0;
+        int tyi = 0;
         long long wli = 0;
-        if (gg_weight2_m(ws[i], gt, N, K, &ty, &wli) != RAD_OK || ty != gt->t) return RAD_E_SHAPE;
-        if (i == 0) wl = wli;
+        /* One kind across the slots: native blocks of `type`, or the [N, K] f32 form (ty 7). */
+        if (gg_weight2_m(ws[i], gt, N, K, &tyi, &wli) != RAD_OK || (tyi != gt->t && tyi != 7) ||
+            (ty >= 0 && tyi != ty))
+            return RAD_E_SHAPE;
+        ty = tyi;
+        if (i == 0) { wl = wli; wrb = tyi == 7 ? K * 4 : K / gt->qk * gt->bb; }
         if (wli != wl) return RAD_E_SHAPE;
         if (xs[i]->rank != 2 || xs[i]->dtype != RAD_BF16 || xs[i]->shape[1] != K ||
             xs[i]->shape[0] != M || xs[i]->stride[0] != x_ld || !gg_inner1(xs[i]))
@@ -591,7 +598,7 @@ int gg_multi8_m(const RadArgs* a, RadStream s) {
     if (!pg) return RAD_E_DEVICE;
     GgG8ArgsM A{};
     A.x_ld = x_ld; A.w_ld = wl; A.y_ld = yl;
-    A.M = M; A.N = 0; A.K = K; A.type = gt->t;
+    A.M = M; A.N = 0; A.K = K; A.type = ty;
     for (int i = 0; i < 8; ++i) {
         A.nn[i] = N; A.yl[i] = yl;
         A.xp[i] = gg_gpu_addr(xb[i], xo[i]); A.wp[i] = gg_gpu_addr(wb[i], wo[i]);

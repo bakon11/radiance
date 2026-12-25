@@ -558,6 +558,10 @@ std::vector<Case> build_cases() {
             const int K = std::strcmp(ty, "q6_K") ? 96 : 256;
             add("gemm_nt_ggml", { HI("M", 4), HI("N", 33), HI("K", K), HS("type", ty),
                                   HS("dtype", dt) });
+            add("gemm_nt_ggml2", { HI("M", 3), HI("K", K), HI("N0", 21), HI("N1", 13),
+                                   HS("type", ty), HS("dtype", dt) });
+            add("gemm_nt_ggml8", { HI("M", 3), HI("N", 21), HI("K", K), HS("type", ty),
+                                   HS("dtype", dt) });
             add("logits_gemm_ggml", { HI("M", 3), HI("n_vocab", 40), HI("n_embd", K),
                                       HS("type", ty),
                                       HS("dtype", dt) });
@@ -694,6 +698,14 @@ std::vector<Case> build_cases() {
     add("rmsnorm_kv_store", { HI("M", 12), HI("n", 128), HI("head_dim", 64),
                               HI("n_head_kv", 1), HI("block_size", 16), HS("kv_dtype", "bf16"),
                               HF("eps", 1e-6), HS("dtype", "bf16") });
+    /* The fused window-key store: the norm, rope and round trip of the row then the kv store of
+     * its halves (one head, gptj, off = head_dim - rot, block 32). */
+    add("rmsnorm_rope_roundtrip_store", { HI("M", 12), HI("n", 128), HF("eps", 1e-6),
+                                          HI("n_head", 1), HI("head_dim", 128), HI("rot", 32),
+                                          HI("off", 96), HS("mode", "gptj"), HI("inverse", 0),
+                                          HI("block", 32), HI("block_size", 16),
+                                          HS("format", "fp8_e4m3"), HS("scale", "ue8m0"),
+                                          HS("dtype", "bf16") });
     /* The streamed store, on one block and one ring slot (ref_shapes.cpp says why); the resident
      * and mirror-only split is built by hand in avx_check_hand.cpp. */
     for (const char* dt : { "i8", "bf16", "fp8_e4m3" }) {

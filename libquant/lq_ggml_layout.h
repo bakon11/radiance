@@ -46,7 +46,10 @@ static inline int ggml_check(const RadParam* p, int n_p, int operand, const RadE
                              const int* sel, int n_planes, const PlaneKind** out) {
     const RadParam* t = rad_param_find(p, n_p, "type");
     const PlaneKind* k = ggml_kind_named(t && t->kind == RAD_P_STR ? t->sval : nullptr);
-    if (operand != 1 || !k || !enc || !sel) return RAD_E_DTYPE;
+    /* Any weight operand: a multi-linear op declares its weights at several operand positions
+     * (gemm_nt_ggml2 at 1 and 2, gemm_nt_ggml8 at 8..15); only the planes and `type` are read. */
+    (void)operand;
+    if (!k || !enc || !sel) return RAD_E_DTYPE;
     const RadEncoding want = encoding_of(k->type);
     if (!rad_enc_equal(enc, &want) || n_planes != want.n_planes) return RAD_E_DTYPE;
     for (int i = 0; i < n_planes; ++i)

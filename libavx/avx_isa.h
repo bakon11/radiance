@@ -93,7 +93,7 @@ int         avx_par_force(int threads);
     X(mla_project)                                                                                \
     X(dsa_score)                                                                                  \
     X(mla_attn)                                                                                   \
-    X(gemm_nt_ggml)         X(moe_gemm_ggml)                                                      \
+    X(gemm_nt_ggml)         X(gemm_nt_ggml2)        X(gemm_nt_ggml8)       X(moe_gemm_ggml)      \
     X(logits_gemm_ggml)     X(embed_lookup_ggml)                                                  \
     X(mhc_mix)              X(mhc_collapse)                                                       \
     X(router_scored_topk)                                                                         \
@@ -143,6 +143,7 @@ int         avx_par_force(int threads);
     X(attn_dense_ref)       X(attn_cross)            X(attn_na3d)           X(table_add)           \
     X(mix_rows)             X(chan_stats)            X(kv_store)            X(kv_store_streamed)   \
     X(kv_resolve)           X(rope)                  X(rmsnorm_kv_store)    X(rope_table)          \
+    X(rmsnorm_rope_roundtrip_store)                                                               \
     X(qk_norm_rope)         X(qsa_block_key)         X(attn_local_rel)       \
     X(qsa_score)            X(qsa_select)           X(qsa_tail_store)       X(qsa_work)           \
     X(sam_attn)             \

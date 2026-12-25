@@ -115,18 +115,31 @@ static const RadConstraint cMetalRmsnorm[] = {
 };
 static const RadConstraint cMetalSwiglu[] = { C_IN("dtype", "bf16") };
 /* Slice 122 decode glue: the two-linear projection wave and the window key's norm, rope, round
- * trip and cache scatter. */
-static const RadConstraint cMetalGgml2[] = {
-    C_GE("M", 1), C_LE("M", 6), C_GE("K", 1), C_GE("N0", 1), C_GE("N1", 1),
-    C_IN("dtype", "bf16"),
+ * trip and cache scatter. The waves split by block size like gemm_nt_ggml's rows: the 256-value
+ * block types with K a multiple of 256, the 32-value ones with K a multiple of 32. */
+static const RadConstraint cMetalGgml2Qk256[] = {
+    C_GE("M", 2), C_LE("M", 6), C_GE("K", 256), C_DIV("K", 256), C_GE("N0", 1), C_GE("N1", 1),
+    C_IN("type", "q5_K q6_K iq2_xxs iq1_s iq3_xxs"), C_IN("dtype", "bf16"),
 };
-static const RadConstraint cMetalGgml8[] = {
-    C_GE("M", 1), C_LE("M", 6), C_GE("K", 1), C_GE("N", 1), C_IN("dtype", "bf16"),
+static const RadConstraint cMetalGgml2Qk32[] = {
+    C_GE("M", 2), C_LE("M", 6), C_GE("K", 32), C_DIV("K", 32), C_GE("N0", 1), C_GE("N1", 1),
+    C_IN("type", "q8_0 iq4_nl"), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cMetalGgml8Qk256[] = {
+    C_GE("M", 2), C_LE("M", 6), C_GE("K", 256), C_DIV("K", 256), C_GE("N", 1),
+    C_IN("type", "q5_K q6_K iq2_xxs iq1_s iq3_xxs"), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalGgml8Qk32[] = {
+    C_GE("M", 2), C_LE("M", 6), C_GE("K", 32), C_DIV("K", 32), C_GE("N", 1),
+    C_IN("type", "q8_0 iq4_nl"), C_IN("dtype", "bf16"),
+};
+/* The launcher's band: one head (n == head_dim), block 32, an even off, gptj, fp8_e4m3/ue8m0. */
 static const RadConstraint cMetalNormRopeStore[] = {
-    C_GE("M", 1), C_GE("n", 1), C_LE("n", 16384), C_GE("n_head", 1), C_GE("head_dim", 2),
-    C_GE("rot", 2), C_DIV("rot", 2), C_GE("off", 0), C_GE("inverse", 0), C_LE("inverse", 1),
-    C_IN("mode", "gptj"), C_EQ("block", 32), C_IN("dtype", "bf16"),
+    C_GE("M", 1), C_EQ("n_head", 1), C_GE("head_dim", 2), C_GE("rot", 2),
+    C_DIV("rot", 2), C_GE("off", 0), C_DIV("off", 2), C_GE("inverse", 0), C_LE("inverse", 1),
+    C_IN("mode", "gptj"), C_EQ("block", 32), C_GE("block_size", 1), C_GE("n", 32),
+    C_LE("n", 16384), C_DIV("n", 32), C_IN("format", "fp8_e4m3"), C_IN("scale", "ue8m0"),
+    C_IN("dtype", "bf16"),
 };
 /* Slice 83 DSpark proposal row: f32 top-R, exact per-row selection as libref. */
 static const RadConstraint cMetalRowTopkF32[] = {
@@ -373,23 +386,36 @@ static const RadKernelInfo kKernels[] = {
         "bf16 A / W / C, f32 accumulate",
         R4D_PRIO_ONLY, cMetalGemmNt, r4d_rad_gemm_nt_bf16, nullptr, nullptr, nullptr,
         r4d_shape_gemm_nt),
-    ROW_DEV_NOTUNE("gemm_nt_ggml2_bf16", "gemm_nt_ggml2", "gemm",
-        "two gemm_nt_ggml of one M, K and type in one launch, each slice its own N",
-        "M 2..6, K a ggml block multiple; each N a row count (N0, N1); bf16 out",
-        "bf16 a and y0/y1, GGUF blocks or the float logical form",
-        R4D_PRIO_ONLY, cMetalGgml2, r4d_rad_gemm_nt_ggml2, nullptr,
+    ROW_DEV_NOTUNE("gemm_nt_ggml2_qk256_bf16", "gemm_nt_ggml2", "gemm",
+        "two gemm_nt_ggml of one M, K and type in one launch, each slice its own N, over the 256-value block types",
+        "M 2..6, K a multiple of 256; N0, N1 row counts; bf16 out",
+        "bf16 a and y0/y1; q5_K, q6_K, iq2_xxs, iq1_s or iq3_xxs blocks, or the f32 logical form",
+        R4D_PRIO_ONLY, cMetalGgml2Qk256, r4d_rad_gemm_nt_ggml2, nullptr,
         r4d_ds41_ggml_layout, r4d_ds41_ggml_relayout, r4d_shape_gemm_nt_ggml2,
         r4d_ds41_ggml_unrelayout),
-    ROW_DEV_NOTUNE("gemm_nt_ggml8_bf16", "gemm_nt_ggml8", "gemm",
-        "eight gemm_nt_ggml of one M, N, K and type in one launch, each slice its own a, w and y",
-        "M 2..6, K a ggml block multiple; N rows a slice (8 slices); bf16 out",
-        "bf16 a0..a7 and y0..y7, GGUF blocks or the float logical form",
-        R4D_PRIO_ONLY, cMetalGgml8, r4d_rad_gemm_nt_ggml8, nullptr,
+    ROW_DEV_NOTUNE("gemm_nt_ggml2_qk32_bf16", "gemm_nt_ggml2", "gemm",
+        "gemm_nt_ggml2 over the 32-value block types", "M 2..6, K a multiple of 32; N0, N1 row counts; bf16 out",
+        "bf16 a and y0/y1; q8_0 or iq4_nl blocks, or the f32 logical form",
+        R4D_PRIO_ONLY, cMetalGgml2Qk32, r4d_rad_gemm_nt_ggml2, nullptr,
+        r4d_ds41_ggml_layout, r4d_ds41_ggml_relayout, r4d_shape_gemm_nt_ggml2,
+        r4d_ds41_ggml_unrelayout),
+    ROW_DEV_NOTUNE("gemm_nt_ggml8_qk256_bf16", "gemm_nt_ggml8", "gemm",
+        "eight gemm_nt_ggml of one M, N, K and type in one launch, each slice its own a, w and y, over the 256-value block types",
+        "M 2..6, K a multiple of 256; N rows a slice, 8 slices; bf16 out",
+        "bf16 a0..a7 and y0..y7; q5_K, q6_K, iq2_xxs, iq1_s or iq3_xxs blocks, or the f32 logical form",
+        R4D_PRIO_ONLY, cMetalGgml8Qk256, r4d_rad_gemm_nt_ggml8, nullptr,
+        r4d_ds41_ggml_layout, r4d_ds41_ggml_relayout, r4d_shape_gemm_nt_ggml8,
+        r4d_ds41_ggml_unrelayout),
+    ROW_DEV_NOTUNE("gemm_nt_ggml8_qk32_bf16", "gemm_nt_ggml8", "gemm",
+        "gemm_nt_ggml8 over the 32-value block types",
+        "M 2..6, K a multiple of 32; N rows a slice, 8 slices; bf16 out",
+        "bf16 a0..a7 and y0..y7; q8_0 or iq4_nl blocks, or the f32 logical form",
+        R4D_PRIO_ONLY, cMetalGgml8Qk32, r4d_rad_gemm_nt_ggml8, nullptr,
         r4d_ds41_ggml_layout, r4d_ds41_ggml_relayout, r4d_shape_gemm_nt_ggml8,
         r4d_ds41_ggml_unrelayout),
     ROW_DEV_NOTUNE("rmsnorm_rope_roundtrip_store_bf16", "rmsnorm_rope_roundtrip_store", "norm",
         "rmsnorm_rope_roundtrip then kv_store of the row it wrote, in one launch",
-        "any M, n <= 16384; block 32, gptj, one head, even head_dim and off; the cache's block_size is its shape[2]",
+        "any M; n_head 1 (head_dim == n), n a multiple of 32 <= 16384, rot and off even with off + rot <= head_dim, block 32, gptj, fp8_e4m3/ue8m0; the cache's block_size is its shape[2]",
         "bf16 x, y and cache, f32 or bf16 w, f32 cos_sin, i32 positions and slot_mapping",
         R4D_PRIO_ONLY, cMetalNormRopeStore, r4d_rad_rmsnorm_rope_roundtrip_store, nullptr,
         nullptr, nullptr, nullptr),

@@ -221,6 +221,7 @@ REF_OP_DECL(ref_chan_stats);
 REF_OP_DECL(ref_sam_attn);
 REF_OP_DECL(ref_kv_store);
 REF_OP_DECL(ref_rmsnorm_kv_store);
+REF_OP_DECL(ref_rmsnorm_rope_roundtrip_store);
 /* the store of a streamed group: the host mirror always, the ring slot when the block is
  * resident */
 REF_OP_DECL(ref_kv_store_streamed);
@@ -245,6 +246,8 @@ static inline int64_t ref_keep_words(int64_t width, int64_t block) {
 REF_OP_DECL(ref_entry_store);
 #ifdef REF_HAVE_GGML
 REF_OP_DECL(ref_gemm_nt_ggml);
+REF_OP_DECL(ref_gemm_nt_ggml2);
+REF_OP_DECL(ref_gemm_nt_ggml8);
 REF_OP_DECL(ref_moe_gemm_ggml);
 REF_OP_DECL(ref_logits_gemm_ggml);
 REF_OP_DECL(ref_embed_lookup_ggml);

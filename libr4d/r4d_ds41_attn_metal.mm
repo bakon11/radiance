@@ -881,8 +881,10 @@ int norm_rope_store_m(const RadArgs* a, RadStream s) {
     if (block < 1 || n % block) return RAD_E_SHAPE;
     if (!(r.gptj && r.hd == n && (r.hd & 1) == 0 && (r.off & 1) == 0 && block == 32))
         return RAD_E_SHAPE;
+    const long long bs = r4d_geti_or(a, "block_size", 0);
     if (kv->rank != 4 || kv->shape[1] != 1 || kv->shape[2] < 1 || kv->shape[2] > 65535 ||
-        kv->shape[3] < n || kv->stride[3] != 1 || sm->rank != 1 || rad_tensor_numel(sm) != M)
+        kv->shape[2] != bs || kv->shape[3] < n || kv->stride[3] != 1 || sm->rank != 1 ||
+        rad_tensor_numel(sm) != M)
         return RAD_E_SHAPE;
     const float eps = (float)r4d_getf(a, "eps", 1e-6), wadd = (float)r4d_getf(a, "wadd", 0.0);
     const float mult = (float)r4d_getf(a, "mult", 1.0);

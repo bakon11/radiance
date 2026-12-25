@@ -360,7 +360,7 @@ static const RadParamSpec kRadSp_307[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_
 /* Slice 122: two GGUF linears of one M, K and type in one launch, and the window key's norm, rope,
  * round trip and cache scatter in one launch (DeepSeek-V4.1 decode glue). */
 static const RadParamSpec kRadSp_gemm_nt_ggml2[] = { RAD_SP_I("M"), RAD_SP_I("K"), RAD_SP_I("N0"), RAD_SP_I("N1"), RAD_SP_S("type"), RAD_SP_S("dtype") };
-static const RadParamSpec kRadSp_norm_rope_store[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_F("eps"), RAD_SP_I("n_head"), RAD_SP_I("head_dim"), RAD_SP_I("rot"), RAD_SP_I("off"), RAD_SP_S("mode"), RAD_SP_I("inverse"), RAD_SP_I("block"), RAD_SP_S("format"), RAD_SP_S("scale"), RAD_SP_S("dtype"), RAD_SP_FO("wadd"), RAD_SP_FO("mult") };
+static const RadParamSpec kRadSp_norm_rope_store[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_F("eps"), RAD_SP_I("n_head"), RAD_SP_I("head_dim"), RAD_SP_I("rot"), RAD_SP_I("off"), RAD_SP_S("mode"), RAD_SP_I("inverse"), RAD_SP_I("block"), RAD_SP_I("block_size"), RAD_SP_S("format"), RAD_SP_S("scale"), RAD_SP_S("dtype"), RAD_SP_FO("wadd"), RAD_SP_FO("mult") };
 static const RadParamSpec kRadSp_gemm_nt_ggml8[] = { RAD_SP_I("M"), RAD_SP_I("K"), RAD_SP_I("N"), RAD_SP_S("type"), RAD_SP_S("dtype") };
 
 static const RadOperandSpec kRadSo_0[] = { RAD_SO_IN("a"), RAD_SO_IN("b"), RAD_SO_OUT("y") };

@@ -1073,7 +1073,7 @@ static rad_op ggml_wave2(RadBuilder* b, const Model& m, int64_t rows, rad_buf x,
     if (t0 == m.wty.end() || t1 == m.wty.end() || t0->second != t1->second) return 0;
     if (rows < 2) return 0;
     return op(b, "gemm_nt_ggml2",
-              { RAD_RANGE("M", 1, std::min<int64_t>(rows, 6)), RAD_INT("K", m.c.n_embd),
+              { RAD_RANGE("M", 2, std::min<int64_t>(rows, 6)), RAD_INT("K", m.c.n_embd),
                 RAD_INT("N0", n0), RAD_INT("N1", n1), RAD_STR("type", t0->second),
                 RAD_STR("dtype", m.g.dtype) },
               { w0, w1 }, { x }, { y0, y1 });
@@ -1090,7 +1090,7 @@ static rad_op ggml_wave8(RadBuilder* b, Model& m, int64_t rows, int64_t gd,
         if (tj == m.wty.end() || tj->second != t0->second) return 0;
     }
     return op(b, "gemm_nt_ggml8",
-              { RAD_RANGE("M", 1, std::min<int64_t>(rows, 6)), RAD_INT("K", gd), RAD_INT("N", orank),
+              { RAD_RANGE("M", 2, std::min<int64_t>(rows, 6)), RAD_INT("K", gd), RAD_INT("N", orank),
                 RAD_STR("type", t0->second), RAD_STR("dtype", m.g.dtype) },
               w, { x }, { y });
 }
@@ -1107,7 +1107,8 @@ static rad_op kv_store_rt(RadBuilder* b, const Model& m, int64_t rows, rad_op kv
                  { RAD_RANGE("M", m_lo(rows), rows), RAD_INT("n", n), RAD_F64("eps", m.c.eps),
                    RAD_INT("n_head", 1), RAD_INT("head_dim", n), RAD_INT("rot", m.c.rope),
                    RAD_INT("off", off), RAD_STR("mode", "gptj"), RAD_INT("inverse", 0),
-                   RAD_INT("block", 32), RAD_STR("format", "fp8_e4m3"), RAD_STR("scale", "ue8m0"),
+                   RAD_INT("block", 32), RAD_INT("block_size", 16), RAD_STR("format", "fp8_e4m3"),
+                   RAD_STR("scale", "ue8m0"),
                    RAD_STR("dtype", "bf16") },
                  { w }, { x, cs }, { y });
 }

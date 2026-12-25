@@ -39,7 +39,8 @@ extern "C" int r4d_shape_gemm_nt_ggml2(const RadParam* p, int n_p, int operand, 
     const int64_t blk = ds41_ggml_block(p, n_p);
     const int64_t M = pi(p, n_p, "M"), N0 = pi(p, n_p, "N0"), N1 = pi(p, n_p, "N1"),
                   K = pi(p, n_p, "K");
-    if (blk <= 0 || M <= 0 || N0 <= 0 || N1 <= 0 || K <= 0 || K % blk) return RAD_E_UNSUPPORTED;
+    if (blk <= 0 || M < 2 || M > 6 || N0 <= 0 || N1 <= 0 || K <= 0 || K % blk)
+        return RAD_E_UNSUPPORTED;
     const uint32_t D = dt_act(p, n_p, "dtype");
     const RadOpdDesc l[] = {
         opd(D, M, K),                       /* a */
@@ -55,7 +56,7 @@ extern "C" int r4d_shape_gemm_nt_ggml2(const RadParam* p, int n_p, int operand, 
 extern "C" int r4d_shape_gemm_nt_ggml8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t blk = ds41_ggml_block(p, n_p);
     const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"), K = pi(p, n_p, "K");
-    if (blk <= 0 || M <= 0 || N <= 0 || K <= 0 || K % blk) return RAD_E_UNSUPPORTED;
+    if (blk <= 0 || M < 2 || M > 6 || N <= 0 || K <= 0 || K % blk) return RAD_E_UNSUPPORTED;
     const uint32_t D = dt_act(p, n_p, "dtype");
     const RadOpdDesc l[] = {
         opd(D, M, K), opd(D, M, K), opd(D, M, K), opd(D, M, K),      /* a0..a3 */

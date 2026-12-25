@@ -3401,6 +3401,7 @@ TEST(op_vocabulary) {
         "lora_shrink", "lora_expand", "lora_expand_mm",
         "grid_embed_aa", "grid_embed_cpe", "grid_embed_hw", "grid_embed_pad", "window_order", "posemb_resample",
         "attn_paged", "attn_dense", "attn_dense_rope", "kv_store", "rmsnorm_kv_store", "kv_store_streamed",
+        "rmsnorm_rope_roundtrip_store",
         "rope", "rope_table",
         "attn_paged_sink", "attn_paged_rel",
         "qk_norm_rope", "qsa_block_key",
@@ -3505,7 +3506,8 @@ TEST(op_vocabulary) {
         "relu2_clamped_quant_fp8", "relu2_clamped_had_quant_i8g",
         "wres_read_had_quant_i8g", "gdp_gate_norm_had_quant_i8g",
         /* The GEMMs and the gather over llama.cpp's native blocks (a GGUF's own block types). */
-        "gemm_nt_ggml", "moe_gemm_ggml", "logits_gemm_ggml", "embed_lookup_ggml",
+        "gemm_nt_ggml", "gemm_nt_ggml2", "gemm_nt_ggml8", "moe_gemm_ggml", "logits_gemm_ggml",
+        "embed_lookup_ggml",
         /* ERNIE-5.5 HCA & VHA ops. */
         "vha_postmix", "vha_postmix_partial", "vha_postmix_finish", "hca_compress", "hca_attn",
         /* ERNIE-5.5 DSA & Sparse MLA ops. */
@@ -15933,6 +15935,10 @@ std::vector<Geo> geometries() {
         G("gemm_nt_multi", "M", 3, a.i("M", R).i("K", 40).i("N0", 16).i("N1", 12)
                                     .s("dtype", "f32").i("src1", 1)),
         G("gemm_nt_ggml", "M", 3, a.i("M", R).i("N", 5).i("K", 64).s("type", "q8_0").s("dtype", "bf16")),
+        G("gemm_nt_ggml2", "M", 3, a.i("M", R).i("K", 64).i("N0", 5).i("N1", 3)
+                                     .s("type", "q8_0").s("dtype", "bf16")),
+        G("gemm_nt_ggml8", "M", 3, a.i("M", R).i("N", 5).i("K", 64)
+                                     .s("type", "q8_0").s("dtype", "bf16")),
         G("gemm_nt_bias", "M", 3, a.i("M", R).i("N", 20).i("K", 40).s("dtype", "f32")),
         G("gemm_nt_q", "M", 3, a.i("M", R).i("N", 20).i("K", 256).i("group", 128).s("dtype", "fp8a8")),
         G("gemm_nt_q_bias", "M", 3, a.i("M", R).i("N", 20).i("K", 256).i("group", 128)
@@ -15972,6 +15978,10 @@ std::vector<Geo> geometries() {
         G("rmsnorm_kv_store", "M", 3, a.i("M", R).i("n", 16).i("head_dim", 8)
                                       .i("n_head_kv", 1).i("block_size", 4).d("eps", 1e-6)
                                       .s("dtype", "bf16").s("kv_dtype", "f32")),
+        G("rmsnorm_rope_roundtrip_store", "M", 3,
+          a.i("M", R).i("n", 32).i("eps", 1e-6).i("n_head", 1).i("head_dim", 32).i("rot", 8)
+           .i("off", 24).s("mode", "gptj").i("inverse", 0).i("block", 32).i("block_size", 4)
+           .s("format", "fp8_e4m3").s("scale", "ue8m0").s("dtype", "bf16")),
         G("kv_store_streamed", "M", 3,
           a.i("M", R).i("head_dim", 8).i("n_head_kv", 2).i("block_size", 8)
            .s("kv_dtype", "i8")),
@@ -15999,6 +16009,10 @@ std::vector<Geo> geometries() {
         G("entry_store", "M", 3, a.i("M", R).i("n", 8).i("block_size", 2).s("dtype", "bf16")),
         G("token_map", "M", 3, a.i("M", R).i("n_vocab", 11)),
         G("gemm_nt_ggml", "M", 3, a.i("M", R).i("N", 5).i("K", 64).s("type", "q8_0").s("dtype", "bf16")),
+        G("gemm_nt_ggml2", "M", 3, a.i("M", R).i("K", 64).i("N0", 5).i("N1", 3)
+                                     .s("type", "q8_0").s("dtype", "bf16")),
+        G("gemm_nt_ggml8", "M", 3, a.i("M", R).i("N", 5).i("K", 64)
+                                     .s("type", "q8_0").s("dtype", "bf16")),
         G("stream_gate_add", "M", 3, a.i("M", R).i("n", 8).i("hc", 4).d("eps", 1e-6).d("gate_eps", 1e-6)
                                      .s("dtype", "bf16")),
         G("ds41_rope_rows", "M", 3, a.i("M", R).i("n_head", 2).i("head_dim", 12).i("rot", 8).i("off", 4)

@@ -84,13 +84,9 @@ void product(const Mat& ma, const Mat& mb, const RadTensor& w, const GgmlDec* de
     }
 }
 
-/* gemm_nt_ggml with N and K under their own names (logits_gemm_ggml's n_vocab and n_embd). */
-int gemm_ggml_impl(const RadArgs* a, const char* nN, const char* nK) {
-    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
-    const RadTensor &x = a->t[0], &w = a->t[1], &y = a->t[2];
-    const lq::ggml::PlaneKind* k = kind_of(a);
-    const int64_t M = band_rows(x.rank >= 1 ? x.shape[0] : 0, p_int(a, "M", 0));
-    const int64_t N = p_int(a, nN, 0), K = p_int(a, nK, 0);
+/* One gemm_nt_ggml of x [M, K], w [N, K] (native blocks or the f32 logical form) and y [M, N]. */
+int gemm_ggml_slice(const RadTensor& x, const RadTensor& w, const RadTensor& y,
+                    const lq::ggml::PlaneKind* k, int64_t M, int64_t N, int64_t K) {
     if (!k || M <= 0 || N <= 0 || K <= 0 || K % k->block || x.rank != 2 || x.shape[1] != K ||
         y.rank != 2 || y.shape[1] != N || y.shape[0] < M || w.rank != 2 || w.shape[0] != N)
         return RAD_E_SHAPE;
@@ -106,9 +102,45 @@ int gemm_ggml_impl(const RadArgs* a, const char* nN, const char* nK) {
     return RAD_OK;
 }
 
+/* gemm_nt_ggml with N and K under their own names (logits_gemm_ggml's n_vocab and n_embd). */
+int gemm_ggml_impl(const RadArgs* a, const char* nN, const char* nK) {
+    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
+    const RadTensor& x = a->t[0];
+    const int64_t M = band_rows(x.rank >= 1 ? x.shape[0] : 0, p_int(a, "M", 0));
+    return gemm_ggml_slice(x, a->t[1], a->t[2], kind_of(a), M, p_int(a, nN, 0), p_int(a, nK, 0));
+}
+
 }  // namespace
 
 AVX_KERNEL(gemm_nt_ggml) { return gemm_ggml_impl(a, "N", "K"); }
+
+/* gemm_nt_ggml2 / gemm_nt_ggml8: two / eight gemm_nt_ggml of one M, K and type in one launch
+ * (libref's ref_gemm_nt_ggml2 / ref_gemm_nt_ggml8: each slice gemm_ggml_slice). */
+AVX_KERNEL(gemm_nt_ggml2) {
+    if (!rad_args_have(a, 5)) return RAD_E_INVAL;
+    const lq::ggml::PlaneKind* k = kind_of(a);
+    const int64_t M = band_rows(a->t[0].rank >= 1 ? a->t[0].shape[0] : 0, p_int(a, "M", 0));
+    const int64_t K = p_int(a, "K", 0);
+    const int64_t Ns[2] = { p_int(a, "N0", 0), p_int(a, "N1", 0) };
+    for (int i = 0; i < 2; ++i) {
+        const int rc = gemm_ggml_slice(a->t[0], a->t[1 + i], a->t[3 + i], k, M, Ns[i], K);
+        if (rc != RAD_OK) return rc;
+    }
+    return RAD_OK;
+}
+
+AVX_KERNEL(gemm_nt_ggml8) {
+    if (!rad_args_have(a, 24)) return RAD_E_INVAL;
+    const lq::ggml::PlaneKind* k = kind_of(a);
+    const int64_t N = p_int(a, "N", 0), K = p_int(a, "K", 0);
+    for (int i = 0; i < 8; ++i) {
+        const RadTensor& x = a->t[i];
+        const int64_t M = band_rows(x.rank >= 1 ? x.shape[0] : 0, p_int(a, "M", 0));
+        const int rc = gemm_ggml_slice(x, a->t[8 + i], a->t[16 + i], k, M, N, K);
+        if (rc != RAD_OK) return rc;
+    }
+    return RAD_OK;
+}
 
 /* logits_gemm over a head in llama.cpp's blocks: gemm_nt_ggml with N and K spelled n_vocab and
  * n_embd, the logits f32. */
@@ -255,6 +287,8 @@ AVX_KERNEL(moe_gemm_ggml) {
 #else  /* !AVX_HAVE_GGML: the ops have no row (avx_registry.cpp), so these never run. */
 
 AVX_KERNEL(gemm_nt_ggml)      { (void)a; return RAD_E_UNSUPPORTED; }
+AVX_KERNEL(gemm_nt_ggml2)     { (void)a; return RAD_E_UNSUPPORTED; }
+AVX_KERNEL(gemm_nt_ggml8)     { (void)a; return RAD_E_UNSUPPORTED; }
 AVX_KERNEL(logits_gemm_ggml)  { (void)a; return RAD_E_UNSUPPORTED; }
 AVX_KERNEL(embed_lookup_ggml) { (void)a; return RAD_E_UNSUPPORTED; }
 AVX_KERNEL(moe_gemm_ggml)     { (void)a; return RAD_E_UNSUPPORTED; }

@@ -1483,6 +1483,92 @@ AVX_KERNEL(rmsnorm_kv_store) {
     return avx_table_live()->kv_store(&sa, nullptr);
 }
 
+/* ------------------------------------------------------------------ rmsnorm_rope_roundtrip_store */
+/* The four unfused calls' own kernels in order (libref/ref_attn.cpp,
+ * ref_rmsnorm_rope_roundtrip_store): rmsnorm into y, rope_rows over y, quant_roundtrip of y, and
+ * kv_store of the row's two halves (first n/2 words k, second v). y and the cache bytes are what
+ * the unfused chain writes. */
+AVX_KERNEL(rmsnorm_rope_roundtrip_store) {
+    if (!a || !a->t || a->n_t < 7) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *w = &a->t[1], *y = &a->t[2], *cs = &a->t[3], *pos = &a->t[4],
+                    *sm = &a->t[5], *kv = &a->t[6];
+    const int64_t n = p_int(a, "n", 0), nh = p_int(a, "n_head", 0), hd = p_int(a, "head_dim", 0);
+    const int64_t bs = p_int(a, "block_size", kv->rank == 4 ? kv->shape[2] : 0);
+    if (!x->data || !w->data || !y->data || !cs->data || !pos->data || !sm->data || !kv->data)
+        return RAD_E_INVAL;
+    if (n <= 0 || nh <= 0 || hd <= 0 || n != nh * hd || bs <= 0 || x->rank != 2 ||
+        x->shape[0] < 1 || x->shape[1] != n || y->rank != 2 || y->shape[0] != x->shape[0] ||
+        y->shape[1] != n)
+        return RAD_E_SHAPE;
+    const int64_t M = x->shape[0];
+    const char* dt = p_str(a, "dtype", "bf16");
+    const AvxKernelTable* t = avx_table_live();
+
+    const RadParam np[] = { RAD_INT("M", M), RAD_INT("n", n),
+                            RAD_F64("eps", p_f32(a, "eps", 1e-6f)),
+                            RAD_F64("wadd", p_f32(a, "wadd", 0.0f)),
+                            RAD_F64("mult", p_f32(a, "mult", 1.0f)),
+                            RAD_STR("dtype", dt) };
+    const RadTensor nt[] = { *x, *w, *y };
+    RadArgs na{};
+    na.t = nt;
+    na.n_t = 3;
+    na.p = np;
+    na.n_p = (int)(sizeof np / sizeof np[0]);
+    na.rank = a->rank;
+    na.world_size = a->world_size;
+    int rc = t->rmsnorm(&na, nullptr);
+    if (rc < 0) return rc;
+
+    const RadParam rp[] = { RAD_INT("M", M), RAD_INT("n_head", nh), RAD_INT("head_dim", hd),
+                            RAD_INT("rot", p_int(a, "rot", 0)),
+                            RAD_INT("off", p_int(a, "off", -1)),
+                            RAD_STR("mode", p_str(a, "mode", "")),
+                            RAD_INT("inverse", p_int(a, "inverse", -1)),
+                            RAD_STR("dtype", dt) };
+    const RadTensor rt[] = { *y, *cs, *pos };
+    RadArgs ra{};
+    ra.t = rt;
+    ra.n_t = 3;
+    ra.p = rp;
+    ra.n_p = (int)(sizeof rp / sizeof rp[0]);
+    rc = t->rope_rows(&ra, nullptr);
+    if (rc < 0) return rc;
+
+    const RadParam qp[] = { RAD_INT("n", n), RAD_INT("block", p_int(a, "block", 0)),
+                            RAD_STR("format", p_str(a, "format", "")),
+                            RAD_STR("scale", p_str(a, "scale", "")) };
+    const RadTensor qt[] = { *y };
+    RadArgs qa{};
+    qa.t = qt;
+    qa.n_t = 1;
+    qa.p = qp;
+    qa.n_p = (int)(sizeof qp / sizeof qp[0]);
+    rc = t->quant_roundtrip(&qa, nullptr);
+    if (rc < 0) return rc;
+
+    const int64_t kvd = n / 2;
+    RadTensor k = *y, v = *y;
+    k.rank = v.rank = 2;
+    k.shape[0] = v.shape[0] = M;
+    k.shape[1] = v.shape[1] = kvd;
+    k.stride[0] = v.stride[0] = y->stride[0];
+    k.stride[1] = v.stride[1] = 1;
+    v.data = (uint8_t*)y->data + rad_dtype_bytes(y->dtype, kvd);
+    const RadParam sp[] = { RAD_INT("M", M), RAD_INT("head_dim", kvd), RAD_INT("n_head_kv", 1),
+                            RAD_INT("block_size", bs), RAD_STR("kv_dtype", "bf16"),
+                            RAD_F64("k_scale", 1.0f), RAD_F64("v_scale", 1.0f) };
+    const RadTensor st[] = { k, v, *sm, *kv };
+    RadArgs sa{};
+    sa.t = st;
+    sa.n_t = 4;
+    sa.p = sp;
+    sa.n_p = (int)(sizeof sp / sizeof sp[0]);
+    sa.rank = a->rank;
+    sa.world_size = a->world_size;
+    return t->kv_store(&sa, nullptr);
+}
+
 /* ------------------------------------------------------------------ kv_store_streamed */
 /* kv_store for a streamed group (libref/ref_attn.cpp, ref_kv_store_streamed): `host` written
  * always, `kv_cache[res[block]]` only where the block is resident. Both planes are the same paged
