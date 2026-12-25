@@ -297,6 +297,19 @@ static bool is_mat_s(const RadTensor* t, uint32_t dt, int64_t rows, int64_t cols
 }
 
 /* ---------------------------------------------------------------- index_score */
+/* Slice 129: the 8-part cap left decode rows (M <= 16) on 8 of 80 cores. The row bench
+ * (M=1 245k: 2.59 -> 0.34 ms/call; M=4 130k: 1.41 -> 0.50) splits up to 128 parts; every
+ * column is still written by one part, so the score is bit-equal. RADIANCE_INDEX_SCORE_SPLIT=N
+ * caps the parts (8 = slice 125's grid): the same-binary A/B and rollback. */
+static int index_score_parts_cap() {
+    static const int cap = [] {
+        const char* e = std::getenv("RADIANCE_INDEX_SCORE_SPLIT");
+        const int v = (e && *e) ? std::atoi(e) : 128;
+        return (v >= 1 && v <= 128) ? v : 128;
+    }();
+    return cap;
+}
+
 int index_score_m(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 7 || !a->t) return RAD_E_INVAL;
     const RadTensor *q = r4d_opt(a, 0), *w = r4d_opt(a, 1), *kc = r4d_opt(a, 2),
@@ -358,10 +371,16 @@ int index_score_m(const RadArgs* a, RadStream s) {
     args.kf8 = kf8 ? 1 : 0; args.wscale = wscale;
     /* Split each row's reach over extra threadgroups (grid.y): few rows (decode) and the prefill
      * runs' 256-row plane alike, so the reach is shared while the grid has headroom. Every column
-     * is written by one part, so the score is the single-group kernel's bit for bit. */
+     * is written by one part, so the score is the single-group kernel's bit for bit. 128 parts
+     * (was 8) via index_score_parts_cap() above; keep at least 64 columns a part so short
+     * contexts do not pay more setup than work. */
     const uint32_t M = (uint32_t)sc->shape[0];
+    const int cap = index_score_parts_cap();
     const int want = M > 0 ? (int)(2048 / M) : 1;
-    const int parts = (M > 0) ? (want > 8 ? 8 : want < 1 ? 1 : want) : 1;
+    const int cols = (int)(sc->shape[1] / 64);
+    int parts = want < cap ? want : cap;
+    if (parts > cols) parts = cols;
+    if (parts < 1) parts = 1;
     args.parts = parts;
     return mrun(P_SCORE, "index_score", s, bufs, offs, 7, &args, sizeof args, true, M,
                 (uint32_t)parts, 256);

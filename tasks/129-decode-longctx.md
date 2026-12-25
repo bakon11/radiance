@@ -1,7 +1,36 @@
 # 129 — decode at long context: profile it, then cut the family that grows
 
-**Status:** open
+**Status:** done
 **Size:** L · **Base:** `mac/metal` @ `a7196c0c` (128 merged) · **Branch:** `night/129-decode-longctx`
+
+## Result
+
+Quiet `:8020` family profile (daily config, `profile-ops: true`, `RADIANCE_PROFILE_EVERY=1`,
+shared-prefix prompts 22 081 / 64 081 / 130 099 tok, `max_tokens 8`) on the branch build = step
+**55.4 / 59.6 / 67.4 ms** spec ON, **46.9 / 48.9 / 55.0 ms** spec OFF. The only ctx-growing family
+is the **indexer**: `index_score` **0.90 → 3.33 → 7.21 ms/step** (0.112/0.416/0.902 ms/call × 8
+= 1.6 → 5.6 → 10.7 % of the spec-ON step; spec OFF 1.18 → 3.49 → 7.49 ms = 13.6 % at 130k),
+`index_topk` 0.74 → 1.85 → 3.70 ms (0.093/0.231/0.462 × 8; spec OFF 3.84 ms) and
+`index_candidates` 0.17 → 0.26 → 0.41 ms — indexer subtotal **3.3 → 9.1 → 16.8 %** of the step
+spec ON (4.5 → 11.5 → 21.3 % spec OFF). Everything else is flat: `moe_gemm_ggml_gated`
+7.28 → 7.76, `gemm_nt_ggml` 4.77 → 4.78, `attn_sparse_sink` 2.94 → 3.13, `moe_gemm_ggml`
+3.67 → 4.19, `logits`/`mhc_mix`/`moe_gemm_q` ±2 %; `embed_lookup_planes` host row is noise
+(2.56 → 4.06 spec ON, 1.06 → 0.98 spec OFF). Spec depth (verify M=4 vs plain M=1) does not
+multiply the indexer per call (row bench M=4 1.407 vs M=1 1.431 ms/call at 130k parts=8; engine
+indexer 11.33 spec ON vs 11.74 spec OFF at 130k); it multiplies the other rows (+11.1 ms profiled
+step at 130k, paid back at ≥2 tok/step). Long point 244 970 tok single client (unprofiled spec
+ON) = **58.3 ms/step** (2.67 tok/step, draft 5/9 accepted) and **51.9 ms/step** on the full-cache
+repeat — no 220–248k cliff, so the live 8.90 s step is not single-client ctx scaling.
+**Landed lever:** `libr4d/r4d_ds41_attn_metal.mm` `index_score_m` grid.y parts cap **8 → 128**
+(+ `parts <= C/64` for short ctx; `RADIANCE_INDEX_SCORE_SPLIT=8` = rollback/A-B arm), kernel
+unchanged and bit-equal. Row bench M=1 130k **1.431 → 0.252 ms/call (5.7×)**, M=4 130k
+**1.407 → 0.499 (2.8×)**, M=1 245k 2.594 → 0.339 (7.7×); 0 differing floats over ~2.15e9
+comparisons; `rec74 --op index` 10/10 exact both arms; main five 276/275 (pre-existing
+`rec74 mhc_mix hc=8` exact fail), rec93b 16/16, rec97 4/4. Same-binary quiet A/B (split 8 →
+128): profiled spec-ON step 55.4 → 55.0 / 59.6 → 56.6 / 67.4 → **61.9 ms**; unprofiled spec-ON
+46.2 → 43.8 / 53.7 → 51.2 / 62.4 → **55.0 ms (−11.9 % at 130k)**; profiled spec-OFF 46.9 → 44.6 /
+48.9 → 45.7 / 55.0 → **48.6 ms (−11.6 %)**; prefill unchanged. Report
+`docs/reports/129-decode-longctx.md`; gate PASS; fork `night/129-decode-longctx`; no merge.
 
 ## What
 
