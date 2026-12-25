@@ -63,7 +63,7 @@ slots so `old` = grid.y 1 and `new` = grid.y 8):
 | 112 849 | 25.515 | 20.806 | 1.23× | " |
 
 Decode shape (M=6, same bench): 22k 0.408 ms, 112k 3.04 ms per call (parts 8 as before).
-kbench `rec74 --op index` exact on the rebuilt Mac tree (below).
+kbench `rec74 --op index`: 10/10 exact, diff 0.000, on the rebuilt Mac tree.
 
 ## 3. Scheduler: `--prefill-interleave auto` floor
 
@@ -83,7 +83,7 @@ Probe `~/m125_probe.py` (the 124 script, rotated `long24k.txt` slices, cache 0 p
 tokens single, 64/stream on 4×22k, `max_tokens 96`; `tok/step` and step ms from `/metrics`
 `decode_tokens_total / steps_decode`, `step_seconds_decode_total / steps_decode`).
 
-SINGLE_TABLE_PLACEHOLDER
+### Single rows — chunk 3072, `auto:0.25` (fresh serve, cache 0)
 
 _config `busy-prefill-chunk 3072`, `auto:0.25` (fresh serve, cache 0 rows; `ttft`/`prefill ms` is
 `prompt_ms` = admit→first token, `decode tok/s` = `timings.predicted_per_second`, `step ms` and

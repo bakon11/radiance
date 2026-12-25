@@ -353,7 +353,7 @@ int index_score_m(const RadArgs* a, RadStream s) {
      * is written by one part, so the score is the single-group kernel's bit for bit. */
     const uint32_t M = (uint32_t)sc->shape[0];
     const int want = M > 0 ? (int)(2048 / M) : 1;
-    const int parts = (part <= 0 && M > 0) ? (want > 8 ? 8 : want < 1 ? 1 : want) : 1;
+    const int parts = (M > 0) ? (want > 8 ? 8 : want < 1 ? 1 : want) : 1;
     args.parts = parts;
     return mrun(P_SCORE, "index_score", s, bufs, offs, 7, &args, sizeof args, true, M,
                 (uint32_t)parts, 256);
