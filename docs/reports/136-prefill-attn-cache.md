@@ -32,9 +32,9 @@ Fresh `--profile-ops` 22k chunk (`profile-ops: true`, `RADIANCE_PROFILE_EVERY=1`
 22202, `max_tokens 4`, spec ON): 4 chunks are 2587.1 / 2768.2 / 2868.9 / 2837.9 ms (Σ **11062.2
 ms**), 160 attention calls: **`attn_sparse_sink` 2386.0 ms** — ratio 1 (20 calls a chunk, 80 total)
 856.2 ms = **10.70 ms/call**, ratio 2 (18 calls a chunk, 72) 1498.7 ms = **20.82 ms/call**, ratio 0
-(2 a chunk, 8) 31.1 ms = 3.89 ms/call. Chunk 1 family table (`kw0`, dump 2→3, 2587.1 ms):
+(2 a chunk, 8) 31.1 ms = 3.89 ms/call. Chunk 1 family table (`kw0`, dump 1→2, 2587.1 ms):
 `moe_gemm_ggml` 888.1 (34.3 %), **`attn_sparse_sink` 589.4 (22.8 %)**, `gemm_nt_ggml` 391.4
-(15.1 %, post-135), `gemm_nt_f32` 186.5, `mhc_mix` 120.0, `gemm_nt` 163, `index_score` 171.
+(15.1 %, post-135), `gemm_nt_f32` 196.3, `mhc_mix` 124.2, `gemm_nt` 100.7, `index_score` 53.3.
 
 ## 2. Where the 18.7 ms tile goes now (`~/m136/bench136p.mm`, probe on the production `.metal`)
 
