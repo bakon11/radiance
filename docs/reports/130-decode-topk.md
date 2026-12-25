@@ -185,7 +185,8 @@ differently (as in 129); the kernel's selected set is bit-exact (§2).
   killed after every arm (`8020_dead`); no broad pkill; no TF start/stop.
 - Gate: code gate **`aa36bf341c17cde6` PASS** on the branch working tree (build-host 202 tests
   green after the known ccache `__FILE__` rebuild of `text_test`/`quant_test`/`recipe_test` with
-  `CCACHE_DISABLE=1`; build-mac, smoke-mac ok). Artifacts host
+  `CCACHE_DISABLE=1`; build-mac, smoke-mac ok). Final gate **`9a6f4e2f0e7d2b44` PASS** on
+  `8f366bee` (build-host 24.1 s, build-mac 5.0 s, smoke-mac ok). Artifacts host
   `~/.hermes/cache/scratch/m130/` (`bench130.mm`, `bench130.log`, `kb130.sh`, `kb130.log`,
   `prof130.sh`, `probe130.sh`, `run130.py`, `qwatch.py`, `analyze130.py`, `prof_*.log`,
   `probe_*.log`, `prof_*.json`), Mac `~/m130/`.

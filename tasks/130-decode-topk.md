@@ -24,8 +24,8 @@ on both default and split 0**, `rec93b` 16/16, `rec97` 4/4, `rec113` 8/8, `rec11
 **`RADIANCE_INDEX_TOPK_SPLIT=0`** → old kernel; `M > 32` (prefill) stays the old kernel unchanged.
 Prefill untouched (`M=256` rows take the old kernel). Report `docs/reports/130-decode-topk.md`;
 code gate `aa36bf341c17cde6` PASS on the working tree (build-host 202 tests, build-mac, smoke-mac;
-known ccache `__FILE__` text/quant/recipe objects rebuilt `CCACHE_DISABLE=1`); fork
-`night/130-decode-topk`; no merge.
+known ccache `__FILE__` text/quant/recipe objects rebuilt `CCACHE_DISABLE=1`), final gate
+**`9a6f4e2f0e7d2b44` PASS** on `8f366bee`; fork `night/130-decode-topk`; no merge.
 
 ## What
 
