@@ -171,7 +171,8 @@ floor is a guard for that shape, and `sched_test` pins it (`auto` at chunk 0.4 s
   green after deleting the four ccache `__FILE__` quirk test objects and rebuilding with
   `CCACHE_DISABLE=1`, build-mac 60.4 s, smoke-mac 0.5 s).
 - Report/task/MEMORY gate **`ca59d328a79285d0` PASS** on `b10cd9ef` (34.3 s: build-host 29.0 s,
-  build-mac 5.2 s, smoke-mac 0.1 s).
+  build-mac 5.2 s, smoke-mac 0.1 s); this digest line's gate **`8322a4e45cc5739a` PASS** on
+  `ff49d475` (27.5 s); below.
 - `:8020` only, fresh serve per row, killed after; `:8000` daily was restarted once during the
   run window (`scripts/mac/serve-mac-daily.sh 8000`, same daily yaml, `:8000/v1/models` 200 after)
   — the test serve's `pkill` pattern matched the daily's `--config` argv; TF parked; AMD
