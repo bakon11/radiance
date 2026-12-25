@@ -11,8 +11,8 @@ TF's `csa2_sgmm` decode attention shape over DS41's block-table caches, in the d
   `ds_attn_dec_sgmm_merge` kernel (one 32-thread threadgroup a (row, head, 128 dims)). Ratio 0 rows
   run the same kernel over the window.
 - **TF's `csa2_attn_dec`** (one simdgroup a head, window only, no threadgroup memory or barrier) was
-  implemented and benched, then **dropped** (record + drop, see the ratio 0 table): 4-5x slower than
-  `ds_attn_dec_sgmm` at M <= 32. It is no longer in `r4d_ds41_attn.metal`.
+  implemented and benched, then **dropped** (record + drop, see the ratio 0 table): 3.1-3.8x slower
+  than the `ds_attn_dec_sgmm` kernel + merge total at M <= 32. It is no longer in `r4d_ds41_attn.metal`.
 
 Host selection: `M < 64`, `H % 8 == 0`, D 512, `(!lf8 || (cslot & 15) == 0)`; prefill (`M >= 64`) keeps
 nax / mh8 / mh4 untouched. Split policy `attn_dec_splits`: 4 splits while `M*(H/8) < 192`, else 2;
@@ -23,8 +23,11 @@ caller's scratch is short. `AttnA`/`DsAttnA` gain a trailing `int32_t splits` (A
 ## Row bench (Apple M5 Ultra, 80 cores, Metal 4)
 
 `~/m121/bench121` on the tree's metal verbatim, H=64 D=512 win=128 topk=512 ctx=2337, ratio 1 lf8 /
-ratio 2 lf8 / ratio 0 bf16 window cache; medians of 20-dispatch loops; `sgmm` rows include the merge
-(merge alone 0.010-0.014 ms); base = `ds_attn_sparse_sink_768` (M=1) or `ds_attn_sparse_sink_mh4_768`.
+ratio 2 lf8; medians of 20-dispatch loops; `sgmm` rows include the merge (merge alone 0.010-0.020 ms);
+base = `ds_attn_sparse_sink_768` (M=1) or `ds_attn_sparse_sink_mh4_768`. The ratio 0 rows below come
+from `~/m121/b1` on the final kernel instead (bench121 only times ratio 0 at splits=1): there the
+kernel, the merge and the **paired kernel+merge dispatch** (what the host launches) are each timed, and
+the gain is base / paired total.
 
 | M | base ms | sgmm s1 | sgmm s2 | sgmm s4 | selected (policy) | gain |
 |---:|---:|---:|---:|---:|---|---:|
@@ -44,14 +47,17 @@ Selected gain is the split `attn_dec_splits` picks (`M*(H/8) < 192` -> 4, else 2
 M=32 g=256 s2, M=40 g=320 s2), so the M=32 rows quote s2 (2.08x ratio 1, 1.77x ratio 2), not the
 faster-but-unselected s4 next to it.
 
-Window only (ratio 0, `b1` harness at the same geometry; base mh4; `swa` = TF's csa2_attn_dec,
-benched then dropped):
+Window only (ratio 0, `b1` harness on the final kernel at the same geometry; base mh4; `swa` =
+TF's csa2_attn_dec, benched before it was dropped; sgmm total = the **paired kernel+merge dispatch**):
 
-| M | base mh4 | swa (dropped) | sgmm (selected split) | policy | gain |
-|---:|---:|---:|---:|---|---:|
-| 1 | 0.0825 | 0.1208 | 0.0251 (s4) | 4 | 3.3x |
-| 6 | 0.0453 | 0.0990 | 0.0243 (s4) | 4 | 1.86x |
-| 32 | 0.0968 | 0.1731 | 0.0432 (s2) | 2 | 2.24x |
+| M | base mh4 | swa (dropped) | sgmm kern | merge alone | sgmm total | policy | gain (base/total) |
+|---:|---:|---:|---:|---:|---:|---|---:|
+| 1 | 0.0854 | 0.1208 | 0.0259 | 0.0133 | **0.0316** | s4 | 2.70x |
+| 6 | 0.0467 | 0.0990 | 0.0256 | 0.0135 | **0.0317** | s4 | 1.47x |
+| 32 | 0.0977 | 0.1731 | 0.0445 | 0.0154 | **0.0527** | s2 | 1.85x |
+
+`swa` was timed without a merge (it is a single self-contained kernel), so its margin is against the
+sgmm total: 3.8x / 3.1x / 3.3x at M = 1 / 6 / 32.
 
 Accuracy vs the mh4 baseline on the same buffers: `rel_l2` 1.1e-05 .. 6.2e-05, 8-609 bf16
 rounding diffs per call, 0 NaN/nonfinite mismatches (same online-softmax order, not bit-exact).
@@ -69,11 +75,11 @@ g <= 152, s2 at g = 256; M=40 shows s1/s2/s4 within noise (0.29 ms), so the 192-
    splits=1 the kernel was 0.497 ms, 3.4x slower than the same body with 16 named variables
    (`qm0..qm15`, `acc0..acc15`, 0.284 ms at s1; the s4 win is on top of that). Flattened all
    16-way loops in the body (the `#pragma unroll` did not promote them).
-3. **TF's `csa2_attn_dec` (swa) loses to the sgmm kernel at every M <= 32** (0.099-0.173 ms vs
-   0.024-0.043 ms, 4-5x): one warp a head cannot hide the 128-key serial FMA/exp loop while the 4-sg
-   matrix shape spreads the sweep over 4 cores. It was dropped (not in the metal; numbers above),
-   and the host selects `ds_attn_dec_sgmm` for window-only rows too (ratio 0 rows get the same
-   split-K: 1.9-3.3x over mh4).
+3. **TF's `csa2_attn_dec` (swa) loses at every M <= 32** (0.099-0.173 ms vs the 0.032-0.053 ms sgmm
+   kernel+merge total, 3.1-3.8x): one warp a head cannot hide the 128-key serial FMA/exp loop while
+   the 4-sg matrix shape spreads the sweep over 4 cores. It was dropped (not in the metal; numbers
+   above), and the host selects `ds_attn_dec_sgmm` for window-only rows too (ratio 0 rows get the
+   same split-K + merge: 1.47-2.70x over mh4 on the rows measured).
 4. **Two correctness bugs caught by the kbench fixture and the row bench** (both fixed, see commits):
    - lf8 key decode indexed the e4m3 table with the *byte offset* (`e4[off + 512 + (dim >> 4)]`) instead
      of the table's byte value (`e4[cc8[off + 512 + (dim >> 4)]]`) — every compressed key decoded from
@@ -118,20 +124,29 @@ over the clean base rows (b1, b3) and all three slice rows.
 | code | 13 | 157, 151 / 149, 159, 158 | 2157, 2090 / 2189, 2170, 2167 | 58.9, 60.8 / 58.0, 58.5, 58.6 | 128 / 128 | 093ad835 / c2f6cbc4 |
 | doc | 2337 | 3546, 3296 / 2524, 2762, 2999 | 3167, 3062 / 2877, 2888, 2790 | 40.1, 41.5 / 44.1, 44.0, 45.5 | 128 / 128 | aa2fb9db / d5769797 |
 
-- **doc** (the acceptance row): decode −7.6 % (median clean 3115 → 2877 ms; 41.1 → 44.5 tok/s,
-  +8.3 %); over the 128-token / ~44-step doc decode that is ~−5.4 ms/step measured against the row
-  bench's −3.9 ms/step predicted for 43 calls x −0.09 ms. `predicted_n` 128 both, drafts steady.
-- **code**: decode ms 2123 clean base → 2170 slice (+2.2 %); the content variant swapped
-  (`093ad835` → `c2f6cbc4`, which is the code text 117's base row also produced), so the token stream
-  and draft steps differ; pps is 58.0-58.6 vs 58.9-60.8 (-2.4 %). Within content-variant noise, not a
-  kernel regression (row bench: code-length decode is dominated by MoE GEMV, attention is 43 calls).
-- **small rows** 29x37 / 17x23 / hello: decode −9 to −11 % ms (+10 to +13 % tok/s); 29x37 prompt is the
-  first request after boot in each serve (cold) — not comparable.
+- **doc** (the acceptance row): `predicted_n` 128 both, but the token streams differ, so the step
+  counts differ too: base 40 steps (`draft_n_accepted` 88 of `draft_n` 200) vs slice 43 steps (85 of
+  210), 3/3 boots each. **Per-step is the stable number: 77.9 → 66.9 ms/step (−14.1 %)** (base
+  b1/b3 79.2/76.5; slice 66.9/67.2/64.9). The 128-token wall follows as −7.6 % (3115 → 2877 ms;
+  41.1 → 44.5 tok/s, +8.3 %) because the slice's variant needed 3 more steps. Against the row bench's
+  −3.9 ms/step prediction for 43 calls x −0.09 ms: the paired per-step delta is larger than the
+  attention row alone accounts for, and this is a paired-not-quiet serve (b2's base ran 133.6
+  ms/step), so the per-step figure carries serve noise; the row bench is the isolated measurement.
+- **code**: 31 steps (draft 97/150) → 33 steps (95/165); per-step 69.5 → 65.8 ms (−5.3 %), but with
+  2 extra steps the 128-token wall is flat/+2.2 % (2123 → 2170 ms; 59.1 → 58.4 tok/s). The content
+  variant also swapped (`093ad835` → `c2f6cbc4`, the code text 117's base row also produced), so the
+  token stream is not the same text either.
+- **small rows** (same steps both sides: 2 each for 29x37 / 17x23 / hello): 29x37 −10.8 % ms (30.8 →
+  34.3 tok/s), 17x23 −9.5 % (51.2 → 56.3), **hello −7.7 %** (274 → 253 ms; 25.5 → 27.7 tok/s, +8.4 %)
+  — range **−7.7 to −10.8 % ms, +8.4 to +11.0 % tok/s**. 29x37 prompt is the first request after boot
+  in each serve (cold) — not comparable.
 - **Determinism**: all three slice boots produced identical content per row (3/3 md5 equal);
-  3 of 6 rows are byte-identical to base (29x37, 17x23, hello). haiku (`predicted_n` 23 → 21;
-  `draft_n_accepted` 6 → 5, `draft_n` 80 → 75, 3/3 boots), code and doc differ deterministically: `ds_attn_dec_sgmm` is not bit-exact to mh4
-  (rel_l2 4.05e-05, 47/196608 bf16 diffs per M=6 call), so a greedy token can flip deep in a 128-token
-  reply; the code variant `c2f6cbc4` is the same text 117's base recorded.
+  3 of 6 rows are byte-identical to base (29x37, 17x23, hello; same drafts on both sides). haiku
+  (`predicted_n` 23 → 21; `draft_n_accepted` 6 → 5, `draft_n` 80 → 75; 17 → 16 steps), code and doc
+  differ deterministically: `ds_attn_dec_sgmm` is not bit-exact to mh4 (rel_l2 4.05e-05, 47/196608
+  bf16 diffs per M=6 call), so a greedy token can flip deep in a 128-token reply and the drafts that
+  follow differ (doc 88/200 vs 85/210, code 97/150 vs 95/165); the code variant `c2f6cbc4` is the same
+  text 117's base recorded.
 - **No prefill regression**: `rec93b_prefill` kbench 16/16 (worst 7.390e-03) and `rec97` 4/4 on the
   prefill path, untouched by construction (`M >= 64` keeps nax / mh8 / mh4); doc prompt_ms varies
   2524-2999 slice vs 3296-3546 clean base in the same paired boots (page-cache noise, no slower row).
@@ -159,4 +174,4 @@ over the clean base rows (b1, b3) and all three slice rows.
   `:8020` killed after every row; TF not started/stopped. `deploy/mac/mac-daily.yaml` untouched
   (`api-key-env` stays commented). No merge.
 - **Estimate check:** the row bench's −0.09 ms/call at M=6 (0.182 -> 0.091 ms) over 43 calls is
-  about −3.9 ms/step before engine overhead; the paired battery below is the measured slice.
+  about −3.9 ms/step before engine overhead; the paired battery above is the measured slice (per-step 77.9 -> 66.9 ms).

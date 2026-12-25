@@ -2480,7 +2480,7 @@ DS_ATTN_MH8_KERNEL(ds_attn_sparse_sink_mh8_640, 640)
  * window/selected block-8 gather through the block table; split-K writes f32 (m, l, 512) parts,
  * ds_attn_dec_sgmm_merge joins them (one threadgroup a (row, head, 128 dims)). Single split stores
  * straight to out. (TF's csa2_attn_dec one-simdgroup-a-head swa kernel was benched and dropped:
- * 4-5x slower than this one at M <= 32; its numbers are in docs/reports/121-attn-decode-sgmm.md.) */
+ * 3.1-3.8x slower than this one's kernel+merge total at M <= 32; numbers in docs/reports/121-attn-decode-sgmm.md.) */
 #if __METAL_VERSION__ >= 310
 static inline u32 ds_attn_dec_koff(device const int* wbt, device const int* cbt,
                                    device const int* sel, constant DsAttnA* a,

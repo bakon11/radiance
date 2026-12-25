@@ -24,10 +24,13 @@ reached, 4 cases in guarded allocations, 0 overruns).
 
 | # | band | ratio | M | window / topk | cache | host path |
 |---|---|---:|---:|---|---|---|
-| 0 | `121 decode swa ratio0 window16 M=6 H=64` | 0 | 6 | 16 / 0 | bf16 wc | sgmm, 4 splits |
+| 0 | `121 decode swa ratio0 window16 M=6 H=64` | 0 | 6 | 16 / 0 | bf16 wc | sgmm, 4 splits + merge |
 | 1 | `121 decode sgmm lf8 e4m3 ratio2 window16 topk16 M=6 H=64` | 2 | 6 | 16 / 16 | lf8 e4m3 | sgmm, 4 splits + merge |
 | 2 | `121 decode sgmm lf8 e4m3 ratio2 window16 topk16 M=1 H=64` | 2 | 1 | 16 / 16 | lf8 e4m3 | sgmm, 4 splits + merge |
 | 3 | `121 decode sgmm bf16 ratio2 window16 topk16 M=6 H=64` | 2 | 6 | 16 / 16 | bf16 | sgmm, 4 splits + merge |
+
+Every case runs `ds_attn_dec_sgmm` with 4 splits (M=6/1, H=64 -> 48/8 groups, under the 192-group
+cut) followed by `ds_attn_dec_sgmm_merge`, case 0 (ratio 0) included.
 
 All `heads=64`, `dim=512`, `scale=1/sqrt(512)`, `dtype=bf16`; operands q/out `bf16 [M,32768]`,
 wc `bf16 [18,1,4,512]`, cc `lf8 [66,1,2,272]` (case 3 `bf16 [66,1,2,256]`), cbt
