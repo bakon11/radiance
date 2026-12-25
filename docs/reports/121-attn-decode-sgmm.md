@@ -139,6 +139,11 @@ over the clean base rows (b1, b3) and all three slice rows.
 
 ## Gate / notes
 
+- **Rebased onto `mac/metal` @ `75192474` (123) after review**; the commit shas quoted below are
+  the pre-rebase ones. On the rebased tip: gate **`d9fa7fefd05a2228` PASS** on `0429a48f`
+  (98.4 s: `build-host` 43.2 s, `build-mac` 55.1 s — the metal changed, `smoke-mac` ok) and the
+  rec121 replay re-run on that Mac build: **8 checked, 8 passed, worst rel_l2 5.311e-05**.
+
 - Code gate **`4a3b3d04e58512fd` PASS** on `3ac1c0b8` (before the race fix: 202 host tests, build-mac,
   smoke-mac), re-gated after the race fix: **`a9226a991d65bb00` PASS** on `f3a28881` (`build-host` 0
   failures/202, `build-mac` 6.1 s, `smoke-mac` `radiance-on-mac-ok`). The first `build-host` attempt
