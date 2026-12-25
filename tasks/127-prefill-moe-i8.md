@@ -1,8 +1,29 @@
 # 127 — prefill, next lever after 126: MoE (33 %) or `attn_sparse_sink` (20 %)
 
-**Status:** ready
+**Status:** done
 **Size:** L · **Base:** `night/126-prefill-parity` @ `8758f7f5` (126 = dense W4A8) · **Branch:** `night/127-prefill-moe-i8`
 **Deadline: report + push by 03:30 CST (review + merge must end by 07:00).**
+
+## Result
+
+`gg_nax_moe_dev_i8` + `gg_quant_moesort_i8` landed in `libr4d/r4d_ds41_ggml_i8.metal`
+(+230) / `r4d_ds41_ggml_metal.mm` (+46). Fresh 22k chunk profile on 126: `moe_gemm_ggml`
+1354.1 ms of 3490.0 (all 80 calls already on `gg_nax_moe_i8`, no dispatch gap; attention already
+on the 99 NAX path so its 823 ms is that kernel). Levers: quantize activation rows once into
+expert-sorted device int8 (same per-128 arithmetic the tile duplicated), read A as a device
+tensor (no sm_a staging/quant), sum the four 32-K slices of a 128-K block before applying the
+per-128 x scale once, and BM64 head + BM16/32/64 tail per expert (65–96-row experts compute 96
+not 128 rows). Row bench at the 22k chunk shape (5550 tok × top_k 6, 384 experts): gate_up
+iq2 25.60→18.23 ms (1.40×), down iq2 13.05→9.08 (1.44×), iq3 1.33×/1.38×; bitdiff 0.012–0.018 %
+of bf16 outputs at 1 ULP, 0 non-finite. Same-binary profile A/B (`RADIANCE_MOE_QXQ=0/1`, paired
+back-to-back, held ~181 GiB both): first 22k chunk moe **1354.1→996.7 ms (−26.4 %)**,
+iq2 gate 847.9→621.5, down 410.4→298.0; chunk total 3490.0→3170.8 (−9.1 %), later chunks
+−7.9/−8.0 %; prompt_ms 22k **15290.5→14083.3 ms (−7.9 %, 1452→1576 tok/s)**, doc-2337
+**2484.9→2111.5 ms (−15.0 %, 941→1107 tok/s)**. 22k fresh-serve rows are noisy with TF live
+(b1 1236.6 / s1 1529.3 / s2 1414.2 / b2 1427.9 tok/s, held 185 vs 345 GiB); greedy content
+drifts (re-baseline candidate). Kbench floors identical (rows_ggml 22/22 … rec97 4/4). Report
+`docs/reports/127-prefill-moe-i8.md`; code gate `576a2e72d5ba5d62` PASS on `1a68d555`; final gate
+`GATE_FINAL` PASS on `FINAL_COMMIT`; fork `night/127-prefill-moe-i8`; no merge.
 
 ## What
 
