@@ -58,8 +58,8 @@ wave8 0/49152 with per-slot y). Row bench (M=6, GPU-only, 5×50): kv chain 0.009
 ms/token (−1.0..−1.2 %) on all six prompts (code 2302.2→2275.8, doc 2857.9→2826.0, haiku
 953.1→942.4), prefill prompt_ms flat (150.1→150.0 code, 2484.8→2479.5 doc). Graph 1842→1962 ops
 (+40 of each new op), 0 unresolved bands. kbench main unchanged: 824 checked, 821 passed, the same
-3 pre-existing failures as base (rope_table, sample_penalties ×2). Gate PASS `<digest>` on
-`<tip>` (see the report); measured −1.1 % vs the plan's −6..−8 ms/step estimate: in a saturated
+3 pre-existing failures as base (rope_table, sample_penalties ×2). Gate PASS `304bfd23d303e8f1` on
+`21658cd7` (base `mac/metal` @ `75192474`; the commit after is the docs line); measured −1.1 % vs the plan's −6..−8 ms/step estimate: in a saturated
 step the removed launches overlap and merging recovers only the queue gaps (120 saw the same).
 Report `docs/reports/122-decode-glue-waves.md`; fork `night/122-decode-glue-waves` pushed; no
 merge.

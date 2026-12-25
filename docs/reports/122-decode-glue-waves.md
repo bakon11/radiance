@@ -13,8 +13,8 @@ prompt's content is byte-identical to the base build on all 6 prompts, before an
 (pairs 5–7 at `cafdb79e`+122): per-token decode **−0.17 to −0.47 ms/token (−1.0 to −1.2 %)** on
 all six prompts (`code` 2302.2→2275.8, `doc` 2857.9→2826.0, `haiku` 953.1→942.4); prefill
 `prompt_ms` flat (150.1→150.0 code, 2484.8→2479.5 doc). Graph 1842→1962 declared ops (+40 each of
-the three new ops), **0** device bands unresolved. Gate PASS (`d1004127af8e6d43` on `152d53f7`;
-`20873e0297eafd33` on `1bdd9bdc` before the docs-only commit): see Notes for the tip.
+the three new ops), **0** device bands unresolved. Gate PASS
+`304bfd23d303e8f1` on `21658cd7` (the code tip; the commit adding this digest is docs only).
 Far short of the plan's −6..−8 ms/step estimate: measured −1.1 %.
 
 ## What changed
@@ -125,6 +125,5 @@ is tensorfold==0 only and maxv is recorded (1).
   fold, a redesign.
 - Host: 200/202 fast tests pass (2 skipped as on base). One gate run failed on
   `tokenizer_perf_test` under parallel ctest load; it passes alone and on the re-run.
-- Gate: PASS `20873e0297eafd33` on `1bdd9bdc`, the tip rebased on `mac/metal` @ `9a034c2f` (120
-  merged); the same tree before the rebase was `2488b015c1b3bf13` on `51743799`. `build-host`,
-  `build-mac`, `smoke-mac`. This report's tip and digest: see `tasks/122-decode-glue-waves.md`.
+- Gate: PASS `304bfd23d303e8f1` on `21658cd7`, the branch rebased on `mac/metal` @ `75192474`
+  (123 merged) — `build-host`, `build-mac`, `smoke-mac`. The commit after it is this line only.
