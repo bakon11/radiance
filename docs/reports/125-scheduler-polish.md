@@ -65,6 +65,10 @@ slots so `old` = grid.y 1 and `new` = grid.y 8):
 Decode shape (M=6, same bench): 22k 0.408 ms, 112k 3.04 ms per call (parts 8 as before).
 kbench `rec74 --op index`: 10/10 exact, diff 0.000, on the rebuilt Mac tree.
 
+**Review fix 2 (`54817c03`, guard removal):** bench `~/m125/bench_score2` (same tree kernel, `M=256`, `ctx 22 147`, `parts 8`), old = `parts 1`/`grid.y 1` vs new = `parts 8`/`grid.y 8`, `row0` = the p≥1 `row_part` offset:
+`row0 0` 6.522→3.196 ms diff **0**/5 669 632; `row0 256` 4.382→3.198 ms diff 0; `row0 1024` 4.384→3.280 ms diff 0.
+The post-change gate is `3fc337075f3649e9` PASS on `54817c03`.
+
 ## 3. Scheduler: `--prefill-interleave auto` floor
 
 `core/sched/scheduler.cpp` `interleave_steps_for`: auto returns `max(1, n)` when a decoder waits
