@@ -11,9 +11,17 @@ negative refusal so any `num_accepted <= 0` reads at offset 0 like 0 (the op is 
 alone, so a data refusal stops the engine). Repro test `op_ngram_ids_ds41_verify_m3` replays the
 exact shapes with `num_accepted` -1, 0 and 1; it returns `invalid argument` on the old code and
 passes with the fix (378 checks over 1 case). `ref_test` 186152 checks / 450 cases, 0 failed; host
-fast suite 202/202. Report gate and branch `night/133-ngram-refuse`; no merge.
+fast suite 202/202. Code gate and branch `night/133-ngram-refuse`; no merge.
 
 ## 1. The return that fired (operand map)
+
+Live log (`~/ai/logs/radiance-mac.log:50216-50224`, Mac):
+
+    E kernel ref_ngram_ids (libref, no tunables, host domain) refused op 'ngram_ids' at M=3
+      [band M<=6144] geometry {heads=24 ngram=4 eos=2 M=6144} operands {i32[3] i32[4,1,8]
+      i32[2] i64[4] i64[24] i64[24] i32[1] i32[1] i32[1] i32[3,24] null}: invalid argument;
+      the step is aborted (a kernel that refuses at issue was selected wrongly)
+    E step 171 failed: invalid argument -- the engine cannot continue
 
 Geometry: `heads=24`, `ngram=4` → `ctx = 3`, `per = 24 / (4-1) = 8`, `eos=2`, band
 `M<=6144`. Operand list, in `libref/ref_registry.cpp:484` schema order:
@@ -66,9 +74,9 @@ the three checkpoint weights, `cache_idx = praw(kv_batch(batch, m.tok)->state_in
 (`s.d_acc`, filled from `e.n_accepted` at `batch.cpp:1459`); for a card-staged (issued-ahead) row,
 `step_advance(ADV_TRUNK)` overwrites it from `StepSlot::n_acc` (`core/sched/advance_impl.h:283`),
 the one-based acceptance the previous verify's `ADV_ACCEPT` wrote (`advance_impl.h:175/193`,
-`acc + 1`). A fresh slot starts 0 (125's crash); a recycled card slot is not cleared on reuse
-(`Scheduler::drop_card` only returns the card index to the pool). On this live step the signed
-`num_accepted` was negative, outside the `>= 0` contract the op still refused.
+`acc + 1`). A fresh slot starts zero (125's crash); `Scheduler::drop_card` only returns the card
+index to the pool, it does not clear the slot. On this live step the signed `num_accepted` was
+negative, outside the `>= 0` contract the op still refused.
 
 125 (`docs/reports/125-scheduler-polish.md` §1) mapped `num_accepted = 0` to read offset 0 and
 clamped `num_accepted - 1` to `W - ctx`, but kept `num_accepted < 0` as `RAD_E_INVAL`
@@ -99,6 +107,13 @@ engine stops (`core/runtime/issue.cpp:1550`, `core/engine.cpp:2191`).
 
 - Gate: placeholder (filled after the Mac gate).
 - Mac `:8000` daily (pid 5991 / 130 build) never killed; the fix is host-only (`libref`), no
-  `:8020` serve needed, no ABI/kernel/config change.
+  `:8020` serve needed, no ABI/kernel/config change. The live log's two in-flight requests both
+  ended with `finish=error` after step 171 failed — `chatcmpl-2c646b27…` (226 579 tok, cache
+  116 736, gen 131) and `chatcmpl-64218de6…` (26 519 tok, 35 tools, gen 0) — then `E model
+  DeepSeek-V4.1-Flash: stopping: the step loop failed with invalid argument`.
 - Files: `libref/ref_ngram.cpp`, `tests/ref_test.cpp`, `docs/reports/133-ngram-refuse.md`,
   `tasks/133-ngram-refuse.md`, `MEMORY.md`. Branch `night/133-ngram-refuse`; no merge.
+- Follow-up (not changed here): `libavx/avx_misc.cpp` `AVX_KERNEL(ngram_ids)` still carries the
+  pre-125 rule (`o < 0 → RAD_E_INVAL`, `o + ctx > W → RAD_E_SHAPE`) and `ref_ple.cpp`'s
+  `depthwise_causal_conv` the same `off < 0` refusal 125 noted; neither is on the Mac daily's
+  kernel list (`libr4d,libref,spechub`).
