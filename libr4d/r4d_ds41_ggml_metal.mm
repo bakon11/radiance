@@ -68,6 +68,7 @@ static id<MTLComputePipelineState> g_pipe_moe_tile[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_nax_tile[4] = {nil, nil, nil, nil};
 static id<MTLComputePipelineState> g_pipe_nax_moe[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_nax_moe_i8[2] = {nil, nil};
+static id<MTLComputePipelineState> g_pipe_mma_q8 = nil;
 static id<MTLComputePipelineState> g_pipe_moe_dev[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_moe_dev_m2[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_moe_qm = nil;
@@ -220,6 +221,7 @@ static void metal_init() {
                                                @"gg_dec_moe_gated_%s", tn[t]]);
                 }
                 g_pipe_cp = make_pipe_dec(dev, @"gg_dec_down_combpost");
+                g_pipe_mma_q8 = make_pipe_dec(dev, @"gg_mmawk8_q8_bf16");
             }
             for (int m = 2; m <= 6; ++m) {
                 g_pipe_warr[m - 2][0] = make_pipe(dev, [NSString stringWithFormat:@"gg_warr_m%d_bf16", m]);
@@ -543,6 +545,20 @@ int gg_gemm_m(const RadArgs* a, RadStream s, const char* nN, const char* nK, boo
         if (pc)
             return metal_launch("gemm_nt_ggml", pc, s, bufs, offs, 3, &ma, sizeof ma,
                                 (int)((N + 31) / 32), 1, true, 32);
+    }
+    /* Slice 132: q8_0 decode-band (M=6) GEMV on the simdgroup tensor path (unit-lane smem
+     * MMA; 1.32x row bench at 5120x2304). Deterministic re-baseline (fp32 sum order, <=4 ulp).
+     * RADIANCE_GG_MMA_Q8=0 keeps gg_warr. Gate stays in the decode band: never M>=64 prefill. */
+    static const bool gg_mma_q8 = [] {
+        const char* e = std::getenv("RADIANCE_GG_MMA_Q8");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    if (gg_mma_q8 && M == 6 && ty == 0 && !logits && (N % 8) == 0 && (K % 32) == 0 && K <= 8192) {
+        if (!g_init_ok) metal_init();
+        id<MTLComputePipelineState> pm = g_init_ok ? g_pipe_mma_q8 : nil;
+        if (pm)
+            return metal_launch("gemm_nt_ggml", pm, s, bufs, offs, 3, &ma, sizeof ma,
+                                (int)((N + 7) / 8), 1, true, 256);
     }
     /* M = 2..6 batch: warp per output row, lane l owns the chain of 32-value weight units
      * U = l, l+32, ... (TensorFold's 32-chain + 5-step-tree order, no smem, no barrier). */
