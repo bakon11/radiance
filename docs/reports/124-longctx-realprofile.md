@@ -99,7 +99,7 @@ timestamp artifacts (112's caveat), so the shares are the signal:
 
 | family | short decode ms/step | 22k decode ms/step | 22k calls/step |
 |---|---:|---:|---:|
-| **`index_topk`** | 0.02 | **43.15** | 8 |
+| **`index_topk`** | 0.20 | **43.15** | 8 |
 | `moe_gemm_ggml` | 16.80 | 16.70 | 80 |
 | **`index_candidates`** | 0.47 | **14.10** | 1 |
 | `attn_sparse_sink` | 5.69 | 5.87 | 43 |
@@ -164,7 +164,10 @@ concurrency policy collapse.** Evidence:
 - `ds_index_candidates`, `nw ≤ 2048`: same radix over the **block keys** (block max, pin block
   `+inf`), taking keys > T and the lowest block indices among key == T, building the keep
   bitmap from a `selb[2048]` list (`taken` zeroed first, bits ORed by thread 0). O(5C) score
-  reads vs KB·block·nb = 2048·C. The `nw > 2048` single-thread fallback is unchanged.
+  reads vs KB·block·nb = 2048·C. The `nw > 2048 || a->KB > 2048` single-thread fallback is
+  unchanged (review fix: `selb` holds at most `min(KB, nb)` block ids, so a legal
+  `topk_blocks > 2048` — e.g. width 16 392, block 8 → nb 2049, nw 65, KB 2049 — takes the
+  old rank loop instead of writing past `selb[2048]`).
 - One `#include <metal_atomic>`; `hist[256]` 1 KiB added to each kernel's threadgroup memory.
 
 Row bench on the Mac (`bench_topk`, `cand_test`, M=6, warm medians; base vs new kernel on the
@@ -189,8 +192,10 @@ Exactness (oracle = the shipped base kernel, and the repo's libref kbench rows):
 - `topk_ties`: 72 cases (6 widths × K 64/512/1024 × 4 modes: uniform, small-int ties,
   repeated value, has_keep + -inf holes at 3 %/98 %), **0 failed**; 30 repeats of the new
   kernel on one input: **diff 0/1024**.
-- `cand_test`: 40 cases (C 5k/24.3k/25.7k/40k/131k × ratio 1/2 × full/half reach × holes),
-  block 8, KB 2048, **0 failed**; 30 repeats: **diff 0/314**.
+- `cand_test`: 44 cases (C 5k/24.3k/25.7k/40k/131k × ratio 1/2 × full/half reach × holes,
+  block 8, KB 2048, plus the review case KB 2049 at C 5 000 (nb 625 < KB) and C 16 392
+  (nb 2049, nw 65) modes 0/1 → old rank loop vs new fallback, bits 1250/1250 and 4098/4098
+  both rows), **0 failed**; 30 repeats: **diff 0/314**.
 - kbench on the built tree (`~/m124/kb/`): `rec74 --op index` **10/10 exact, worst 0.000**;
   the five fixtures **276 checked, 275 passed, 1 failed** — the pre-existing `rec74 mhc_mix
   M=2 n=4 hc=8` exact mismatch (rel 1.055e-08, same as 117/112), 236 capped, 8 vacuous;
@@ -233,12 +238,18 @@ decode-step EMA that floored n to 0 on the daily is cut ~4× at 112k.
 
 ## Gate / artifacts
 
-- Code + report/task/MEMORY gate **`c5b461f41e15458d` PASS** on `0b22dcae` (92.5 s, 3 steps:
-  build-host 38.1 s / 202 tests green, build-mac 54.3 s, smoke-mac 0.1 s `radiance-on-mac-ok`).
-  The first gate on this worktree failed exactly `text_test / quant_test / recipe_test` in
-  build-host under `CCACHE_BASEDIR` (`__FILE__` made relative in ccache hits): deleted those 4
-  test objects and rebuilt with `CCACHE_DISABLE=1`, re-gated — no repo change (harness note).
-  Rebased onto `mac/metal` `75192474` (121–123 merged) before gating; docs cite commit follows.
+- Code + report gate **`c5b461f41e15458d` PASS** on `0b22dcae` (92.5 s: build-host 38.1 s / 202
+  tests green, build-mac 54.3 s, smoke-mac 0.1 s `radiance-on-mac-ok`); docs-tip gate
+  **`7822f846169aa462` PASS** on `0a28eb69` (27.2 s). The first gate on this worktree failed
+  exactly `text_test / quant_test / recipe_test` in build-host under `CCACHE_BASEDIR` (`__FILE__`
+  made relative in ccache hits): deleted those 4 test objects and rebuilt with `CCACHE_DISABLE=1`,
+  re-gated — no repo change (harness note). Rebased onto `mac/metal` `75192474` (121–123 merged)
+  before gating.
+- Review fix (reject → this commit): `ds_index_candidates` one-thread fallback now covers
+  `a->KB > 2048` as well as `nw > 2048` (was an OOB `selb[2048]` write for a legal
+  `topk_blocks > 2048`, e.g. C 16 392 block 8); `cand_test` gains the KB 2049 cases; short-step
+  `index_topk` corrected to 0.20 ms (delta 1→2 in `prof124.log`; table total 20.6 stays).
+  Gate **GATE_NEW** on `TIP_NEW`; branch `night/124-longctx-realprofile`; no merge.
 - Worktree `night/124-longctx-realprofile`; base `cafdb79e`; code change
   `libr4d/r4d_ds41_attn.metal` (+ docs/report, task Result, MEMORY); no merge.
 - Artifacts host `~/.hermes/cache/scratch/m124/`: `probe124.py`, `parse_profile.py`,

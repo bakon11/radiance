@@ -361,7 +361,8 @@ struct DsCandA {
     threadgroup atomic_uint hist[256];
     threadgroup u32 rk[8];
     threadgroup int rb[8];
-    if (nw > 2048) {   /* blocks past 65536: one thread, the original decode path */
+    const bool one_thread = (nw > 2048) || (a->KB > 2048);  /* selb holds min(KB, nb) blocks */
+    if (one_thread) {   /* blocks past 65536 or KB past 2048: the original rank loop, one thread */
         if (t != 0) return;
         for (long w = 0; w < nw; ++w) krow[w * a->kcs] = 0;
         for (int r = 0; r < a->KB; ++r) {
