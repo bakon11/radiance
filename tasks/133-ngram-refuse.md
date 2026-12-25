@@ -1,6 +1,21 @@
 # 133 — `ref_ngram_ids` refuses a live verify step at M=3 (engine stops on a 226k request)
 
-**Status:** open · **Size:** M · **Base:** `mac/metal` @ `053ed733` (130 merged) · **Branch:** `night/133-ngram-refuse`
+**Status:** done · **Size:** M · **Base:** `mac/metal` @ `053ed733` (130 merged) · **Branch:** `night/133-ngram-refuse`
+
+## Result
+
+The fired check is `ref_ngram_ids`'s negative-`num_accepted` refusal (`libref/ref_ngram.cpp`,
+`RAD_E_INVAL`): the logged `{heads=24 ngram=4 eos=2 M=6144}` decode verify step (`i32[3]` tokens,
+state `[4,1,8]` → `W=8`, `cu [2]` → 1 sequence of 3, `i64[4]` mult, `i64[24]` vocab/offsets,
+`i32[1]` cache_idx/has_init/num_accepted, `ids [3,24]`, ahead absent) passes every shape and window
+check (`ctx=3`, `per=8`, 72 = M·heads, write `ctx-1+3 = 5 <= 8`); only `num_accepted` (which the
+engine passes from `batch->num_accepted` — `StepSlot::n_acc` via `ADV_TRUNK` on a card row, else the
+staged `e.n_accepted`) was negative. Fix: dropped the negative refusal; `read_off` already treats
+any `num_accepted <= 0` as offset 0 and clamps `o` to `W - ctx`, so a geometry-selected live step is
+never refused on data. Repro `op_ngram_ids_ds41_verify_m3` replays the exact shapes with
+`num_accepted` -1/0/1 (old code: `invalid argument`; fixed: 378 checks over 1 case green). `ref_test`
+186152 checks / 450 cases, 0 failed; fast suite 202/202. Report
+`docs/reports/133-ngram-refuse.md`; fork `night/133-ngram-refuse`; no merge.
 
 ## What
 
