@@ -6273,6 +6273,96 @@ TEST(op_ngram_ids) {
     }
 }
 
+/* The daily crash geometry: DeepSeek's Engram is heads 24 / ngram 4 / eos 2 in a window of
+ * conv_width - 1 + n_spec = 8 entries ([n_states, 1, 8]), and a verify step runs M = 1 + n_spec = 6
+ * rows. The op must accept that (the window write-back needs ctx - 1 + M = 8 entries exactly, and
+ * the read at num_accepted - 1 = 5 with ctx = 3 ends at 8). */
+TEST(op_ngram_ids_ds41_verify_window) {
+    const int64_t kHeads = 24, kPer = 8, kNgram = 4, kCtx = 3, kEos = 2, kM = 6, kW = 8;
+    const int64_t mult[4] = { 23703573157769LL, 20109073645365LL, 8052911324071LL,
+                              12345678901234LL };
+    int64_t vsz[kHeads], off[kHeads], acc = 0;
+    for (int64_t h = 0; h < kHeads; ++h) {
+        vsz[h] = 20000003 + 10 * h;
+        off[h] = acc;
+        acc += vsz[h];
+    }
+    T tm(RAD_I64, {4}); tm.n({ mult[0], mult[1], mult[2], mult[3] });
+    T tv(RAD_I64, {kHeads}); tv.n(std::vector<int64_t>(vsz, vsz + kHeads));
+    T to(RAD_I64, {kHeads}); to.n(std::vector<int64_t>(off, off + kHeads));
+
+    /* Slot 2 of four: its window holds three committed ids, then 5 speculative entries. */
+    const std::vector<int64_t> prev{ 101, 102, 103 };
+    T ts(RAD_I32, {4, 1, kW});
+    std::vector<int64_t> stv(32, 0);
+    for (int i = 0; i < 3; ++i) stv[2 * kW + 5 + i] = prev[(size_t)i];
+    ts.n(stv);
+    T tt(RAD_I32, {kM}); tt.n({ 11, 12, 13, 14, 15, 16 });
+    T tc(RAD_I32, {2}); tc.n({ 0, kM });
+    T ci(RAD_I32, {1}); ci.n({ 2 });
+    T hi(RAD_I32, {1}); hi.n({ 1 });
+    T na(RAD_I32, {1}); na.n({ kM });
+    T ids(RAD_I32, {kM, kHeads});
+    CHECK_OK(run("ngram_ids", A().t(tt).t(ts).t(tc).t(tm).t(tv).t(to).t(ci).t(hi).t(na).t(ids)
+                 .i("M", kM).i("heads", kHeads).i("ngram", kNgram).i("eos", kEos)));
+
+    auto wrap_mul = [](int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); };
+    auto floor_mod = [](int64_t a, int64_t b) { int64_t r = a % b; return r < 0 ? r + b : r; };
+    /* The history of row t: the `prev` ids before it, then the step's own tokens. */
+    auto token = [&](int64_t p) -> int64_t {
+        return p < kCtx ? prev[(size_t)p] : (int64_t)(11 + (p - kCtx));
+    };
+    for (int64_t t = 0; t < kM; ++t) {
+        int64_t sh[4];
+        for (int64_t k = 0; k < kNgram; ++k) sh[k] = t + kCtx - k < 0 ? kEos : token(t + kCtx - k);
+        /* No eos among these tokens or windows, so the shift never cuts. */
+        for (int64_t b = 0; b < kNgram - 1; ++b) {
+            int64_t mixed = 0;
+            for (int64_t k = 0; k <= b + 1; ++k) {
+                const int64_t term = wrap_mul(sh[k], mult[k]);
+                mixed = k == 0 ? term : (mixed ^ term);
+            }
+            for (int64_t j = 0; j < kPer; ++j) {
+                const int64_t h = b * kPer + j;
+                CHECK_EQ(ids.iat(t * kHeads + h), floor_mod(mixed, vsz[h]) + off[h]);
+            }
+        }
+    }
+    /* Write-back: the old window's tail shifted down by one, then the step's six tokens. */
+    for (int i = 0; i < kCtx - 1; ++i) CHECK_EQ(ts.iat(2 * kW + i), prev[(size_t)(i + 1)]);
+    for (int64_t t = 0; t < kM; ++t) CHECK_EQ(ts.iat(2 * kW + kCtx - 1 + t), 11 + t);
+
+    /* The live crashes' num_accepted values: 0 (the card's StepSlot::n_acc before its first
+     * sampled step) and one past the deepest ctx-deep offset (a step that kept every row) are
+     * read at the window's edge, not refused. */
+    T na0(RAD_I32, {1}); na0.n({ 0 });
+    T na7(RAD_I32, {1}); na7.n({ kM + 1 });
+    T ids0(RAD_I32, {kM, kHeads}), ids7(RAD_I32, {kM, kHeads});
+    T ts0(RAD_I32, {4, 1, kW}); std::memset(ts0.mem.data(), 0, ts0.mem.size());
+    for (int i = 0; i < 3; ++i) ts0.set(2 * kW + i, (float)prev[(size_t)i]);   /* read at 0 */
+    CHECK_OK(run("ngram_ids", A().t(tt).t(ts0).t(tc).t(tm).t(tv).t(to).t(ci).t(hi).t(na0).t(ids0)
+                 .i("M", kM).i("heads", kHeads).i("ngram", kNgram).i("eos", kEos)));
+    for (int64_t i = 0; i < kM * kHeads; ++i) CHECK_EQ(ids0.iat(i), ids.iat(i));
+    T ts7(RAD_I32, {4, 1, kW}); std::memset(ts7.mem.data(), 0, ts7.mem.size());
+    for (int i = 0; i < 3; ++i) ts7.set(2 * kW + 5 + i, (float)prev[(size_t)i]); /* clamped to 5 */
+    CHECK_OK(run("ngram_ids", A().t(tt).t(ts7).t(tc).t(tm).t(tv).t(to).t(ci).t(hi).t(na7).t(ids7)
+                 .i("M", kM).i("heads", kHeads).i("ngram", kNgram).i("eos", kEos)));
+    for (int64_t i = 0; i < kM * kHeads; ++i) CHECK_EQ(ids7.iat(i), ids.iat(i));
+
+    /* General M: a step of 7 rows against the window the shape hook sizes for it (ctx - 1 + 7). */
+    const int64_t kM7 = 7, kW7 = kCtx - 1 + kM7;
+    T tt7(RAD_I32, {kM7}); tt7.n({ 11, 12, 13, 14, 15, 16, 17 });
+    T ts7b(RAD_I32, {4, 1, kW7}); std::vector<int64_t> s7(4 * kW7, 0);
+    for (int i = 0; i < 3; ++i) s7[2 * kW7 + 4 + i] = prev[(size_t)i];
+    ts7b.n(s7);
+    T tc7(RAD_I32, {2}); tc7.n({ 0, kM7 });
+    T na7b(RAD_I32, {1}); na7b.n({ kM7 });
+    T ids7b(RAD_I32, {kM7, kHeads});
+    CHECK_OK(run("ngram_ids", A().t(tt7).t(ts7b).t(tc7).t(tm).t(tv).t(to).t(ci).t(hi).t(na7b).t(ids7b)
+                 .i("M", kM7).i("heads", kHeads).i("ngram", kNgram).i("eos", kEos)));
+    for (int64_t h = 0; h < kHeads; ++h) CHECK(ids7b.iat(6 * kHeads + h) >= off[h]);
+}
+
 /* ============================================================ the PLE windows across a verify
  *
  * Definition: a step's outputs depend only on the committed history and its own tokens. So row t

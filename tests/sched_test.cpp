@@ -5707,8 +5707,8 @@ TEST(interleave_leaves_a_lone_prefill_alone) {
 }
 
 /* auto: as many decode-only steps as fit in a quarter of a chunk step's measured time at a decode
- * step's (rounded down, at most 16), one until both are measured, none where a decode step costs
- * more than that quarter. */
+ * step's (rounded down, at most 16), one until both are measured, and at least one where a decode
+ * step costs more than that quarter: a decoder waiting never rides every mixed chunk step. */
 TEST(interleave_auto_fits_decode_steps_in_a_quarter_of_a_chunk_step) {
     auto steps = [](double chunk_s, double decode_s) {
         Fixture f;
@@ -5723,7 +5723,7 @@ TEST(interleave_auto_fits_decode_steps_in_a_quarter_of_a_chunk_step) {
     CHECK_EQ(steps(0, 0.03), 1);
     CHECK_EQ(steps(0.4, 0.03), 3);         /* 0.1 s of 0.03 s steps */
     CHECK_EQ(steps(0.4, 0.05), 2);
-    CHECK_EQ(steps(0.4, 0.2), 0);          /* a decode step dearer than the quarter */
+    CHECK_EQ(steps(0.4, 0.2), 1);          /* a decode step dearer than the quarter: the floor */
     CHECK_EQ(steps(1.0, 0.001), 64);       /* capped at kInterleaveAutoMax */
     /* auto:SHARE: SHARE of the chunk step's time instead of a quarter. */
     Fixture k;
@@ -5751,7 +5751,8 @@ TEST(interleave_auto_fits_decode_steps_in_a_quarter_of_a_chunk_step) {
 }
 
 /* auto schedules the measured count after every chunk beside a decoder, holds nothing for a lone
- * prefill, and with decode steps too dear for the quarter puts a chunk in every step. */
+ * prefill, and with decode steps too dear for the quarter still holds one decode-only step after
+ * each chunk (the floor). */
 TEST(interleave_auto_holds_each_chunk_for_the_steps_its_costs_allow) {
     const Interleaved r = interleave_run(-1, /*decoder=*/true, 10, 0.4, 0.05);
     CHECK_EQ(r.shape, std::string("CDDCDDCDDC"));
@@ -5759,8 +5760,8 @@ TEST(interleave_auto_holds_each_chunk_for_the_steps_its_costs_allow) {
     const Interleaved first = interleave_run(-1, /*decoder=*/true, 6);   /* nothing measured */
     CHECK_EQ(first.shape, std::string("CDCDCD"));
     const Interleaved dear = interleave_run(-1, /*decoder=*/true, 8, 0.4, 0.2);
-    CHECK_EQ(dear.shape, std::string("CCCCCCCC"));
-    CHECK_EQ(dear.steps_held, 0);
+    CHECK_EQ(dear.shape, std::string("CDCDCDCD"));
+    CHECK_EQ(dear.steps_held, 4);
     const Interleaved lone = interleave_run(-1, /*decoder=*/false, 8, 0.4, 0.01);
     CHECK_EQ(lone.shape, std::string("CCCCCCCC"));
     CHECK_EQ(lone.steps_held, 0);
