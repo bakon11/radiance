@@ -249,7 +249,9 @@ decode-step EMA that floored n to 0 on the daily is cut ~4× at 112k.
   `a->KB > 2048` as well as `nw > 2048` (was an OOB `selb[2048]` write for a legal
   `topk_blocks > 2048`, e.g. C 16 392 block 8); `cand_test` gains the KB 2049 cases; short-step
   `index_topk` corrected to 0.20 ms (delta 1→2 in `prof124.log`; table total 20.6 stays).
-  Gate **GATE_NEW** on `TIP_NEW`; branch `night/124-longctx-realprofile`; no merge.
+  Review-fix gate **`d5d38d45f604385e` PASS** on `b581be7e` (30.9 s: build-host 23.1 s,
+  build-mac 7.6 s, smoke-mac 0.1 s); docs-tip gate follows this commit. Branch
+  `night/124-longctx-realprofile`; no merge.
 - Worktree `night/124-longctx-realprofile`; base `cafdb79e`; code change
   `libr4d/r4d_ds41_attn.metal` (+ docs/report, task Result, MEMORY); no merge.
 - Artifacts host `~/.hermes/cache/scratch/m124/`: `probe124.py`, `parse_profile.py`,
