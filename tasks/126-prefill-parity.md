@@ -21,7 +21,7 @@ call), `gg_nax_dense_i8` (BM64×BN128×BK32, 8 SG), `gg_dense_i8_m` + per-stream
 dense rows and doc, not on the quiet 22k row (dense family 28 % → chunk −13.5 %); next: MoE
 prefill (b), `attn_sparse_sink` NAX (c), dense BM=128 / unpack redundancy. Report
 `docs/reports/126-prefill-parity.md`; code gate `fd2ebf07e63a2523` PASS on `bd5fe799`; final
-gate GATE_FINAL on DOCS; fork `night/126-prefill-parity`; no merge.
+gate `c04e45fce17c8711` PASS on `6238e00d`; fork `night/126-prefill-parity`; no merge.
 
 ## What
 
