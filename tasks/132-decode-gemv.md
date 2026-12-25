@@ -1,6 +1,7 @@
 # 132 — decode GEMV on the tensor path (M=1..6): simdgroup MMA for MoE + dense decode
 
-**Status:** open · **Size:** L · **Base:** `mac/metal` @ `55b168b4` (129 merged) · **Branch:** `night/132-decode-gemv`
+**Status:** done
+**Size:** L · **Base:** `mac/metal` @ `55b168b4` (129 merged) · **Branch:** `night/132-decode-gemv`
 
 ## What
 
