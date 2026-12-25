@@ -23,7 +23,7 @@ iq2 gate 847.9→621.5, down 410.4→298.0; chunk total 3490.0→3170.8 (−9.1 
 (b1 1236.6 / s1 1529.3 / s2 1414.2 / b2 1427.9 tok/s, held 185 vs 345 GiB); greedy content
 drifts (re-baseline candidate). Kbench floors identical (rows_ggml 22/22 … rec97 4/4). Report
 `docs/reports/127-prefill-moe-i8.md`; code gate `576a2e72d5ba5d62` PASS on `1a68d555`; final gate
-`GATE_FINAL` PASS on `FINAL_COMMIT`; fork `night/127-prefill-moe-i8`; no merge.
+`d4596b5534255d34` PASS on `05dff8c6`; fork `night/127-prefill-moe-i8`; no merge.
 
 ## What
 

@@ -161,5 +161,5 @@ x-scale multiply out of the slice sum) plus the engine rows §6.
 - Evidence (host scratch `~/.hermes/cache/scratch/m127/`, Mac `~/m127/`): `bench127.mm`,
   `bench127f.mm`, `bench127_final.log`, `probe*.metal`, `prof127_0.log`, `prof127_1.log`,
   `kb127_final.log`, `row_b1.out`, `row_s1.out`, `row_s2.out`, `row_b2.out`.
-- Gate: code **576a2e72d5ba5d62** PASS on 1a68d555; report/task/MEMORY final gate **GATE_FINAL**
-  PASS on FINAL_COMMIT. Fork `night/127-prefill-moe-i8` pushed; no merge.
+- Gate: code **576a2e72d5ba5d62** PASS on 1a68d555; report/task/MEMORY final gate **d4596b5534255d34**
+  PASS on 05dff8c6. Fork `night/127-prefill-moe-i8` pushed; no merge.
