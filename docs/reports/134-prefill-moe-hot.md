@@ -117,3 +117,8 @@ identical floors to 127/128/129/131; prefill fixtures give the **same worst rel_
 - Mac state left: shared tree `~/ai/src/radiance-mac` synced with the branch and built
   (`build/radiance_home/kernels/libr4d.so` 15:43; `build/bin/radiance` unchanged 15:08 — the host
   code is in libr4d.so); `:8020` dead; `:8000` daily untouched; no broad pkill.
+- Code gate **`cfb5afa390b61126` PASS** on the working tree (build-host 202 tests green after the
+  known ccache `__FILE__` trap: `text_test`/`quant_test`/`recipe_test` objects rebuilt with
+  `CCACHE_DISABLE=1`; build-mac, smoke-mac). Final gate on the code commit:
+  **`c4c9eed4d893d256` PASS** on `5466e2de` (build-host, build-mac, smoke-mac `radiance-on-mac-ok`).
+  Mac libr4d.so after the gate: 15:58, carries `gg_nax_moe_dev_iq2/iq3_hot` + `RADIANCE_MOE_HOT`.

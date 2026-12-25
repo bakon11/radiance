@@ -24,7 +24,9 @@ same-weight test says staging is not DRAM-bound, MMA micro shows op.run cost ∝
 (N=16 strips double MMA instructions). Kbench identical floors to 127–131 (rows_ggml 22/22
 1.824e-6, rec78 40/40, rec91c_m3 56/56, rec91c_attn 144/144, rec74 29/30 + index 10/10
 pre-existing mhc_mix, rec93b 16/16 7.390e-3, rec97 4/4, rec113 8/8, rec116 8/8; prefill fixtures
-identical with `RADIANCE_MOE_HOT=0`). Report `docs/reports/134-prefill-moe-hot.md`.
+identical with `RADIANCE_MOE_HOT=0`). Report `docs/reports/134-prefill-moe-hot.md`; code gate
+`cfb5afa390b61126` PASS (working tree), final gate `c4c9eed4d893d256` PASS on `5466e2de`; fork
+`night/134-prefill-moe-hot`; no merge.
 
 ## What
 
