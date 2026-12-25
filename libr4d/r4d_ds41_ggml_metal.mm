@@ -414,7 +414,7 @@ static void* gg_i8_buf(void** slot, long* cap, long need) {
 struct GgQxArgsM { long x_ld, K, M, Mp, ns; };
 struct GgUnpackArgsM { long w_ld, N, K, ns; };
 struct GgI8MatArgsM { long x_ld, w_ld, y_ld, M, N, K, type; };
-struct GgQmArgsM { long x_ld, K, T, Tp, ns, top_k, a_sorted; };
+struct GgQmArgsM { long x_ld, K, T, Tp, ns, top_k, a_sorted, AR; };
 
 static int gg_dense_i8_m(RadStream s, void* const* bufs, const int64_t* offs,
                          const GgMatArgsM& ma, int ty, long M, long N, long K) {
@@ -823,7 +823,7 @@ int gg_moe_m(const RadArgs* a, RadStream s, bool gated = false) {
                 }
                 if (xb && xsb) {
                     GgQmArgsM qa{(long)x_ld, (long)K, (long)T, (long)Tp, (long)nbc,
-                                 (long)top_k, (long)(a_sorted ? 1 : 0)};
+                                 (long)top_k, (long)(a_sorted ? 1 : 0), (long)AR};
                     void* qb[5] = {bufs[0], bufs[3], xb, xsb, nullptr};
                     int64_t qo[5] = {offs[0], offs[3], 0, 0, 0};
                     const int rc = metal_launch("gg_quant_moesort_i8", pq, s, qb, qo, 4, &qa,

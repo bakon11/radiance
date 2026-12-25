@@ -163,3 +163,5 @@ x-scale multiply out of the slice sum) plus the engine rows §6.
   `kb127_final.log`, `row_b1.out`, `row_s1.out`, `row_s2.out`, `row_b2.out`.
 - Gate: code **576a2e72d5ba5d62** PASS on 1a68d555; report/task/MEMORY final gate **d4596b5534255d34**
   PASS on 05dff8c6. Fork `night/127-prefill-moe-i8` pushed; no merge.
+
+**Review fix (Harbor, 2026-12-25).** Reviewer blocker: `gg_quant_moesort_i8` dropped the old tile's `tok < a->AR` clamp (`gg_nax_moe_i8` has it). Fixed: `GgQmArgs`/`GgQmArgsM` carry `AR` (host `qa` fills it from `A_->shape[0]`) and the quant kernel sets `tok = -1` when `tok >= AR`. Gate `d5d8235aab5bdd30` PASS. Honest nits: the §7 "no fixture covers the prefill i8 band" claim is wrong (rec93b 4/5 and rec97 do, `T=1560>=16*24`, `K=512%256=0`); the first-22k dump in `prof127_0.log` reads 3498.3 ms total (report 3490.0).

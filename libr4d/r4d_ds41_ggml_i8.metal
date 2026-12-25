@@ -442,7 +442,7 @@ GG_NAX_MOE_I8_KERNEL(gg_nax_moe_i8_iq3, 6)
  * and accumulates the four 32-K weight-scale slices of a 128-K block in f32 registers before
  * applying the per-128 x scale once (was four times). Same per-slice arithmetic; only the x-scale
  * multiply is applied after the four-slice sum instead of inside each slice. */
-struct GgQmArgs { long x_ld; long K; long T; long Tp; long ns; long top_k; long a_sorted; };
+struct GgQmArgs { long x_ld; long K; long T; long Tp; long ns; long top_k; long a_sorted; long AR; };
 
 [[kernel]] void gg_quant_moesort_i8(device const ushort* x [[buffer(0)]],
                                     device const int* sorted [[buffer(1)]],
@@ -463,6 +463,7 @@ struct GgQmArgs { long x_ld; long K; long T; long Tp; long ns; long top_k; long 
             const int flat = sorted[row];
             tok = flat < 0 ? -1 : (int)(flat / a->top_k);
         }
+        if (tok >= (int)a->AR) tok = -1;
     }
     const device ushort* xr = x + (long)tok * a->x_ld + col;
     float v0, v1, v2, v3, v4, v5, v6, v7;
