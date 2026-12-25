@@ -139,21 +139,19 @@ int ref_ngram_ids(const RadArgs* a, RadStream) {
     if (W < ctx) return RAD_E_SHAPE;
     /* The window is the engine's `conv_width - 1 + n_spec` = ctx + n_spec entries, so a verify of
      * 1 + n_spec rows fills it exactly. Live steps still hand a `num_accepted` outside that fit:
-     * the card's StepSlot::n_acc is 0 before its first sampled step, and a step that verified
-     * every row reports one past the deepest offset a ctx-deep read fits. Read the deepest window
-     * that fits rather than refuse the step (the op is selected by geometry, not by data, so a
-     * refusal here stops the engine). */
+     * the card's StepSlot::n_acc is 0 before its first sampled step (and a stale slot can hold any
+     * signed value), and a step that verified every row reports one past the deepest offset a
+     * ctx-deep read fits. Read the deepest window that fits rather than refuse the step (the op is
+     * selected by geometry, not by data, so a refusal here stops the engine). */
     auto read_off = [&](int64_t s) -> int64_t {
         int64_t o = nacc ? ld_int(nacc->dtype, nacc->data, offlin(nacc, s)) - 1 : 0;
-        if (o < 0) o = 0;                /* num_accepted 0 = nothing committed yet: offset zero */
+        if (o < 0) o = 0;                /* num_accepted <= 0 = nothing committed yet: offset zero */
         if (o + ctx > W) o = W - ctx;    /* clamp to the last ctx entries of the window */
         return o;
     };
     /* Check every sequence before writing any state: its rows and the window a decode step leaves
      * (`ctx - 1` ids of history plus every id of the step; the write clips to W). */
     for (int64_t s = 0; s < n_seq; ++s) {
-        if (nacc && ld_int(nacc->dtype, nacc->data, offlin(nacc, s)) < 0)
-            return RAD_E_INVAL;          /* negative num_accepted is a caller bug */
         const int64_t bos = cu_at(cu, s), eot = cu_at(cu, s + 1);
         if (bos < 0 || eot < bos || eot > M) return RAD_E_SHAPE;
         if (nacc && eot > bos && ctx - 1 + (eot - bos) > W) return RAD_E_SHAPE;
