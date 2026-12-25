@@ -16,7 +16,7 @@ A/B (`RADIANCE_ATTN_KC=0/1`, two pairs): `attn_sparse_sink` 3233/3225 → 2372/2
 (**−26.5 %**, r1 13.1→9.5, r2 29.7→21.6 ms/call), chunk 13159/13126 → 12263/12273 (−6.8/−6.5 %),
 `prompt_ms` 22k 13859/13798 → 12967/12966 (−6.4/−6.0 %); kbench floors same on both arms. Report
 `docs/reports/128-prefill-attn.md`; code gate `cb41d7ec42eda999` PASS on `c065b27b`; final gate
-`TBD` PASS on `TBD`; fork `night/128-prefill-attn`; no merge.
+`b2db64f34d053498` PASS on `93b6d300`; fork `night/128-prefill-attn`; no merge.
 
 ## What
 

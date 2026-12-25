@@ -141,5 +141,5 @@ is the row bench (bitdiff 0: the outputs are the slice-99 kernel's bits) and the
 - Evidence (host scratch `~/.hermes/cache/scratch/m128/`, Mac `~/m128/`): `bench128.mm`,
   `bench128_final.log`, `probe_e4f.mm`, `probe_k32.mm`, `prof128.log`, `prof128_ab*.log`,
   `kb128.sh`, `kb128_final.log`, `prof128.sh`, `prof128ab2.sh`.
-- Gate: code **cb41d7ec42eda999** PASS on `c065b27b`; report/task/MEMORY final gate **TBD** PASS on `TBD`.
+- Gate: code **cb41d7ec42eda999** PASS on `c065b27b`; report/task/MEMORY final gate **b2db64f34d053498** PASS on `93b6d300`.
   Fork `night/128-prefill-attn` pushed; no merge.
