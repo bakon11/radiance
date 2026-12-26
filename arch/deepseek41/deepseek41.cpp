@@ -1190,8 +1190,9 @@ static rad_op post_collapse_norm(RadBuilder* b, const Model& m, int64_t rows, ra
                                  rad_weight bs = 0, rad_buf preout = 0, bool* folded = nullptr) {
     if (folded) *folded = false;
     /* Slice 138: on the single-device, non-CED graph, fold the following mhc_mix into the post
-     * (mhc_post_collapse_rmsnorm's optional trailing operands): post/comb are read then written
-     * and preout is the mix's pre, all bit-identical to running mhc_mix after the post. */
+     * (mhc_post_collapse_rmsnorm's optional trailing operands): post/comb are the mix's inputs and
+     * are also passed as post_mix/comb_mix so the mix overwrites them in place, and preout is the
+     * mix's pre, all bit-identical to running mhc_mix after the post. */
     if (fn && sc && bs && preout && m.g.world == 1 && dec_fuse_env()) {
         const rad_op h2 = fused(b, "mhc_post_collapse_rmsnorm",
                                 { RAD_RANGE("M", 1, rows), RAD_INT("n", m.c.n_embd), RAD_INT("hc", m.c.hc),

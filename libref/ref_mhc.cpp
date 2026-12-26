@@ -333,7 +333,8 @@ int ref_mhc_collapse_rmsnorm(const RadArgs* a, RadStream) {
 
 /* mhc_post_collapse_rmsnorm: mhc_post (x, h, post, comb -> out), mhc_collapse (out, pre -> xc),
  * rmsnorm (xc, w -> y), each step storing before the next reads it. With the optional trailing
- * operands it also runs mhc_mix over out into pre_mix and in-place post/comb, as the fused form. */
+ * operands it also runs mhc_mix over out into pre_mix/post_mix/comb_mix (post/comb are its
+ * inputs; the engine passes the same buffers for post_mix/comb_mix), as the fused form. */
 int ref_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream) {
     if (!have(a, 9)) return RAD_E_INVAL;
     const int64_t n = p_int(a, "n", 0), hc = p_int(a, "hc", 0);
@@ -379,14 +380,16 @@ int ref_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream) {
         int rc = ref_rmsnorm(&ra, nullptr);
         if (rc < 0) return rc;
     }
-    const RadTensor *pm = t_in(a, 9), *fn = t_in(a, 12), *sc = t_in(a, 13), *bs = t_in(a, 14);
+    const RadTensor *pm = t_in(a, 9), *pmo = t_in(a, 10), *cmo = t_in(a, 11),
+                    *fn = t_in(a, 12), *sc = t_in(a, 13), *bs = t_in(a, 14);
     const int64_t iters = p_int(a, "iterations", 0);
     const float heps = p_f32(a, "hc_eps", 0.0f);
     if (pm && fn && sc && bs && iters >= 1 && iters <= 256 && std::isfinite(heps)) {
         const RadParam mp[] = { RAD_INT("n", n), RAD_INT("hc", hc), RAD_INT("iterations", iters),
                                 RAD_F64("eps", p_f32(a, "eps", 0.0f)),
                                 RAD_F64("hc_eps", heps) };
-        const RadTensor mt[] = { out, *fn, *sc, *bs, *pm, post, comb };
+        const RadTensor mt[] = { out, *fn, *sc, *bs, *pm, pmo ? *pmo : post,
+                                 cmo ? *cmo : comb };
         RadArgs ma{};
         ma.t = mt;
         ma.n_t = 7;
