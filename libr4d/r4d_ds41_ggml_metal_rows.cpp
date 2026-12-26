@@ -331,6 +331,15 @@ static const RadKernelInfo kKernels[] = {
 #include "r4d_ds41_walk.inc"
 #include "r4d_ds41_elem.inc"
 #undef R4D_DS41_ROWS
+    /* Slice 138-fix3: the 15-operand pcn+mix fold as its own capability op, declared only by this
+     * Metal table so the arch gates it through rad_op_declared; HIP and host keep the 9-operand
+     * mhc_post_collapse_rmsnorm form. */
+    ROW_DEV_NOTUNE("mhc_post_collapse_rmsnorm_fold_bf16", "mhc_post_collapse_rmsnorm_fold", "norm",
+        "mhc_post (x, h, post, comb -> out), mhc_collapse (out, pre -> xc), rmsnorm (xc, w -> y) and the following mhc_mix over out into pre_mix/post_mix/comb_mix, in one launch",
+        "M 1..65535, n 1..16384, hc 2..8; rmsnorm_bf16's workgroup a row (r4d_act_threads)",
+        "bf16 x, h, out, xc and y, f32 post, comb and pre, f32 or bf16 w, f32 fn/scale/base and pre_mix/post_mix/comb_mix",
+        R4D_PRIO_ONLY, cDs41PostCollapseNorm, r4d_rad_mhc_post_collapse_rmsnorm,
+        r4d_rad_mhc_mix_scratch, nullptr, nullptr, r4d_shape_mhc_post_collapse_rmsnorm),
     ROW_DEV_NOTUNE("moe_scatter_i32", "moe_scatter", "moe",
         "a stable counting sort of the routing slots by expert, with the offsets and the histogram",
         "n_expert <= 512; the Metal path is a serial stable offset pass (decode T)",
