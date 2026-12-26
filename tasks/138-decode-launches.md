@@ -1,6 +1,6 @@
 # 138 — decode launches: the launch-count cut (decode-parity plan lever #2)
 
-**Status:** open · **Size:** L · **Base:** `mac/metal` @ `d03440ad` (137 merged) · **Branch:** `night/138-decode-launches`
+**Status:** done · **Size:** L · **Base:** `mac/metal` @ `d03440ad` (137 merged) · **Branch:** `night/138-decode-launches`
 
 ## What
 
