@@ -248,6 +248,8 @@ REF_OP_DECL(ref_entry_store);
 REF_OP_DECL(ref_gemm_nt_ggml);
 REF_OP_DECL(ref_gemm_nt_ggml2);
 REF_OP_DECL(ref_gemm_nt_ggml8);
+REF_OP_DECL(ref_gemm_nt_ggml_rope);
+REF_OP_DECL(ref_gemm_nt_ggml_gated);
 REF_OP_DECL(ref_moe_gemm_ggml);
 REF_OP_DECL(ref_logits_gemm_ggml);
 REF_OP_DECL(ref_embed_lookup_ggml);

@@ -141,6 +141,52 @@ int ref_gemm_nt_ggml8(const RadArgs* a, RadStream s) {
     return RAD_OK;
 }
 
+/* gemm_nt_ggml then gptj rope_rows (forward) on y, in one op: the calls the reference chain makes,
+ * in their order, so y is the unfused chain's. */
+int ref_gemm_nt_ggml_rope(const RadArgs* a, RadStream) {
+    if (!have(a, 5)) return RAD_E_INVAL;
+    const RadTensor &x = a->t[0], &w = a->t[1], &cs = a->t[2], &pos = a->t[3], &y = a->t[4];
+    const int64_t N = p_int(a, "N", 0), K = p_int(a, "K", 0);
+    const int64_t rot = p_int(a, "rot", 0), off = p_int(a, "off", 0), hd = p_int(a, "head_dim", 0);
+    const int64_t M = band_rows(x.rank >= 1 ? x.shape[0] : 0, p_int(a, "M", 0));
+    const lq::ggml::PlaneKind* k = kind_of(a->p, a->n_p);
+    if (rot < 2 || (rot & 1) || off < 0 || (off & 1) || off + rot > hd || hd <= 0 || N % hd)
+        return RAD_E_SHAPE;
+    int rc = gemm_ggml_one(x, w, y, k, M, N, K);
+    if (rc != RAD_OK) return rc;
+    const RadParam rp[] = { RAD_INT("M", M), RAD_INT("n_head", N / hd), RAD_INT("head_dim", hd),
+                            RAD_INT("rot", rot), RAD_INT("off", off), RAD_STR("mode", "gptj"),
+                            RAD_INT("inverse", 0), RAD_STR("dtype", "bf16") };
+    const RadTensor rt[] = { y, cs, pos };
+    RadArgs ra{};
+    ra.t = rt; ra.n_t = 3; ra.p = rp; ra.n_p = (int)(sizeof rp / sizeof rp[0]);
+    return ref_rope_rows(&ra, nullptr);
+}
+
+/* gemm_nt_ggml over a gate_up weight then swiglu_clamped, in one op: gemm_ggml_one into a bf16
+ * [M, N] stage, then ref_swiglu_clamped over its two halves. */
+int ref_gemm_nt_ggml_gated(const RadArgs* a, RadStream s) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor &x = a->t[0], &w = a->t[1], &y = a->t[2];
+    const int64_t N = p_int(a, "N", 0), K = p_int(a, "K", 0);
+    const float limit = p_f32(a, "limit", 0.0f);
+    const int64_t M = band_rows(x.rank >= 1 ? x.shape[0] : 0, p_int(a, "M", 0));
+    const lq::ggml::PlaneKind* k = kind_of(a->p, a->n_p);
+    if (N < 2 || (N & 1) || !std::isfinite(limit) || limit <= 0 || M < 1) return RAD_E_SHAPE;
+    std::vector<uint16_t> gu((size_t)(M * N));
+    RadTensor g{};
+    g.data = gu.data(); g.dtype = RAD_BF16; g.rank = 2;
+    g.shape[0] = M; g.shape[1] = N; g.stride[0] = N; g.stride[1] = 1;
+    int rc = gemm_ggml_one(x, w, g, k, M, N, K);
+    if (rc != RAD_OK) return rc;
+    const RadParam sp[] = { RAD_INT("n", N / 2), RAD_F64("limit", (double)limit),
+                            RAD_STR("dtype", "bf16") };
+    const RadTensor st[] = { g, y };
+    RadArgs sa{};
+    sa.t = st; sa.n_t = 2; sa.p = sp; sa.n_p = (int)(sizeof sp / sizeof sp[0]);
+    return ref_swiglu_clamped(&sa, s);
+}
+
 /* logits_gemm over a head in llama.cpp's blocks: gemm_nt_ggml's arithmetic with N and K spelled
  * n_vocab and n_embd, the logits f32 (the head is its own access class, so its own op). */
 int ref_logits_gemm_ggml(const RadArgs* a, RadStream s) {

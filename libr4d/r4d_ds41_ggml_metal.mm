@@ -14,11 +14,13 @@
 #include "r4d_ds41_ggml_metal_src.inc"
 #include "r4d_ds41_ggml_i8_metal_src.inc"
 #include "r4d_ds41_ggml_dec_metal_src.inc"
+#include "r4d_ds41_ggml_fuse_metal_src.inc"
 
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <mutex>
 #include <map>
 
@@ -40,6 +42,9 @@ const GgTypeM* gg_type_m(const char* s) {
 bool gg_inner1(const RadTensor* t) { return t->rank < 2 || t->shape[t->rank - 1] == 1 || t->stride[t->rank - 1] == 1; }
 
 struct GgMatArgsM { long x_ld; long w_ld; long y_ld; long M; long N; long K; long type; };
+struct GgRopeArgsM { long x_ld, w_ld, y_ld, M, N, K, type;
+                     long rot, off, hd, cp, cst, ps, tab; unsigned long csp, psp; };
+struct GgGatedArgsM { long x_ld, w_ld, y_ld, M, N, K, type; float limit; };
 struct GgMoeArgsM { long x_ld; long w_ld; long w_es; long y_ld; long M; long N; long K;
                     long ne; long top_k; long a_sorted; long AR; long type; long table;
                     long nslots; long nn; float limit; };
@@ -55,6 +60,7 @@ struct GgEmbedArgsM { long w_ld; long x_ld; long E; long V; long M; long voff; l
 static id<MTLLibrary> g_lib = nil;
 static id<MTLLibrary> g_lib_i8 = nil;
 static id<MTLLibrary> g_lib_dec = nil;
+static id<MTLLibrary> g_lib_fuse = nil;
 static id<MTLComputePipelineState> g_pipe_dense_bf16 = nil;
 static id<MTLComputePipelineState> g_pipe_dense_f32 = nil;
 static id<MTLComputePipelineState> g_pipe_moe = nil;
@@ -87,6 +93,8 @@ static id<MTLComputePipelineState> g_pipe_gated[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_cp = nil;
 static id<MTLComputePipelineState> g_pipe_warr[5][2] = {};
 static id<MTLComputePipelineState> g_pipe_g8[5] = {};
+static id<MTLComputePipelineState> g_pipe_rope[5] = {};
+static id<MTLComputePipelineState> g_pipe_ggated[5] = {};
 static std::once_flag g_init_once;
 static bool g_init_ok = false;
 
@@ -127,6 +135,16 @@ static id<MTLComputePipelineState> make_pipe_dec(id<MTLDevice> dev, NSString* na
     return p;
 }
 
+static id<MTLComputePipelineState> make_pipe_fuse(id<MTLDevice> dev, NSString* name) {
+    if (!g_lib_fuse) return nil;
+    id<MTLFunction> fn = [g_lib_fuse newFunctionWithName:name];
+    if (!fn) return nil;
+    NSError* err = nil;
+    id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:fn error:&err];
+    if (!p) mlog_err(err);
+    return p;
+}
+
 static void metal_init() {
     std::call_once(g_init_once, [] {
         @autoreleasepool {
@@ -159,6 +177,14 @@ static void metal_init() {
                 if (!g_lib_dec) { mlog_err(ed); ed = nil;
                     g_lib_dec = [dev newLibraryWithSource:srcd options:nil error:&ed]; }
                 if (!g_lib_dec) mlog_err(ed);
+            }
+            {
+                NSString* srcf = [NSString stringWithUTF8String:kGgFuseMslSource];
+                NSError* ef = nil;
+                g_lib_fuse = [dev newLibraryWithSource:srcf options:opt error:&ef];
+                if (!g_lib_fuse) { mlog_err(ef); ef = nil;
+                    g_lib_fuse = [dev newLibraryWithSource:srcf options:nil error:&ef]; }
+                if (!g_lib_fuse) mlog_err(ef);
             }
             g_pipe_dense_bf16 = make_pipe(dev, @"gg_dense_bf16");
             g_pipe_dense_f32  = make_pipe(dev, @"gg_dense_f32");
@@ -249,6 +275,10 @@ static void metal_init() {
                         g_pipe_mv_f32[4] && g_pipe_mvb_f32[0] && g_pipe_mvb_f32[1] && g_pipe_mvb_f32[2] &&
                         g_pipe_mvb_f32[3] && g_pipe_mvb_f32[4] && g_pipe_tile[0] && g_pipe_tile[1] &&
                         g_pipe_tile[2] && g_pipe_tile[3] && g_pipe_moe_tile[0] && g_pipe_moe_tile[1];
+            for (int m = 0; m < 5; ++m) {
+                g_pipe_rope[m] = make_pipe_fuse(dev, [NSString stringWithFormat:@"gg_col_rope_m%d_bf16", m + 2]);
+                g_pipe_ggated[m] = make_pipe_fuse(dev, [NSString stringWithFormat:@"gg_warr_gated_m%d_bf16", m + 2]);
+            }
             for (int m = 0; m < 5; ++m) g_init_ok = g_init_ok && g_pipe_warr[m][0] && g_pipe_warr[m][1] && g_pipe_g8[m];
         }
     });
@@ -655,6 +685,108 @@ int gg_gemm_m(const RadArgs* a, RadStream s, const char* nN, const char* nK, boo
     }
     return metal_launch("gemm_nt_ggml", metal_pipe(logits ? 1 : 0), s, bufs, offs, 3, &ma,
                         sizeof ma, (int)N, (int)M);
+}
+
+/* `gemm_nt_ggml_rope`: one GGUF linear of M 2..6 (gg_col_m<M>'s column kernel) with the q_rope
+ * epilogue on the bf16 column it writes: y = rope_rows(q_b(x)), ds41_rope_rows' gptj adjacent-pair
+ * arithmetic, in one launch. Operands a, b, cos_sin, positions, y. */
+int gg_gemm_rope_m(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 5) return RAD_E_INVAL;
+    const RadTensor *x = r4d_opt(a, 0), *w = r4d_opt(a, 1), *cs = r4d_opt(a, 2),
+                    *pos = r4d_opt(a, 3), *y = r4d_opt(a, 4);
+    if (!x || !w || !cs || !pos || !y || !x->data || !w->data || !cs->data || !pos->data || !y->data)
+        return RAD_E_INVAL;
+    const GgTypeM* gt = gg_type_m(r4d_gets(a, "type"));
+    if (!gt) return RAD_E_DTYPE;
+    const long long N = r4d_geti_or(a, "N", 0), K = r4d_geti_or(a, "K", 0);
+    const long long rot = r4d_geti_or(a, "rot", 0), off = r4d_geti_or(a, "off", 0),
+                    hd = r4d_geti_or(a, "head_dim", 0);
+    if (N <= 0 || K <= 0 || K % gt->qk || N > 0x7fffffffLL || K > 0x7fffffffLL) return RAD_E_SHAPE;
+    if (rot < 2 || (rot & 1) || off < 0 || (off & 1) || off + rot > hd || hd <= 0 || N % hd)
+        return RAD_E_SHAPE;
+    if (x->rank != 2 || x->dtype != RAD_BF16 || x->shape[1] != K || !gg_inner1(x)) return RAD_E_SHAPE;
+    const long long M = x->shape[0], Mb = r4d_geti_or(a, "M", 0);
+    if (M < 2 || M > 6 || (Mb > 0 && M > Mb)) return RAD_E_SHAPE;
+    if (y->rank != 2 || y->dtype != RAD_BF16 || y->shape[1] != N || y->shape[0] < M || !gg_inner1(y))
+        return RAD_E_SHAPE;
+    if (cs->rank != 2 || cs->dtype != RAD_F32 || cs->shape[1] != rot || pos->dtype != RAD_I32 ||
+        rad_tensor_numel(pos) < M || pos->rank < 1 || pos->rank > 2 ||
+        (pos->rank == 2 && pos->shape[1] != 1))
+        return RAD_E_SHAPE;
+    int ty = 0;
+    long long w_ld = 0;
+    const int rc = gg_weight2_m(w, gt, N, K, &ty, &w_ld);
+    if (rc != RAD_OK) return rc;
+    if (ty < 0 || ty > 2) return RAD_E_DTYPE;
+    if (!g_init_ok) metal_init();
+    id<MTLComputePipelineState> pc = g_init_ok ? g_pipe_rope[M - 2] : nil;
+    if (!pc) return RAD_E_NOKERNEL;
+    const long long x_ld = M > 1 ? x->stride[0] : K, y_ld = M > 1 ? y->stride[0] : N;
+    const long long ps = pos->rank == 2 ? pos->stride[0] : 1;
+    void* bufs[3] = {nullptr, nullptr, nullptr};
+    int64_t offs[3] = {0, 0, 0};
+    const long long wrb = K / gt->qk * gt->bb;
+    if (metal_slice(x->data, ((M - 1) * x_ld + K) * 2, &bufs[0], &offs[0], "gemm_nt_ggml_rope x") != RAD_OK ||
+        metal_slice(w->data, (N - 1) * w_ld + wrb, &bufs[1], &offs[1], "gemm_nt_ggml_rope w") != RAD_OK ||
+        metal_slice(y->data, ((M - 1) * y_ld + N) * 2, &bufs[2], &offs[2], "gemm_nt_ggml_rope y") != RAD_OK)
+        return RAD_E_STRIDE;
+    void *cb = nullptr, *pb = nullptr;
+    int64_t co = 0, po = 0;
+    if (metal_slice(cs->data, 4, &cb, &co, "gemm_nt_ggml_rope cs") != RAD_OK ||
+        metal_slice(pos->data, 4, &pb, &po, "gemm_nt_ggml_rope pos") != RAD_OK)
+        return RAD_E_STRIDE;
+    GgRopeArgsM ra{};
+    ra.x_ld = (long)x_ld; ra.w_ld = (long)w_ld; ra.y_ld = (long)y_ld;
+    ra.M = (long)M; ra.N = (long)N; ra.K = (long)K; ra.type = (long)ty;
+    ra.rot = (long)rot; ra.off = (long)off; ra.hd = (long)hd;
+    ra.cp = (long)cs->stride[0]; ra.cst = (long)cs->stride[1];
+    ra.ps = (long)ps; ra.tab = (long)cs->shape[0];
+    ra.csp = gg_gpu_addr(cb, co); ra.psp = gg_gpu_addr(pb, po);
+    return metal_launch("gemm_nt_ggml_rope", pc, s, bufs, offs, 3, &ra, sizeof ra,
+                        (int)((N + 31) / 32), 1, true, 32);
+}
+
+/* `gemm_nt_ggml_gated`: gate_up GGUF linear (N rows: gate half then up half) with the clamped
+ * SwiGLU epilogue over the bf16 pair, gg_warr_row's order for both rows; y [M, N/2]. */
+int gg_gemm_gated_m(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor *x = r4d_opt(a, 0), *w = r4d_opt(a, 1), *y = r4d_opt(a, 2);
+    if (!x || !w || !y || !x->data || !w->data || !y->data) return RAD_E_INVAL;
+    const GgTypeM* gt = gg_type_m(r4d_gets(a, "type"));
+    if (!gt) return RAD_E_DTYPE;
+    const long long N = r4d_geti_or(a, "N", 0), K = r4d_geti_or(a, "K", 0);
+    const float limit = (float)r4d_getf(a, "limit", 0.0);
+    if (N <= 0 || (N & 1) || K <= 0 || K % gt->qk || N > 0x7fffffffLL || K > 0x7fffffffLL ||
+        !(limit > 0.0f) || !std::isfinite(limit))
+        return RAD_E_SHAPE;
+    if (x->rank != 2 || x->dtype != RAD_BF16 || x->shape[1] != K || !gg_inner1(x)) return RAD_E_SHAPE;
+    const long long M = x->shape[0], Mb = r4d_geti_or(a, "M", 0);
+    if (M < 2 || M > 6 || (Mb > 0 && M > Mb)) return RAD_E_SHAPE;
+    const long long nn = N / 2;
+    if (y->rank != 2 || y->dtype != RAD_BF16 || y->shape[1] != nn || y->shape[0] < M || !gg_inner1(y))
+        return RAD_E_SHAPE;
+    int ty = 0;
+    long long w_ld = 0;
+    const int rc = gg_weight2_m(w, gt, N, K, &ty, &w_ld);
+    if (rc != RAD_OK) return rc;
+    if (ty < 0 || ty > 2) return RAD_E_DTYPE;
+    if (!g_init_ok) metal_init();
+    id<MTLComputePipelineState> pc = g_init_ok ? g_pipe_ggated[M - 2] : nil;
+    if (!pc) return RAD_E_NOKERNEL;
+    const long long x_ld = M > 1 ? x->stride[0] : K, y_ld = M > 1 ? y->stride[0] : nn;
+    void* bufs[3] = {nullptr, nullptr, nullptr};
+    int64_t offs[3] = {0, 0, 0};
+    const long long wrb = K / gt->qk * gt->bb;
+    if (metal_slice(x->data, ((M - 1) * x_ld + K) * 2, &bufs[0], &offs[0], "gemm_nt_ggml_gated x") != RAD_OK ||
+        metal_slice(w->data, (N - 1) * w_ld + wrb, &bufs[1], &offs[1], "gemm_nt_ggml_gated w") != RAD_OK ||
+        metal_slice(y->data, ((M - 1) * y_ld + nn) * 2, &bufs[2], &offs[2], "gemm_nt_ggml_gated y") != RAD_OK)
+        return RAD_E_STRIDE;
+    GgGatedArgsM ga{};
+    ga.x_ld = (long)x_ld; ga.w_ld = (long)w_ld; ga.y_ld = (long)y_ld;
+    ga.M = (long)M; ga.N = (long)N; ga.K = (long)K; ga.type = (long)ty;
+    ga.limit = limit;
+    return metal_launch("gemm_nt_ggml_gated", pc, s, bufs, offs, 3, &ga, sizeof ga,
+                        (int)nn, 1, true, 64);
 }
 
 /* `gemm_nt_ggml2`: two GGUF linears of one M, K and type in one dispatch (the decode wave):
@@ -1130,6 +1262,8 @@ extern "C" int r4d_rad_gemm_nt_ggml_tiled(const RadArgs* a, RadStream s) {
     return gg_gemm_m(a, s, "N", "K", false);
 }
 extern "C" int r4d_rad_gemm_nt_ggml2(const RadArgs* a, RadStream s) { return gg_multi2_m(a, s); }
+extern "C" int r4d_rad_gemm_nt_ggml_rope(const RadArgs* a, RadStream s) { return gg_gemm_rope_m(a, s); }
+extern "C" int r4d_rad_gemm_nt_ggml_gated(const RadArgs* a, RadStream s) { return gg_gemm_gated_m(a, s); }
 extern "C" int r4d_rad_gemm_nt_ggml8(const RadArgs* a, RadStream s) { return gg_multi8_m(a, s); }
 extern "C" int r4d_rad_logits_gemm_ggml_gemv(const RadArgs* a, RadStream s) {
     return gg_gemm_m(a, s, "n_vocab", "n_embd", true);

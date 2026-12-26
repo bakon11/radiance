@@ -142,6 +142,53 @@ AVX_KERNEL(gemm_nt_ggml8) {
     return RAD_OK;
 }
 
+/* gemm_nt_ggml_rope / gemm_nt_ggml_gated: libref's fused pair chains, using the rope and
+ * clamped-SwiGLU rows of this level. */
+extern "C" int AVX_FN(avx_rope_rows)(const RadArgs*, RadStream);
+extern "C" int AVX_FN(avx_swiglu_clamped)(const RadArgs*, RadStream);
+AVX_KERNEL(gemm_nt_ggml_rope) {
+    if (!rad_args_have(a, 5)) return RAD_E_INVAL;
+    const RadTensor &x = a->t[0], &w = a->t[1], &cs = a->t[2], &pos = a->t[3], &y = a->t[4];
+    const int64_t N = p_int(a, "N", 0), K = p_int(a, "K", 0);
+    const int64_t rot = p_int(a, "rot", 0), off = p_int(a, "off", 0), hd = p_int(a, "head_dim", 0);
+    const int64_t M = band_rows(x.rank >= 1 ? x.shape[0] : 0, p_int(a, "M", 0));
+    const lq::ggml::PlaneKind* k = kind_of(a);
+    if (!k || rot < 2 || (rot & 1) || off < 0 || (off & 1) || off + rot > hd || hd <= 0 ||
+        (N % hd) != 0)
+        return RAD_E_SHAPE;
+    const int rc = gemm_ggml_slice(x, w, y, k, M, N, K);
+    if (rc != RAD_OK) return rc;
+    const RadParam rp[] = { RAD_INT("M", M), RAD_INT("n_head", N / hd), RAD_INT("head_dim", hd),
+                            RAD_INT("rot", rot), RAD_INT("off", off), RAD_STR("mode", "gptj"),
+                            RAD_INT("inverse", 0), RAD_STR("dtype", "bf16") };
+    const RadTensor rt[] = { y, cs, pos };
+    RadArgs ra{};
+    ra.t = rt; ra.n_t = 3; ra.p = rp; ra.n_p = (int)(sizeof rp / sizeof rp[0]);
+    return AVX_FN(avx_rope_rows)(&ra, stream);
+}
+AVX_KERNEL(gemm_nt_ggml_gated) {
+    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
+    const RadTensor &x = a->t[0], &w = a->t[1], &y = a->t[2];
+    const int64_t N = p_int(a, "N", 0), K = p_int(a, "K", 0);
+    const float limit = p_f32(a, "limit", 0.0f);
+    const int64_t M = band_rows(x.rank >= 1 ? x.shape[0] : 0, p_int(a, "M", 0));
+    const lq::ggml::PlaneKind* k = kind_of(a);
+    if (!k || N < 2 || (N & 1) || !std::isfinite(limit) || limit <= 0 || M < 1)
+        return RAD_E_SHAPE;
+    std::vector<uint16_t> gu((size_t)(M * N));
+    RadTensor g{};
+    g.data = gu.data(); g.dtype = RAD_BF16; g.rank = 2;
+    g.shape[0] = M; g.shape[1] = N; g.stride[0] = N; g.stride[1] = 1;
+    const int rc = gemm_ggml_slice(x, w, g, k, M, N, K);
+    if (rc != RAD_OK) return rc;
+    const RadParam sp[] = { RAD_INT("n", N / 2), RAD_F64("limit", (double)limit),
+                            RAD_STR("dtype", "bf16") };
+    const RadTensor st[] = { g, y };
+    RadArgs sa{};
+    sa.t = st; sa.n_t = 2; sa.p = sp; sa.n_p = (int)(sizeof sp / sizeof sp[0]);
+    return AVX_FN(avx_swiglu_clamped)(&sa, stream);
+}
+
 /* logits_gemm over a head in llama.cpp's blocks: gemm_nt_ggml with N and K spelled n_vocab and
  * n_embd, the logits f32. */
 AVX_KERNEL(logits_gemm_ggml) { return gemm_ggml_impl(a, "n_vocab", "n_embd"); }
@@ -289,6 +336,8 @@ AVX_KERNEL(moe_gemm_ggml) {
 AVX_KERNEL(gemm_nt_ggml)      { (void)a; return RAD_E_UNSUPPORTED; }
 AVX_KERNEL(gemm_nt_ggml2)     { (void)a; return RAD_E_UNSUPPORTED; }
 AVX_KERNEL(gemm_nt_ggml8)     { (void)a; return RAD_E_UNSUPPORTED; }
+AVX_KERNEL(gemm_nt_ggml_rope) { (void)a; return RAD_E_UNSUPPORTED; }
+AVX_KERNEL(gemm_nt_ggml_gated) { (void)a; return RAD_E_UNSUPPORTED; }
 AVX_KERNEL(logits_gemm_ggml)  { (void)a; return RAD_E_UNSUPPORTED; }
 AVX_KERNEL(embed_lookup_ggml) { (void)a; return RAD_E_UNSUPPORTED; }
 AVX_KERNEL(moe_gemm_ggml)     { (void)a; return RAD_E_UNSUPPORTED; }

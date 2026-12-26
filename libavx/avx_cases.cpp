@@ -562,6 +562,11 @@ std::vector<Case> build_cases() {
                                    HS("type", ty), HS("dtype", dt) });
             add("gemm_nt_ggml8", { HI("M", 3), HI("N", 21), HI("K", K), HS("type", ty),
                                    HS("dtype", dt) });
+            add("gemm_nt_ggml_rope", { HI("M", 3), HI("N", 24), HI("K", K), HI("rot", 8),
+                                       HI("off", 8), HI("head_dim", 24), HS("type", ty),
+                                       HS("dtype", dt) });
+            add("gemm_nt_ggml_gated", { HI("M", 3), HI("N", 24), HI("K", K), HF("limit", 4.5),
+                                        HS("type", ty), HS("dtype", dt) });
             add("logits_gemm_ggml", { HI("M", 3), HI("n_vocab", 40), HI("n_embd", K),
                                       HS("type", ty),
                                       HS("dtype", dt) });

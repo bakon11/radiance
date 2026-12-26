@@ -131,6 +131,11 @@ inline void moe_debug_weights(RadCtx* c_, int layer, int64_t top_k, rad_buf ids,
  * its `protect` list. */
 constexpr int64_t kMaxProtected = 8;
 
+static inline bool moeq_dec_fuse_env() {
+    const char* e = std::getenv("RADIANCE_DEC_FUSE");
+    const char* e2 = std::getenv("RADIANCE_DEC_FUSE2");
+    return !(e && e[0] == '0' && e[1] == 0) && !(e2 && e2[0] == '0' && e2[1] == 0);
+}
 struct MoeQ {
     struct Config {
         /* Routed experts this rank owns. Equal to `n_expert_all` unless experts are split across
@@ -488,6 +493,10 @@ struct MoeQ {
      * it serves; 0 where the pair runs. */
     rad_op     op_sh_gated = 0;
     int64_t    sh_gated_rows = 0;
+    /* Slice 141: the shared gate_up GGUF linear with the clamped SwiGLU folded (M 2..6), and the
+     * rows it serves. */
+    rad_op     op_sh_gated_ggml = 0;
+    int64_t    sh_gated_ggml_rows = 0;
     /* Whether the routed gate_up is a trellis weight (moe_gemm_iqr), and the routed rows from
      * which the shared arm's first stage then runs beside the router instead (pass()). */
     bool       gu_trellis = false;
@@ -2539,6 +2548,24 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 gq_sh.want_x ? std::initializer_list<rad_buf>{ w.sff.q8, w.sff.s8, w.sff.x }
                              : std::initializer_list<rad_buf>{ w.sff.q8, w.sff.s8 },
                 &sh_gated_rows);
+        /* Slice 141: a GGUF gate_up with the clamped SwiGLU folded into its epilogue (M 2..6),
+         * one launch a layer less than gemm_nt_ggml + swiglu_clamped for the same bytes. */
+        if (!op_sh_gated && moeq_dec_fuse_env() && c.rows >= 2 && sh_gate_up.ggml &&
+            sh_limit > 0 && !c.situ && !c.shared_situ && c.swiglu_alpha == 0.0f &&
+            !c.swiglu_step && gq_sh.clipped && gq_sh.bf16 && gq_sh.want_x && !gq_sh.op_quant &&
+            gq_sh.op && sh_gate_up.N == 2 * c.n_ff_shared &&
+            (!std::strcmp(sh_gate_up.ggml, "q5_K") || !std::strcmp(sh_gate_up.ggml, "q6_K"))) {
+            op_sh_gated_ggml = rw(b, RAD_OP(b, "gemm_nt_ggml_gated",
+                                            RAD_PARAMS(RAD_RANGE("M", 2, std::min<int64_t>(c.rows, 6)),
+                                                       RAD_INT("K", sh_gate_up.K),
+                                                       RAD_INT("N", sh_gate_up.N),
+                                                       RAD_STR("type", sh_gate_up.ggml),
+                                                       RAD_STR("dtype", g.dtype),
+                                                       RAD_F64("limit", sh_limit)),
+                                            RAD_WEIGHTS(sh_gate_up.w)),
+                                  { w.h.x }, { w.sff.x });
+            if (op_sh_gated_ggml) sh_gated_ggml_rows = std::min<int64_t>(c.rows, 6);
+        }
         RAD_ARCH_TRY(sh_down.declare(b, nm, g, down_base,
                                      g.n_embd, c.n_ff_shared, RAD_SHARD_COL, grp_layer(l),
                                      { shared_down },
@@ -2831,7 +2858,10 @@ inline void MoeQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
         RAD_ISSUE_N(c_, op_sgate, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_W(w_sgate),
                     brow_slice(w.sgate, r0, rows, 1));
     }
-    if (op_sh_gated && rows <= sh_gated_rows)
+    if (op_sh_gated_ggml && rows >= 2 && rows <= sh_gated_ggml_rows)
+        RAD_ISSUE_N(c_, op_sh_gated_ggml, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
+                    RAD_W(sh_gate_up.w), brow_slice(w.sff.x, r0, rows, c.n_ff_shared));
+    else if (op_sh_gated && rows <= sh_gated_rows)
         RAD_ISSUE_N(c_, op_sh_gated, rows, brow_slice(w.h.cq(), r0, rows, g.n_embd),
                     brow_slice(w.h.cs(), r0, rows, g.n_embd / RAD_SCALE_GROUP), RAD_W(sh_gate_up.w),
                     RAD_W(sh_gate_up.ws), brow_slice(w.sff.cq(), r0, rows, c.n_ff_shared),
@@ -3061,7 +3091,9 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                   (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
     if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
     if (!use_gu_fused && !gg_gated) gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
-    if (shared && !(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
+    if (shared && !(op_sh_gated && rows <= sh_gated_rows) &&
+        !(op_sh_gated_ggml && rows >= 2 && rows <= sh_gated_ggml_rows))
+        gq_sh.step(c_, w.sgu, T, r0, rows);
     /* The shared arm's down projection in front of the routed down GEMM on a step of
      * [sh_down_first_lo, sh_down_first_hi] rows. Behind it (below) the two still run together,
      * but the card launches the arm only once every block of the routed GEMM is on it; at a

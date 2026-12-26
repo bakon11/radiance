@@ -94,6 +94,7 @@ int         avx_par_force(int threads);
     X(dsa_score)                                                                                  \
     X(mla_attn)                                                                                   \
     X(gemm_nt_ggml)         X(gemm_nt_ggml2)        X(gemm_nt_ggml8)       X(moe_gemm_ggml)      \
+    X(gemm_nt_ggml_rope)    X(gemm_nt_ggml_gated)                                                 \
     X(logits_gemm_ggml)     X(embed_lookup_ggml)                                                  \
     X(mhc_mix)              X(mhc_collapse)                                                       \
     X(router_scored_topk)                                                                         \
