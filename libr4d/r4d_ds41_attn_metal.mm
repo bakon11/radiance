@@ -563,8 +563,26 @@ int index_topk_m(const RadArgs* a, RadStream s) {
  * threadgroup per core, so the sweep is always split (4, or 2 past 192 groups) and the f32
  * (m, l, 512) parts are joined by ds_attn_dec_sgmm_merge. Row bench: 1.70-2.61x over mh4 at the
  * selected split (M 1..40; M=32 g=256 picks s2 2.08x, M=40 s2 2.20x). */
+/* Slice 140: in the M<=8 decode band the single-split sweep is latency-bound on one core a
+ * threadgroup, so split each row's reach over more threadgroups: target 512 (M * H/8 * s)
+ * threadgroups, capped at 16. Row bench 22k lf8 H=64 M=4: pair 0.091 / 0.110 ms at 4 splits ->
+ * 0.050 / 0.054 ms at 16 (ratio 1 / 2); M=5..8 take 12..8. The band above (9..63) keeps the
+ * slice-121 policy. RADIANCE_ATTN_DEC_SPLIT=0 restores the old policy (rollback / A-B arm). */
+static bool attn_dec_split_old() {
+    static const bool old = [] {
+        const char* e = std::getenv("RADIANCE_ATTN_DEC_SPLIT");
+        return e && e[0] == '0' && e[1] == 0;
+    }();
+    return old;
+}
 static int attn_dec_splits(long long rows, long long H) {
     const long long g = rows * (H / 8);
+    if (rows <= 8 && g > 0 && !attn_dec_split_old()) {
+        long long s = 512 / g;
+        if (s < 1) s = 1;
+        if (s > 16) s = 16;
+        return (int)s;
+    }
     return g >= 192 ? 2 : 4;
 }
 
