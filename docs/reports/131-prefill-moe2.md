@@ -110,29 +110,71 @@ rec91c_attn 144/144 (4.236e-4, 4 vacuous), rec74 29/30 + `--op index` 10/10 (pre
 `mhc_mix hc=8` exact fail, same with `RADIANCE_MOE_M2=0`), rec93b_prefill 16/16 (7.390e-3),
 rec97_nax_i8 4/4 (7.390e-3), rec113_dec256 8/8 (1.652e-5), rec116_slots 8/8 (7.785e-5) —
 **identical floors to 127/128/129**, and `RADIANCE_MOE_M2=0` gives the same rec93b/rec97 values.
-Row-bench diff is the exactness evidence (§4); the 4-token greedy engine rows are not hashed
-in this slice (no battery content comparison — risk noted below).
+Row-bench diff is the bit-level exactness evidence (§4); engine 22k spec-OFF content hashes for
+`RADIANCE_MOE_M2=1` vs `0` are in §6.1 (added in review fix 131-fix).
+
+### 6.1 Engine 22k spec-OFF content hashes (review fix 131-fix)
+
+Quiet `:8020`, daily config with spec off (`num-speculative-tokens: 0`, `draft-hybrid: off`,
+`draft-depth: fixed`), fresh serve per arm, doc 2337 then 22k prompt 22 202 tok, `max_tokens 16`,
+greedy, thinking off (`~/m131fix/row131.sh`, the 135/136 row convention). Hashed string =
+`choices[0].message.content` (md5 prefix, length); `:8000` daily untouched throughout (qwatch
+`max_requests_running` 0.0, `nonzero_samples` 0, `engine_steps_total` delta 0.0 in all 12 arms;
+`already held` 178.2–181.5 GiB).
+
+**On 131's own tree** (`night/131-fix` @ `ac687950` code = 131 `c39f081e`; clean build,
+`bin/radiance` sha256 `74aecd84…`, `libr4d.so` `325a6851…`):
+
+| arm | run | 22k content len | md5 | doc md5 |
+|---|---|---:|---|---|
+| `RADIANCE_MOE_M2=1` (m2 kernel) | e1 / e2 | 98 | `17b28504` | `60676ab8` |
+| `RADIANCE_MOE_M2=0` (slice-127 tile) | f1 / f2 | 78 | `8968a114` | `60676ab8` |
+
+**Arms differ** at 22k greedy 16 tokens: `M2=1` → `17b28504` (len 98), `M2=0` → `8968a114`
+(len 78), each **same-arm repeatable** (2/2 fresh serves byte-identical; doc `60676ab8` in all
+runs). This is the known consequence of the row-bench ≤1-ULP association drift (§4): 0.018 % of
+MoE outputs move by ≤1 bf16 ULP, and the greedy continuation re-baselines (baseline `8968a114`,
+new `17b28504`); kbench tolerances unaffected (§6).
+
+**On the current `mac/metal` tip** (`4176c766` = `f0d1aeeb` merge 138-fix + MEMORY note, with
+131 + 134/135/136/137/138/141 on top; clean build, `bin/radiance` sha256 `63544e6d…`,
+`libr4d.so` `c8312665…`, `r4d_ds41_ggml_i8.metal` `7834d10b…`, `r4d_ds41_ggml_metal.mm`
+`02461261…`): default knobs take 137's `q128` kernel before `m2` (`pmoe = q128 ? … : m2 ? …`),
+so plain `M2=1` (a1/a2) and `M2=0` (b1/b2) both run q128 (lossy, rel_l2 ~1.9e-2) → both
+`8968a114` (len 78, repeatable). With `RADIANCE_MOE_Q128=0 RADIANCE_MOE_HOT=0` to isolate 131's
+knob, `M2=1` (c1/c2) and `M2=0` (d1/d2) both give `17b28504` (len 98; 22k `prompt_ms` mean
+10 460.4 vs 10 853.6 ms, −3.6 %). So the M2 arm flip is visible on 131's own tree; on the
+current tip the later layers (135 dense K128 on; q128 off here) change the surrounding
+arithmetic and both isolated arms land on `17b28504`.
 
 ## 7. Skipped / risks / next
 
-- **Skipped:** full six-prompt quiet battery and 22k content hashes (profile A/B rows only);
+- **Skipped:** full six-prompt quiet battery (22k spec-OFF content hashes added in 131-fix, §6.1);
   iq3/down row bench (covered by engine arms and the same templates); pair64 with a register
   squeeze (e.g. acc in smem) not done.
 - **Risk:** ≤1 bf16 ULP association drift on 0.018 % of MoE outputs is a deterministic
-  re-baseline; greedy 22k continuations can flip (kbench tolerances unaffected). New path only
-  triggers under the same `useq` gate as 127 (device i8 activation + `RADIANCE_MOE_M2≠0`).
+  re-baseline; greedy 22k continuations **do** flip: 131 tree `M2=1` md5 `17b28504` (len 98) vs
+  `M2=0` md5 `8968a114` (len 78), each same-arm repeatable (§6.1; kbench tolerances unaffected).
+  New path only triggers under the same `useq` gate as 127 (device i8 activation + `RADIANCE_MOE_M2≠0`).
 - **Next lever:** hot-expert kernel that stages the 128-K weight block once and consumes many
   row chunks (needs an accumulator store), or the 512-thread warp kernel with N=16 strips for
   small tiles (measured 1.39× on pure-hot, 1.01–1.15× mixed).
 - **Files:** `libr4d/r4d_ds41_ggml_i8.metal` (+281), `libr4d/r4d_ds41_ggml_metal.mm` (+15).
   Evidence host `~/.hermes/cache/scratch/m131/` (`bench131*.mm`, `probe*_add.metal`, `g4.mm`,
   `g33.mm`, `w1.mm`, `lay33.mm`, `ab131.sh`, `kb131.sh`, `prof131_s4a_m21.log`,
-  `prof131_s4b_m20.log`, `prof131_hist_m21.log`, `kb131_final.log`), Mac `~/m131/`.
+  `prof131_s4b_m20.log`, `prof131_hist_m21.log`, `kb131_final.log`), Mac `~/m131/`; review-fix
+  131-fix hashes host `~/.hermes/cache/scratch/m131fix/` (`row131.sh`,
+  `row131fix_{a1,a2,b1,b2,c1,c2,d1,d2,e1,e2,f1,f2}.log`, `qwatch_row_*.json`,
+  `row131fix_results.txt`, `gate2.json`), Mac `~/m131fix/`.
 - Mac state left: shared tree `~/ai/src/radiance-mac` synced with the branch and built
   (`build/radiance_home/kernels/libr4d.so` 13:49, `build/bin/radiance` 13:32); `:8020` dead;
   `:8000` daily untouched; no broad pkill; `mac_free_131` touched after the last Mac command.
+  131-fix left: shared tree rebuilt at the 131 tree (`libr4d.so` 01:40, `radiance` 01:42, clean
+  build), `:8020` dead, `:8000` daily untouched.
 - Code gate **`19c5ac9ca75cb590` PASS** on the branch working tree (build-host 202 tests green after the
   known ccache `__FILE__` trap: `text_test`/`quant_test`/`recipe_test` objects rebuilt with
   `CCACHE_DISABLE=1`; build-mac, smoke-mac). Final gate on this commit:
   **`b555fdd2195acb34` PASS** on `c39f081e` (27.9 s: build-host 202 tests, build-mac 5.1 s,
-  smoke-mac ok).
+  smoke-mac ok). 131-fix gate: **`1e91c697ab150d21` PASS** on the working tree (docs-only:
+  build-host 202/202 after the same ccache `__FILE__` rebuild of the three objects, build-mac
+  5.7 s on the shared 131-tree build, smoke-mac `radiance-on-mac-ok`).
