@@ -604,15 +604,17 @@ AVX_KERNEL(mhc_post_collapse_rmsnorm) {
         int rc = AVX_FN(avx_rmsnorm)(&ra, nullptr);
         if (rc < 0) return rc;
     }
-    const RadTensor *pm = rad_arg_in(a, 9), *fn = rad_arg_in(a, 12), *sc = rad_arg_in(a, 13),
-                    *bs = rad_arg_in(a, 14);
+    const RadTensor *pm = rad_arg_in(a, 9), *pmo = rad_arg_in(a, 10),
+                    *cmo = rad_arg_in(a, 11), *fn = rad_arg_in(a, 12),
+                    *sc = rad_arg_in(a, 13), *bs = rad_arg_in(a, 14);
     const int64_t iters = p_int(a, "iterations", 0);
     const float heps = p_f32(a, "hc_eps", 0.0f);
     if (pm && fn && sc && bs && iters >= 1 && iters <= 256 && std::isfinite(heps)) {
         const RadParam mp[] = { RAD_INT("n", n), RAD_INT("hc", hc), RAD_INT("iterations", iters),
                                 RAD_F64("eps", p_f32(a, "eps", 0.0f)),
                                 RAD_F64("hc_eps", heps) };
-        const RadTensor mt[] = { a->t[4], *fn, *sc, *bs, *pm, a->t[2], a->t[3] };
+        const RadTensor mt[] = { a->t[4], *fn, *sc, *bs, *pm, pmo ? *pmo : a->t[2],
+                                 cmo ? *cmo : a->t[3] };
         RadArgs ma{};
         ma.t = mt;
         ma.n_t = 7;

@@ -54,8 +54,8 @@ rec113 8/8, rec116 8/8). Code gate **`6b9ba6146f945506` PASS** on `78d98ed0`; no
 - `tests/deepseek41_test.cpp`: the GLP fold-count expectation includes the re-issued `mix_a` on
   `pcn_a_mix` layers; 23,999 checks over 33 cases pass.
 - No new **op/row** (the new symbols are internal to existing op rows), but 138-fix adds the
-  committed kbench fixtures that run and value-check them: `rec138_fuse` (6 cases) and
-  `rec138_pcn_hc3` (2 cases), backed by new `libref`/`libavx` host rows for
+  committed kbench fixtures that run and value-check them: `rec138_fuse` (7 cases; 138-fix2 adds
+  the wide-row case) and `rec138_pcn_hc3` (2 cases), backed by new `libref`/`libavx` host rows for
   `mhc_collapse_rmsnorm` / `mhc_post_collapse_rmsnorm` (plus `ref_test`/`avx_cases` entries) and
   coverage ratchets under `data/kbench_rows/`.
 - Rollback: **`RADIANCE_DEC_FUSE=0`** restores every old path — arch pcn fold off, host qf/CNORM/pcn
@@ -127,10 +127,12 @@ the uncorrected mean (−4.47) / median (−3.82); causal/ matched-content gain 
 
 138-fix fixtures (Mac build, `--kernels libr4d,libref --all-rows --coverage data/kbench_rows`):
 
-- `data/kbench_rows/rec138_fuse.rkb` **12/12** (6 cases × libr4d/libref; worst rel_l2
-  6.758e-05; 6/6 in guarded allocations, 0 overruns). `RAD_R4D_TRACE=1`: `ds_mhc_mix_qf` ×2,
-  `ds_mhc_collapse_norm` ×2, `ds_pcn_mix_qf` ×1, `ds_mhc_post_collapse_norm` ×1 (9-op case).
-- `data/kbench_rows/rec138_pcn_hc3.rkb` **4/4** (2 cases; worst rel_l2 8.093e-08; 0 overruns):
+- `data/kbench_rows/rec138_fuse.rkb` **14/14** (7 cases × libr4d/libref, 138-fix2; worst
+  rel_l2 6.758e-05; 7/7 in guarded allocations, 0 overruns). `RAD_R4D_TRACE=1`: `ds_mhc_mix_qf`
+  ×2, `ds_mhc_collapse_norm` ×2, `ds_pcn_mix_qf` ×1, `ds_mhc_post_collapse_norm` ×1 (9-op
+  case), and the wide-row chain `ds_mhc_post_collapse_norm` grid=96 → `ds_mhc_mix_part`
+  grid=768 (96 rows × 8) → `ds_mhc_mix_fin` grid=96.
+- `data/kbench_rows/rec138_pcn_hc3.rkb` **4/4** (2 cases; worst rel_l2 7.796e-08; 0 overruns):
   `ds_pcn_mix_qf` at hc=3/n=512 and the even-width guard fallback `ds_pcn_mix` at hc=3/n=513.
 
 ## Gate
@@ -148,6 +150,11 @@ the uncorrected mean (−4.47) / median (−3.82); causal/ matched-content gain 
   `build/radiance_home/kernels/libr4d.so` mtime 01:20 local and `strings` carries
   `ds_mhc_mix_qf`, `ds_mhc_collapse_norm`, `ds_pcn_mix_qf`; `:8000` daily untouched, no `:8020`
   server started.
+- 138-fix2: gate **`bc9ec56aa1ab340b` PASS** on the working tree (first run hit the known ccache
+  `__FILE__` trap: `text_test`, `quant_test`, `recipe_test`; removed the 3 `.o`,
+  `CCACHE_DISABLE=1 ./build.sh --no-hip -b build-host` → build-host 202/202 with 2 known skips,
+  build-mac passed, smoke-mac `radiance-on-mac-ok`); `:8000` daily pid 70995 from the separate
+  `radiance-mac-daily` copy untouched, no `:8020` server started.
 
 ## Files
 
@@ -159,8 +166,11 @@ the uncorrected mean (−4.47) / median (−3.82); causal/ matched-content gain 
 - 138-fix: `data/kbench_rows/rec138_fuse.{rkb,md}`, `data/kbench_rows/rec138_pcn_hc3.{rkb,md}`,
   `data/kbench_rows/kbench_rows_rec138_{fuse,pcn_hc3}_{libr4d,libref}.txt`,
   `libref/ref_{mhc.cpp,ops.h,registry.cpp,shapes.cpp}`, `libavx/avx_{glm,cases,registry}.cpp`,
-  `libavx/avx_isa.h`, `tests/ref_test.cpp`, `abi/rad_op_schemas.h` (post/comb inout),
-  `docs/OPS.md`, `arch/deepseek41/deepseek41.cpp`
+  `libavx/avx_isa.h`, `tests/ref_test.cpp`, `abi/rad_op_schemas.h` (post/comb inout;
+  138-fix2: inputs, post_mix/comb_mix outputs), `docs/OPS.md`, `arch/deepseek41/deepseek41.cpp`
+- 138-fix2: `libr4d/r4d_ds41_attn.metal`, `libr4d/r4d_ds41_attn_metal.mm`,
+  `libr4d/r4d_ds41_elem.inc`, `libref/ref_mhc.cpp`, `libavx/avx_glm.cpp`, `abi/rad_op_schemas.h`,
+  `docs/OPS.md`, `arch/deepseek41/deepseek41.cpp`, `data/kbench_rows/rec138_{fuse,pcn_hc3}.{rkb,md}`
 
 ## 138-fix — review fixes
 
@@ -188,6 +198,33 @@ the uncorrected mean (−4.47) / median (−3.82); causal/ matched-content gain 
   scheduling assumption (no formal Metal cross-threadgroup ordering guarantee).
 - **Scope honesty (finding 4):** the Result keeps −171 launches, matched-content 1.2–2.75 ms,
   ≥4 ms only on the uncorrected mean, and the non-quiet `:8020` A/B.
+
+## 138-fix2 — second-round review fixes
+
+- **Wide-row scratch overrun (finding 1):** the `rows > 8` fallback in
+  `mhc_post_collapse_norm_m` (`libr4d/r4d_ds41_attn_metal.mm`) still sized scratch with
+  `rows * chunks * (mix+1) * 4` (the old `chunks < 8` layout) while `P_MIX_PART` launched
+  `rows * 8` threadgroups writing `row * 8 * Q` floats — OOB for narrow widths. The need is now
+  `rows * 8 * (mix+1) * 4`; the fallback uses `a->scratch` when it is large enough (through
+  `mspan`, keeping the offset) and otherwise a per-stream `mix_scr_buf`. The stale `chunks`
+  comment is gone. `mhc_post_collapse_rmsnorm_bf16` now declares `r4d_rad_mhc_mix_scratch`
+  (`M * 8 * Q * 4`), so kbench allocates that scratch with red zones and the wide-row replay
+  checks the bound. Greedy grep found no other chunks-based scratch mismatch (the HIP copies
+  keep the consistent `row * chunks * Q` stride with their `chunks`-sized need; unchanged).
+- **post_mix/comb_mix outputs ignored (finding 2):** libref, libavx and libr4d (both
+  `ds_pcn_mix` and `ds_pcn_mix_qf`/`ds_pcn_mix_qf_fin` plus the mix part/fin fallback) ignored
+  operands 10/11, so the declared outputs had zero references. They now write/compare
+  `pre_mix`/`post_mix`/`comb_mix`; `kRadSo_pcn_mix` declares `post`/`comb` as inputs and
+  `post_mix`/`comb_mix` as outputs (the engine passes post/comb again as the outputs, so the
+  mix overwrites them in place; fixture binds distinct buffers and compares all three
+  outputs). New recorded references are non-zero (hc=4 M=4: post_mix sumsq 15.986, comb_mix
+  sumsq 4.004); `docs/OPS.md` and the arch comments updated.
+- **Wide-row fixture row (finding 3):** `rec138_fuse.rkb` gains case 6 (`M=96, hc=4, n=512`),
+  hitting the `rows > 8` fallback (`P_POSTN + P_MIX_PART + P_MIX_FIN`): need
+  `96 * 8 * 25 * 4 = 76,800` bytes (old wrong-layout request was 19,200 B against 76,800 B
+  written). `RAD_R4D_TRACE=1` shows `ds_mhc_post_collapse_norm` grid=96, `ds_mhc_mix_part`
+  grid=768 (96 rows × 8), `ds_mhc_mix_fin` grid=96. Final Mac replay: **14/14** and **4/4**,
+  worst rel_l2 6.758e-05 / 7.796e-08, **0** guarded-allocation overruns.
 
 ## Risks / notes
 

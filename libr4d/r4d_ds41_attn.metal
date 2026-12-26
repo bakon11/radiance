@@ -1607,6 +1607,7 @@ static inline void ds_pcn_mix_body(device const ushort* xi, device const ushort*
                                    device ushort* x, device const void* w, device ushort* y,
                                    device const float* fn, device const float* scale,
                                    device const float* base, device float* preout,
+                                   device float* post_out, device float* comb_out,
                                    constant DsPostMixA* a, long m, uint tid,
                                    threadgroup float* wsum, threadgroup float* mpart,
                                    threadgroup float* tb) {
@@ -1706,7 +1707,7 @@ static inline void ds_pcn_mix_body(device const ushort* xi, device const ushort*
         const float bpost = base[(long)(HC + jl) * a->bst];
         const float zz = cf[HC + jl] * s1 + bpost;
         preout[m * a->prp2 + (long)jl * a->prs2] = 1.0f / (1.0f + precise::exp(zpre)) + a->heps;
-        post[m * a->pop + (long)jl * a->pos] = 2.0f / (1.0f + precise::exp(-zz));
+        post_out[m * a->pop + (long)jl * a->pos] = 2.0f / (1.0f + precise::exp(-zz));
     }
     float cmat[NN];
 #pragma unroll
@@ -1754,7 +1755,7 @@ static inline void ds_pcn_mix_body(device const ushort* xi, device const ushort*
         }
     }
 #pragma unroll
-    for (int e = 0; e < NN; ++e) comb[m * a->cp + (long)e * a->cs] = cmat[e];
+    for (int e = 0; e < NN; ++e) comb_out[m * a->cp + (long)e * a->cs] = cmat[e];
 }
 [[kernel]] void ds_pcn_mix(device const ushort* xi [[buffer(0)]], device const ushort* h [[buffer(1)]],
                            device float* post [[buffer(2)]], device float* comb [[buffer(3)]],
@@ -1762,7 +1763,8 @@ static inline void ds_pcn_mix_body(device const ushort* xi, device const ushort*
                            device ushort* x [[buffer(6)]], device const void* w [[buffer(7)]],
                            device ushort* y [[buffer(8)]], device const float* fn [[buffer(9)]],
                            device const float* scale [[buffer(10)]], device const float* base [[buffer(11)]],
-                           device float* preout [[buffer(12)]], constant DsPostMixA* a [[buffer(13)]],
+                           device float* preout [[buffer(12)]], device float* post_out [[buffer(13)]],
+                           device float* comb_out [[buffer(14)]], constant DsPostMixA* a [[buffer(15)]],
                            uint rowg [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]]) {
     const long m = (long)rowg;
@@ -1771,13 +1773,13 @@ static inline void ds_pcn_mix_body(device const ushort* xi, device const ushort*
     threadgroup float mpart[8 * 81];
     threadgroup float tb[81];
     switch (a->hc) {
-        case 2: ds_pcn_mix_body<2>(xi,h,post,comb,out,pre,x,w,y,fn,scale,base,preout,a,m,tid,wsum,mpart,tb); break;
-        case 3: ds_pcn_mix_body<3>(xi,h,post,comb,out,pre,x,w,y,fn,scale,base,preout,a,m,tid,wsum,mpart,tb); break;
-        case 4: ds_pcn_mix_body<4>(xi,h,post,comb,out,pre,x,w,y,fn,scale,base,preout,a,m,tid,wsum,mpart,tb); break;
-        case 5: ds_pcn_mix_body<5>(xi,h,post,comb,out,pre,x,w,y,fn,scale,base,preout,a,m,tid,wsum,mpart,tb); break;
-        case 6: ds_pcn_mix_body<6>(xi,h,post,comb,out,pre,x,w,y,fn,scale,base,preout,a,m,tid,wsum,mpart,tb); break;
-        case 7: ds_pcn_mix_body<7>(xi,h,post,comb,out,pre,x,w,y,fn,scale,base,preout,a,m,tid,wsum,mpart,tb); break;
-        default: ds_pcn_mix_body<8>(xi,h,post,comb,out,pre,x,w,y,fn,scale,base,preout,a,m,tid,wsum,mpart,tb); break;
+        case 2: ds_pcn_mix_body<2>(xi,h,post,comb,out,pre,x,w,y,fn,scale,base,preout,post_out,comb_out,a,m,tid,wsum,mpart,tb); break;
+        case 3: ds_pcn_mix_body<3>(xi,h,post,comb,out,pre,x,w,y,fn,scale,base,preout,post_out,comb_out,a,m,tid,wsum,mpart,tb); break;
+        case 4: ds_pcn_mix_body<4>(xi,h,post,comb,out,pre,x,w,y,fn,scale,base,preout,post_out,comb_out,a,m,tid,wsum,mpart,tb); break;
+        case 5: ds_pcn_mix_body<5>(xi,h,post,comb,out,pre,x,w,y,fn,scale,base,preout,post_out,comb_out,a,m,tid,wsum,mpart,tb); break;
+        case 6: ds_pcn_mix_body<6>(xi,h,post,comb,out,pre,x,w,y,fn,scale,base,preout,post_out,comb_out,a,m,tid,wsum,mpart,tb); break;
+        case 7: ds_pcn_mix_body<7>(xi,h,post,comb,out,pre,x,w,y,fn,scale,base,preout,post_out,comb_out,a,m,tid,wsum,mpart,tb); break;
+        default: ds_pcn_mix_body<8>(xi,h,post,comb,out,pre,x,w,y,fn,scale,base,preout,post_out,comb_out,a,m,tid,wsum,mpart,tb); break;
     }
 }
 /* Slice 138: pcn + mix in one launch. One TG per row runs the pcn part into out/xc/y and stores a
@@ -1789,7 +1791,8 @@ static inline void ds_pcn_mix_body(device const ushort* xi, device const ushort*
  * cross-threadgroup dispatch-order guarantee, so the design relies on the decode grid
  * (rows*(Q+1) TGs) being small enough for the pcn TGs to be resident and progressing. */
 template <int HC>
-static inline void ds_pcn_mix_qf_fin(device float* post, device float* comb, device const float* scale,
+static inline void ds_pcn_mix_qf_fin(device float* post_out, device float* comb_out,
+                                     device const float* scale,
                                      device const float* base, device float* preout,
                                      device atomic_uint* rowp, constant DsPostMixA* a, long row, long width) {
     constexpr int MIX = HC * (HC + 2), NN = HC * HC, Q = MIX + 1;
@@ -1810,7 +1813,7 @@ static inline void ds_pcn_mix_qf_fin(device float* post, device float* comb, dev
         const float bpost = base[(long)(HC + jl) * a->bst];
         const float zz = cf[HC + jl] * s1 + bpost;
         preout[row * a->prp2 + (long)jl * a->prs2] = 1.0f / (1.0f + precise::exp(zpre)) + a->heps;
-        post[row * a->pop + (long)jl * a->pos] = 2.0f / (1.0f + precise::exp(-zz));
+        post_out[row * a->pop + (long)jl * a->pos] = 2.0f / (1.0f + precise::exp(-zz));
     }
     float cmat[NN];
 #pragma unroll
@@ -1858,7 +1861,7 @@ static inline void ds_pcn_mix_qf_fin(device float* post, device float* comb, dev
         }
     }
 #pragma unroll
-    for (int e = 0; e < NN; ++e) comb[row * a->cp + (long)e * a->cs] = cmat[e];
+    for (int e = 0; e < NN; ++e) comb_out[row * a->cp + (long)e * a->cs] = cmat[e];
 }
 template <int HC>
 static inline void ds_pcn_mix_qf_body(device const ushort* xi, device const ushort* h,
@@ -1867,6 +1870,7 @@ static inline void ds_pcn_mix_qf_body(device const ushort* xi, device const usho
                                      device ushort* x, device const void* w, device ushort* y,
                                      device const float* fn, device const float* scale,
                                      device const float* base, device float* preout,
+                                     device float* post_out, device float* comb_out,
                                      device atomic_uint* scr, constant DsPostMixA* a,
                                      uint grp, uint tid, threadgroup float* tg, threadgroup uint* lastp) {
     constexpr int MIX = HC * (HC + 2), NN = HC * HC, Q = MIX + 1;
@@ -1968,7 +1972,7 @@ static inline void ds_pcn_mix_qf_body(device const ushort* xi, device const usho
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!*lastp || tid != 0) return;
-    ds_pcn_mix_qf_fin<HC>(post, comb, scale, base, preout, rowp, a, row, width);
+    ds_pcn_mix_qf_fin<HC>(post_out, comb_out, scale, base, preout, rowp, a, row, width);
 }
 [[kernel]] void ds_pcn_mix_qf(device const ushort* xi [[buffer(0)]], device const ushort* h [[buffer(1)]],
                               device float* post [[buffer(2)]], device float* comb [[buffer(3)]],
@@ -1977,15 +1981,16 @@ static inline void ds_pcn_mix_qf_body(device const ushort* xi, device const usho
                               device ushort* y [[buffer(8)]], device const float* fn [[buffer(9)]],
                               device const float* scale [[buffer(10)]], device const float* base [[buffer(11)]],
                               device float* preout [[buffer(12)]], device atomic_uint* scr [[buffer(13)]],
-                              constant DsPostMixA* a [[buffer(14)]],
+                              device float* post_out [[buffer(14)]], device float* comb_out [[buffer(15)]],
+                              constant DsPostMixA* a [[buffer(16)]],
                               uint grp [[threadgroup_position_in_grid]],
                               uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float tg[8];
     threadgroup uint last;
     switch (a->hc) {
-        case 2: ds_pcn_mix_qf_body<2>(xi,h,post,comb,out,pre,x,w,y,fn,scale,base,preout,scr,a,grp,tid,tg,&last); break;
-        case 3: ds_pcn_mix_qf_body<3>(xi,h,post,comb,out,pre,x,w,y,fn,scale,base,preout,scr,a,grp,tid,tg,&last); break;
-        default: ds_pcn_mix_qf_body<4>(xi,h,post,comb,out,pre,x,w,y,fn,scale,base,preout,scr,a,grp,tid,tg,&last); break;
+        case 2: ds_pcn_mix_qf_body<2>(xi,h,post,comb,out,pre,x,w,y,fn,scale,base,preout,post_out,comb_out,scr,a,grp,tid,tg,&last); break;
+        case 3: ds_pcn_mix_qf_body<3>(xi,h,post,comb,out,pre,x,w,y,fn,scale,base,preout,post_out,comb_out,scr,a,grp,tid,tg,&last); break;
+        default: ds_pcn_mix_qf_body<4>(xi,h,post,comb,out,pre,x,w,y,fn,scale,base,preout,post_out,comb_out,scr,a,grp,tid,tg,&last); break;
     }
 }
 

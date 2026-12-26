@@ -247,7 +247,7 @@ static const RadConstraint cDs41PostCollapseNorm[] = {
   "M 1..65535, n 1..16384, hc 2..8; rmsnorm_bf16's workgroup a row (r4d_act_threads)",
   "bf16 x, h, out, xc and y, f32 post, comb and pre, f32 or bf16 w", RAD_DOMAIN_DEVICE,
   R4D_PRIO_ONLY, ROW(cDs41PostCollapseNorm), NOTUNE, nullptr, nullptr,
-  r4d_rad_mhc_post_collapse_rmsnorm, nullptr, nullptr, nullptr,
+  r4d_rad_mhc_post_collapse_rmsnorm, r4d_rad_mhc_mix_scratch, nullptr, nullptr,
   r4d_shape_mhc_post_collapse_rmsnorm, nullptr, r4d_fuse_mhc_post_collapse_rmsnorm },
 
 #endif
