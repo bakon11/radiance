@@ -128,7 +128,9 @@ trap (`text_test`, `quant_test`, `recipe_test`); those 3 `.o` rebuilt with `CCAC
 commit **`1c0b1d0c`** (build-host 23.1 s / 202 tests, build-mac, smoke-mac
 `radiance-on-mac-ok`). After gate `libr4d.so` mtime moved (21:31 local) and strings carry
 `ds_attn_dec_sgmm`; `build/bin/radiance` unchanged (plugin-only change). Report/task/MEMORY
-commit gate is recorded in the session summary. `deploy/mac/mac-daily.yaml` untouched; `:8000`
+commit **`cb624af0`** final gate **`6e49e3374269a7ae` PASS** (build-host 22.6 s/202 tests,
+build-mac 5.2 s, smoke-mac 0.1 s; digest cited in the following citation commit).
+`deploy/mac/mac-daily.yaml` untouched; `:8000`
 daily pid 10899 untouched; `:8020` dead after every arm; no TF restart; no broad pkill.
 
 ## Skipped / risks

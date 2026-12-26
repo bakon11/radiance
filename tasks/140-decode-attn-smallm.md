@@ -57,3 +57,12 @@ rec91c_attn 144/144, m3 56/56, rows_ggml 22/22, rec78 40/40, rec93b 16/16, rec97
 pre-existing + index 10/10). Report `docs/reports/140-decode-attn-smallm.md`; code commit
 `1c0b1d0c` gate **`aa32320d74ea1be5` PASS** (build-host 202/202 after ccache `__FILE__` trap,
 build-mac, smoke-mac); fork `night/140-decode-attn-smallm`; no merge.
+
+## Gate
+
+- Code commit `1c0b1d0c` gate **`aa32320d74ea1be5` PASS** (build-host 202/202 tests after the
+  known ccache `__FILE__` trap rebuilt `text_test`/`quant_test`/`recipe_test` with
+  `CCACHE_DISABLE=1`, build-mac, smoke-mac `radiance-on-mac-ok`).
+- Report/task/MEMORY commit `cb624af0` final gate **`6e49e3374269a7ae` PASS**
+  (build-host 22.6 s / 202 tests, build-mac 5.2 s, smoke-mac 0.1 s); digest cited in the
+  following citation commit.
