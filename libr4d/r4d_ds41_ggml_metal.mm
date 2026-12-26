@@ -72,6 +72,7 @@ static id<MTLComputePipelineState> g_pipe_mma_q8 = nil;
 static id<MTLComputePipelineState> g_pipe_moe_dev[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_moe_dev_m2[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_moe_dev_hot[2] = {nil, nil};
+static id<MTLComputePipelineState> g_pipe_moe_dev_q128[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_moe_qm = nil;
 static id<MTLComputePipelineState> g_pipe_unpack[3] = {nil, nil, nil};
 static id<MTLComputePipelineState> g_pipe_unp128[3] = {nil, nil, nil};
@@ -203,6 +204,8 @@ static void metal_init() {
             g_pipe_moe_dev_m2[1] = make_pipe_i8(dev, @"gg_nax_moe_dev_iq3_m2");
             g_pipe_moe_dev_hot[0] = make_pipe_i8(dev, @"gg_nax_moe_dev_iq2_hot");
             g_pipe_moe_dev_hot[1] = make_pipe_i8(dev, @"gg_nax_moe_dev_iq3_hot");
+            g_pipe_moe_dev_q128[0] = make_pipe_i8(dev, @"gg_nax_moe_dev_iq2_q128");
+            g_pipe_moe_dev_q128[1] = make_pipe_i8(dev, @"gg_nax_moe_dev_iq3_q128");
             g_pipe_moe_qm = make_pipe_i8(dev, @"gg_quant_moesort_i8");
             g_pipe_unpack[0] = make_pipe(dev, @"gg_unpack_i8_q8");
             g_pipe_unpack[1] = make_pipe(dev, @"gg_unpack_i8_q5");
@@ -901,7 +904,16 @@ int gg_moe_m(const RadArgs* a, RadStream s, bool gated = false) {
                 const char* e = std::getenv("RADIANCE_MOE_HOT");
                 return !(e && e[0] == '0' && e[1] == 0);
             }();
-            id<MTLComputePipelineState> pmoe = (moe_hot && g_pipe_moe_dev_hot[mt]) ? g_pipe_moe_dev_hot[mt]
+            /* Slice 137: 128-K W4A8 apply lever (requant per-32 scales to one 128-K scale, one
+             * K=128 int8MMA + one apply per block; lossy rel_l2 ~1.9e-2 vs m2, under the 3e-2
+             * moe kbench tol). Gated to the i8 prefill band (outer T >= 16*ne, iq2/iq3, K % 256);
+             * RADIANCE_MOE_Q128=0 restores the per-32 hot/m2 kernels. */
+            static const bool moe_q128 = [] {
+                const char* e = std::getenv("RADIANCE_MOE_Q128");
+                return !(e && e[0] == '0' && e[1] == 0);
+            }();
+            id<MTLComputePipelineState> pmoe = (moe_q128 && g_pipe_moe_dev_q128[mt]) ? g_pipe_moe_dev_q128[mt]
+                                              : (moe_hot && g_pipe_moe_dev_hot[mt]) ? g_pipe_moe_dev_hot[mt]
                                               : (moe_m2 && g_pipe_moe_dev_m2[mt]) ? g_pipe_moe_dev_m2[mt]
                                                                                   : g_pipe_moe_dev[mt];
             const bool useq = moe_qxq && pq && pmoe &&

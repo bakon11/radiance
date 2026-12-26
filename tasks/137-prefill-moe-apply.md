@@ -1,6 +1,6 @@
 # 137 — prefill MoE round 4: attack the apply (≈60 % of the kernel), not the staging
 
-**Status:** open · **Size:** L · **Base:** `mac/metal` @ `52dc5422` (135 merged) · **Branch:** `night/137-prefill-moe-apply`
+**Status:** done · **Size:** L · **Base:** `mac/metal` @ `52dc5422` (135 merged) · **Branch:** `night/137-prefill-moe-apply`
 
 ## What
 
@@ -36,3 +36,14 @@ already lossy vs bf16 (127), 134's tile is bit-identical to m2; keep that bar wh
 - Shared tree `~/ai/src/radiance-mac`; worktree `.worktrees/night/137-prefill-moe-apply`. Gate
   command and traps: `~/.hermes/skills/software-development/harbor-gate-workflow/references/mac-harness.md`.
 - Commit as baKon <mike.ski83@gmail.com>; push `GIT_ASKPASS=$HOME/.config/codeberg/git-askpass.sh GIT_TERMINAL_PROMPT=0 git push -u fork night/137-prefill-moe-apply`.
+
+## Result
+
+Landed the 128-K W4A8 apply lever (`gg_nax_moe_dev_iq2/iq3_q128`, rollback `RADIANCE_MOE_Q128=0`):
+engine `:8020` A/B 22k `moe_gemm_ggml` 877.9 → 849.8 ms mean of three 6144-token chunks
+(**−3.2 %**), row bench `real` gate iq2 17.86 → 17.30 ms (1.032×, 1.061× vs m2), gate iq3 1.017×,
+down iq2 1.030×, down iq3 1.029×; lossy rel_l2 1.88e-2 / 1.48e-2, kbench passes (prefill worst
+7.39e-3 → 1.886e-2 of the 3e-2 moe tolerance). **Goal ≥15 % missed** (−3.2 % family): full-use
+micros show the 127/134 apply shares were DCE-inflated and the kernel is MMA-bound (int8
+matmul2d ≈ 250 TOPS; half ≈ 130 TFLOPS so the fp16 fold is ×0.74; ≤64-reg 16-warp ×0.67–0.72).
+Report `docs/reports/137-prefill-moe-apply.md`.

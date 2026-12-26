@@ -1493,3 +1493,376 @@ struct GgQxArgs { long x_ld; long K; long M; long Mp; long ns; };
     GG_D8Q_STORE(4) GG_D8Q_STORE(5) GG_D8Q_STORE(6) GG_D8Q_STORE(7)
 #undef GG_D8Q_STORE
 }
+
+/* Slice 137: 128-K W4A8 MoE apply lever. Each 32-K unit's weight scale is folded into the
+ * decoded int8 codes per 128-K block (requant to S = max db over the block's four 32-K units,
+ * SWAR fixed point Q8), so the block runs ONE K=128 int8 matmul2d and ONE scale apply per
+ * output instead of four (slice 135's dense q128, applied to MoE). Lossy vs per-32: rel_l2
+ * ~1.9e-2 vs m2 (< 3e-2 moe kbench tolerance). RADIANCE_MOE_Q128=0 restores hot/m2. */
+constant ushort kRqR8[256] = {
+    256, 85, 51, 37, 28, 23, 20, 17, 15, 13, 12, 11, 10, 9, 9, 8,
+    85, 256, 154, 110, 85, 70, 59, 51, 45, 40, 37, 33, 31, 28, 26, 25,
+    51, 154, 256, 183, 142, 116, 98, 85, 75, 67, 61, 56, 51, 47, 44, 41,
+    37, 110, 183, 256, 199, 163, 138, 119, 105, 94, 85, 78, 72, 66, 62, 58,
+    28, 85, 142, 199, 256, 209, 177, 154, 136, 121, 110, 100, 92, 85, 79, 74,
+    23, 70, 116, 163, 209, 256, 217, 188, 166, 148, 134, 122, 113, 104, 97, 91,
+    20, 59, 98, 138, 177, 217, 256, 222, 196, 175, 158, 145, 133, 123, 115, 107,
+    17, 51, 85, 119, 154, 188, 222, 256, 226, 202, 183, 167, 154, 142, 132, 124,
+    15, 45, 75, 105, 136, 166, 196, 226, 256, 229, 207, 189, 174, 161, 150, 140,
+    13, 40, 67, 94, 121, 148, 175, 202, 229, 256, 232, 211, 195, 180, 168, 157,
+    12, 37, 61, 85, 110, 134, 158, 183, 207, 232, 256, 234, 215, 199, 185, 173,
+    11, 33, 56, 78, 100, 122, 145, 167, 189, 211, 234, 256, 236, 218, 203, 190,
+    10, 31, 51, 72, 92, 113, 133, 154, 174, 195, 215, 236, 256, 237, 221, 206,
+    9, 28, 47, 66, 85, 104, 123, 142, 161, 180, 199, 218, 237, 256, 238, 223,
+    9, 26, 44, 62, 79, 97, 115, 132, 150, 168, 185, 203, 221, 238, 256, 239,
+    8, 25, 41, 58, 74, 91, 107, 124, 140, 157, 173, 190, 206, 223, 239, 256,
+};
+
+static inline uint gg_q128_swar(uint w, int R) {
+    const uint rnd = 0x00800080u;
+    const uint x = w & 0x00ff00ffu;
+    const uint y = (w >> 8) & 0x00ff00ffu;
+    const uint xe = ((x * (uint)R + rnd) >> 8) & 0x00ff00ffu;
+    const uint ye = ((y * (uint)R + rnd) >> 8) & 0x00ff00ffu;
+    return xe | (ye << 8);
+}
+template <int T>
+static inline uint2 gg_q128_grp(const thread uint* raw, int G, int R) {
+    if constexpr (T == 4) {
+        const uint gi = gg_byte(raw[1], G);
+        const uint sx = (raw[2] >> (7 * G)) & 127u;
+        const uint2 gb0 = *(const constant uint2*)(kIq2xxsGrid + 2 * gi);
+        const uint2 gb = { gg_q128_swar(gb0.x, R), gg_q128_swar(gb0.y, R) };
+        const uint2 m = kSign7P[sx];
+        return { (gb.x ^ m.x) + (m.x & 0x01010101u), (gb.y ^ m.y) + (m.y & 0x01010101u) };
+    } else {
+        const uint cw = raw[1 + (G >> 1)];
+        const uint gi0 = gg_byte(cw, 2 * (G & 1)), gi1 = gg_byte(cw, 2 * (G & 1) + 1);
+        const uint sx = (raw[3] >> (7 * G)) & 127u;
+        const uint2 gb = { gg_q128_swar(kIq3xxsGrid[gi0], R), gg_q128_swar(kIq3xxsGrid[gi1], R) };
+        const uint2 m = kSign7P[sx];
+        return { (gb.x ^ m.x) + (m.x & 0x01010101u), (gb.y ^ m.y) + (m.y & 0x01010101u) };
+    }
+}
+/* stage 2 units of a 128-K weight row, requantized to S = max(db over the 4 units) */
+template <int T, int BMcap>
+static inline void gg_q128_stage(const device uchar* wb, const device uchar* w,
+                                      constant GgMoeArgs* a, threadgroup signed char* sm_b,
+                                      threadgroup float* sm_wsc, int n0, int nv, int rw, int par,
+                                      int c0, int rows_cap) {
+    threadgroup signed char* brow = sm_b + rw * 128;
+    const int u0 = 2 * par;
+    threadgroup signed char* dst = brow + 32 * u0;
+    if (rw < nv) {
+        const long b = (long)(c0 / 256);
+        const int bu = (c0 % 256) / 32 + u0;
+        const device uchar* blk = wb + (long)(n0 + rw) * a->w_ld + b * ((T == 4) ? 66 : 98);
+        const uint d = gg_ld16(blk);
+        uint raw[2][4];
+        int du_d[2];
+#pragma unroll
+        for (int du = 0; du < 2; ++du) {
+            const int u = bu + du;
+            raw[du][0] = d;
+            raw[du][1] = gg_ld32(blk + 2 + 8 * u);
+            raw[du][2] = gg_ld32(blk + 6 + 8 * u);
+            if constexpr (T != 4) raw[du][3] = gg_ld32(blk + 66 + 4 * u);
+            if constexpr (T == 4) du_d[du] = (int)(raw[du][2] >> 28);
+            else du_d[du] = (int)(raw[du][3] >> 28);
+        }
+        int mx = du_d[0] > du_d[1] ? du_d[0] : du_d[1];
+        const int om = (int)simd_shuffle_xor((uint)mx, 1u);
+        if (om > mx) mx = om;
+        if (par == 0)
+            sm_wsc[rw] = gg_h2f(d) * (0.5f + (float)mx) * ((T == 4) ? 0.25f : 0.5f);
+#pragma unroll
+        for (int du = 0; du < 2; ++du) {
+            const int rid = (int)kRqR8[(du_d[du] << 4) | mx];
+            threadgroup signed char* d2 = dst + 32 * du;
+#pragma unroll
+            for (int G = 0; G < 4; ++G)
+                *(threadgroup uint2*)(d2 + 8 * G) = gg_q128_grp<T>(raw[du], G, rid);
+        }
+    } else {
+        for (int k = 0; k < 8; ++k) {
+            ((threadgroup uint*)(dst + 0))[k] = 0u;
+            ((threadgroup uint*)(dst + 32))[k] = 0u;
+        }
+        if (par == 0) sm_wsc[rw] = 0.0f;
+    }
+}
+
+template <int T, int BM>
+static inline void gg_q128_tile(device signed char* xq, const device float* xs,
+                                     const device uchar* w, const device ulong* wtab,
+                                     device ushort* y, constant GgMoeArgs* a,
+                                     threadgroup signed char* sm_b, threadgroup float* sm_xsc,
+                                     threadgroup float* sm_wsc, uint tid, uint sg, uint lane,
+                                     uint gn, uint e, long m0, int rows) {
+    constexpr int NG = BM / 8;
+    const int N = (int)a->N, K = (int)a->K;
+    const int n0 = (int)gn * 128, nv = gg_tile_min(128, N - n0);
+    const device uchar* wb = a->table ? (const device uchar*)(ulong)wtab[e]
+                                      : w + (long)e * a->w_es;
+    const int n_bc = K / 128;
+    using namespace mpp::tensor_ops;
+    constexpr auto D = matmul2d_descriptor(BM, 128, 128, false, true, false,
+                                           matmul2d_descriptor::mode::multiply);
+    matmul2d<D, execution_simdgroups<8>> op;
+    auto tAd = tensor(xq, dextents<int32_t, 2>(128, BM), array<int, 2>{1, K});
+    auto tBd = tensor(sm_b, dextents<int32_t, 2>(128, 128), array<int, 2>{1, 128});
+    auto cgd = op.template get_destination_cooperative_tensor<decltype(tAd), decltype(tBd), int32_t>();
+    const short z0 = 0;
+    const auto co0 = cgd.get_multidimensional_index(z0);
+    const int nb0 = (int)co0[0], mb0 = (int)co0[1];
+    float4 acc[NG];
+#pragma unroll
+    for (int G = 0; G < NG; ++G) acc[G] = float4(0.0f);
+#define GG_Q128_SUM(CG, ACC, G)                                                               \
+    do {                                                                                      \
+        const float4 _wv = NG > 2 && (((G) >> 1) & 1) ? wv1 : wv0;                            \
+        (ACC) = fma(float4((float)(CG)[4*(G)], (float)(CG)[4*(G)+1], (float)(CG)[4*(G)+2],   \
+                           (float)(CG)[4*(G)+3]),                                             \
+                    _wv * sm_xsc[((G) >> 2) * 32 + mb0 + 8 * ((G) & 1)],   \
+                    (ACC));                                                               \
+    } while (0)
+    for (int bc = 0; bc < n_bc; ++bc) {
+        const int c0 = bc * 128;
+        if ((int)tid < BM)
+            sm_xsc[tid] = ((int)tid < rows) ? xs[(long)(m0 + tid) * n_bc + bc] : 0.0f;
+        gg_q128_stage<T, BM>(wb, w, a, sm_b, sm_wsc, n0, nv, (int)tid >> 1, (int)tid & 1, c0, BM);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float4 wv0 = *(threadgroup const float4*)(sm_wsc + nb0);
+        float4 wv1 = wv0;
+        if constexpr (NG > 2) wv1 = *(threadgroup const float4*)(sm_wsc + nb0 + 64);
+        auto tB = tensor(sm_b, dextents<int32_t, 2>(128, 128), array<int, 2>{1, 128});
+        auto tA = tensor(xq + (long)m0 * K + c0, dextents<int32_t, 2>(128, BM),
+                         array<int, 2>{1, K});
+        auto cg = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
+        op.run(tA, tB, cg);
+        GG_Q128_SUM(cg, acc[0], 0);
+        if constexpr (NG > 1) GG_Q128_SUM(cg, acc[1], 1);
+        if constexpr (NG > 2) { GG_Q128_SUM(cg, acc[2], 2); GG_Q128_SUM(cg, acc[3], 3); }
+        if constexpr (NG > 4) {
+            GG_Q128_SUM(cg, acc[4], 4); GG_Q128_SUM(cg, acc[5], 5);
+            GG_Q128_SUM(cg, acc[6], 6); GG_Q128_SUM(cg, acc[7], 7);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    device bfloat* yb = (device bfloat*)y;
+#define GG_Q128_ST(ACC, G)                                                                    \
+    do {                                                                                      \
+        const int _m = ((G) >> 2) * 32 + mb0 + 8 * ((G) & 1);                                 \
+        if (_m < rows) {                                                                      \
+            const int _nb = nb0 + 64 * (((G) >> 1) & 1);                                      \
+            const long _row = (long)(m0 + _m) * a->y_ld + n0;                                 \
+            const float4 _av = (ACC);                                                         \
+            if (nv == 128 && (a->y_ld & 3) == 0) {                                            \
+                uint2 wv2 = { (uint)gg_bf16(_av.x) | ((uint)gg_bf16(_av.y) << 16),            \
+                              (uint)gg_bf16(_av.z) | ((uint)gg_bf16(_av.w) << 16) };          \
+                *(device uint2*)(yb + _row + _nb) = wv2;                                      \
+            } else {                                                                          \
+                if (_nb + 0 < nv) yb[_row + _nb + 0] = bfloat(_av.x);                         \
+                if (_nb + 1 < nv) yb[_row + _nb + 1] = bfloat(_av.y);                         \
+                if (_nb + 2 < nv) yb[_row + _nb + 2] = bfloat(_av.z);                         \
+                if (_nb + 3 < nv) yb[_row + _nb + 3] = bfloat(_av.w);                         \
+            }                                                                                 \
+        }                                                                                     \
+    } while (0)
+    GG_Q128_ST(acc[0], 0);
+    if constexpr (NG > 1) GG_Q128_ST(acc[1], 1);
+    if constexpr (NG > 2) { GG_Q128_ST(acc[2], 2); GG_Q128_ST(acc[3], 3); }
+    if constexpr (NG > 4) {
+        GG_Q128_ST(acc[4], 4); GG_Q128_ST(acc[5], 5);
+        GG_Q128_ST(acc[6], 6); GG_Q128_ST(acc[7], 7);
+    }
+#undef GG_Q128_SUM
+#undef GG_Q128_ST
+}
+
+template <int T, int BM1>
+static inline void gg_q128_pair(device signed char* xq, const device float* xs,
+                                     const device uchar* w, const device ulong* wtab,
+                                     device ushort* y, constant GgMoeArgs* a,
+                                     threadgroup signed char* sm_b, threadgroup float* sm_xsc,
+                                     threadgroup float* sm_wsc, uint tid, uint sg, uint lane,
+                                     uint gn, uint e, long m0, int rows0, int rows1) {
+    constexpr int NG1 = BM1 / 8;
+    const int N = (int)a->N, K = (int)a->K;
+    const int n0 = (int)gn * 128, nv = gg_tile_min(128, N - n0);
+    const device uchar* wb = a->table ? (const device uchar*)(ulong)wtab[e]
+                                      : w + (long)e * a->w_es;
+    const int n_bc = K / 128;
+    using namespace mpp::tensor_ops;
+    constexpr auto D0 = matmul2d_descriptor(64, 128, 128, false, true, false,
+                                            matmul2d_descriptor::mode::multiply);
+    constexpr auto D1 = matmul2d_descriptor(BM1, 128, 128, false, true, false,
+                                            matmul2d_descriptor::mode::multiply);
+    matmul2d<D0, execution_simdgroups<8>> op0;
+    matmul2d<D1, execution_simdgroups<8>> op1;
+    auto tAd0 = tensor(xq, dextents<int32_t, 2>(128, 64), array<int, 2>{1, K});
+    auto tAd1 = tensor(xq, dextents<int32_t, 2>(128, BM1), array<int, 2>{1, K});
+    auto tBd = tensor(sm_b, dextents<int32_t, 2>(128, 128), array<int, 2>{1, 128});
+    auto cgd0 = op0.template get_destination_cooperative_tensor<decltype(tAd0), decltype(tBd), int32_t>();
+    auto cgd1 = op1.template get_destination_cooperative_tensor<decltype(tAd1), decltype(tBd), int32_t>();
+    const short z0 = 0;
+    const auto co0 = cgd0.get_multidimensional_index(z0);
+    const auto co1 = cgd1.get_multidimensional_index(z0);
+    const int nb0 = (int)co0[0], mb0 = (int)co0[1];
+    const int nb1 = (int)co1[0], mb1 = (int)co1[1];
+    const long tail0 = m0 + rows0;
+    float4 acc0[8], acc1[NG1];
+#pragma unroll
+    for (int G = 0; G < 8; ++G) acc0[G] = float4(0.0f);
+#pragma unroll
+    for (int G = 0; G < NG1; ++G) acc1[G] = float4(0.0f);
+#define GG_Q128P_SUM(CG, ACC, G, MB, WV0, WV1, ROWS, XOFF)                                    \
+    do {                                                                                      \
+        const int _m = ((G) >> 2) * 32 + (MB) + 8 * ((G) & 1);                                \
+        if (_m < (ROWS)) {                                                                    \
+            const float4 _wv = ((G) >> 1) & 1 ? (WV1) : (WV0);                                \
+            (ACC) = fma(float4((float)(CG)[4*(G)], (float)(CG)[4*(G)+1], (float)(CG)[4*(G)+2],\
+                               (float)(CG)[4*(G)+3]),                                         \
+                        _wv * sm_xsc[(XOFF) + _m], (ACC));                                    \
+        }                                                                                     \
+    } while (0)
+#define GG_Q128P_ST(ACC, G, MB, NB, ROW0, ROWS)                                               \
+    do {                                                                                      \
+        const int _m = ((G) >> 2) * 32 + (MB) + 8 * ((G) & 1);                                \
+        if (_m < (ROWS)) {                                                                    \
+            const int _nb = (NB) + 64 * (((G) >> 1) & 1);                                     \
+            const long _row = (long)((ROW0) + _m) * a->y_ld + n0;                             \
+            const float4 _av = (ACC);                                                         \
+            if (nv == 128 && (a->y_ld & 3) == 0) {                                            \
+                uint2 wv2 = { (uint)gg_bf16(_av.x) | ((uint)gg_bf16(_av.y) << 16),            \
+                              (uint)gg_bf16(_av.z) | ((uint)gg_bf16(_av.w) << 16) };          \
+                *(device uint2*)(yb + _row + _nb) = wv2;                                      \
+            } else {                                                                          \
+                if (_nb + 0 < nv) yb[_row + _nb + 0] = bfloat(_av.x);                         \
+                if (_nb + 1 < nv) yb[_row + _nb + 1] = bfloat(_av.y);                         \
+                if (_nb + 2 < nv) yb[_row + _nb + 2] = bfloat(_av.z);                         \
+                if (_nb + 3 < nv) yb[_row + _nb + 3] = bfloat(_av.w);                         \
+            }                                                                                 \
+        }                                                                                     \
+    } while (0)
+    for (int bc = 0; bc < n_bc; ++bc) {
+        const int c0 = bc * 128;
+        if ((int)tid < 64)
+            sm_xsc[tid] = ((int)tid < rows0) ? xs[(long)(m0 + tid) * n_bc + bc] : 0.0f;
+        else if ((int)tid < 64 + BM1) {
+            const int j = (int)tid - 64;
+            sm_xsc[tid] = (j < rows1) ? xs[(long)(tail0 + j) * n_bc + bc] : 0.0f;
+        }
+        gg_q128_stage<T, 64>(wb, w, a, sm_b, sm_wsc, n0, nv, (int)tid >> 1, (int)tid & 1, c0, 64);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float4 wv00 = *(threadgroup const float4*)(sm_wsc + nb0);
+        const float4 wv01 = *(threadgroup const float4*)(sm_wsc + nb0 + 64);
+        const float4 wv10 = *(threadgroup const float4*)(sm_wsc + nb1);
+        float4 wv11 = wv10;
+        if constexpr (BM1 > 16) wv11 = *(threadgroup const float4*)(sm_wsc + nb1 + 64);
+        auto tB = tensor(sm_b, dextents<int32_t, 2>(128, 128), array<int, 2>{1, 128});
+        auto tA0 = tensor(xq + (long)m0 * K + c0, dextents<int32_t, 2>(128, 64), array<int, 2>{1, K});
+        auto cg0 = op0.template get_destination_cooperative_tensor<decltype(tA0), decltype(tB), int32_t>();
+        op0.run(tA0, tB, cg0);
+        GG_Q128P_SUM(cg0, acc0[0], 0, mb0, wv00, wv01, rows0, 0);
+        GG_Q128P_SUM(cg0, acc0[1], 1, mb0, wv00, wv01, rows0, 0);
+        GG_Q128P_SUM(cg0, acc0[2], 2, mb0, wv00, wv01, rows0, 0);
+        GG_Q128P_SUM(cg0, acc0[3], 3, mb0, wv00, wv01, rows0, 0);
+        GG_Q128P_SUM(cg0, acc0[4], 4, mb0, wv00, wv01, rows0, 0);
+        GG_Q128P_SUM(cg0, acc0[5], 5, mb0, wv00, wv01, rows0, 0);
+        GG_Q128P_SUM(cg0, acc0[6], 6, mb0, wv00, wv01, rows0, 0);
+        GG_Q128P_SUM(cg0, acc0[7], 7, mb0, wv00, wv01, rows0, 0);
+        auto tA1 = tensor(xq + tail0 * K + c0, dextents<int32_t, 2>(128, BM1), array<int, 2>{1, K});
+        auto cg1 = op1.template get_destination_cooperative_tensor<decltype(tA1), decltype(tB), int32_t>();
+        op1.run(tA1, tB, cg1);
+        GG_Q128P_SUM(cg1, acc1[0], 0, mb1, wv10, wv11, rows1, 64);
+        GG_Q128P_SUM(cg1, acc1[1], 1, mb1, wv10, wv11, rows1, 64);
+        if constexpr (NG1 > 2) {
+            GG_Q128P_SUM(cg1, acc1[2], 2, mb1, wv10, wv11, rows1, 64);
+            GG_Q128P_SUM(cg1, acc1[3], 3, mb1, wv10, wv11, rows1, 64);
+        }
+        if constexpr (NG1 > 4) {
+            GG_Q128P_SUM(cg1, acc1[4], 4, mb1, wv10, wv11, rows1, 64);
+            GG_Q128P_SUM(cg1, acc1[5], 5, mb1, wv10, wv11, rows1, 64);
+            GG_Q128P_SUM(cg1, acc1[6], 6, mb1, wv10, wv11, rows1, 64);
+            GG_Q128P_SUM(cg1, acc1[7], 7, mb1, wv10, wv11, rows1, 64);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    device bfloat* yb = (device bfloat*)y;
+    GG_Q128P_ST(acc0[0], 0, mb0, nb0, m0, rows0);
+    GG_Q128P_ST(acc0[1], 1, mb0, nb0, m0, rows0);
+    GG_Q128P_ST(acc0[2], 2, mb0, nb0, m0, rows0);
+    GG_Q128P_ST(acc0[3], 3, mb0, nb0, m0, rows0);
+    GG_Q128P_ST(acc0[4], 4, mb0, nb0, m0, rows0);
+    GG_Q128P_ST(acc0[5], 5, mb0, nb0, m0, rows0);
+    GG_Q128P_ST(acc0[6], 6, mb0, nb0, m0, rows0);
+    GG_Q128P_ST(acc0[7], 7, mb0, nb0, m0, rows0);
+    GG_Q128P_ST(acc1[0], 0, mb1, nb1, tail0, rows1);
+    GG_Q128P_ST(acc1[1], 1, mb1, nb1, tail0, rows1);
+    if constexpr (NG1 > 2) {
+        GG_Q128P_ST(acc1[2], 2, mb1, nb1, tail0, rows1);
+        GG_Q128P_ST(acc1[3], 3, mb1, nb1, tail0, rows1);
+    }
+    if constexpr (NG1 > 4) {
+        GG_Q128P_ST(acc1[4], 4, mb1, nb1, tail0, rows1);
+        GG_Q128P_ST(acc1[5], 5, mb1, nb1, tail0, rows1);
+        GG_Q128P_ST(acc1[6], 6, mb1, nb1, tail0, rows1);
+        GG_Q128P_ST(acc1[7], 7, mb1, nb1, tail0, rows1);
+    }
+#undef GG_Q128P_SUM
+#undef GG_Q128P_ST
+}
+
+#define GG_NAX_MOE_DEV_Q128_KERNEL(NAME, T)                                                 \
+[[kernel]] void NAME(device signed char* xq [[buffer(0)]],                                 \
+                     device const float* xs [[buffer(1)]],                                  \
+                     const device uchar* w [[buffer(2)]],                                   \
+                     const device ulong* wtab [[buffer(3)]],                                \
+                     const device int* off [[buffer(4)]], device ushort* y [[buffer(5)]],   \
+                     constant GgMoeArgs* a [[buffer(6)]],                                   \
+                     uint2 tg [[threadgroup_position_in_grid]],                             \
+                     uint tid [[thread_index_in_threadgroup]],                              \
+                     uint sg [[simdgroup_index_in_threadgroup]],                            \
+                     uint lane [[thread_index_in_simdgroup]]) {                             \
+    threadgroup signed char sm_b[128 * 128];                                                \
+    threadgroup float sm_xsc[128];                                                          \
+    threadgroup float sm_wsc[128];                                                          \
+    const long hrows = ((int)tg.y < (int)a->ne) ? (off[tg.y + 1] - off[tg.y]) : 0;          \
+    long m0 = off[tg.y < (int)a->ne ? (int)tg.y : 0];                                       \
+    long rem = hrows;                                                                       \
+    while (rem > 0) {                                                                       \
+        if (rem > 96) {                                                                     \
+            const int nr = rem > 128 ? 128 : (int)rem;                                      \
+            gg_q128_pair<T, 64>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,           \
+                                     tid, sg, lane, tg.x, tg.y, m0, 64, nr - 64);           \
+            m0 += nr; rem -= nr;                                                            \
+        } else if (rem > 80) {                                                              \
+            gg_q128_pair<T, 32>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,           \
+                                     tid, sg, lane, tg.x, tg.y, m0, 64, (int)rem - 64);     \
+            rem = 0;                                                                        \
+        } else if (rem > 64) {                                                              \
+            gg_q128_pair<T, 16>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,           \
+                                     tid, sg, lane, tg.x, tg.y, m0, 64, (int)rem - 64);     \
+            rem = 0;                                                                        \
+        } else if (rem > 32) {                                                              \
+            gg_q128_tile<T, 64>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,           \
+                                     tid, sg, lane, tg.x, tg.y, m0, (int)rem);              \
+            rem = 0;                                                                        \
+        } else if (rem > 16) {                                                              \
+            gg_q128_tile<T, 32>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,           \
+                                     tid, sg, lane, tg.x, tg.y, m0, (int)rem);              \
+            rem = 0;                                                                        \
+        } else if (rem > 8) {                                                               \
+            gg_q128_tile<T, 16>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,           \
+                                     tid, sg, lane, tg.x, tg.y, m0, (int)rem);              \
+            rem = 0;                                                                        \
+        } else {                                                                            \
+            gg_q128_tile<T, 8>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,            \
+                                    tid, sg, lane, tg.x, tg.y, m0, (int)rem);               \
+            rem = 0;                                                                        \
+        }                                                                                   \
+    }                                                                                       \
+}
+GG_NAX_MOE_DEV_Q128_KERNEL(gg_nax_moe_dev_iq2_q128, 4)
+GG_NAX_MOE_DEV_Q128_KERNEL(gg_nax_moe_dev_iq3_q128, 6)
