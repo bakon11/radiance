@@ -513,6 +513,25 @@ SHAPE_FN(mhc_collapse) {
     return Opd().t(D, {M, hc * n}).f32({M, hc}).t(D, {M, n}).finish("mhc_collapse", operand, out);
 }
 
+SHAPE_FN(mhc_collapse_rmsnorm) {
+    int64_t M, n, hc;
+    if (!mhc_geom(p, n_p, &M, &n, &hc)) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, {M, hc * n}).f32({M, hc}).t(D, {M, n}).f32({n}).t(D, {M, n})
+        .finish("mhc_collapse_rmsnorm", operand, out);
+}
+
+SHAPE_FN(mhc_post_collapse_rmsnorm) {
+    int64_t M, n, hc;
+    if (!mhc_geom(p, n_p, &M, &n, &hc)) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t mix = hc * (hc + 2);
+    return Opd().t(D, {M, n}).t(D, {M, hc * n}).f32({M, hc}).f32({M, hc * hc})
+        .t(D, {M, hc * n}).f32({M, hc}).t(D, {M, n}).f32({n}).t(D, {M, n})
+        .f32({M, hc}).f32({M, hc}).f32({M, hc * hc}).f32({mix, hc * n}).f32({3}).f32({mix})
+        .finish("mhc_post_collapse_rmsnorm", operand, out);
+}
+
 SHAPE_FN(mhc_head) {
     int64_t M, n, hc;
     if (!mhc_geom(p, n_p, &M, &n, &hc)) return RAD_E_UNSUPPORTED;
