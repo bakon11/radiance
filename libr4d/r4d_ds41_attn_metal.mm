@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <map>
 #include <mutex>
 
 namespace {
@@ -50,6 +51,7 @@ struct AttnA {
     int32_t nwbt, bs, ncbt, cbs, ratio, S, M, H, win, nk, cslot, lf8, comp;
     float scale;
     int32_t splits;
+    int32_t wslot_n;
 };
 struct RopeA {
     int64_t xp, cp, cst, ps, M, tab_rows;
@@ -131,6 +133,8 @@ static id<MTLComputePipelineState> g_pipes[P_COUNT];
 static id<MTLComputePipelineState> g_pipe_nax_lf8 = nil;
 static id<MTLComputePipelineState> g_pipe_nax_lf8_old = nil;
 static id<MTLComputePipelineState> g_pipe_nax_bf = nil;
+static id<MTLComputePipelineState> g_pipe_nax_lf8_w = nil;
+static id<MTLComputePipelineState> g_pipe_widen_lf8 = nil;
 static id<MTLComputePipelineState> g_pipe_dec_sgmm = nil;
 static id<MTLComputePipelineState> g_pipe_dec_merge = nil;
 static std::once_flag g_init_once;
@@ -190,6 +194,19 @@ static void metal_init() {
                 if (fb) {
                     g_pipe_nax_bf = [dev newComputePipelineStateWithFunction:fb error:&e3];
                     if (!g_pipe_nax_bf) mlog_err(e3);
+                }
+                /* Slice 136: widened-key-cache kernels, optional like the other NAX rows. */
+                e3 = nil;
+                id<MTLFunction> fw = [g_lib newFunctionWithName:@"ds_attn_sparse_sink_nax_lf8_w"];
+                if (fw) {
+                    g_pipe_nax_lf8_w = [dev newComputePipelineStateWithFunction:fw error:&e3];
+                    if (!g_pipe_nax_lf8_w) mlog_err(e3);
+                }
+                e3 = nil;
+                id<MTLFunction> fv = [g_lib newFunctionWithName:@"ds_attn_widen_lf8"];
+                if (fv) {
+                    g_pipe_widen_lf8 = [dev newComputePipelineStateWithFunction:fv error:&e3];
+                    if (!g_pipe_widen_lf8) mlog_err(e3);
                 }
                 /* Slice 121 decode-band kernels: optional like nax, so an MSL < 3.1 library keeps
                  * the mh4 path. */
@@ -561,6 +578,48 @@ static bool attn_kc_on() {
     return on;
 }
 
+/* Slice 136: the pre-widened bf16 key cache. RADIANCE_ATTN_KW=0 runs slice 128's decode-on-read
+ * kernel (the A/B arm and rollback). Read once, like RADIANCE_ATTN_KC. */
+static bool attn_kw_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_ATTN_KW");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    return on;
+}
+
+/* One widened cache per stream, capacity a power of two of the call's block-table pitch (ncbt x
+ * 1 KiB). Old buffers are retired without an explicit free (no sync point to wait on while a
+ * step's batch is open); the sum of the retired sizes is under 2x the final capacity.
+ * shortcut: power-of-two per-stream scratch, retired buffers not freed, upgrade if the memory
+ * accounting must see it or several long-context streams run at once. */
+struct AttnKwScr {
+    void* buf = nullptr;
+    long cap = 0;
+};
+static std::map<RadStream, AttnKwScr> g_attn_kw;
+static std::mutex g_attn_kw_mu;
+
+static void* attn_kw_buf(RadStream s, long need) {
+    if (!s || need <= 0) return nullptr;
+    std::lock_guard<std::mutex> lk(g_attn_kw_mu);
+    AttnKwScr& sc = g_attn_kw[s];
+    if (sc.buf && sc.cap >= need) return sc.buf;
+    long cap = 4096;
+    while (cap < need && cap < (1L << 34)) cap <<= 1;
+    if (cap < need) return nullptr;
+    id<MTLDevice> d = (__bridge id<MTLDevice>)rad_metal_device();
+    if (!d) return nullptr;
+    id<MTLBuffer> b = nil;
+    @autoreleasepool {
+        b = [d newBufferWithLength:(NSUInteger)cap options:MTLResourceStorageModeShared];
+    }
+    if (!b) return nullptr;
+    sc.buf = (void*)CFBridgingRetain(b);
+    sc.cap = cap;
+    return sc.buf;
+}
+
 int attn_sparse_m(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 11 || !a->t) return RAD_E_INVAL;
     const RadTensor *q = r4d_opt(a, 0), *wc = r4d_opt(a, 1), *wbt = r4d_opt(a, 2),
@@ -691,6 +750,39 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
     id<MTLComputePipelineState> pn = lf8 ? g_pipe_nax_lf8 : g_pipe_nax_bf;
     if (lf8 && !attn_kc_on() && g_pipe_nax_lf8_old) pn = g_pipe_nax_lf8_old;
     if (small && pn && q->shape[0] >= 64 && (H % 16) == 0) {
+        /* Slice 136: pre-widen the selected compressed entries to bf16 into a per-call buffer of
+         * one entry a block-table column (ncbt is this call's bound, S == 1; see attn_kw_buf). */
+        if (lf8 && attn_kc_on() && attn_kw_on() && g_pipe_nax_lf8_w && g_pipe_widen_lf8 &&
+            S == 1 && args.cbs == args.ratio && args.ncbt > 0 && args.ncbt < INT_MAX) {
+            const long nkw = (long)args.ncbt;
+            if (void* kwb = attn_kw_buf(s, nkw * 1024L)) {
+                void* wb[3] = { bufs[4], bufs[5], kwb };
+                int64_t wo[3] = { offs[4], offs[5], 0 };
+                const int wr = rad_metal_dispatch(s, (__bridge void*)g_pipe_widen_lf8, wb, wo, 3,
+                                                  &args, sizeof args, (uint32_t)nkw, 1, 128, 1);
+                if (wr < 0) {
+                    std::fprintf(stderr, "[libr4d metal] attn_sparse_sink: widen launch %s",
+                                 rad_strerror(wr));
+                    std::fputc('\n', stderr);
+                    return wr;
+                }
+                void* b12[12];
+                int64_t o12[12];
+                for (int i = 0; i < 11; ++i) { b12[i] = bufs[i]; o12[i] = offs[i]; }
+                b12[11] = kwb; o12[11] = 0;
+                args.wslot_n = (int32_t)nkw;
+                if (r4d_trace_on())
+                    std::fprintf(stderr, "[libr4d metal] attn_sparse_sink: %s grid=%u x %u tg=128 (widen %ld)\n",
+                                 "ds_attn_sparse_sink_nax_lf8_w", (unsigned)(H / 16),
+                                 (unsigned)q->shape[0], nkw);
+                const int rc = rad_metal_dispatch(s, (__bridge void*)g_pipe_nax_lf8_w, b12, o12, 12,
+                                                  &args, sizeof args, (uint32_t)(H / 16),
+                                                  (uint32_t)q->shape[0], 128, 1);
+                if (rc < 0) std::fprintf(stderr, "[libr4d metal] attn_sparse_sink: launch %s",
+                                         rad_strerror(rc));
+                return rc;
+            }
+        }
         const int rc = rad_metal_dispatch(s, (__bridge void*)pn, bufs, offs, 11, &args,
                                           sizeof args, (uint32_t)(H / 16),
                                           (uint32_t)q->shape[0], 128, 1);
