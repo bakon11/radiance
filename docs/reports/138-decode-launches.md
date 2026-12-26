@@ -253,7 +253,7 @@ the uncorrected mean (−4.47) / median (−3.82); causal/ matched-content gain 
   **15 changed** files instead of "12 modified".
 - **kbench:** existing `rec138_fuse` (14/14) and `rec138_pcn_hc3` (4/4) replays still pass; the
   15-operand cases dispatch the same launcher via the shared row `mhc_post_collapse_rmsnorm_bf16`.
-- **Gate:** GATE_LINE_138FIX3
+- **Gate:** first run `7277c2dd0c626125` failed build-host on the known ccache `__FILE__` trap (`text_test`, `quant_test`, `recipe_test`) plus one timing `gbnf_test_shard3` fail; removed those 3 `.o`, `CCACHE_DISABLE=1 ./build.sh --no-hip -b build-host` (202/202, 2 known skips), re-gate **`324f7f37d268b86f` PASS** on code commit `d202f9bd` (build-host, build-mac, smoke-mac `radiance-on-mac-ok`); `:8000` daily pid 79196 (`radiance-mac-daily` copy) untouched, no `:8020` server. Mac kbench replay on the same `libr4d.so`: `rec138_fuse` **14/14** (6.758e-05; 7 cases guarded, 0 overruns), `rec138_pcn_hc3` **4/4** (7.796e-08; 2 guarded, 0).
 
 ## Risks / notes
 
