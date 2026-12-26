@@ -104,6 +104,17 @@ struct PostNormA {
     int32_t n, hc, wf32;
     float eps, wadd, mult;
 };
+struct DsCollapseNormA {
+    int64_t hp, pp, ps, xp, y_ld, rows;
+    int32_t n, hc, wf32;
+    float eps, wadd, mult;
+};
+struct DsPostMixA {
+    int64_t xp, hp, ptp, cbp, op, pp, pst, x_ld, y_ld, rows;
+    int64_t fp, sst, bst, prp2, prs2, pop, pos, cp, cs;
+    int32_t n, hc, wf32, iters;
+    float eps, wadd, mult, heps;
+};
 struct DsSwiA { long gp, yp; int n; float limit; };
 struct WalkA {
     int64_t lpitch, astride, ppitch, kpitch, tpitch;
@@ -115,7 +126,7 @@ struct WalkA {
 enum { P_SCORE, P_CAND, P_TOPK, P_ATTN, P_ATTN_S, P_ATTN_MH, P_ATTN_MH8, P_ROPE, P_ROPE_RT, P_POOL, P_COLLAPSE, P_MIX,
        P_NORM, P_QUANT, P_POST, P_POSTN, P_WALK, P_TOKMAP, P_GATE, P_QRT, P_ENTB, P_ENTF, P_RTR,
        P_VIT, P_PACK, P_SPAN, P_EMB, P_SWIGLU, P_MIX_PART, P_MIX_PART_Q, P_MIX_FIN, P_MIX2,
-       P_NRR, P_NRS, P_TOPK_PART, P_TOPK_MERGE, P_COUNT };
+       P_MIX_QF, P_CNORM, P_PCN_MIX, P_PCN_MIX_QF, P_NRR, P_NRS, P_TOPK_PART, P_TOPK_MERGE, P_COUNT };
 static const char* const kPipeNames[P_COUNT] = {
     "ds_index_score", "ds_index_candidates", "ds_index_topk", "ds_attn_sparse_sink",
     "ds_attn_sparse_sink_768", "ds_attn_sparse_sink_mh4_768", "ds_attn_sparse_sink_mh8_640", "ds_rope_rows", "ds_rope_rows_roundtrip", "ds_softmax_pool",
@@ -124,6 +135,10 @@ static const char* const kPipeNames[P_COUNT] = {
     "ds_quant_roundtrip", "ds_entry_store_bf16", "ds_entry_store_fp8", "ds_router_scored",
     "ds41_vit_rope2d", "ds41_pack3x3", "ds41_span_rows", "ds_embed_lookup_planes",
     "ds_swiglu_clamped", "ds_mhc_mix_part", "ds_mhc_mix_part_q", "ds_mhc_mix_fin", "ds_mhc_mix_r2",
+    "ds_mhc_mix_qf",
+    "ds_mhc_collapse_norm",
+    "ds_pcn_mix",
+    "ds_pcn_mix_qf",
     "ds_norm_rope_rows_roundtrip", "ds_norm_rope_store",
     "ds_index_topk_part", "ds_index_topk_merge",
 };
@@ -620,6 +635,62 @@ static void* attn_kw_buf(RadStream s, long need) {
     return sc.buf;
 }
 
+/* Slice 138: the decode launch-count fusions (mhc_mix's single launch, and the arch-side folds
+ * under the same knob). RADIANCE_DEC_FUSE=0 restores every old arm for the A/B and rollback. */
+static bool dec_fuse_on() {
+    const char* e = std::getenv("RADIANCE_DEC_FUSE");
+    return !(e && e[0] == '0' && e[1] == 0);
+}
+/* Zeroed atomic counters for ds_mhc_mix_qf, one per row; the last warp of a row resets its own
+ * counter before returning, so the stream's next call sees zeros. */
+struct MixCntScr { void* buf = nullptr; long cap = 0; };
+static std::map<RadStream, MixCntScr> g_mix_cnt;
+static std::mutex g_mix_cnt_mu;
+static void* mix_cnt_buf(RadStream s, long rows) {
+    if (!s || rows <= 0) return nullptr;
+    std::lock_guard<std::mutex> lk(g_mix_cnt_mu);
+    MixCntScr& sc = g_mix_cnt[s];
+    const long need = rows * (long)sizeof(uint32_t);
+    if (sc.buf && sc.cap >= need) return sc.buf;
+    long cap = 4096;
+    while (cap < need && cap < (1L << 20)) cap <<= 1;
+    id<MTLDevice> d = (__bridge id<MTLDevice>)rad_metal_device();
+    if (!d) return nullptr;
+    id<MTLBuffer> b = nil;
+    @autoreleasepool {
+        b = [d newBufferWithLength:(NSUInteger)cap options:MTLResourceStorageModeShared];
+        if (b) std::memset([b contents], 0, (size_t)cap);
+    }
+    if (!b) return nullptr;
+    sc.buf = (void*)CFBridgingRetain(b);
+    sc.cap = cap;
+    return sc.buf;
+}
+
+/* Scratch for the wide-row pcn fold fallback: the old mhc_mix part/fin split needs
+ * rows * chunks * (mix+1) floats; one persistent buffer per stream, no zeroing needed. */
+struct MixScrBuf { void* buf = nullptr; long cap = 0; };
+static std::map<RadStream, MixScrBuf> g_mix_scr;
+static std::mutex g_mix_scr_mu;
+static void* mix_scr_buf(RadStream s, long bytes) {
+    if (!s || bytes <= 0) return nullptr;
+    std::lock_guard<std::mutex> lk(g_mix_scr_mu);
+    MixScrBuf& sc = g_mix_scr[s];
+    if (sc.buf && sc.cap >= bytes) return sc.buf;
+    long cap = 65536;
+    while (cap < bytes && cap < (1L << 28)) cap <<= 1;
+    id<MTLDevice> d = (__bridge id<MTLDevice>)rad_metal_device();
+    if (!d) return nullptr;
+    id<MTLBuffer> b = nil;
+    @autoreleasepool {
+        b = [d newBufferWithLength:(NSUInteger)cap options:MTLResourceStorageModeShared];
+    }
+    if (!b) return nullptr;
+    sc.buf = (void*)CFBridgingRetain(b);
+    sc.cap = cap;
+    return sc.buf;
+}
+
 int attn_sparse_m(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 11 || !a->t) return RAD_E_INVAL;
     const RadTensor *q = r4d_opt(a, 0), *wc = r4d_opt(a, 1), *wbt = r4d_opt(a, 2),
@@ -941,6 +1012,16 @@ int mhc_mix_m(const RadArgs* a, RadStream s) {
      * resolves to a Metal buffer via mspan; otherwise the fused single-launch kernel below runs. */
     if (a->scratch && a->scratch_bytes >= split_need &&
         mspan(a->scratch, split_need, &bufs[7], &offs[7], "mhc_mix scratch")) {
+        if (dec_fuse_on() && hc <= 4 && rows <= 16 && width > 1024) {
+            if (void* cnt = mix_cnt_buf(s, rows)) {
+                void* qb[9] = {bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
+                               bufs[7], cnt};
+                int64_t qo[9] = {offs[0], offs[1], offs[2], offs[3], offs[4], offs[5], offs[6],
+                                 offs[7], 0};
+                return mrun(P_MIX_QF, "mhc_mix", s, qb, qo, 9, &args, sizeof args, true,
+                            (uint32_t)(rows * 8 * (mix + 1)), 1, 32);
+            }
+        }
         void* pb[3] = {bufs[0], bufs[1], bufs[7]};
         int64_t po[3] = {offs[0], offs[1], offs[7]};
         const bool qsplit = rows <= 16 && width > 1024;
@@ -1249,6 +1330,23 @@ int mhc_collapse_norm_m(const RadArgs* a, RadStream s) {
     if (My < rows || rows > INT_MAX) return RAD_E_SHAPE;
     const float eps = (float)r4d_getf(a, "eps", 1e-6), wadd = (float)r4d_getf(a, "wadd", 0.0);
     const float mult = (float)r4d_getf(a, "mult", 1.0);
+    if (dec_fuse_on()) {
+        void* bufs[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+        int64_t offs[5] = {0, 0, 0, 0, 0};
+        if (mslice_t(h, &bufs[0], &offs[0], "mhc_collapse_rmsnorm h") &&
+            mslice_t(pre, &bufs[1], &offs[1], "mhc_collapse_rmsnorm pre") &&
+            mslice_t(x, &bufs[2], &offs[2], "mhc_collapse_rmsnorm x") &&
+            mslice_t(w, &bufs[3], &offs[3], "mhc_collapse_rmsnorm w") &&
+            mslice_t(y, &bufs[4], &offs[4], "mhc_collapse_rmsnorm y")) {
+            DsCollapseNormA ca{};
+            ca.hp = h->stride[0]; ca.pp = pre->stride[0]; ca.ps = pre->stride[1];
+            ca.xp = x->stride[0]; ca.y_ld = y_ld; ca.rows = rows;
+            ca.n = (int)n; ca.hc = (int)hc; ca.wf32 = w->dtype == RAD_F32;
+            ca.eps = eps; ca.wadd = wadd; ca.mult = mult;
+            return mrun(P_CNORM, "mhc_collapse_rmsnorm", s, bufs, offs, 5, &ca, sizeof ca,
+                        true, (uint32_t)rows, 1, 256);
+        }
+    }
     int rc = collapse_launch(h, pre, x, h->stride[0], pre->stride[0], pre->stride[1],
                              x->stride[0], rows, (int)n, (int)hc, s, "mhc_collapse_rmsnorm");
     if (rc != RAD_OK) return rc;
@@ -1285,6 +1383,92 @@ int mhc_post_collapse_norm_m(const RadArgs* a, RadStream s) {
     if (My < rows) return RAD_E_SHAPE;
     const float eps = (float)r4d_getf(a, "eps", 1e-6), wadd = (float)r4d_getf(a, "wadd", 0.0);
     const float mult = (float)r4d_getf(a, "mult", 1.0);
+    if (a->n_t >= 15 && dec_fuse_on()) {
+        const long long mix = hc * (hc + 2), width = hc * n;
+        const RadTensor *pm = r4d_opt(a, 9), *fn = r4d_opt(a, 12), *sc = r4d_opt(a, 13),
+                        *bs = r4d_opt(a, 14);
+        const long long iters = r4d_geti_or(a, "iterations", 0);
+        const float heps = (float)r4d_getf(a, "hc_eps", 0.0);
+        if (pm && fn && sc && bs && iters >= 1 && iters <= 256 && std::isfinite(heps)) {
+            if (pm->dtype != RAD_F32 || fn->dtype != RAD_F32 || sc->dtype != RAD_F32 ||
+                bs->dtype != RAD_F32)
+                return RAD_E_DTYPE;
+            if (!is_mat_s(pm, RAD_F32, rows, hc) || !is_mat(fn, RAD_F32, mix, width) ||
+                sc->rank != 1 || sc->shape[0] != 3 || bs->rank != 1 || bs->shape[0] != mix)
+                return RAD_E_SHAPE;
+            void* qb[13] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+            int64_t qo[13] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+            if (mslice_t(xi, &qb[0], &qo[0], "pcn_mix xi") &&
+                mslice_t(h, &qb[1], &qo[1], "pcn_mix h") &&
+                mslice_t(po, &qb[2], &qo[2], "pcn_mix post") &&
+                mslice_t(cb, &qb[3], &qo[3], "pcn_mix comb") &&
+                mslice_t(o, &qb[4], &qo[4], "pcn_mix out") &&
+                mslice_t(pre, &qb[5], &qo[5], "pcn_mix pre") &&
+                mslice_t(x, &qb[6], &qo[6], "pcn_mix x") &&
+                mslice_t(w, &qb[7], &qo[7], "pcn_mix w") &&
+                mslice_t(y, &qb[8], &qo[8], "pcn_mix y") &&
+                mslice_t(fn, &qb[9], &qo[9], "pcn_mix fn") &&
+                mslice_t(sc, &qb[10], &qo[10], "pcn_mix scale") &&
+                mslice_t(bs, &qb[11], &qo[11], "pcn_mix base") &&
+                mslice_t(pm, &qb[12], &qo[12], "pcn_mix pre_mix")) {
+                DsPostMixA ma{};
+                ma.xp = xi->stride[0]; ma.hp = h->stride[0]; ma.ptp = po->stride[0];
+                ma.cbp = cb->stride[0]; ma.op = o->stride[0]; ma.pp = pre->stride[0];
+                ma.pst = pre->stride[1]; ma.x_ld = x->stride[0]; ma.y_ld = y_ld; ma.rows = rows;
+                ma.fp = fn->stride[0]; ma.sst = sc->stride[0]; ma.bst = bs->stride[0];
+                ma.prp2 = pm->stride[0]; ma.prs2 = pm->stride[1]; ma.pop = po->stride[0];
+                ma.pos = po->stride[1]; ma.cp = cb->stride[0]; ma.cs = cb->stride[1];
+                ma.n = (int)n; ma.hc = (int)hc; ma.wf32 = w->dtype == RAD_F32 ? 1 : 0;
+                ma.iters = (int)iters; ma.eps = eps; ma.wadd = wadd; ma.mult = mult; ma.heps = heps;
+                if (rows <= 8 && hc <= 4) {
+                    const long Q = mix + 1;
+                    if (void* cnt = mix_cnt_buf(s, (long)rows * (Q + 2))) {
+                        void* nb[14];
+                        int64_t no[14];
+                        for (int i = 0; i < 13; ++i) { nb[i] = qb[i]; no[i] = qo[i]; }
+                        nb[13] = cnt; no[13] = 0;
+                        return mrun(P_PCN_MIX_QF, "mhc_post_collapse_rmsnorm", s, nb, no, 14, &ma,
+                                    sizeof ma, true, (uint32_t)(rows * (Q + 1)), 1, 256);
+                    }
+                }
+                if (rows > 8) {
+                    /* Wide rows: the atomic-load fold is for the decode band; run the old pcn then
+                     * the split part/fin mix (same arithmetic) and skip the fold's prefill cost. */
+                    PostNormA wpa{};
+                    wpa.xp = xi->stride[0]; wpa.hp = h->stride[0]; wpa.ptp = po->stride[0];
+                    wpa.cbp = cb->stride[0]; wpa.op = o->stride[0]; wpa.pp = pre->stride[0];
+                    wpa.pst = pre->stride[1]; wpa.x_ld = x->stride[0]; wpa.y_ld = y_ld;
+                    wpa.rows = rows; wpa.n = (int)n; wpa.hc = (int)hc;
+                    wpa.wf32 = w->dtype == RAD_F32 ? 1 : 0;
+                    wpa.eps = eps; wpa.wadd = wadd; wpa.mult = mult;
+                    int rc = mrun(P_POSTN, "mhc_post_collapse_rmsnorm", s, qb, qo, 9, &wpa,
+                                  sizeof wpa, true, (uint32_t)rows, 1, 256);
+                    if (rc != RAD_OK) return rc;
+                    const long chunks = (long)((width + 1023) / 1024);
+                    void* scr = mix_scr_buf(s, (long)rows * chunks * (mix + 1) * 4);
+                    if (!scr) return RAD_E_DEVICE;
+                    MixA mi{};
+                    mi.hp = o->stride[0]; mi.fp = fn->stride[0]; mi.sst = sc->stride[0];
+                    mi.bst = bs->stride[0]; mi.prp = pm->stride[0]; mi.prs = pm->stride[1];
+                    mi.pop = po->stride[0]; mi.pos = po->stride[1]; mi.cp = cb->stride[0];
+                    mi.cs = cb->stride[1]; mi.rows = rows; mi.width = (int32_t)width;
+                    mi.hc = (int32_t)hc; mi.iters = (int32_t)iters; mi.eps = eps; mi.heps = heps;
+                    void* pb[3] = {qb[4], qb[9], scr};
+                    int64_t poff[3] = {qo[4], qo[9], 0};
+                    rc = mrun(P_MIX_PART, "mhc_post_collapse_rmsnorm", s, pb, poff, 3, &mi,
+                              sizeof mi, true, (uint32_t)(rows * 8), 1, 32);
+                    if (rc != RAD_OK) return rc;
+                    void* fb[6] = {scr, qb[10], qb[11], qb[12], qb[2], qb[3]};
+                    int64_t foff[6] = {0, qo[10], qo[11], qo[12], qo[2], qo[3]};
+                    return mrun(P_MIX_FIN, "mhc_post_collapse_rmsnorm", s, fb, foff, 6, &mi,
+                                sizeof mi, true, (uint32_t)rows, 1, 128);
+                }
+                return mrun(P_PCN_MIX, "mhc_post_collapse_rmsnorm", s, qb, qo, 13, &ma, sizeof ma,
+                            true, (uint32_t)rows, 1, 256);
+            }
+        }
+    }
     void* bufs[9] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     int64_t offs[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
     if (!mslice_t(xi, &bufs[0], &offs[0], "mhc_post_collapse_rmsnorm xi") ||
