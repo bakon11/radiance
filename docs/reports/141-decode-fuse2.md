@@ -161,8 +161,9 @@ epilogue. Fixed on branch `night/141-fix`.
   `rad_suite_format/{quant,recipe}_test` were rebuilt with `CCACHE_DISABLE=1`; build-mac was a
   clean `make -C build clean` rebuild because the cross-branch 131-merge rsync left older-mtime
   objects missing `r4d_shape_gemm_nt_ggml_gated` (`rad-kbench` dlopen failed until clean);
-  smoke-mac `radiance-on-mac-ok`). Final artifacts Dec 26 02:00 (`radiance`, `rad-kbench`,
-  `libr4d.so`, `architectures/deepseek41.so`); `strings libr4d.so` has `attn_sparse_sink_fold`,
+  smoke-mac `radiance-on-mac-ok`). Final artifacts Dec 26 01:58–02:20 (`radiance`, `rad-kbench`,
+  `architectures/deepseek41.so`, `libr4d.so` — the last relinked by the final gate's cmake
+  reconfigure); `strings libr4d.so` has `attn_sparse_sink_fold`,
   `rad-kbench` replay 14/14 + 12/12, `bench141.mm` rerun bitdiff 0, `:8020` spec-OFF md5
   `2bc6b2de`, spec-ON `/graph` folds issued, `:8020` killed, `:8000` untouched.
 
