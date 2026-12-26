@@ -1067,22 +1067,29 @@ static rad_op rope_rt(RadBuilder* b, const Model& m, int64_t rows, int64_t heads
                  {}, { x, cs }, { x }, pos);
 }
 /* Slice 141: attn_sparse_sink with rope_rows_roundtrip (o_f) folded into the decode merge; the
- * arch skips L.o_f when it issues this form. M <= 8 (the merge epilogue's path). */
+ * arch skips L.o_f when it issues this form. It is this backend's own op name (a distinct row
+ * only where the launcher runs the epilogue) and the kernel band the launcher accepts: M <= 6
+ * (the bench-tested merge band; the splits=9/8 barrier at M 7..8 keeps the old chain), nk <= 768
+ * and lf8's compressed slot a multiple of 16. */
+static constexpr int64_t kAttnFoldMaxRows = 6;
 static bool dec_fuse_env();
 static bool dec_fuse2_env();
 static rad_op attn_fold(RadBuilder* b, const Model& m, int64_t rows, int64_t heads, int64_t hd,
-                        bool comp, const std::vector<RadParam>& base, rad_buf q, rad_buf sel,
-                        rad_buf cs, rad_buf posb, rad_weight sinks, rad_buf out) {
-    if (!dec_fuse_env() || !dec_fuse2_env() || hd != 512 || heads < 8 || (heads % 8) != 0 || m.c.rope < 2 ||
-        (m.c.rope & 1) || m.c.rope > hd || rows < 1)
+                        int64_t nk, int64_t cslot, bool comp, const std::vector<RadParam>& base,
+                        rad_buf q, rad_buf sel, rad_buf cs, rad_buf posb, rad_weight sinks,
+                        rad_buf out) {
+    if (!dec_fuse_env() || !dec_fuse2_env() || !rad_op_declared(b, "attn_sparse_sink_fold") ||
+        hd != 512 || heads < 8 || (heads % 8) != 0 || m.c.rope < 2 || (m.c.rope & 1) ||
+        m.c.rope > hd || rows < 1 || nk > 768 || (cslot && (cslot & 15)))
         return 0;
     std::vector<RadParam> ps = base;
     for (auto& p : ps)
-        if (p.key && !std::strcmp(p.key, "M")) p = RAD_RANGE("M", 1, std::min<int64_t>(rows, 8));
+        if (p.key && !std::strcmp(p.key, "M"))
+            p = RAD_RANGE("M", 1, std::min<int64_t>(rows, kAttnFoldMaxRows));
     ps.push_back(RAD_INT("o_rope_rot", m.c.rope));
     ps.push_back(RAD_INT("o_rope_off", hd - m.c.rope));
     ps.push_back(RAD_INT("o_rope_block", 32));
-    const rad_op h = rad_decl_op(b, "attn_sparse_sink", ps.data(), (int)ps.size(), &sinks, 1);
+    const rad_op h = rad_decl_op_optional(b, "attn_sparse_sink_fold", ps.data(), (int)ps.size(), &sinks, 1);
     if (!h) return 0;
     std::vector<rad_buf> rd = { q, cs };
     if (comp) rd.push_back(sel);
@@ -2243,7 +2250,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                                       RAD_INT("window", c.window), RAD_INT("ratio", r),
                                       RAD_INT("topk", r > 0 ? c.itopk : 0),
                                       RAD_F64("scale", 1.0 / std::sqrt((double)hd)), RAD_STR("dtype", "bf16") };
-        if (const char* lkf = r > 0 ? kv_fmt_name(kv_fmt(m.lat_kvf, hd, r)) : nullptr)
+        const int lf = r > 0 ? kv_fmt(m.lat_kvf, hd, r) : 0;
+        const int64_t cslot = (r > 0 && lf == RAD_KVF_E4M3_E4M3_16) ? rad_kvf_bytes(lf, hd) / r : 0;
+        if (const char* lkf = r > 0 ? kv_fmt_name(lf) : nullptr)
             aps.push_back(RAD_STR("latent_format", lkf));
         L.attn = op(b, "attn_sparse_sink", aps,
                     { L.sinks },
@@ -2255,8 +2264,8 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             L.o_rope = rope_rows(b, m, T, g.n_head, hd, 1, m.o, cs);
             L.o_q = roundtrip(b, T, HD, 32, "fp8_e4m3", "ue8m0", m.o);
         } else {
-            L.attn_f = attn_fold(b, m, T, g.n_head, hd, r > 0, aps, m.q, r > 0 ? m.sel : 0,
-                                 cs, 0, L.sinks, m.o);
+            L.attn_f = attn_fold(b, m, T, g.n_head, hd, c.window + (r > 0 ? c.itopk : 0), cslot,
+                                 r > 0, aps, m.q, r > 0 ? m.sel : 0, cs, 0, L.sinks, m.o);
         }
         /* This rank's output groups, each a block of the block-diagonal wo_a. */
         const int64_t gd = HD / m.gr;
@@ -2558,7 +2567,8 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
             L.o_rope = rope_rows(b, m, Q, g.n_head, hd, 1, d.o, m.cs_a);
             L.o_q = roundtrip(b, Q, HD, 32, "fp8_e4m3", "ue8m0", d.o);
         } else {
-            L.attn_f = attn_fold(b, m, Q, g.n_head, hd, false, daps, d.q, 0, m.cs_a, d.apos, L.sinks, d.o);
+            L.attn_f = attn_fold(b, m, Q, g.n_head, hd, c.window + d.block, 0, false, daps,
+                                 d.q, 0, m.cs_a, d.apos, L.sinks, d.o);
         }
         const int64_t gd = HD / m.gr;
         for (const auto w : L.wo_a)
@@ -3298,7 +3308,7 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
             /* The block's keys past the committed end; the next context pass overwrites them. */
             RAD_ISSUE_N(x, L.kv_st, T, bcol(d.kvn, 0, hd / 2, T), bcol(d.kvn, hd / 2, hd / 2, T),
                         praw(kb->slot_mapping, RAD_I32, T), kv_cache(d.kv, L.l));
-            const bool attn_f = L.attn_f && T <= 8;
+            const bool attn_f = L.attn_f && T <= kAttnFoldMaxRows;
             if (attn_f)
                 RAD_ISSUE_N(x, L.attn_f, T, brows(d.q, T), kv_cache(d.kv, L.l),
                             praw2(kb->block_table, RAD_I32, S, kb->block_table_pitch),
@@ -4010,7 +4020,7 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
                 l_q(); k_q(); l_st(); k_st(); i_score();
 
                 if (!kvonly) {
-                const bool attn_f = L.attn_f && T <= 8;
+                const bool attn_f = L.attn_f && T <= kAttnFoldMaxRows;
                 if (attn_f) {
                     if (r > 0) {
                         const int src = c.src_of[(size_t)l];
@@ -4589,7 +4599,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
             if (L.src) i_qq();
             l_q(); k_q(); l_st(); k_st(); i_score();
 
-            const bool attn_f = L.attn_f && T <= 8;
+            const bool attn_f = L.attn_f && T <= kAttnFoldMaxRows;
             if (attn_f) {
                 if (r > 0) {
                     const int src = c.src_of[(size_t)l];

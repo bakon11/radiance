@@ -153,6 +153,16 @@ static const RadConstraint cMetalGgmlGatedQk32[] = {
     C_GE("M", 2), C_LE("M", 6), C_GE("K", 32), C_DIV("K", 32), C_GE("N", 2), C_DIV("N", 2),
     C_IN("type", "q8_0"), C_IN("dtype", "bf16"),
 };
+/* Slice 141-fix: the folded attn_sparse_sink the arch selects only where Metal's decode SGMM
+ * merge really runs the rope + roundtrip epilogue. M <= 6 is the bench-tested merge band (m 7..8
+ * keep the two-launch chain; their splits=9/8 spin barrier was outside the tested set). */
+static const RadConstraint cMetalAttnSinkFold[] = {
+    C_GE("M", 1), C_LE("M", 6), C_GE("heads", 8), C_DIV("heads", 8), C_EQ("dim", 512),
+    C_GE("window", 1), C_LE("window", 1024), C_GE("ratio", 0), C_LE("ratio", 64),
+    C_GE("topk", 0), C_LE("topk", 2048), C_IN("dtype", "bf16"),
+    C_GE("o_rope_rot", 2), C_DIV("o_rope_rot", 2), C_GE("o_rope_off", 0),
+    C_EQ("o_rope_block", 32),
+};
 /* The launcher's band: one head (n == head_dim), block 32, an even off, gptj, fp8_e4m3/ue8m0. */
 static const RadConstraint cMetalNormRopeStore[] = {
     C_GE("M", 1), C_EQ("n_head", 1), C_GE("head_dim", 2), C_GE("rot", 2),
@@ -351,6 +361,12 @@ static const RadKernelInfo kKernels[] = {
 #include "r4d_ds41_walk.inc"
 #include "r4d_ds41_elem.inc"
 #undef R4D_DS41_ROWS
+    ROW_DEV_NOTUNE("ds41_attn_sparse_sink_fold_d512_bf16", "attn_sparse_sink_fold", "attn",
+        "attn_sparse_sink with the gptj rope_rows(inverse 1) and fp8_e4m3/ue8m0 block-32 roundtrip epilogue folded into the decode SGMM merge",
+        "M <= 6, dim 512, heads a multiple of 8 >= 8, nk <= 768, lf8 cslot a multiple of 16; Metal decode SGMM band (split-K parts then merge), so a non-Metal or non-band build has no row and the arch keeps the two-op chain",
+        "as attn_sparse_sink: bf16 q / caches / out (or E4M3 compressed cache), f32 cos_sin, i32 positions or optional o_rope_pos",
+        R4D_PRIO_ONLY, cMetalAttnSinkFold, r4d_rad_ds41_attn_sparse_sink, r4d_rad_ds41_attn_sparse_sink_scratch,
+        nullptr, nullptr, r4d_shape_attn_sparse_sink),
     ROW_DEV_NOTUNE("moe_scatter_i32", "moe_scatter", "moe",
         "a stable counting sort of the routing slots by expert, with the offsets and the histogram",
         "n_expert <= 512; the Metal path is a serial stable offset pass (decode T)",

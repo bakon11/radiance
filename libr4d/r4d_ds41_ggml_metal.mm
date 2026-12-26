@@ -709,9 +709,10 @@ int gg_gemm_rope_m(const RadArgs* a, RadStream s) {
     if (M < 2 || M > 6 || (Mb > 0 && M > Mb)) return RAD_E_SHAPE;
     if (y->rank != 2 || y->dtype != RAD_BF16 || y->shape[1] != N || y->shape[0] < M || !gg_inner1(y))
         return RAD_E_SHAPE;
-    if (cs->rank != 2 || cs->dtype != RAD_F32 || cs->shape[1] != rot || pos->dtype != RAD_I32 ||
-        rad_tensor_numel(pos) < M || pos->rank < 1 || pos->rank > 2 ||
-        (pos->rank == 2 && pos->shape[1] != 1))
+    if (cs->rank != 2 || cs->dtype != RAD_F32 || cs->shape[0] < 1 || cs->shape[1] != rot ||
+        cs->stride[0] < 0 || cs->stride[1] < 0 || pos->dtype != RAD_I32 ||
+        pos->rank < 1 || pos->rank > 2 || pos->shape[0] < M || pos->stride[0] < 0 ||
+        (pos->rank == 2 && (pos->shape[1] != 1 || pos->stride[1] < 0)))
         return RAD_E_SHAPE;
     int ty = 0;
     long long w_ld = 0;
@@ -722,7 +723,7 @@ int gg_gemm_rope_m(const RadArgs* a, RadStream s) {
     id<MTLComputePipelineState> pc = g_init_ok ? g_pipe_rope[M - 2] : nil;
     if (!pc) return RAD_E_NOKERNEL;
     const long long x_ld = M > 1 ? x->stride[0] : K, y_ld = M > 1 ? y->stride[0] : N;
-    const long long ps = pos->rank == 2 ? pos->stride[0] : 1;
+    const long long ps = pos->stride[0];
     void* bufs[3] = {nullptr, nullptr, nullptr};
     int64_t offs[3] = {0, 0, 0};
     const long long wrb = K / gt->qk * gt->bb;
@@ -732,8 +733,12 @@ int gg_gemm_rope_m(const RadArgs* a, RadStream s) {
         return RAD_E_STRIDE;
     void *cb = nullptr, *pb = nullptr;
     int64_t co = 0, po = 0;
-    if (metal_slice(cs->data, 4, &cb, &co, "gemm_nt_ggml_rope cs") != RAD_OK ||
-        metal_slice(pos->data, 4, &pb, &po, "gemm_nt_ggml_rope pos") != RAD_OK)
+    /* The kernel reads every cs table row a guarded position names (up to p < shape[0]) and
+     * pos[m * ps] for every row; validate those actual spans, not just the first element. */
+    const int64_t cs_bytes = ((cs->shape[0] - 1) * cs->stride[0] + (rot - 1) * cs->stride[1] + 1) * 4;
+    const int64_t pos_bytes = ((M - 1) * ps + 1) * 4;
+    if (metal_slice(cs->data, cs_bytes, &cb, &co, "gemm_nt_ggml_rope cs") != RAD_OK ||
+        metal_slice(pos->data, pos_bytes, &pb, &po, "gemm_nt_ggml_rope pos") != RAD_OK)
         return RAD_E_STRIDE;
     GgRopeArgsM ra{};
     ra.x_ld = (long)x_ld; ra.w_ld = (long)w_ld; ra.y_ld = (long)y_ld;
