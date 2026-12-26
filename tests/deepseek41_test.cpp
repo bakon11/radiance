@@ -1009,6 +1009,54 @@ TEST(ds41_attn_fold_needs_the_fold_op_and_launcher_band) {
     CHECK_EQ(call(odd_slot, 288, 136), RAD_NULL_HANDLE);
 }
 
+/* Slice 138-fix3: the 15-operand pcn+mix fold is chosen only where a library declares
+ * mhc_post_collapse_rmsnorm_fold (Metal's pcn row); a HIP or host build that declares only
+ * mhc_post_collapse_rmsnorm keeps the 9-operand form. */
+TEST(ds41_pcn_fold_needs_the_fold_op) {
+    Ds41Option fuse("RADIANCE_DEC_FUSE", "1");
+    deepseek41::Model m;
+    m.c.n_embd = 512;
+    m.c.hc = 4;
+    m.c.eps = 1e-6;
+    m.c.hc_iters = 3;
+    m.c.hc_eps = 1e-6;
+    m.g.world = 1;
+    const auto call = [&](RadBuilder& b, bool* folded) {
+        return deepseek41::post_collapse_norm(&b, m, 4, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, folded);
+    };
+    bool folded = false;
+    RadBuilder ok;
+    CHECK(call(ok, &folded) != 0);
+    CHECK(folded);
+    REQUIRE_EQ(ok.ops.size(), (size_t)1);
+    const RecOp& op = ok.ops.back();
+    CHECK_EQ(op.op, std::string("mhc_post_collapse_rmsnorm_fold"));
+    CHECK(op.optional);
+    REQUIRE_EQ(op.w.size(), 4u);
+    REQUIRE_EQ(op.reads.size(), 5u);
+    REQUIRE_EQ(op.writes.size(), 6u);
+    CHECK_EQ(pint(&op, "hc"), 4);
+    CHECK_EQ(pint(&op, "iterations"), 3);
+
+    RadBuilder no_row;   /* HIP / host: only mhc_post_collapse_rmsnorm is declared */
+    no_row.undeclared.insert("mhc_post_collapse_rmsnorm_fold");
+    folded = true;
+    CHECK(call(no_row, &folded) != 0);
+    CHECK(!folded);
+    REQUIRE_EQ(no_row.ops.size(), (size_t)1);
+    CHECK_EQ(no_row.ops.back().op, std::string("mhc_post_collapse_rmsnorm"));
+    CHECK_EQ(no_row.ops.back().reads.size(), 5u);
+    CHECK_EQ(no_row.ops.back().writes.size(), 3u);
+    CHECK_EQ(no_row.asked_undeclared.size(), (size_t)0);
+
+    RadBuilder tp;   /* world > 1 keeps the plain form even with the fold op declared */
+    m.g.world = 2;
+    folded = true;
+    CHECK(call(tp, &folded) != 0);
+    CHECK(!folded);
+    REQUIRE_EQ(tp.ops.size(), (size_t)1);
+    CHECK_EQ(tp.ops.back().op, std::string("mhc_post_collapse_rmsnorm"));}
+
 TEST(ds41_dspark_couples_all_predictions_and_preserves_greedy_tokens) {
     Ds41Option cand("RADIANCE_DS41_DSPARK_CAND", "32");
     Ds41Option temp("RADIANCE_DS41_COUPLE_QTEMP", "0.7");

@@ -53,11 +53,15 @@ rec113 8/8, rec116 8/8). Code gate **`6b9ba6146f945506` PASS** on `78d98ed0`; no
   re-issue `mix_a` after `cv_fold`; the test counts those extra ops.
 - `tests/deepseek41_test.cpp`: the GLP fold-count expectation includes the re-issued `mix_a` on
   `pcn_a_mix` layers; 23,999 checks over 33 cases pass.
-- No new **op/row** (the new symbols are internal to existing op rows), but 138-fix adds the
-  committed kbench fixtures that run and value-check them: `rec138_fuse` (7 cases; 138-fix2 adds
-  the wide-row case) and `rec138_pcn_hc3` (2 cases), backed by new `libref`/`libavx` host rows for
-  `mhc_collapse_rmsnorm` / `mhc_post_collapse_rmsnorm` (plus `ref_test`/`avx_cases` entries) and
-  coverage ratchets under `data/kbench_rows/`.
+- Slice 138 adds no new kernel symbol (the new symbols are internal to existing op rows); 138-fix3
+  adds the capability op `mhc_post_collapse_rmsnorm_fold` served by the Metal-only row
+  `mhc_post_collapse_rmsnorm_fold_bf16` (same launcher), so the 15-operand fold is issued only
+  where a device row implements its trailing mix operands and HIP/host keep the 9-operand
+  `mhc_post_collapse_rmsnorm`. 138-fix adds the committed kbench fixtures that run and value-check
+  the kernels: `rec138_fuse` (7 cases; 138-fix2 adds the wide-row case) and `rec138_pcn_hc3`
+  (2 cases), backed by new `libref`/`libavx` host rows for `mhc_collapse_rmsnorm` /
+  `mhc_post_collapse_rmsnorm` (plus `ref_test`/`avx_cases` entries) and coverage ratchets under
+  `data/kbench_rows/`.
 - Rollback: **`RADIANCE_DEC_FUSE=0`** restores every old path — arch pcn fold off, host qf/CNORM/pcn
   qf off, old `mhc_mix` split and old pcn+mix declarations (launch probe reads 1265 again).
 
@@ -210,7 +214,9 @@ the uncorrected mean (−4.47) / median (−3.82); causal/ matched-content gain 
   comment is gone. `mhc_post_collapse_rmsnorm_bf16` now declares `r4d_rad_mhc_mix_scratch`
   (`M * 8 * Q * 4`), so kbench allocates that scratch with red zones and the wide-row replay
   checks the bound. Greedy grep found no other chunks-based scratch mismatch (the HIP copies
-  keep the consistent `row * chunks * Q` stride with their `chunks`-sized need; unchanged).
+  keep the consistent `row * chunks * Q` stride with their `chunks`-sized need; unchanged). The
+  HIP `r4d_ds41_elem.hip` launcher reads only operands 0..8 of `mhc_post_collapse_rmsnorm` and
+  ignores the trailing mix operands 9..14, which 138-fix3 gates.
 - **post_mix/comb_mix outputs ignored (finding 2):** libref, libavx and libr4d (both
   `ds_pcn_mix` and `ds_pcn_mix_qf`/`ds_pcn_mix_qf_fin` plus the mix part/fin fallback) ignored
   operands 10/11, so the declared outputs had zero references. They now write/compare
@@ -226,8 +232,38 @@ the uncorrected mean (−4.47) / median (−3.82); causal/ matched-content gain 
   grid=768 (96 rows × 8), `ds_mhc_mix_fin` grid=96. Final Mac replay: **14/14** and **4/4**,
   worst rel_l2 6.758e-05 / 7.796e-08, **0** guarded-allocation overruns.
 
+## 138-fix3 — third-round review fixes
+
+- **Backend-safe pcn fold (finding 1):** the 15-operand fold is its own capability op,
+  `mhc_post_collapse_rmsnorm_fold` (same `kRadSp_pcn_mix`/`kRadSo_pcn_mix` schema), served by one
+  Metal-only row `mhc_post_collapse_rmsnorm_fold_bf16` (`ROW_DEV_NOTUNE` in
+  `libr4d/r4d_ds41_ggml_metal_rows.cpp`, same launcher `r4d_rad_mhc_post_collapse_rmsnorm`,
+  `r4d_rad_mhc_mix_scratch` and `r4d_shape_mhc_post_collapse_rmsnorm`). `post_collapse_norm`
+  gates the 15-operand path on `rad_op_declared(b, "mhc_post_collapse_rmsnorm_fold")` and declares
+  it through `rad_decl_op_optional`; a HIP build (shared `r4d_ds41_elem.inc` declares only
+  `mhc_post_collapse_rmsnorm`) and the host (libref) take the old 9-operand
+  `mhc_post_collapse_rmsnorm` path. Unit test `ds41_pcn_fold_needs_the_fold_op` (fake builder)
+  asserts the Metal side declares the optional `_fold` op (4 weights, 5 reads, 6 writes), an
+  undeclared `_fold` falls back to the 9-operand `mhc_post_collapse_rmsnorm` (5 reads, 3 writes)
+  with no `asked_undeclared`, and `world > 1` stays plain.
+- **Doc fixes (finding 2):** arch comment, `docs/OPS.md` and `abi/rad_op_schemas.h` now say
+  `post`/`comb` are mhc_post's inputs and mhc_mix's outputs (not "the mix's inputs");
+  `docs/OPS.md` gains the `mhc_post_collapse_rmsnorm_fold` row; the risk list below states the
+  HIP copies do NOT implement the trailing fold operands; `tasks/138-fix2.md`'s Result reads
+  **15 changed** files instead of "12 modified".
+- **kbench:** existing `rec138_fuse` (14/14) and `rec138_pcn_hc3` (4/4) replays still pass; the
+  15-operand cases dispatch the same launcher via the shared row `mhc_post_collapse_rmsnorm_bf16`.
+- **Gate:** first run `7277c2dd0c626125` failed build-host on the known ccache `__FILE__` trap (`text_test`, `quant_test`, `recipe_test`) plus one timing `gbnf_test_shard3` fail; removed those 3 `.o`, `CCACHE_DISABLE=1 ./build.sh --no-hip -b build-host` (202/202, 2 known skips), re-gate **`324f7f37d268b86f` PASS** on code commit `d202f9bd` (build-host, build-mac, smoke-mac `radiance-on-mac-ok`); `:8000` daily pid 79196 (`radiance-mac-daily` copy) untouched, no `:8020` server. Mac kbench replay on the same `libr4d.so`: `rec138_fuse` **14/14** (6.758e-05; 7 cases guarded, 0 overruns), `rec138_pcn_hc3` **4/4** (7.796e-08; 2 guarded, 0).
+
 ## Risks / notes
 
+- **HIP does NOT implement the fold operands:** `libr4d/r4d_ds41_elem.hip`'s
+  `post_collapse_norm_body` reads only operands 0..8 (`t[0..8]`) and ignores the trailing
+  `pre_mix`/`post_mix`/`comb_mix`/`fn`/`scale`/`base` (9..14); the shared
+  `r4d_ds41_elem.inc` row declares the 15-operand schema on HIP too. 138-fix3 makes the fold its
+  own Metal-only op `mhc_post_collapse_rmsnorm_fold` (row `mhc_post_collapse_rmsnorm_fold_bf16`)
+  gated by `rad_op_declared`, so HIP/host issue only the 9-operand `mhc_post_collapse_rmsnorm`;
+  without that gate a single-device HIP run would silently leave the mix outputs stale.
 - **Wide-row regression is handled in the launcher, not the kernel**: `ds_pcn_mix_qf` at
   `rows=2337` (doc prefill) cost 7.8 ms/call profile (atomic out reads ~25×), so `rows>8` uses
   old P_POSTN + P_MIX_PART + P_MIX_FIN inside the same op; profile prefill pcn+mix reads
