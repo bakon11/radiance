@@ -21,7 +21,7 @@
 
 namespace {
 
-struct DsDenseGemmA { int64_t x_ld, w_ld, y_ld, M, N, K, ng; int32_t yf32; };
+struct DsDenseGemmA { int64_t x_ld, w_ld, y_ld, M, N, K, ng; int64_t xoff, woff, yoff; int32_t yf32; };
 struct DsDenseNormA { int64_t x_ld, y_ld, n, M; int32_t wmode; float eps, wadd, mult; };
 struct DsMhcPostA { int64_t M, n, hc, xp, hp, pp, cp, op; };
 struct DsCastA { int64_t xp, yp, n, M; };
@@ -173,6 +173,10 @@ int dense_gemm_m(const RadArgs* a, RadStream s, bool f32_op) {
     DsDenseGemmA args{};
     args.x_ld = x_ld; args.w_ld = w_ld; args.y_ld = y_ld;
     args.M = M; args.N = N; args.K = K; args.ng = ng; args.yf32 = yf32;
+    /* The byte offsets ride in the args (the shader adds them), so each operand binds at offset 0:
+     * a setBuffer:offset: past a few GiB pays seconds of GPU page mapping on every cold call. */
+    args.xoff = offs[0]; args.woff = offs[1]; args.yoff = offs[2];
+    offs[0] = offs[1] = offs[2] = 0;
     /* Row-tile bucket: M <= 6 gets its exact template, taller matrices tile 8 rows a threadgroup
      * (the weight row read once per tile instead of once per activation row). */
     const int bucket = M == 1 ? 0 : M == 2 ? 1 : M == 3 ? 2 : M == 4 ? 3 : M == 5 ? 4 :
