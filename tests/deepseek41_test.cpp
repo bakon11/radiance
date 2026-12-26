@@ -973,6 +973,42 @@ struct Ds41Option {
 };
 }  /* namespace */
 
+/* The folded attention op is chosen only where a library declares attn_sparse_sink_fold (Metal's
+ * decoder row) and the launcher's band holds; a HIP build or a non-band config keeps the old
+ * attn_sparse_sink + o_f chain. M is capped to the bench-tested merge band, 6. */
+TEST(ds41_attn_fold_needs_the_fold_op_and_launcher_band) {
+    Ds41Option fuse("RADIANCE_DEC_FUSE", "1");
+    Ds41Option fuse2("RADIANCE_DEC_FUSE2", "1");
+    deepseek41::Model m;
+    m.c.rope = 64;
+    const std::vector<RadParam> base = {
+        RAD_RANGE("M", 1, 64), RAD_INT("heads", 8), RAD_INT("dim", 512),
+        RAD_INT("window", 128), RAD_INT("ratio", 2), RAD_INT("topk", 160),
+        RAD_F64("scale", 0.04419417382415922), RAD_STR("dtype", "bf16"),
+        RAD_STR("latent_format", "e4m3_e4m3_16") };
+    const auto call = [&](RadBuilder& b, int64_t nk, int64_t cslot) {
+        return deepseek41::attn_fold(&b, m, 64, 8, 512, nk, cslot, true, base, 0, 0, 0, 0, 0, 0);
+    };
+    RadBuilder ok;
+    CHECK(call(ok, 288, 272) != 0);
+    REQUIRE(!ok.ops.empty());
+    const RecOp& op = ok.ops.back();
+    CHECK_EQ(op.op, std::string("attn_sparse_sink_fold"));
+    CHECK(op.optional);
+    REQUIRE(param(&op, "M") != nullptr);
+    CHECK_EQ(param(&op, "M")->ihi, 6);
+    CHECK_EQ(pint(&op, "o_rope_rot"), 64);
+    CHECK_EQ(pint(&op, "o_rope_off"), 448);
+    RadBuilder no_row;
+    no_row.undeclared.insert("attn_sparse_sink_fold");
+    CHECK_EQ(call(no_row, 288, 272), RAD_NULL_HANDLE);
+    CHECK_EQ(no_row.asked_undeclared.size(), (size_t)0);
+    RadBuilder wide;
+    CHECK_EQ(call(wide, 769, 272), RAD_NULL_HANDLE);
+    RadBuilder odd_slot;
+    CHECK_EQ(call(odd_slot, 288, 136), RAD_NULL_HANDLE);
+}
+
 TEST(ds41_dspark_couples_all_predictions_and_preserves_greedy_tokens) {
     Ds41Option cand("RADIANCE_DS41_DSPARK_CAND", "32");
     Ds41Option temp("RADIANCE_DS41_COUPLE_QTEMP", "0.7");
