@@ -39,6 +39,10 @@ int   rad_metal_dispatch(RadStream stream, void* pipeline, void* const* buffers,
 /* Dispatches appended through rad_metal_dispatch since process start: the host launch counter the
  * decode launch probe reads (deltas around a pass give its launch count). */
 uint64_t rad_metal_launches(void);
+/* Register a callback the backend invokes for every stream it destroys, after the stream's work
+ * is synced, so a kernel plugin can release per-stream Metal buffers keyed by RadStream.
+ * Callbacks are process-wide and called in registration order. */
+void rad_metal_on_stream_destroy(void (*fn)(RadStream stream));
 
 #ifdef __cplusplus
 }
