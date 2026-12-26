@@ -189,6 +189,12 @@ int ref_attn_sparse_sink(const RadArgs* a, RadStream) {
         return RAD_E_SHAPE;
     if (comp && lf && (cc->dtype != RAD_F8E4M3 || !rad_tensor_is_contiguous(cc)))
         return RAD_E_SHAPE;
+    const int64_t o_rot = p_int(a, "o_rope_rot", 0), o_off = p_int(a, "o_rope_off", 0);
+    const RadTensor* cs = a->n_t > 11 && a->t[11].data ? &a->t[11] : nullptr;
+    if (o_rot > 0 && (!cs || cs->rank != 2 || cs->shape[1] != o_rot || o_rot < 2 || (o_rot & 1) ||
+                      o_off < 0 || o_off + o_rot > D || p_int(a, "o_rope_block", 0) != 32 ||
+                      q.shape[0] > 8))
+        return RAD_E_SHAPE;
     const int64_t M = q.shape[0], S = numel(&cu) - 1, bs = wc.shape[2];
     const int64_t nkeys = win + (comp ? topk : 0);
 #pragma omp parallel for schedule(dynamic)
@@ -250,6 +256,24 @@ int ref_attn_sparse_sink(const RadArgs* a, RadStream) {
             for (int64_t d = 0; d < D; ++d)
                 stt(&out, ob + d * laststride(&out), acc[(size_t)d] / den);
         }
+    }
+    if (o_rot > 0) {
+        const RadParam rp[] = { RAD_INT("M", M), RAD_INT("n_head", H), RAD_INT("head_dim", D),
+                                RAD_INT("rot", o_rot), RAD_INT("off", o_off),
+                                RAD_STR("mode", "gptj"), RAD_INT("inverse", 1),
+                                RAD_STR("dtype", "bf16") };
+        const RadTensor rt[] = { out, *cs, (a->n_t > 12 && a->t[12].data) ? a->t[12] : pos };
+        RadArgs ra{};
+        ra.t = rt; ra.n_t = 3; ra.p = rp; ra.n_p = (int)(sizeof rp / sizeof rp[0]);
+        int rc = ref_rope_rows(&ra, nullptr);
+        if (rc < 0) return rc;
+        const RadParam qp[] = { RAD_INT("n", H * D), RAD_INT("block", 32),
+                                RAD_STR("format", "fp8_e4m3"), RAD_STR("scale", "ue8m0") };
+        const RadTensor qt[] = { out };
+        RadArgs qa{};
+        qa.t = qt; qa.n_t = 1; qa.p = qp; qa.n_p = (int)(sizeof qp / sizeof qp[0]);
+        rc = ref_quant_roundtrip(&qa, nullptr);
+        if (rc < 0) return rc;
     }
     return RAD_OK;
 }

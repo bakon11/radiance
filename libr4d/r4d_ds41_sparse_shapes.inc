@@ -12,7 +12,11 @@ static int64_t keep_words(int64_t width, int64_t block) {
 extern "C" int r4d_shape_attn_sparse_sink(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), H = pi(p, n_p, "heads"), Dm = pi(p, n_p, "dim");
     const int64_t win = pi(p, n_p, "window"), ratio = pi(p, n_p, "ratio"), topk = pi(p, n_p, "topk");
+    const int64_t o_rot = pi(p, n_p, "o_rope_rot"), o_off = pi(p, n_p, "o_rope_off"), o_blk = pi(p, n_p, "o_rope_block");
     if (M <= 0 || H < 1 || Dm < 2 || win < 1 || ratio < 0 || (ratio > 0 && (topk < 1 || Dm % ratio)))
+        return RAD_E_UNSUPPORTED;
+    if (o_rot < 0 || (o_rot > 0 && (M > 8 || o_rot < 2 || (o_rot & 1) || o_off < 0 ||
+                                   o_off + o_rot > Dm || o_blk != 32)))
         return RAD_E_UNSUPPORTED;
     const uint32_t D = dt_act(p, n_p, "dtype");
     const int64_t bs = 4, nb = (M + bs - 1) / bs + 1, ncb = M + 1;
@@ -35,6 +39,7 @@ extern "C" int r4d_shape_attn_sparse_sink(const RadParam* p, int n_p, int operan
         opd_idx(2, 0, M, -1, (uint32_t)RAD_OPD_F_IDX_CU),   /* cu_seqlens */
         opd((uint32_t)RAD_F32, H),                          /* sinks */
         opd(D, M, H * Dm),                                  /* out */
+        o_rot > 0 ? opd((uint32_t)RAD_F32, M, o_rot) : opd_none(), /* cos/sin (folded o_f) */
     };
     R4D_PICK(l);
 }

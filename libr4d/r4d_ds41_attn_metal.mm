@@ -52,6 +52,9 @@ struct AttnA {
     float scale;
     int32_t splits;
     int32_t wslot_n;
+    int64_t o_cp, o_cst, o_tab, ops;
+    int32_t o_rot, o_off, o_block;
+    int32_t fuse;
 };
 struct RopeA {
     int64_t xp, cp, cst, ps, M, tab_rows;
@@ -659,6 +662,10 @@ static bool dec_fuse_on() {
     const char* e = std::getenv("RADIANCE_DEC_FUSE");
     return !(e && e[0] == '0' && e[1] == 0);
 }
+static bool dec_fuse2_on() {
+    const char* e = std::getenv("RADIANCE_DEC_FUSE2");
+    return !(e && e[0] == '0' && e[1] == 0);
+}
 /* Zeroed atomic counters for ds_mhc_mix_qf, one per row; the last warp of a row resets its own
  * counter before returning, so the stream's next call sees zeros. */
 struct MixCntScr { void* buf = nullptr; long cap = 0; };
@@ -714,7 +721,11 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
     const RadTensor *q = r4d_opt(a, 0), *wc = r4d_opt(a, 1), *wbt = r4d_opt(a, 2),
                     *wused = r4d_opt(a, 3), *cc = r4d_opt(a, 4), *cbt = r4d_opt(a, 5),
                     *sel = r4d_opt(a, 6), *pos = r4d_opt(a, 7), *cu = r4d_opt(a, 8),
-                    *sink = r4d_opt(a, 9), *out = r4d_opt(a, 10);
+                    *sink = r4d_opt(a, 9), *out = r4d_opt(a, 10), *cs_rt = r4d_opt(a, 11),
+                    *pos_rt = r4d_opt(a, 12);
+    const long long o_rot = r4d_geti_or(a, "o_rope_rot", 0);
+    const long long o_off = r4d_geti_or(a, "o_rope_off", 0);
+    const long long o_block = r4d_geti_or(a, "o_rope_block", 0);
     const long long H = r4d_geti_or(a, "heads", 0), D = r4d_geti_or(a, "dim", 0);
     const long long win = r4d_geti_or(a, "window", 0), ratio = r4d_geti_or(a, "ratio", 0);
     const long long topk = r4d_geti_or(a, "topk", 0);
@@ -743,6 +754,9 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
                  sel->shape[0] != q->shape[0] || sel->shape[1] != topk ||
                  cbt->shape[0] != wbt->shape[0]))
         return RAD_E_SHAPE;
+    if (pos_rt && (pos_rt->dtype != RAD_I32 || rad_tensor_numel(pos_rt) < q->shape[0] ||
+                   (pos_rt->rank != 1 && pos_rt->rank != 2)))
+        return RAD_E_SHAPE;
     if (q->dtype != RAD_BF16 || wc->dtype != RAD_BF16 || out->dtype != RAD_BF16 ||
         wbt->dtype != RAD_I32 || wused->dtype != RAD_I32 || pos->dtype != RAD_I32 ||
         cu->dtype != RAD_I32 ||
@@ -750,11 +764,17 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
                   sel->dtype != RAD_I32)))
         return RAD_E_DTYPE;
     if (lf8 && !r4d_contig(cc)) return RAD_E_SHAPE;
+    if (o_rot > 0 && (!cs_rt || cs_rt->rank != 2 || cs_rt->dtype != RAD_F32 ||
+                      cs_rt->shape[1] != o_rot || o_rot < 2 || (o_rot & 1) || o_off < 0 ||
+                      o_off + o_rot > D || o_block != 32 || q->shape[0] > 8 ||
+                      !r4d_aligned(cs_rt->data, 4)))
+        return RAD_E_SHAPE;
     if (D != 512 || win > 1024 || topk > 2048 || ratio > 64) return RAD_E_UNSUPPORTED;
     const long S = (long)(rad_tensor_numel(cu) - 1);
     const long long ps = lin_stride_sparse(pos), cs = lin_stride_sparse(cu),
                     wus = lin_stride_sparse(wused), sks = lin_stride_sparse(sink);
-    if (ps < 0 || cs < 0 || wus < 0 || sks < 0 || q->stride[1] != 1 || out->stride[1] != 1 ||
+    const long long ops = pos_rt ? lin_stride_sparse(pos_rt) : ps;
+    if (ps < 0 || cs < 0 || wus < 0 || sks < 0 || ops < 0 || q->stride[1] != 1 || out->stride[1] != 1 ||
         (q->stride[0] & 1) || (out->stride[0] & 1) || !r4d_aligned(q->data, 4) ||
         !r4d_aligned(out->data, 4) || !r4d_aligned(wc->data, 16) ||
         (comp && !r4d_aligned(cc->data, 16)) || wbt->shape[0] < S ||
@@ -762,9 +782,9 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
         (comp && cbt->shape[1] > INT_MAX) || wc->shape[2] < 1 || wc->shape[2] > INT_MAX ||
         cbs > INT_MAX)
         return RAD_E_SHAPE;
-    void* bufs[12] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
-    int64_t offs[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    void* bufs[15] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    int64_t offs[15] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     if (!mslice_t(q, &bufs[0], &offs[0], "attn_sparse_sink q") ||
         !mslice_t(wc, &bufs[1], &offs[1], "attn_sparse_sink wc") ||
         !mslice_t(wbt, &bufs[2], &offs[2], "attn_sparse_sink wbt") ||
@@ -773,6 +793,9 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
         !mslice_t(cu, &bufs[8], &offs[8], "attn_sparse_sink cu") ||
         !mslice_t(sink, &bufs[9], &offs[9], "attn_sparse_sink sink") ||
         !mslice_t(out, &bufs[10], &offs[10], "attn_sparse_sink out"))
+        return RAD_E_STRIDE;
+    bufs[14] = bufs[7]; offs[14] = offs[7];
+    if (pos_rt && !mslice_t(pos_rt, &bufs[14], &offs[14], "attn_sparse_sink o_rope_pos"))
         return RAD_E_STRIDE;
     bufs[4] = bufs[0]; offs[4] = offs[0];
     bufs[5] = bufs[0]; offs[5] = offs[0];
@@ -796,6 +819,12 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
     args.win = (int32_t)win; args.nk = (int32_t)(win + (comp ? topk : 0));
     args.cslot = comp ? (int32_t)(cslots / ratio) : 0;
     args.lf8 = lf8 ? 1 : 0; args.comp = comp ? 1 : 0; args.scale = scale; args.splits = 1;
+    args.o_cp = o_rot > 0 ? cs_rt->stride[0] : 0;
+    args.o_cst = o_rot > 0 ? cs_rt->stride[1] : 0;
+    args.o_tab = o_rot > 0 ? cs_rt->shape[0] : 0;
+    args.ops = (int64_t)ops;
+    args.o_rot = (int32_t)o_rot; args.o_off = (int32_t)o_off; args.o_block = (int32_t)o_block;
+    args.fuse = 0;
     const bool small = args.nk <= 768;
     /* Prefill rows (M >= 64): 16 heads per threadgroup on Metal 4 tensor units (slice 99). */
     if (!g_init_ok) metal_init();
@@ -807,21 +836,38 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
             const uint64_t groups = (uint64_t)q->shape[0] * (uint64_t)(H / 8);
             if (groups > UINT32_MAX || H > INT32_MAX / 4) return RAD_E_SHAPE;
             int splits = attn_dec_splits(q->shape[0], H);
+            if (splits < 2 && o_rot > 0) splits = 2;
             const int64_t need = (int64_t)q->shape[0] * splits * H * 514 * (int64_t)sizeof(float);
             if (splits > 1 && (!g_pipe_dec_merge || !a->scratch || a->scratch_bytes < need ||
                                !mspan(a->scratch, need, &bufs[11], &offs[11],
-                                      "attn_sparse_sink parts")))
+                                      "attn_sparse_sink parts"))) {
+                if (o_rot > 0) return RAD_E_SCRATCH;
                 splits = 1;
+            }
             if (splits == 1) { bufs[11] = bufs[0]; offs[11] = offs[0]; }
             args.splits = splits;
-            const int rc = rad_metal_dispatch(s, (__bridge void*)g_pipe_dec_sgmm, bufs, offs, 12,
+            const bool fuse = (o_rot > 0 || (dec_fuse_on() && dec_fuse2_on())) && splits > 1;
+            if (fuse) {
+                void* cnt = mix_cnt_buf(s, 2L * (long)groups);
+                if (!cnt) return RAD_E_NOMEM;
+                bufs[13] = cnt; offs[13] = 0;
+                args.fuse = 1;
+            } else {
+                bufs[13] = bufs[0]; offs[13] = bufs[0] ? offs[0] : 0;
+            }
+            if (o_rot > 0) {
+                if (!mslice_t(cs_rt, &bufs[12], &offs[12], "attn_sparse_sink cs")) return RAD_E_STRIDE;
+            } else {
+                bufs[12] = bufs[0]; offs[12] = bufs[0] ? offs[0] : 0;
+            }
+            const int rc = rad_metal_dispatch(s, (__bridge void*)g_pipe_dec_sgmm, bufs, offs, 15,
                                               &args, sizeof args, (uint32_t)groups,
                                               (uint32_t)splits, 128, 1);
             if (rc < 0) {
                 std::fprintf(stderr, "[libr4d metal] attn_sparse_sink: launch %s", rad_strerror(rc));
                 return rc;
             }
-            if (splits > 1) {
+            if (splits > 1 && !fuse) {
                 void* mb[3] = { bufs[11], bufs[9], bufs[10] };
                 int64_t mo[3] = { offs[11], offs[9], offs[10] };
                 const int mr = rad_metal_dispatch(s, (__bridge void*)g_pipe_dec_merge, mb, mo, 3,

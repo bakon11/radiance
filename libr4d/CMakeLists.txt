@@ -32,6 +32,7 @@ if(NOT RAD_HIP_FOUND)
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_ggml.metal
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_ggml_i8.metal
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_ggml_dec.metal
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_ggml_fuse.metal
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_attn.metal
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_moe.metal
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_dense.metal)
@@ -51,6 +52,12 @@ ${R4D_GGML_I8_SOURCE}
   file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/r4d_ds41_ggml_dec_metal_src.inc
 "static const char* const kGgDecMslSource = R\"RADMSL(
 ${R4D_GGML_DEC_SOURCE}
+)RADMSL\";
+")
+  file(READ ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_ggml_fuse.metal R4D_GGML_FUSE_SOURCE)
+  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/r4d_ds41_ggml_fuse_metal_src.inc
+"static const char* const kGgFuseMslSource = R\"RADMSL(
+${R4D_GGML_FUSE_SOURCE}
 )RADMSL\";
 ")
   file(READ ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_attn.metal R4D_ATTN_SOURCE)

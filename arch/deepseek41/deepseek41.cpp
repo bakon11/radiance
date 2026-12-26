@@ -336,7 +336,7 @@ struct Layer {
      * layer's ids before the first block runs (see there). */
     rad_buf ids = 0;
     rad_op mix_a = 0, col_a = 0, norm_a = 0;
-    rad_op q_a = 0, q_an = 0, q_b = 0, q_rope = 0, qb_f = 0;
+    rad_op q_a = 0, q_an = 0, q_b = 0, q_rope = 0, qb_f = 0, qb_rope = 0;
     bool reuse_qa = false, reuse_kv = false, reuse_qb = false, reuse_context = false;
     rad_op kv_g = 0, kv_n = 0, kv_rope = 0, kv_q = 0, kv_st = 0;
     rad_op c_gemm = 0, c_work = 0, c_pool = 0, c_norm = 0, c_tab = 0;
@@ -346,7 +346,7 @@ struct Layer {
     rad_op i_q = 0, i_rope = 0, i_qq = 0, i_w = 0, i_score = 0, i_cand = 0, i_topk = 0;
     /* index_score over run p of a step's rows (row_part p); i_runs[0] is i_score. */
     std::vector<rad_op> i_runs;
-    rad_op attn = 0, o_rope = 0, o_q = 0, o_b = 0, post_a = 0, attn_fill = 0, ar_attn = 0;
+    rad_op attn = 0, attn_f = 0, o_rope = 0, o_q = 0, o_b = 0, post_a = 0, attn_fill = 0, ar_attn = 0;
     std::vector<rad_op> o_a, o_a_copy;
     /* The fused chains (fused()), each 0 where its chain above is declared instead: kv_n + kv_rope
      * + kv_q, k_norm + k_rope + k_q, o_rope + o_q, l_rope + l_q, i_rope + i_qq, col_a + norm_a,
@@ -1066,6 +1066,48 @@ static rad_op rope_rt(RadBuilder* b, const Model& m, int64_t rows, int64_t heads
                    RAD_STR("scale", scale), RAD_STR("dtype", "bf16") },
                  {}, { x, cs }, { x }, pos);
 }
+/* Slice 141: attn_sparse_sink with rope_rows_roundtrip (o_f) folded into the decode merge; the
+ * arch skips L.o_f when it issues this form. M <= 8 (the merge epilogue's path). */
+static bool dec_fuse_env();
+static bool dec_fuse2_env();
+static rad_op attn_fold(RadBuilder* b, const Model& m, int64_t rows, int64_t heads, int64_t hd,
+                        bool comp, const std::vector<RadParam>& base, rad_buf q, rad_buf sel,
+                        rad_buf cs, rad_buf posb, rad_weight sinks, rad_buf out) {
+    if (!dec_fuse_env() || !dec_fuse2_env() || hd != 512 || heads < 8 || (heads % 8) != 0 || m.c.rope < 2 ||
+        (m.c.rope & 1) || m.c.rope > hd || rows < 1)
+        return 0;
+    std::vector<RadParam> ps = base;
+    for (auto& p : ps)
+        if (p.key && !std::strcmp(p.key, "M")) p = RAD_RANGE("M", 1, std::min<int64_t>(rows, 8));
+    ps.push_back(RAD_INT("o_rope_rot", m.c.rope));
+    ps.push_back(RAD_INT("o_rope_off", hd - m.c.rope));
+    ps.push_back(RAD_INT("o_rope_block", 32));
+    const rad_op h = rad_decl_op(b, "attn_sparse_sink", ps.data(), (int)ps.size(), &sinks, 1);
+    if (!h) return 0;
+    std::vector<rad_buf> rd = { q, cs };
+    if (comp) rd.push_back(sel);
+    if (posb) rd.push_back(posb);
+    rad_op_reads(b, h, rd.data(), (int)rd.size());
+    rad_op_writes(b, h, &out, 1);
+    return h;
+}
+/* Slice 141: q_b GGUF linear with q_rope folded (M 2..6), replacing q_b + q_rope. */
+static rad_op qb_rope_op(RadBuilder* b, const Model& m, int64_t rows, rad_buf x, rad_weight wq,
+                         rad_buf cs, rad_buf out) {
+    if (!dec_fuse_env() || !dec_fuse2_env() || rows < 2 || !rad_op_declared(b, "gemm_nt_ggml_rope")) return 0;
+    const auto wt = m.wty.find(wq);
+    if (wt == m.wty.end()) return 0;
+    const char* ty = wt->second;
+    if (std::strcmp(ty, "q5_K") && std::strcmp(ty, "q6_K") && std::strcmp(ty, "q8_0")) return 0;
+    const int64_t hd = m.c.head_dim, rot = m.c.rope, off = hd - rot;
+    if (hd < 2 || rot < 2 || (rot & 1) || off < 0 || (off & 1)) return 0;
+    if (m.c.q_lora <= 0 || m.g.n_head * hd <= 0) return 0;
+    return op(b, "gemm_nt_ggml_rope",
+              { RAD_RANGE("M", 2, std::min<int64_t>(rows, 6)), RAD_INT("K", m.c.q_lora),
+                RAD_INT("N", m.g.n_head * hd), RAD_STR("type", ty), RAD_STR("dtype", m.g.dtype),
+                RAD_INT("rot", rot), RAD_INT("off", off), RAD_INT("head_dim", hd) },
+              { wq }, { x, cs }, { out });
+}
 /* gemm_nt_ggml2: two GGUF linears of one M, K and type in one launch (slice 122). Zero where the
  * op is not served, either weight is not a GGUF block weight (the IQR and bf16 arms keep their
  * own ops), or the types differ. */
@@ -1128,6 +1170,10 @@ static rad_op collapse_norm(RadBuilder* b, const Model& m, int64_t rows, rad_wei
  * op. */
 static bool dec_fuse_env() {
     const char* e = std::getenv("RADIANCE_DEC_FUSE");
+    return !(e && e[0] == '0' && e[1] == 0);
+}
+static bool dec_fuse2_env() {
+    const char* e = std::getenv("RADIANCE_DEC_FUSE2");
     return !(e && e[0] == '0' && e[1] == 0);
 }
 static rad_op post_collapse_norm(RadBuilder* b, const Model& m, int64_t rows, rad_weight w,
@@ -2036,6 +2082,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         L.qb_f = query_norm_pair(b, m, L, T, m.qr, m.qrn);
         const rad_buf cs = L.r > 0 ? m.cs_b : m.cs_a;
         L.q_rope = rope_rows(b, m, T, g.n_head, hd, 0, m.q, cs);
+        if (L.q_rope) L.qb_rope = qb_rope_op(b, m, T, m.qrn, L.wq_b, cs, m.q);
         L.wkv = lw(b, m, nm.f("blk.%d.attn_kv.weight", l), hd, D, grp);
         L.kv_norm = w("blk.%d.attn_kv_a_norm.weight", RAD_F32, { hd });
         L.kv_g = linear(b, m, T, L.wkv, hd, D, m.xn, m.kv);
@@ -2207,6 +2254,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         if (!L.o_f) {
             L.o_rope = rope_rows(b, m, T, g.n_head, hd, 1, m.o, cs);
             L.o_q = roundtrip(b, T, HD, 32, "fp8_e4m3", "ue8m0", m.o);
+        } else {
+            L.attn_f = attn_fold(b, m, T, g.n_head, hd, r > 0, aps, m.q, r > 0 ? m.sel : 0,
+                                 cs, 0, L.sinks, m.o);
         }
         /* This rank's output groups, each a block of the block-diagonal wo_a. */
         const int64_t gd = HD / m.gr;
@@ -2497,15 +2547,18 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
                      {}, { d.kvn }, {});
         /* The window of `c.window` context keys before the anchor plus the block's own `block` keys,
          * for every row: each row is placed at its block's last position (apos). */
-        L.attn = op(b, "attn_sparse_sink",
-                    { RAD_RANGE("M", 1, Q), RAD_INT("heads", g.n_head), RAD_INT("dim", hd),
-                      RAD_INT("window", c.window + d.block), RAD_INT("ratio", 0), RAD_INT("topk", 0),
-                      RAD_F64("scale", 1.0 / std::sqrt((double)hd)), RAD_STR("dtype", "bf16") },
+        const std::vector<RadParam> daps = {
+            RAD_RANGE("M", 1, Q), RAD_INT("heads", g.n_head), RAD_INT("dim", hd),
+            RAD_INT("window", c.window + d.block), RAD_INT("ratio", 0), RAD_INT("topk", 0),
+            RAD_F64("scale", 1.0 / std::sqrt((double)hd)), RAD_STR("dtype", "bf16") };
+        L.attn = op(b, "attn_sparse_sink", daps,
                     { L.sinks }, { d.q, d.apos }, { d.o });
         L.o_f = rope_rt(b, m, Q, g.n_head, hd, 1, 32, "fp8_e4m3", "ue8m0", d.o, m.cs_a);
         if (!L.o_f) {
             L.o_rope = rope_rows(b, m, Q, g.n_head, hd, 1, d.o, m.cs_a);
             L.o_q = roundtrip(b, Q, HD, 32, "fp8_e4m3", "ue8m0", d.o);
+        } else {
+            L.attn_f = attn_fold(b, m, Q, g.n_head, hd, false, daps, d.q, 0, m.cs_a, d.apos, L.sinks, d.o);
         }
         const int64_t gd = HD / m.gr;
         for (const auto w : L.wo_a)
@@ -3245,14 +3298,25 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
             /* The block's keys past the committed end; the next context pass overwrites them. */
             RAD_ISSUE_N(x, L.kv_st, T, bcol(d.kvn, 0, hd / 2, T), bcol(d.kvn, hd / 2, hd / 2, T),
                         praw(kb->slot_mapping, RAD_I32, T), kv_cache(d.kv, L.l));
-            RAD_ISSUE_N(x, L.attn, T, brows(d.q, T), kv_cache(d.kv, L.l),
-                        praw2(kb->block_table, RAD_I32, S, kb->block_table_pitch), praw(kb->seqused, RAD_I32, S),
-                        RAD_NONE, RAD_NONE, RAD_NONE, brows(d.apos, T), cu, RAD_W(L.sinks), brows(d.o, T));
-            if (L.o_f)
-                RAD_ISSUE_N(x, L.o_f, T, brows(d.o, T), brows(m.cs_a, g.max_ctx), pos);
-            else {
-                RAD_ISSUE_N(x, L.o_rope, T, brows(d.o, T), brows(m.cs_a, g.max_ctx), pos);
-                if (L.o_q) RAD_ISSUE_N(x, L.o_q, T, brows(d.o, T));
+            const bool attn_f = L.attn_f && T <= 8;
+            if (attn_f)
+                RAD_ISSUE_N(x, L.attn_f, T, brows(d.q, T), kv_cache(d.kv, L.l),
+                            praw2(kb->block_table, RAD_I32, S, kb->block_table_pitch),
+                            praw(kb->seqused, RAD_I32, S), RAD_NONE, RAD_NONE, RAD_NONE,
+                            brows(d.apos, T), cu, RAD_W(L.sinks), brows(d.o, T),
+                            brows(m.cs_a, g.max_ctx), pos);
+            else
+                RAD_ISSUE_N(x, L.attn, T, brows(d.q, T), kv_cache(d.kv, L.l),
+                            praw2(kb->block_table, RAD_I32, S, kb->block_table_pitch),
+                            praw(kb->seqused, RAD_I32, S), RAD_NONE, RAD_NONE, RAD_NONE,
+                            brows(d.apos, T), cu, RAD_W(L.sinks), brows(d.o, T));
+            if (!attn_f) {
+                if (L.o_f)
+                    RAD_ISSUE_N(x, L.o_f, T, brows(d.o, T), brows(m.cs_a, g.max_ctx), pos);
+                else {
+                    RAD_ISSUE_N(x, L.o_rope, T, brows(d.o, T), brows(m.cs_a, g.max_ctx), pos);
+                    if (L.o_q) RAD_ISSUE_N(x, L.o_q, T, brows(d.o, T));
+                }
             }
             const int64_t gd = HD / m.gr;
             issue_output_groups(x, m, L, T, gd, d.o, d.oa, d.oa_group);
@@ -3778,12 +3842,19 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
                  * every op but kv_g waits for the one before. Same kernels on the same operands. */
                 const auto q_a = [&] { lin_issue(x, m, L.q_a, T, brows(m.xn, T), L.wq_a, brows(m.qr, T), L.reuse_qa); };
                 const auto q_an = [&] { issue_query_norm(x, m, L, T, m.qr, m.qrn); };
+                const bool qbr = L.qb_rope && T >= 2 && T <= 6 && !L.qb_f && !L.reuse_qb;
                 const auto q_b = [&] {
-                    if (!kvonly) lin_issue(x, m, L.q_b, T, brows(m.qrn, T), L.wq_b, brows(m.q, T),
-                                           L.qb_f != 0 || L.reuse_qb);
+                    if (!kvonly) {
+                        if (qbr)
+                            RAD_ISSUE_N(x, L.qb_rope, T, brows(m.qrn, T), RAD_W(L.wq_b),
+                                        brows(cs, g.max_ctx), pos, brows(m.q, T));
+                        else
+                            lin_issue(x, m, L.q_b, T, brows(m.qrn, T), L.wq_b, brows(m.q, T),
+                                      L.qb_f != 0 || L.reuse_qb);
+                    }
                 };
                 const auto q_rope = [&] {
-                    if (!kvonly)
+                    if (!kvonly && !qbr)
                         RAD_ISSUE_N(x, L.q_rope, T, brows(m.q, T), brows(cs, g.max_ctx), pos);
                 };
                 const auto kv_g = [&] { lin_issue(x, m, L.kv_g, T, brows(m.xn, T), L.wkv, brows(m.kv, T), L.reuse_kv); };
@@ -3939,7 +4010,23 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
                 l_q(); k_q(); l_st(); k_st(); i_score();
 
                 if (!kvonly) {
-                if (r > 0) {
+                const bool attn_f = L.attn_f && T <= 8;
+                if (attn_f) {
+                    if (r > 0) {
+                        const int src = c.src_of[(size_t)l];
+                        const auto* cb = kv_batch(batch, m.comp[r]);
+                        RAD_ISSUE_N(x, L.attn_f, T, brows(m.q, T), kv_cache(m.win, l), wbt, wused,
+                                    kv_cache(m.comp[r], src),
+                                    praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch),
+                                    brow_slice(m.sel, Rb, T, c.itopk),
+                                    pos, cu, RAD_W(L.sinks), brows(m.o, T),
+                                    brows(cs, g.max_ctx));
+                    } else {
+                        RAD_ISSUE_N(x, L.attn_f, T, brows(m.q, T), kv_cache(m.win, l), wbt, wused,
+                                    RAD_NONE, RAD_NONE, RAD_NONE, pos, cu, RAD_W(L.sinks),
+                                    brows(m.o, T), brows(cs, g.max_ctx));
+                    }
+                } else if (r > 0) {
                     const int src = c.src_of[(size_t)l];
                     const auto* cb = kv_batch(batch, m.comp[r]);
                     RAD_ISSUE_N(x, L.attn, T, brows(m.q, T), kv_cache(m.win, l), wbt, wused,
@@ -3951,11 +4038,13 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
                     RAD_ISSUE_N(x, L.attn, T, brows(m.q, T), kv_cache(m.win, l), wbt, wused, RAD_NONE,
                                 RAD_NONE, RAD_NONE, pos, cu, RAD_W(L.sinks), brows(m.o, T));
                 }
-                if (L.o_f) {
-                    RAD_ISSUE_N(x, L.o_f, T, brows(m.o, T), brows(cs, g.max_ctx), pos);
-                } else {
-                    RAD_ISSUE_N(x, L.o_rope, T, brows(m.o, T), brows(cs, g.max_ctx), pos);
-                    if (L.o_q) RAD_ISSUE_N(x, L.o_q, T, brows(m.o, T));
+                if (!attn_f) {
+                    if (L.o_f) {
+                        RAD_ISSUE_N(x, L.o_f, T, brows(m.o, T), brows(cs, g.max_ctx), pos);
+                    } else {
+                        RAD_ISSUE_N(x, L.o_rope, T, brows(m.o, T), brows(cs, g.max_ctx), pos);
+                        if (L.o_q) RAD_ISSUE_N(x, L.o_q, T, brows(m.o, T));
+                    }
                 }
                 const int64_t gd = HD / m.gr;
                 issue_output_groups(x, m, L, T, gd, m.o, m.oa, m.oa_group);
@@ -4312,8 +4401,17 @@ static void step(RadCtx* x, const RadBatch* batch) {
              * every op but kv_g waits for the one before. Same kernels on the same operands. */
             const auto q_a = [&] { lin_issue(x, m, L.q_a, T, brows(m.xn, T), L.wq_a, brows(m.qr, T), L.reuse_qa); };
             const auto q_an = [&] { issue_query_norm(x, m, L, T, m.qr, m.qrn); };
-            const auto q_b = [&] { lin_issue(x, m, L.q_b, T, brows(m.qrn, T), L.wq_b, brows(m.q, T), L.qb_f || L.reuse_qb); };
-            const auto q_rope = [&] { RAD_ISSUE_N(x, L.q_rope, T, brows(m.q, T), brows(cs, g.max_ctx), pos); };
+            const bool qbr = L.qb_rope && T >= 2 && T <= 6 && !L.qb_f && !L.reuse_qb;
+            const auto q_b = [&] {
+                if (qbr)
+                    RAD_ISSUE_N(x, L.qb_rope, T, brows(m.qrn, T), RAD_W(L.wq_b),
+                                brows(cs, g.max_ctx), pos, brows(m.q, T));
+                else
+                    lin_issue(x, m, L.q_b, T, brows(m.qrn, T), L.wq_b, brows(m.q, T), L.qb_f || L.reuse_qb);
+            };
+            const auto q_rope = [&] {
+                if (!qbr) RAD_ISSUE_N(x, L.q_rope, T, brows(m.q, T), brows(cs, g.max_ctx), pos);
+            };
             const auto kv_g = [&] { lin_issue(x, m, L.kv_g, T, brows(m.xn, T), L.wkv, brows(m.kv, T), L.reuse_kv); };
             /* The window key's norm, rope and round trip: one op (kv_f) where declared, else
              * kv_n here and kv_rope / kv_q at the next two points. */
@@ -4491,7 +4589,22 @@ static void step(RadCtx* x, const RadBatch* batch) {
             if (L.src) i_qq();
             l_q(); k_q(); l_st(); k_st(); i_score();
 
-            if (r > 0) {
+            const bool attn_f = L.attn_f && T <= 8;
+            if (attn_f) {
+                if (r > 0) {
+                    const int src = c.src_of[(size_t)l];
+                    const auto* cb = kv_batch(batch, m.comp[r]);
+                    RAD_ISSUE_N(x, L.attn_f, T, brows(m.q, T), kv_cache(m.win, l), wbt, wused,
+                                kv_cache(m.comp[r], src),
+                                praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch),
+                                brows(m.sel, T), pos, cu, RAD_W(L.sinks), brows(m.o, T),
+                                brows(cs, g.max_ctx));
+                } else {
+                    RAD_ISSUE_N(x, L.attn_f, T, brows(m.q, T), kv_cache(m.win, l), wbt, wused, RAD_NONE,
+                                RAD_NONE, RAD_NONE, pos, cu, RAD_W(L.sinks), brows(m.o, T),
+                                brows(cs, g.max_ctx));
+                }
+            } else if (r > 0) {
                 const int src = c.src_of[(size_t)l];
                 const auto* cb = kv_batch(batch, m.comp[r]);
                 RAD_ISSUE_N(x, L.attn, T, brows(m.q, T), kv_cache(m.win, l), wbt, wused,
@@ -4502,11 +4615,13 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 RAD_ISSUE_N(x, L.attn, T, brows(m.q, T), kv_cache(m.win, l), wbt, wused, RAD_NONE,
                             RAD_NONE, RAD_NONE, pos, cu, RAD_W(L.sinks), brows(m.o, T));
             }
-            if (L.o_f) {
-                RAD_ISSUE_N(x, L.o_f, T, brows(m.o, T), brows(cs, g.max_ctx), pos);
-            } else {
-                RAD_ISSUE_N(x, L.o_rope, T, brows(m.o, T), brows(cs, g.max_ctx), pos);
-                if (L.o_q) RAD_ISSUE_N(x, L.o_q, T, brows(m.o, T));
+            if (!attn_f) {
+                if (L.o_f) {
+                    RAD_ISSUE_N(x, L.o_f, T, brows(m.o, T), brows(cs, g.max_ctx), pos);
+                } else {
+                    RAD_ISSUE_N(x, L.o_rope, T, brows(m.o, T), brows(cs, g.max_ctx), pos);
+                    if (L.o_q) RAD_ISSUE_N(x, L.o_q, T, brows(m.o, T));
+                }
             }
             const int64_t gd = HD / m.gr;
             issue_output_groups(x, m, L, T, gd, m.o, m.oa, m.oa_group);

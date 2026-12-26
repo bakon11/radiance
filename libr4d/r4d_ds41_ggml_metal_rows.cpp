@@ -133,6 +133,26 @@ static const RadConstraint cMetalGgml8Qk32[] = {
     C_GE("M", 2), C_LE("M", 6), C_GE("K", 32), C_DIV("K", 32), C_GE("N", 1),
     C_IN("type", "q8_0 iq4_nl"), C_IN("dtype", "bf16"),
 };
+/* Slice 141 decode glue folds: GGUF linear + rope (M 2..6, gptj, even off) and gate_up GGUF
+ * linear + clamped SwiGLU (M 2..6, N even). Block-size split as gemm_nt_ggml's rows. */
+static const RadConstraint cMetalGgmlRopeQk256[] = {
+    C_GE("M", 2), C_LE("M", 6), C_GE("K", 256), C_DIV("K", 256), C_GE("N", 1),
+    C_GE("head_dim", 2), C_GE("rot", 2), C_DIV("rot", 2), C_GE("off", 0), C_DIV("off", 2),
+    C_IN("type", "q5_K q6_K"), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalGgmlRopeQk32[] = {
+    C_GE("M", 2), C_LE("M", 6), C_GE("K", 32), C_DIV("K", 32), C_GE("N", 1),
+    C_GE("head_dim", 2), C_GE("rot", 2), C_DIV("rot", 2), C_GE("off", 0), C_DIV("off", 2),
+    C_IN("type", "q8_0"), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalGgmlGatedQk256[] = {
+    C_GE("M", 2), C_LE("M", 6), C_GE("K", 256), C_DIV("K", 256), C_GE("N", 2), C_DIV("N", 2),
+    C_IN("type", "q5_K q6_K"), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalGgmlGatedQk32[] = {
+    C_GE("M", 2), C_LE("M", 6), C_GE("K", 32), C_DIV("K", 32), C_GE("N", 2), C_DIV("N", 2),
+    C_IN("type", "q8_0"), C_IN("dtype", "bf16"),
+};
 /* The launcher's band: one head (n == head_dim), block 32, an even off, gptj, fp8_e4m3/ue8m0. */
 static const RadConstraint cMetalNormRopeStore[] = {
     C_GE("M", 1), C_EQ("n_head", 1), C_GE("head_dim", 2), C_GE("rot", 2),
@@ -412,6 +432,34 @@ static const RadKernelInfo kKernels[] = {
         "bf16 a0..a7 and y0..y7; q8_0 or iq4_nl blocks, or the f32 logical form",
         R4D_PRIO_ONLY, cMetalGgml8Qk32, r4d_rad_gemm_nt_ggml8, nullptr,
         r4d_ds41_ggml_layout, r4d_ds41_ggml_relayout, r4d_shape_gemm_nt_ggml8,
+        r4d_ds41_ggml_unrelayout),
+    ROW_DEV_NOTUNE("gemm_nt_ggml_rope_qk256_bf16", "gemm_nt_ggml_rope", "gemm",
+        "a GGUF linear (gg_col_m<M> arithmetic) with the q_rope gptj epilogue on the bf16 column it writes",
+        "M 2..6, K a multiple of 256, N multiple of head_dim; off even, rot even; bf16 out",
+        "bf16 a and y; f32 cos_sin [rows, rot] and i32 positions; q5_K or q6_K blocks, or the f32 logical form",
+        R4D_PRIO_ONLY, cMetalGgmlRopeQk256, r4d_rad_gemm_nt_ggml_rope, nullptr,
+        r4d_ds41_ggml_layout, r4d_ds41_ggml_relayout, r4d_shape_gemm_nt_ggml_rope,
+        r4d_ds41_ggml_unrelayout),
+    ROW_DEV_NOTUNE("gemm_nt_ggml_rope_qk32_bf16", "gemm_nt_ggml_rope", "gemm",
+        "gemm_nt_ggml_rope over the 32-value block types",
+        "M 2..6, K a multiple of 32, N multiple of head_dim; off even, rot even; bf16 out",
+        "bf16 a and y; f32 cos_sin [rows, rot] and i32 positions; q8_0 blocks, or the f32 logical form",
+        R4D_PRIO_ONLY, cMetalGgmlRopeQk32, r4d_rad_gemm_nt_ggml_rope, nullptr,
+        r4d_ds41_ggml_layout, r4d_ds41_ggml_relayout, r4d_shape_gemm_nt_ggml_rope,
+        r4d_ds41_ggml_unrelayout),
+    ROW_DEV_NOTUNE("gemm_nt_ggml_gated_qk256_bf16", "gemm_nt_ggml_gated", "gemm",
+        "a gate_up GGUF linear (gg_warr_row arithmetic for both rows) with the clamped SwiGLU epilogue",
+        "M 2..6, K a multiple of 256, N even (gate in rows 0..N/2, up in N/2..N); bf16 out",
+        "bf16 a and y [M, N/2]; q5_K or q6_K blocks, or the f32 logical form; limit > 0",
+        R4D_PRIO_ONLY, cMetalGgmlGatedQk256, r4d_rad_gemm_nt_ggml_gated, nullptr,
+        r4d_ds41_ggml_layout, r4d_ds41_ggml_relayout, r4d_shape_gemm_nt_ggml_gated,
+        r4d_ds41_ggml_unrelayout),
+    ROW_DEV_NOTUNE("gemm_nt_ggml_gated_qk32_bf16", "gemm_nt_ggml_gated", "gemm",
+        "gemm_nt_ggml_gated over the 32-value block types",
+        "M 2..6, K a multiple of 32, N even; bf16 out",
+        "bf16 a and y [M, N/2]; q8_0 blocks, or the f32 logical form; limit > 0",
+        R4D_PRIO_ONLY, cMetalGgmlGatedQk32, r4d_rad_gemm_nt_ggml_gated, nullptr,
+        r4d_ds41_ggml_layout, r4d_ds41_ggml_relayout, r4d_shape_gemm_nt_ggml_gated,
         r4d_ds41_ggml_unrelayout),
     ROW_DEV_NOTUNE("rmsnorm_rope_roundtrip_store_bf16", "rmsnorm_rope_roundtrip_store", "norm",
         "rmsnorm_rope_roundtrip then kv_store of the row it wrote, in one launch",

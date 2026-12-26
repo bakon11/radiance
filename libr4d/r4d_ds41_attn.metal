@@ -1103,6 +1103,9 @@ struct DsAttnA {
     float scale;
     int splits;
     int wslot_n;
+    long o_cp, o_cst, o_tab, ops;
+    int o_rot, o_off, o_block;
+    int fuse;
 };
 /* One threadgroup a (row, head): 512 threads, a query of 512 dims staged to shared memory. Two
  * shared sizes: NKMAX 768 covers the DS41 window + topk (128 + 512) at ~8 KiB, which lets more
@@ -3652,6 +3655,16 @@ struct DsSgmmSh {
 static inline float ds_sgmm_max(float a, float b) {
     return (isnan(a) || isnan(b)) ? as_type<float>(0x7fc00000u) : max(a, b);
 }
+/* Parts go through the device coherent address space (bypass per-core L1 so a merging
+ * threadgroup sees every split across cores; atomic loads on the fold cost ~25x and atomic
+ * stores another ~10 us), ordered by the seq_cst fences around the arrival counter. */
+static inline void ds_part_put(device atomic_uint* p, bool fuse, ulong ix, float v) {
+    if (fuse) ((device coherent float*)p)[ix] = v;
+    else ((device float*)p)[ix] = v;
+}
+static inline float ds_part_get(device atomic_uint* p, ulong ix) {
+    return ((device coherent float*)p)[ix];
+}
 
 static inline uint4 ds_sgmm_key8(device const ushort* wc, device const ushort* cc,
                                  constant DsAttnA* a, int src, u32 off, uint dim,
@@ -3676,7 +3689,7 @@ static inline void ds_attn_sgmm_body(device const ushort* q, device const ushort
                                      device const ushort* cc, device const int* cbt,
                                      device const int* sel, device const int* pos,
                                      device const int* cu, device const float* sink,
-                                     device ushort* out, device float* parts,
+                                     device ushort* out, device atomic_uint* parts,
                                      constant DsAttnA* a, uint grp, uint split,
                                      uint sg, uint lane, threadgroup DsSgmmSh& sh,
                                      threadgroup uint4* kv4, threadgroup float* e4) {
@@ -3991,44 +4004,46 @@ static inline void ds_attn_sgmm_body(device const ushort* q, device const ushort
     if (splits > 1) {
         const ulong bh = ((ulong)r * (ulong)splits + (ulong)split) * (ulong)a->H + (ulong)h0;
         if (sg == 0u && lane < DS_SGMM_GRP) {
-            device float* hp = parts + (bh + (ulong)lane) * (ulong)DS_SGMM_PART;
-            hp[0] = have ? shm[lane] : -INFINITY;
-            hp[1] = have ? shl[lane] : 0.0f;
+            const ulong hpi = (bh + (ulong)lane) * (ulong)DS_SGMM_PART;
+            ds_part_put(parts, a->fuse, hpi, have ? shm[lane] : -INFINITY);
+            ds_part_put(parts, a->fuse, hpi + 1ul, have ? shl[lane] : 0.0f);
         }
         if (have) {
-            device float* dst = parts + (bh + (ulong)fm) * (ulong)DS_SGMM_PART + 2ul + d0;
-            dst[0u * 8u + fn] = acc0.thread_elements()[0];
-            dst[0u * 8u + fn + 1u] = acc0.thread_elements()[1];
-            dst[1u * 8u + fn] = acc1.thread_elements()[0];
-            dst[1u * 8u + fn + 1u] = acc1.thread_elements()[1];
-            dst[2u * 8u + fn] = acc2.thread_elements()[0];
-            dst[2u * 8u + fn + 1u] = acc2.thread_elements()[1];
-            dst[3u * 8u + fn] = acc3.thread_elements()[0];
-            dst[3u * 8u + fn + 1u] = acc3.thread_elements()[1];
-            dst[4u * 8u + fn] = acc4.thread_elements()[0];
-            dst[4u * 8u + fn + 1u] = acc4.thread_elements()[1];
-            dst[5u * 8u + fn] = acc5.thread_elements()[0];
-            dst[5u * 8u + fn + 1u] = acc5.thread_elements()[1];
-            dst[6u * 8u + fn] = acc6.thread_elements()[0];
-            dst[6u * 8u + fn + 1u] = acc6.thread_elements()[1];
-            dst[7u * 8u + fn] = acc7.thread_elements()[0];
-            dst[7u * 8u + fn + 1u] = acc7.thread_elements()[1];
-            dst[8u * 8u + fn] = acc8.thread_elements()[0];
-            dst[8u * 8u + fn + 1u] = acc8.thread_elements()[1];
-            dst[9u * 8u + fn] = acc9.thread_elements()[0];
-            dst[9u * 8u + fn + 1u] = acc9.thread_elements()[1];
-            dst[10u * 8u + fn] = acc10.thread_elements()[0];
-            dst[10u * 8u + fn + 1u] = acc10.thread_elements()[1];
-            dst[11u * 8u + fn] = acc11.thread_elements()[0];
-            dst[11u * 8u + fn + 1u] = acc11.thread_elements()[1];
-            dst[12u * 8u + fn] = acc12.thread_elements()[0];
-            dst[12u * 8u + fn + 1u] = acc12.thread_elements()[1];
-            dst[13u * 8u + fn] = acc13.thread_elements()[0];
-            dst[13u * 8u + fn + 1u] = acc13.thread_elements()[1];
-            dst[14u * 8u + fn] = acc14.thread_elements()[0];
-            dst[14u * 8u + fn + 1u] = acc14.thread_elements()[1];
-            dst[15u * 8u + fn] = acc15.thread_elements()[0];
-            dst[15u * 8u + fn + 1u] = acc15.thread_elements()[1];
+            const ulong dbi = (bh + (ulong)fm) * (ulong)DS_SGMM_PART + 2ul + d0;
+#define DS_PART_STORE(k, v) ds_part_put(parts, a->fuse, dbi + (ulong)(k), (v))
+            DS_PART_STORE(0u * 8u + fn, acc0.thread_elements()[0]);
+            DS_PART_STORE(0u * 8u + fn + 1u, acc0.thread_elements()[1]);
+            DS_PART_STORE(1u * 8u + fn, acc1.thread_elements()[0]);
+            DS_PART_STORE(1u * 8u + fn + 1u, acc1.thread_elements()[1]);
+            DS_PART_STORE(2u * 8u + fn, acc2.thread_elements()[0]);
+            DS_PART_STORE(2u * 8u + fn + 1u, acc2.thread_elements()[1]);
+            DS_PART_STORE(3u * 8u + fn, acc3.thread_elements()[0]);
+            DS_PART_STORE(3u * 8u + fn + 1u, acc3.thread_elements()[1]);
+            DS_PART_STORE(4u * 8u + fn, acc4.thread_elements()[0]);
+            DS_PART_STORE(4u * 8u + fn + 1u, acc4.thread_elements()[1]);
+            DS_PART_STORE(5u * 8u + fn, acc5.thread_elements()[0]);
+            DS_PART_STORE(5u * 8u + fn + 1u, acc5.thread_elements()[1]);
+            DS_PART_STORE(6u * 8u + fn, acc6.thread_elements()[0]);
+            DS_PART_STORE(6u * 8u + fn + 1u, acc6.thread_elements()[1]);
+            DS_PART_STORE(7u * 8u + fn, acc7.thread_elements()[0]);
+            DS_PART_STORE(7u * 8u + fn + 1u, acc7.thread_elements()[1]);
+            DS_PART_STORE(8u * 8u + fn, acc8.thread_elements()[0]);
+            DS_PART_STORE(8u * 8u + fn + 1u, acc8.thread_elements()[1]);
+            DS_PART_STORE(9u * 8u + fn, acc9.thread_elements()[0]);
+            DS_PART_STORE(9u * 8u + fn + 1u, acc9.thread_elements()[1]);
+            DS_PART_STORE(10u * 8u + fn, acc10.thread_elements()[0]);
+            DS_PART_STORE(10u * 8u + fn + 1u, acc10.thread_elements()[1]);
+            DS_PART_STORE(11u * 8u + fn, acc11.thread_elements()[0]);
+            DS_PART_STORE(11u * 8u + fn + 1u, acc11.thread_elements()[1]);
+            DS_PART_STORE(12u * 8u + fn, acc12.thread_elements()[0]);
+            DS_PART_STORE(12u * 8u + fn + 1u, acc12.thread_elements()[1]);
+            DS_PART_STORE(13u * 8u + fn, acc13.thread_elements()[0]);
+            DS_PART_STORE(13u * 8u + fn + 1u, acc13.thread_elements()[1]);
+            DS_PART_STORE(14u * 8u + fn, acc14.thread_elements()[0]);
+            DS_PART_STORE(14u * 8u + fn + 1u, acc14.thread_elements()[1]);
+            DS_PART_STORE(15u * 8u + fn, acc15.thread_elements()[0]);
+            DS_PART_STORE(15u * 8u + fn + 1u, acc15.thread_elements()[1]);
+#undef DS_PART_STORE
         }
         return;
     }
@@ -4076,22 +4091,140 @@ static inline void ds_attn_sgmm_body(device const ushort* q, device const ushort
     }
 }
 
+static inline void ds_attn_sgmm_merge_part(device atomic_uint* parts, device const float* sink,
+                                           device ushort* out, device const int* pos,
+                                           device const float* cs, constant DsAttnA* a,
+                                           uint r, uint hh, uint chunk, uint lane) {
+    const int splits = a->splits < 1 ? 1 : a->splits;
+    const long lm = (long)r;
+    const ulong row_base = (ulong)r * (ulong)splits * (ulong)a->H;
+    const uint d0 = chunk * 128u;
+    float m_max = -INFINITY;
+    bool any = false;
+    for (int sp = 0; sp < splits; ++sp) {
+        const ulong hb = (row_base + (ulong)sp * (ulong)a->H + hh) * (ulong)DS_SGMM_PART;
+        const float ms = ds_part_get(parts, hb), ls = ds_part_get(parts, hb + 1ul);
+        if (ms == -INFINITY && ls == 0.0f) continue;
+        m_max = any ? ds_sgmm_max(m_max, ms) : ms;
+        any = true;
+    }
+    float l_tot = 0.0f, a0 = 0.0f, a1 = 0.0f, b0 = 0.0f, b1 = 0.0f;
+    const uint off0 = 2u + d0 + 2u * lane, off1 = off0 + 64u;
+    for (int sp = 0; sp < splits; ++sp) {
+        const ulong hb = (row_base + (ulong)sp * (ulong)a->H + hh) * (ulong)DS_SGMM_PART;
+        const float ms = ds_part_get(parts, hb), ls = ds_part_get(parts, hb + 1ul);
+        if (ms == -INFINITY && ls == 0.0f) continue;
+        const float f = precise::exp(ms - m_max);
+        l_tot = fma(ls, f, l_tot);
+        a0 = fma(ds_part_get(parts, hb + off0), f, a0);
+        a1 = fma(ds_part_get(parts, hb + off0 + 1ul), f, a1);
+        b0 = fma(ds_part_get(parts, hb + off1), f, b0);
+        b1 = fma(ds_part_get(parts, hb + off1 + 1ul), f, b1);
+    }
+    const float sk = sink[(long)hh * a->sks];
+    const float top = sk > m_max ? sk : m_max;
+    const float af = precise::exp(m_max - top);
+    const float e = precise::exp(sk - top);
+    const float den = fma(l_tot, af, e);
+    device ushort* obase = out + (ulong)lm * a->outr + (ulong)hh * 512ul + d0;
+    const float v0 = (a0 * af) / den, v1 = (a1 * af) / den;
+    const float v2 = (b0 * af) / den, v3 = (b1 * af) / den;
+    const bool of = a->o_rot > 0 && a->o_block == 32 && a->M <= 8;
+    if (!of) {
+        obase[2u * lane] = ds_bf16(v0);
+        obase[2u * lane + 1u] = ds_bf16(v1);
+        obase[64u + 2u * lane] = ds_bf16(v2);
+        obase[64u + 2u * lane + 1u] = ds_bf16(v3);
+        return;
+    }
+    float x0 = ds_bf(ds_bf16(v0)), x1 = ds_bf(ds_bf16(v1));
+    float x2 = ds_bf(ds_bf16(v2)), x3 = ds_bf(ds_bf16(v3));
+    const long p = pos[lm * a->ops];
+    const int hrot = a->o_rot >> 1;
+    if (p >= 0 && p < a->o_tab) {
+        int d = (int)(d0 + 2u * lane) - a->o_off;
+        if (d >= 0 && d < a->o_rot) {
+            const int pi = d >> 1;
+            const float c = cs[p * a->o_cp + (long)pi * a->o_cst];
+            const float sn = -cs[p * a->o_cp + (long)(hrot + pi) * a->o_cst];
+            const float va = x0, vb = x1;
+            x0 = ds_bf(ds_bf16(va * c - vb * sn));
+            x1 = ds_bf(ds_bf16(va * sn + vb * c));
+        }
+        d = (int)(d0 + 64u + 2u * lane) - a->o_off;
+        if (d >= 0 && d < a->o_rot) {
+            const int pi = d >> 1;
+            const float c = cs[p * a->o_cp + (long)pi * a->o_cst];
+            const float sn = -cs[p * a->o_cp + (long)(hrot + pi) * a->o_cst];
+            const float va = x2, vb = x3;
+            x2 = ds_bf(ds_bf16(va * c - vb * sn));
+            x3 = ds_bf(ds_bf16(va * sn + vb * c));
+        }
+    }
+    float af0 = fabs(x0); af0 = (af0 == af0) ? af0 : 0.0f;
+    float af1 = fabs(x1); af1 = (af1 == af1) ? af1 : 0.0f;
+    float af2 = fabs(x2); af2 = (af2 == af2) ? af2 : 0.0f;
+    float af3 = fabs(x3); af3 = (af3 == af3) ? af3 : 0.0f;
+    const float am0 = ds_xor_maxf(16u, max(af0, af1));
+    const float am1 = ds_xor_maxf(16u, max(af2, af3));
+    const float sc0 = ds_block_scale(am0, 0, 0), sc1 = ds_block_scale(am1, 0, 0);
+    obase[2u * lane] = ds_bf16(ds_roundtrip(x0, sc0, 0));
+    obase[2u * lane + 1u] = ds_bf16(ds_roundtrip(x1, sc0, 0));
+    obase[64u + 2u * lane] = ds_bf16(ds_roundtrip(x2, sc1, 0));
+    obase[64u + 2u * lane + 1u] = ds_bf16(ds_roundtrip(x3, sc1, 0));
+}
+
 [[kernel, max_total_threads_per_threadgroup(128)]]
 void ds_attn_dec_sgmm(device const ushort* q [[buffer(0)]], device const ushort* wc [[buffer(1)]],
                       device const int* wbt [[buffer(2)]], device const int* wused [[buffer(3)]],
                       device const ushort* cc [[buffer(4)]], device const int* cbt [[buffer(5)]],
                       device const int* sel [[buffer(6)]], device const int* pos [[buffer(7)]],
                       device const int* cu [[buffer(8)]], device const float* sink [[buffer(9)]],
-                      device ushort* out [[buffer(10)]], device float* parts [[buffer(11)]],
-                      constant DsAttnA* a [[buffer(12)]],
+                      device ushort* out [[buffer(10)]], device atomic_uint* parts [[buffer(11)]],
+                      device const float* cs [[buffer(12)]], device atomic_uint* cnt [[buffer(13)]],
+                      device const int* pos_rt [[buffer(14)]], constant DsAttnA* a [[buffer(15)]],
                       uint2 tg [[threadgroup_position_in_grid]],
                       uint sg [[simdgroup_index_in_threadgroup]],
                       uint lane [[thread_index_in_simdgroup]]) {
     threadgroup uint4 kv4[4u * DS_SGMM_KV_SG / 8u];
     threadgroup DsSgmmSh sh;
     threadgroup float e4[256];
+    threadgroup uint arr_s;
     ds_attn_sgmm_body(q, wc, wbt, wused, cc, cbt, sel, pos, cu, sink, out, parts, a, tg.x, tg.y, sg,
                       lane, sh, kv4, e4);
+    const uint nH = (uint)a->H / DS_SGMM_GRP;
+    const uint rr = tg.x / nH, hgi = tg.x % nH;
+    if (a->fuse && a->splits > 1 && rr < (uint)a->M) {
+        const uint splits = (uint)a->splits;
+        const uint groups = (uint)a->M * nH;
+        const uint nt = splits < 8u ? splits : 8u;   /* merging threadgroups per row/head group */
+        threadgroup_barrier(mem_flags::mem_device);
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst);
+        if (sg == 0u && lane == 0u)
+            arr_s = atomic_fetch_add_explicit(cnt + tg.x, 1u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (arr_s + nt >= splits) {
+            const uint j0 = arr_s - (splits - nt);
+            if (sg == 0u && lane == 0u) {
+                uint v = atomic_load_explicit(cnt + tg.x, memory_order_relaxed);
+                while (v < splits) v = atomic_load_explicit(cnt + tg.x, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst);
+            const uint h0 = hgi * DS_SGMM_GRP;
+            for (uint j = j0; j < DS_SGMM_GRP; j += nt)
+                ds_attn_sgmm_merge_part(parts, sink, out, pos_rt, cs, a, rr, h0 + j, sg, lane);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u && lane == 0u) {
+                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst);
+                const uint d = atomic_fetch_add_explicit(cnt + groups + tg.x, 1u, memory_order_relaxed);
+                if (d == nt - 1u) {
+                    atomic_store_explicit(cnt + tg.x, 0u, memory_order_relaxed);
+                    atomic_store_explicit(cnt + groups + tg.x, 0u, memory_order_relaxed);
+                }
+            }
+        }
+    }
 }
 
 [[kernel, max_total_threads_per_threadgroup(32)]]

@@ -3506,7 +3506,7 @@ TEST(op_vocabulary) {
         "relu2_clamped_quant_fp8", "relu2_clamped_had_quant_i8g",
         "wres_read_had_quant_i8g", "gdp_gate_norm_had_quant_i8g",
         /* The GEMMs and the gather over llama.cpp's native blocks (a GGUF's own block types). */
-        "gemm_nt_ggml", "gemm_nt_ggml2", "gemm_nt_ggml8", "moe_gemm_ggml", "logits_gemm_ggml",
+        "gemm_nt_ggml", "gemm_nt_ggml2", "gemm_nt_ggml8", "gemm_nt_ggml_rope", "gemm_nt_ggml_gated", "moe_gemm_ggml", "logits_gemm_ggml",
         "embed_lookup_ggml",
         /* ERNIE-5.5 HCA & VHA ops. */
         "vha_postmix", "vha_postmix_partial", "vha_postmix_finish", "hca_compress", "hca_attn",
@@ -16100,6 +16100,10 @@ std::vector<Geo> geometries() {
                                      .s("type", "q8_0").s("dtype", "bf16")),
         G("gemm_nt_ggml8", "M", 3, a.i("M", R).i("N", 5).i("K", 64)
                                      .s("type", "q8_0").s("dtype", "bf16")),
+        G("gemm_nt_ggml_rope", "M", 3, a.i("M", R).i("N", 8).i("K", 64).i("rot", 4).i("off", 0)
+                                         .i("head_dim", 4).s("type", "q8_0").s("dtype", "bf16")),
+        G("gemm_nt_ggml_gated", "M", 3, a.i("M", R).i("N", 8).i("K", 64).d("limit", 4.0)
+                                          .s("type", "q8_0").s("dtype", "bf16")),
         G("gemm_nt_bias", "M", 3, a.i("M", R).i("N", 20).i("K", 40).s("dtype", "f32")),
         G("gemm_nt_q", "M", 3, a.i("M", R).i("N", 20).i("K", 256).i("group", 128).s("dtype", "fp8a8")),
         G("gemm_nt_q_bias", "M", 3, a.i("M", R).i("N", 20).i("K", 256).i("group", 128)
@@ -16174,6 +16178,10 @@ std::vector<Geo> geometries() {
                                      .s("type", "q8_0").s("dtype", "bf16")),
         G("gemm_nt_ggml8", "M", 3, a.i("M", R).i("N", 5).i("K", 64)
                                      .s("type", "q8_0").s("dtype", "bf16")),
+        G("gemm_nt_ggml_rope", "M", 3, a.i("M", R).i("N", 8).i("K", 64).i("rot", 4).i("off", 0)
+                                         .i("head_dim", 4).s("type", "q8_0").s("dtype", "bf16")),
+        G("gemm_nt_ggml_gated", "M", 3, a.i("M", R).i("N", 8).i("K", 64).d("limit", 4.0)
+                                          .s("type", "q8_0").s("dtype", "bf16")),
         G("stream_gate_add", "M", 3, a.i("M", R).i("n", 8).i("hc", 4).d("eps", 1e-6).d("gate_eps", 1e-6)
                                      .s("dtype", "bf16")),
         G("ds41_rope_rows", "M", 3, a.i("M", R).i("n_head", 2).i("head_dim", 12).i("rot", 8).i("off", 4)

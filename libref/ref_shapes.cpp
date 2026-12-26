@@ -1933,8 +1933,12 @@ SHAPE_FN(softmax_pool) {
 SHAPE_FN(attn_sparse_sink) {
     const int64_t M = G("M"), H = G("heads"), Dm = G("dim"), win = G("window"), ratio = G("ratio");
     const int64_t topk = G("topk");
+    const int64_t o_rot = GD("o_rope_rot", 0), o_off = GD("o_rope_off", 0),
+                  o_blk = GD("o_rope_block", 0);
     if (M <= 0 || H < 1 || Dm < 2 || win < 1 || ratio < 0 ||
-        (ratio > 0 && (topk < 1 || Dm % ratio)))
+        (ratio > 0 && (topk < 1 || Dm % ratio)) ||
+        o_rot < 0 || (o_rot > 0 && (M > 8 || o_rot < 2 || (o_rot & 1) || o_off < 0 ||
+                                    o_off + o_rot > Dm || o_blk != 32)))
         return RAD_E_UNSUPPORTED;
     const uint32_t D = act_dt(p, n_p);
     /* latent_format: an E4M3 entry is its rad_kv_fp8.h bytes */
@@ -1954,6 +1958,8 @@ SHAPE_FN(attn_sparse_sink) {
         o.skip(); o.skip(); o.skip();
     }
     o.idx({ M }, M).t_idx({ 2 }, M, -1, (uint32_t)RAD_OPD_F_IDX_CU).f32({ H }).t(D, { M, H * Dm });
+    if (o_rot > 0) { o.f32({ M, o_rot }); o.skip(); }
+    else { o.skip(); o.skip(); }
     return o.finish("attn_sparse_sink", operand, out);
 }
 
@@ -2045,6 +2051,28 @@ SHAPE_FN(gemm_nt_ggml8) {
     Opd o;
     o.t_n(D, { M, K }, 8).t_n((uint32_t)RAD_F32, { N, K }, 8).t_n(D, { M, N }, 8);
     return o.finish("gemm_nt_ggml8", operand, out);
+}
+SHAPE_FN(gemm_nt_ggml_rope) {
+    const RadParam* t = rad_param_find(p, n_p, "type");
+    const int64_t blk = ref_ggml_block(t && t->kind == RAD_P_STR ? t->sval : nullptr);
+    const int64_t M = G("M"), N = G("N"), K = G("K");
+    const int64_t rot = G("rot"), off = G("off"), hd = G("head_dim");
+    if (blk <= 0 || M < 2 || M > 6 || N <= 0 || K <= 0 || K % blk || rot < 2 || (rot & 1) ||
+        off < 0 || (off & 1) || off + rot > hd || hd <= 0 || N % hd)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M, K }).f32({ N, K }).f32({ M, rot }).idx({ M }, M).t(D, { M, N })
+        .finish("gemm_nt_ggml_rope", operand, out);
+}
+SHAPE_FN(gemm_nt_ggml_gated) {
+    const RadParam* t = rad_param_find(p, n_p, "type");
+    const int64_t blk = ref_ggml_block(t && t->kind == RAD_P_STR ? t->sval : nullptr);
+    const int64_t M = G("M"), N = G("N"), K = G("K");
+    if (blk <= 0 || M < 2 || M > 6 || N < 2 || (N & 1) || K <= 0 || K % blk)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M, K }).f32({ N, K }).t(D, { M, N / 2 })
+        .finish("gemm_nt_ggml_gated", operand, out);
 }
 #endif
 
