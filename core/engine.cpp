@@ -1837,6 +1837,13 @@ int Engine::step_loop() {
         return fail_loop(RAD_E_UNSUPPORTED);
     }
     const bool t_on = (int)log_level() >= (int)Log::Debug;
+    /* RADIANCE_STEP_TIMING=1: one line a step with its phase breakdown (the phases sum to the
+     * step; overhead from logging is outside the marks). */
+    static const bool step_timing = [] {
+        const char* v = std::getenv("RADIANCE_STEP_TIMING");
+        return v && *v && *v != '0';
+    }();
+    const bool ph_on = t_on || step_timing;
     /* The next step's forward pass when already issued behind the previous step, before its
      * readback (Scheduler::step_next). */
     const RadBatch* ahead = nullptr;
@@ -1975,7 +1982,7 @@ int Engine::step_loop() {
             continue;
         }
         idle = 0;
-        if (t_on) phase_mark(PH_PLAN);
+        if (ph_on) phase_mark(PH_PLAN);
 
         clear_fresh_states();
 
@@ -2035,14 +2042,14 @@ int Engine::step_loop() {
                 }
                 rq->speculation_fixed = ranks_[0]->sampler.speculation_fixed(rq->id);
             }
-            if (t_on) phase_mark(PH_BEGIN);
+            if (ph_on) phase_mark(PH_BEGIN);
             for (auto& rk : ranks_) {
                 const int s = rk->sampler.build_step(so.reqs, b->step);
                 if (s < 0) { RAD_ERR("sampler build_step: %s", rad_strerror(s)); return s; }
                 /* A request the sampler could not serve is cancelled; the step goes on. */
                 for (uint64_t id : rk->sampler.take_failed()) cancel.push_back(id);
             }
-            if (t_on) phase_mark(PH_BUILD);
+            if (ph_on) phase_mark(PH_BUILD);
         }
         return RAD_OK;
         };
@@ -2123,7 +2130,7 @@ int Engine::step_loop() {
 
         /* Host time before the release, with the device idle; time between the two arrivals is
          * the ranks enqueueing. The split separates host-bound from device-bound steps. */
-        if (t_on) phase_mark(PH_PRE);
+        if (ph_on) phase_mark(PH_PRE);
 
         /* Acquire the per-card step gate before launching GPU work: exclusive for TP>=2 (so two
          * TP>=2 engines never enter cross-GPU spin-wait all-reduce kernels simultaneously), shared
@@ -2175,7 +2182,7 @@ int Engine::step_loop() {
             barrier_->arrive_and_wait();
             barrier_->arrive_and_wait();
         }
-        if (t_on) phase_mark(PH_RANKS);
+        if (ph_on) phase_mark(PH_RANKS);
 
         /* Deferred out of the staging, where the rank threads were reading the scheduler. */
         for (uint64_t id : cancel) sched_.cancel(id);
@@ -2200,13 +2207,14 @@ int Engine::step_loop() {
             if (ss < 0) return fail_loop(ss);
         }
 
-        if (t_on) phase_mark(PH_SAVE);
+        if (ph_on) phase_mark(PH_SAVE);
         /* Queue the drafter's passes behind the step before waiting: the card computes acceptance
          * itself and every pass reads it there (sched/advance.h), so one wait covers the whole
          * step. */
         st = block_drafting() ? issue_block_drafter(b->step, so)
                               : issue_serial_drafter(b->step, so);
         if (st < 0) return fail_loop(st);
+        if (ph_on) phase_mark(PH_DRAFT_ISSUE);
         /* Behind the step's last resolve and before its end event, so collect_step's wait covers it. */
         st = stream_probe_issue(b);
         if (st < 0) return fail_loop(st);
@@ -2240,6 +2248,7 @@ int Engine::step_loop() {
             st = issue_ahead(&ahead);
             if (st < 0) return fail_loop(st);
         }
+        if (ph_on) phase_mark(PH_AHEAD);
         st = embedding_ ? collect_pooled(b, so) : collect_step(b, so);
         /* Release tp_lock only once every rank's GPU work for this step has actually drained.
          * Non-final prefill chunks (so.n_rows <= 0) skip waiting in collect_step(), and early-ID
@@ -2257,7 +2266,7 @@ int Engine::step_loop() {
         /* The CPU tail (core/runtime/cputail.h): merges that ran past the watchdog (the card
          * recomputed them, the output is correct) and the switch-off, logged. */
         for (auto& rk : ranks_) rk->ctx.ct_poll();
-        if (t_on) phase_mark(PH_COLLECT);
+        if (ph_on) phase_mark(PH_COLLECT);
         if (st < 0) return fail_loop(st);
         /* The step's sampler chain, verify op included, has returned: one line at the first
          * coupled verify that actually completed. */
@@ -2355,7 +2364,7 @@ int Engine::step_loop() {
             tgate_pid_rows_.push_back(row);
         }
         st = sched_.commit(res);
-        if (t_on) phase_mark(PH_COMMIT);
+        if (ph_on) phase_mark(PH_COMMIT);
         if (st < 0) { RAD_ERR("commit: %s", rad_strerror(st)); return fail_loop(st); }
         /* With the ids read ahead of the drafter's passes, the commit streamed the tokens while
          * the card ran them. Wait for the passes now, before reading stream_ctl_p_ (copied behind
@@ -2400,6 +2409,7 @@ int Engine::step_loop() {
          * immediately for a kind that is not its own. */
         st = block_drafting() ? finish_block_drafter(so) : finish_serial_drafter(so);
         if (st < 0) return fail_loop(st);
+        if (ph_on) phase_mark(PH_FINISH);
         /* --draft-depth-load: the step's time and tokens, for the rule's rate and prices. */
         if (depth_load_on_) depth_step_note(b, so);
         /* The step ends here, after its draft rounds, so step timing includes them
@@ -2436,21 +2446,42 @@ int Engine::step_loop() {
         drain_completed();
         sched_.publish(/*idle=*/false);
 
-        /* One line every 128 steps; the phases sum to the step. `ranks` is the enqueue; device time
-         * shows up in `collect`, the step's only host synchronisation. */
-        if (t_on) {
-            phase_mark(PH_DRAFT);
+        /* One line every 128 steps (or every step with RADIANCE_STEP_TIMING=1); the phases sum to
+         * the step. `ranks` is the enqueue; device time shows up in `collect` and `finish`, the
+         * host synchronisations. */
+        if (ph_on) {
+            phase_mark(PH_TAIL);
+            if (step_timing) {
+                double tot = 0;
+                for (int i = 0; i < PH_N; ++i) tot += phase_us_[i];
+                RAD_INFO("step %d %s%s n_tok=%lld n_seq=%lld timing: %.2f ms = plan %.2f begin "
+                         "%.2f build %.2f pre %.2f ranks %.2f save %.2f draft %.2f ahead %.2f "
+                         "collect %.2f commit %.2f finish %.2f tail %.2f",
+                         b->step, issued ? "ahead " : "",
+                         b->phase == RAD_PHASE_DECODE ? "decode" : "other",
+                         (long long)b->n_tok, (long long)b->n_seq, tot / 1000.0,
+                         phase_us_[PH_PLAN] / 1000.0, phase_us_[PH_BEGIN] / 1000.0,
+                         phase_us_[PH_BUILD] / 1000.0, phase_us_[PH_PRE] / 1000.0,
+                         phase_us_[PH_RANKS] / 1000.0, phase_us_[PH_SAVE] / 1000.0,
+                         phase_us_[PH_DRAFT_ISSUE] / 1000.0, phase_us_[PH_AHEAD] / 1000.0,
+                         phase_us_[PH_COLLECT] / 1000.0, phase_us_[PH_COMMIT] / 1000.0,
+                         phase_us_[PH_FINISH] / 1000.0, phase_us_[PH_TAIL] / 1000.0);
+                for (int i = 0; i < PH_N; ++i) phase_us_[i] = 0;
+                phase_n_ = 0;
+            }
             if (++phase_n_ == 128) {
                 double tot = 0;
                 for (int i = 0; i < PH_N; ++i) tot += phase_us_[i];
                 RAD_DEBUG("step %s: %.2f ms = plan %.2f begin %.2f build %.2f pre %.2f "
-                          "ranks %.2f save %.2f collect %.2f commit %.2f draft %.2f (mean/128)",
+                          "ranks %.2f save %.2f draft %.2f ahead %.2f collect %.2f commit %.2f "
+                          "finish %.2f tail %.2f (mean/128)",
                           b->phase == RAD_PHASE_DECODE ? "decode" : "other", tot / 128000.0,
                           phase_us_[PH_PLAN] / 128000.0,  phase_us_[PH_BEGIN] / 128000.0,
                           phase_us_[PH_BUILD] / 128000.0, phase_us_[PH_PRE] / 128000.0,
                           phase_us_[PH_RANKS] / 128000.0, phase_us_[PH_SAVE] / 128000.0,
+                          phase_us_[PH_DRAFT_ISSUE] / 128000.0, phase_us_[PH_AHEAD] / 128000.0,
                           phase_us_[PH_COLLECT] / 128000.0, phase_us_[PH_COMMIT] / 128000.0,
-                          phase_us_[PH_DRAFT] / 128000.0);
+                          phase_us_[PH_FINISH] / 128000.0, phase_us_[PH_TAIL] / 128000.0);
                 for (int i = 0; i < PH_N; ++i) phase_us_[i] = 0;
                 phase_n_ = 0;
             }
