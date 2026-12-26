@@ -129,7 +129,7 @@ struct WalkA {
 enum { P_SCORE, P_CAND, P_TOPK, P_ATTN, P_ATTN_S, P_ATTN_MH, P_ATTN_MH8, P_ROPE, P_ROPE_RT, P_POOL, P_COLLAPSE, P_MIX,
        P_NORM, P_QUANT, P_POST, P_POSTN, P_WALK, P_TOKMAP, P_GATE, P_QRT, P_ENTB, P_ENTF, P_RTR,
        P_VIT, P_PACK, P_SPAN, P_EMB, P_SWIGLU, P_MIX_PART, P_MIX_PART_Q, P_MIX_FIN, P_MIX2,
-       P_MIX_QF, P_CNORM, P_PCN_MIX, P_PCN_MIX_QF, P_NRR, P_NRS, P_TOPK_PART, P_TOPK_MERGE, P_COUNT };
+       P_MIX_QF, P_CNORM, P_PCN_MIX, P_PCN_MIX_QF, P_NRR, P_NRS, P_TOPK_PART, P_TOPK_MERGE, P_SCORE_Q4, P_COUNT };
 static const char* const kPipeNames[P_COUNT] = {
     "ds_index_score", "ds_index_candidates", "ds_index_topk", "ds_attn_sparse_sink",
     "ds_attn_sparse_sink_768", "ds_attn_sparse_sink_mh4_768", "ds_attn_sparse_sink_mh8_640", "ds_rope_rows", "ds_rope_rows_roundtrip", "ds_softmax_pool",
@@ -143,7 +143,7 @@ static const char* const kPipeNames[P_COUNT] = {
     "ds_pcn_mix",
     "ds_pcn_mix_qf",
     "ds_norm_rope_rows_roundtrip", "ds_norm_rope_store",
-    "ds_index_topk_part", "ds_index_topk_merge",
+    "ds_index_topk_part", "ds_index_topk_merge", "ds_index_score_q4",
 };
 
 static id<MTLLibrary> g_lib = nil;
@@ -357,6 +357,17 @@ static int index_score_parts_cap() {
     return cap;
 }
 
+/* Slice 142: the prefill H=32 lf8 score kernel with uint4 q / uint2 key loads (bit-exact, row
+ * bench 1.25x at the 130k chunk M=256). RADIANCE_INDEX_SCORE_Q4=0 restores slice 101's kernel
+ * (the same-binary A/B arm and rollback). Read once, like RADIANCE_ATTN_KW. */
+static bool index_score_q4_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_INDEX_SCORE_Q4");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    return on;
+}
+
 int index_score_m(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 7 || !a->t) return RAD_E_INVAL;
     const RadTensor *q = r4d_opt(a, 0), *w = r4d_opt(a, 1), *kc = r4d_opt(a, 2),
@@ -423,14 +434,22 @@ int index_score_m(const RadArgs* a, RadStream s) {
      * contexts do not pay more setup than work. */
     const uint32_t M = (uint32_t)sc->shape[0];
     const int cap = index_score_parts_cap();
-    const int want = M > 0 ? (int)(2048 / M) : 1;
-    const int cols = (int)(sc->shape[1] / 64);
+    int want = M > 0 ? (int)(2048 / M) : 1;
+    int cols = (int)(sc->shape[1] / 64);
+    /* Slice 142: long-context prefill M=256 runs 2048 threadgroups at the old cap (25 waves on
+     * 80 cores), so the tail wave leaves cores idle; give the long reach more grid.y parts (same
+     * columns one part each, bit-equal) while every part keeps >= 256 columns. 22k rows (C < 32k)
+     * and decode stay on the slice-129 parts. */
+    if (index_score_q4_on() && M >= 64 && sc->shape[1] >= 32768) {
+        want = (int)(8192 / M);
+        cols = (int)(sc->shape[1] / 256);
+    }
     int parts = want < cap ? want : cap;
     if (parts > cols) parts = cols;
     if (parts < 1) parts = 1;
     args.parts = parts;
-    return mrun(P_SCORE, "index_score", s, bufs, offs, 7, &args, sizeof args, true, M,
-                (uint32_t)parts, 256);
+    return mrun(index_score_q4_on() ? P_SCORE_Q4 : P_SCORE, "index_score", s, bufs, offs, 7, &args,
+                sizeof args, true, M, (uint32_t)parts, 256);
 }
 
 /* ---------------------------------------------------------------- index_candidates */

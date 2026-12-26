@@ -40,3 +40,26 @@ regressing the 22k row. Report exact family table at 130k before/after.**
 - Shared tree `~/ai/src/radiance-mac`; worktree `.worktrees/night/142-longctx-prefill`. Gate
   command and traps: `~/.hermes/skills/software-development/harbor-gate-workflow/references/mac-harness.md`.
 - Commit as baKon <mike.ski83@gmail.com>; push `GIT_ASKPASS=$HOME/.config/codeberg/git-askpass.sh GIT_TERMINAL_PROMPT=0 git push -u fork night/142-longctx-prefill`.
+
+## Result
+
+**Result:** at 130k tokens the 21-chunk prefill (`:8020` quiet, `--profile-ops`, spec ON, prompt
+`130 099` pt) is 73 677.7 ms device sum with **`index_score` 19 700.4 ms (26.7 %)** the growth
+term: per chunk 191 → 1 780 ms linear in live compressed reach (6 indexer layers × 24 row_part
+runs of 256 rows), while `moe_gemm_ggml` 831–854, `attn_sparse_sink` 427–444, `gemm_nt_ggml`
+382–386, `gemm_nt_f32` 196, `mhc_mix` 124 ms/chunk stay flat (`index_topk` 1 125.0 ms,
+`index_candidates` 259.0 ms total). Landed **`ds_index_score_q4`** (H=32 lf8 fast path: aligned
+`threadgroup uint4 q4[512]` read as one 128-bit q load per 4 `i` = 4× fewer q loads, key read as
+one `uint2` per 4 `i` instead of 8 byte loads; bit-exact, row bench diff 0) + long-reach grid.y
+headroom (`M >= 64`, live `C >= 32768`: `parts = min(128, 8192/M, C/256)`, M=256 → 32 vs 8).
+**130k `index_score` 19 700.4 → 15 512.2 ms (−21.3 %; 4-chunk window 16–19 6 590.8 → 5 171.4
+−21.5 %, per chunk −19.7…−21.8 %), prefill pos sum 73 677.7 → 69 756.4 (−5.3 %), profiled
+`prompt_ms` 75 315.1 → 71 379.7 (−5.2 %)**; unprofiled `prompt_ms`: 22k **13 057.8 → 12 929.6
+(−0.98 %, no regression)**, 130k **73 367.8 → 68 993.6 (−5.96 %)**, 175k **109 438.9 → 101 571.8
+(−7.19 %)**; spec-OFF 22k 10 590.7 → 10 472.8 (−1.11 %) with content md5 `7e6de7fe…`
+byte-identical. Rollback **`RADIANCE_INDEX_SCORE_Q4=0`** (old kernel + old parts). Kbench floors
+unchanged: rows_ggml 22/22, rec78 40/40, rec91c_m3 56/56, rec91c_attn 144/144, rec74 29/30
+pre-existing + index 10/10 exact 0.000 both arms, rec93b 16/16, rec97 4/4, rec113 8/8, rec116
+8/8, rec121 8/8, rec140 12/12, rec141 14/14. Gate **`2fcc1384e1045fc4` PASS** on working tree
+(host 202/202 after ccache `__FILE__` trap fix, build-mac, smoke-mac ok). Report
+`docs/reports/142-longctx-prefill.md`; fork `night/142-longctx-prefill`; no merge.

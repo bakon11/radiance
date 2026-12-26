@@ -339,6 +339,170 @@ struct DsScoreA {
     }
 }
 
+[[kernel]] void ds_index_score_q4(device const ushort* q [[buffer(0)]], device const ushort* w [[buffer(1)]],
+                               device const ushort* kc [[buffer(2)]], device const int* bt [[buffer(3)]],
+                               device const int* pos [[buffer(4)]], device const int* cu [[buffer(5)]],
+                               device float* sc [[buffer(6)]], constant DsScoreA* a [[buffer(7)]],
+                               uint2 row [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+    const long m = (long)row.x;
+    if (m >= a->M) return;
+    const long what = a->C;
+    const long reach = (m < a->Mv) ? (((long)pos[m * a->ps] + 1) / a->ratio) : 0;
+    const long limit = reach < what ? reach : what;
+    /* A decode row splits its reach over a->parts threadgroups (grid.y): every column is
+     * written by one part, so the score is the single-group kernel's bit for bit. */
+    const int parts = a->parts > 0 ? a->parts : 1;
+    const long chunk = (limit + parts - 1) / parts;
+    const long jbeg = (long)row.y * chunk;
+    const long jend = jbeg + chunk < limit ? jbeg + chunk : limit;
+    device float* srow = sc + m * a->sr;
+    threadgroup uint4 q4[512];
+    threadgroup float e4[256];
+    threadgroup float wh[32];
+    if (m < a->Mv && limit > 0) {
+        const int s = ds_seq_of_row(cu, a->cs, a->S, a->row0 + m);
+        if (a->H == 32 && a->kf8 != 0) {
+            const device u32* qrow = (const device u32*)(q + m * a->qr);
+            threadgroup u32* qsu = (threadgroup u32*)q4;
+            for (int i = (int)tid; i < 2048; i += 256) qsu[i] = qrow[i];
+            e4[tid] = ds_e4m3(tid);
+            if (tid < 32) {
+                const device ushort* wrow = w + m * a->wr;
+                wh[tid] = ds_round_bf16(ds_bf(wrow[(long)tid * a->wc]) * a->wscale);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (long j = jbeg + (long)tid; j < jend; j += 256) {
+                const long col = (j * a->ratio) / a->cbs;
+                device const ushort* kp = nullptr;
+                if (col < a->nbt) {
+                    const long blk = bt[(long)s * a->btr + col * a->btc];
+                    if (blk >= 0 && blk < a->nblk) {
+                        const long off = (blk * a->cbs + (j * a->ratio) % a->cbs) * (long)a->slot;
+                        kp = (const device ushort*)((const device uchar*)kc + off);
+                    }
+                }
+                if (!kp) { srow[j * a->scs] = -INFINITY; continue; }
+                const device uchar* b = (const device uchar*)kp;
+                const u32 s4 = ((const device u32*)(b + 128))[0];
+                float d[32];
+#pragma unroll
+                for (int e = 0; e < 32; ++e) d[e] = 0.0f;
+                /* Slice 142: 16-byte aligned q per head is read as one uint4 per 4 i (128-bit
+                 * threadgroup load, 4x fewer q loads), and the key's 8 dims per i0 group come as
+                 * one uint2 instead of 8 byte loads. Same fma operands and per-d order: bit-exact. */
+                for (int i0 = 0; i0 < 64; i0 += 4) {
+                    const uint2 kw = ((const device uint2*)(b + 2 * i0))[0];
+                    const float scv = ds_ue8m0(s4 >> (8 * (i0 >> 4)));
+                    const float k0a = e4[kw.x & 255u] * scv;
+                    const float k1a = e4[(kw.x >> 8) & 255u] * scv;
+                    const float k0b = e4[(kw.x >> 16) & 255u] * scv;
+                    const float k1b = e4[(kw.x >> 24) & 255u] * scv;
+                    const float k0c = e4[kw.y & 255u] * scv;
+                    const float k1c = e4[(kw.y >> 8) & 255u] * scv;
+                    const float k0d = e4[(kw.y >> 16) & 255u] * scv;
+                    const float k1d = e4[(kw.y >> 24) & 255u] * scv;
+#pragma unroll
+                    for (int e = 0; e < 32; ++e) {
+                        const uint4 qv = q4[e * 16 + (i0 >> 2)];
+                        d[e] = fma(ds_bf_lo(qv.x), k0a, d[e]);
+                        d[e] = fma(ds_bf_hi(qv.x), k1a, d[e]);
+                        d[e] = fma(ds_bf_lo(qv.y), k0b, d[e]);
+                        d[e] = fma(ds_bf_hi(qv.y), k1b, d[e]);
+                        d[e] = fma(ds_bf_lo(qv.z), k0c, d[e]);
+                        d[e] = fma(ds_bf_hi(qv.z), k1c, d[e]);
+                        d[e] = fma(ds_bf_lo(qv.w), k0d, d[e]);
+                        d[e] = fma(ds_bf_hi(qv.w), k1d, d[e]);
+                    }
+                }
+                float acc = 0.0f;
+#pragma unroll
+                for (int e = 0; e < 32; ++e) {
+                    const float dot = ds_round_bf16(d[e]);
+                    const float c = ds_round_bf16((dot < 0.0f ? 0.0f : dot) * wh[e]);
+                    acc = acc + c;
+                }
+                srow[j * a->scs] = ds_round_bf16(acc);
+            }
+        } else {
+            for (long j = jbeg + (long)tid; j < jend; j += 256) {
+                const long col = (j * a->ratio) / a->cbs;
+                device const ushort* kp = nullptr;
+                if (col < a->nbt) {
+                    const long blk = bt[(long)s * a->btr + col * a->btc];
+                    if (blk >= 0 && blk < a->nblk) {
+                        const long off = (blk * a->cbs + (j * a->ratio) % a->cbs) * (long)a->slot;
+                        kp = a->kf8 ? (const device ushort*)((const device uchar*)kc + off) : kc + off;
+                    }
+                }
+                if (!kp) { srow[j * a->scs] = -INFINITY; continue; }
+                float k[128];
+                if (a->kf8) {
+                    const device uchar* b = (const device uchar*)kp;
+                    const u32 s4 = ((const device u32*)(b + 128))[0];
+                    for (int c = 0; c < 8; ++c) {
+                        const uint4 v = ((const device uint4*)(b + c * 16))[0];
+                        const float scv = ds_ue8m0(s4 >> (8 * (c >> 1)));
+                        const u32 cw[4] = { v.x, v.y, v.z, v.w };
+                        for (int e = 0; e < 4; ++e) {
+                            const float2 lo = float2(ds_e4m3(cw[e] & 0xffu), ds_e4m3((cw[e] >> 8) & 0xffu));
+                            const float2 hi = float2(ds_e4m3((cw[e] >> 16) & 0xffu), ds_e4m3((cw[e] >> 24) & 0xffu));
+                            k[c * 16 + e * 4 + 0] = lo.x * scv; k[c * 16 + e * 4 + 1] = lo.y * scv;
+                            k[c * 16 + e * 4 + 2] = hi.x * scv; k[c * 16 + e * 4 + 3] = hi.y * scv;
+                        }
+                    }
+                } else {
+                    for (int c = 0; c < 16; ++c) {
+                        const uint4 v = ((const device uint4*)(kp + c * 8))[0];
+                        k[c * 8 + 0] = ds_bf_lo(v.x); k[c * 8 + 1] = ds_bf_hi(v.x);
+                        k[c * 8 + 2] = ds_bf_lo(v.y); k[c * 8 + 3] = ds_bf_hi(v.y);
+                        k[c * 8 + 4] = ds_bf_lo(v.z); k[c * 8 + 5] = ds_bf_hi(v.z);
+                        k[c * 8 + 6] = ds_bf_lo(v.w); k[c * 8 + 7] = ds_bf_hi(v.w);
+                    }
+                }
+                const device u32* qrow = (const device u32*)(q + m * a->qr);
+                const device ushort* wrow = w + m * a->wr;
+                float acc = 0.0f;
+                for (int h = 0; h < a->H; ++h) {
+                    const device u32* qh = qrow + (long)h * 64;
+                    float d = 0.0f;
+                    for (int i = 0; i < 64; ++i) {
+                        const u32 qw = qh[i];
+                        d = fma(ds_bf_lo(qw), k[2 * i], d);
+                        d = fma(ds_bf_hi(qw), k[2 * i + 1], d);
+                    }
+                    const float dot = ds_round_bf16(d);
+                    const float whh = ds_round_bf16(ds_bf(wrow[(long)h * a->wc]) * a->wscale);
+                    const float c = ds_round_bf16((dot < 0.0f ? 0.0f : dot) * whh);
+                    acc = acc + c;
+                }
+                srow[j * a->scs] = ds_round_bf16(acc);
+            }
+        }
+    }
+    /* every column >= reach is -inf; vectorised when the row is contiguous (the score plane is a live width in a cmax-stride plane) */
+    if (row.y == 0u && limit < what) {
+        if (a->scs == 1) {
+            const long e0 = m * a->sr;
+            const long aligned = (4L - ((e0 + limit) & 3L)) & 3L;
+            const long start = limit + aligned < what ? limit + aligned : what;
+            if ((long)tid < start - limit) srow[limit + (long)tid] = -INFINITY;
+            if (start < what) {
+                const long nvec = (what - start) >> 2;
+                for (long v = (long)tid; v < nvec; v += 256) {
+                    device float4* p4 = (device float4*)(srow + start + 4L * v);
+                    p4->x = -INFINITY; p4->y = -INFINITY; p4->z = -INFINITY; p4->w = -INFINITY;
+                }
+                const long done = start + 4L * nvec;
+                if ((long)tid < what - done) srow[done + (long)tid] = -INFINITY;
+            }
+        } else {
+            for (long j = limit + (long)tid; j < what; j += 256) srow[j * a->scs] = -INFINITY;
+        }
+    }
+}
+
+
 /* ===================================================== index_candidates (one thread a row) */
 struct DsCandA {
     long sr, scs, ps, kr, kcs;
