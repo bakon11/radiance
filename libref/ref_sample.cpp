@@ -419,19 +419,34 @@ int ref_sample_topk(const RadArgs* a, RadStream) {
         const int64_t ib = rowoff(ci, m, n_cand), is = laststride(ci);
         const int64_t vb = rowoff(cv, m, n_cand), vs = laststride(cv);
         const int64_t pb = pp ? rowoff(pp, m, 2 * n_cand) : 0, ps = pp ? laststride(pp) : 0;
-        float pv = INFINITY;
-        int64_t pi = -1;
+        /* One pass keeps the same sorted k-set the repeated topk_next selected (descending value,
+         * ties to the lower index, NaN skipped), in O(n_vocab + inserts*k) instead of O(k*n_vocab). */
+        std::vector<float> tv((size_t)k);
+        std::vector<int64_t> ti((size_t)k);
+        int64_t cnt = 0;
+        if (k > 0) {
+            for (int64_t i = 0; i < n_vocab; ++i) {
+                const float x = ld_dt(lg->dtype, lg->data, lb + i * ls);
+                if (std::isnan(x)) continue;
+                if (cnt >= k && !(x > tv[(size_t)k - 1])) continue;
+                int64_t j = cnt < k ? cnt++ : k - 1;
+                while (j > 0 && x > tv[(size_t)j - 1]) {
+                    tv[(size_t)j] = tv[(size_t)j - 1]; ti[(size_t)j] = ti[(size_t)j - 1]; --j;
+                }
+                tv[(size_t)j] = x; ti[(size_t)j] = i;
+            }
+        }
         for (int64_t r = 0; r < n_cand; ++r) {
-            const bool ok = r < k && topk_next(lg, lb, ls, n_vocab, &pv, &pi);
-            st_int(ci->dtype, ci->data, ib + r * is, ok ? pi : -1);
-            stt(cv, vb + r * vs, ok ? pv : -INFINITY);
+            const bool ok = r < cnt;
+            st_int(ci->dtype, ci->data, ib + r * is, ok ? ti[(size_t)r] : -1);
+            stt(cv, vb + r * vs, ok ? tv[(size_t)r] : -INFINITY);
             if (!pp) continue;
             /* 0xffffffff is the hole (a negative signed id to the merge, -1 in cand_idx). */
             uint32_t bits;
-            const float val = ok ? pv : -INFINITY;
+            const float val = ok ? tv[(size_t)r] : -INFINITY;
             std::memcpy(&bits, &val, 4);
             st_int(pp->dtype, pp->data, pb + (2 * r) * ps,
-                   ok ? (int64_t)(pi + voff) : (int64_t)0xffffffffu);
+                   ok ? (int64_t)(ti[(size_t)r] + voff) : (int64_t)0xffffffffu);
             st_int(pp->dtype, pp->data, pb + (2 * r + 1) * ps, (int64_t)bits);
         }
     }

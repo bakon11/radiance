@@ -28,6 +28,7 @@ static inline float ds77_wave_sum(float v) {
 
 struct DsDenseGemm {
     long x_ld, w_ld, y_ld, M, N, K, ng;
+    long xoff, woff, yoff;    /* byte offsets of the bound bases: a setBuffer:offset: above a few GiB costs seconds */
     int yf32;
 };
 struct DsDenseNorm {
@@ -44,6 +45,9 @@ struct DsArgmaxA { long ld, n, tp, M; };
 template <int MT, bool GUARD, typename WT>
 static inline void ds_gemm_nt_body(const device ushort* x, const device WT* w, device void* y,
                                    constant DsDenseGemm* a, uint2 grp, uint tid) {
+    x = (const device ushort*)((const device uchar*)x + a->xoff);
+    w = (const device WT*)((const device uchar*)w + a->woff);
+    y = (device void*)((device uchar*)y + a->yoff);
     const long n = (long)grp.x * 4 + (long)(tid >> 5);
     if (n >= a->N) return;
     const long m0 = GUARD ? (long)grp.y * MT : 0;
@@ -106,6 +110,9 @@ static inline void ds_gemm_nt_body(const device ushort* x, const device WT* w, d
 template <typename WT, int MT, bool GUARD>
 static inline void ds_gn_c4_body(device const ushort* x, device const WT* w, device void* y,
                                  constant DsDenseGemm* a, uint2 grp, uint tid) {
+    x = (const device ushort*)((const device uchar*)x + a->xoff);
+    w = (const device WT*)((const device uchar*)w + a->woff);
+    y = (device void*)((device uchar*)y + a->yoff);
     const long n0 = (long)grp.x * 16 + (long)(tid >> 5) * 4;
     if (n0 >= a->N) return;
     const long m0 = (long)grp.y * MT;
