@@ -347,7 +347,7 @@ struct DsCandA {
 [[kernel]] void ds_index_candidates(device const float* sc [[buffer(0)]], device const int* pos [[buffer(1)]],
                                     device int* keep [[buffer(2)]], constant DsCandA* a [[buffer(3)]],
                                     uint row [[threadgroup_position_in_grid]],
-                                    uint t [[thread_index_in_threadgroup]]) {
+                                    uint t [[thread_position_in_threadgroup]]) {
     if (row >= (uint)a->M) return;
     const long m = (long)row;
     const long C = a->C, block = a->block;
