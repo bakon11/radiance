@@ -1,6 +1,6 @@
 # 139 — decode spec acceptance: depth/ngram A/B + the 29×37 slow-path probe (decode-parity plan lever #3, Slice C)
 
-**Status:** open · **Size:** M · **Base:** `mac/metal` @ `f6eef252` (138 merged) · **Branch:** `night/139-decode-spec`
+**Status:** done · **Size:** M · **Base:** `mac/metal` @ `f6eef252` (138 merged) · **Branch:** `night/139-decode-spec`
 
 ## What
 
@@ -37,3 +37,27 @@ spec-off 16.9; the 29×37 root cause stated or filed. Report exact numbers per r
 - Shared tree `~/ai/src/radiance-mac`; worktree `.worktrees/night/139-decode-spec`. Gate
   command and traps: `~/.hermes/skills/software-development/harbor-gate-workflow/references/mac-harness.md`.
 - Commit as baKon <mike.ski83@gmail.com>; push `GIT_ASKPASS=$HOME/.config/codeberg/git-askpass.sh GIT_TERMINAL_PROMPT=0 git push -u fork night/139-decode-spec`.
+
+## Result
+
+**Result:** no config change — `deploy/mac/mac-daily.yaml` stays adaptive + lawless 3. Baseline
+(six-row battery, 4 boots, `:8000` daily live 1 request throughout): **doc 49.67 tok/s
+[46.77–52.95] / 2.68 tok/step [2.51–2.91]** (doc content varies per boot: `abc8eae9`×2,
+`c1befef7`, `fff3a392`), **haiku 28.32 ≥ spec-off 16.9**, code 59.13, 17x23 78.83, hello 39.39.
+No knob adds +0.5 tok/step on doc: `draft-depth-lawless: 4` is the only doc/code gain (doc
+**51.19 tok/s / 3.03 tok/step**, +0.35 mean, +0.46 on one boot; code 62.51 / 3.56) but loses
+haiku 25.22, 17x23 71.47, hello 34.68 and is not a battery win; lawless 2 (doc 48.06 / 2.33),
+lawless 5 (42.73 / 2.72), `draft-hybrid: off` (48.84 / 2.61), `draft-window: adaptive` (43.53 /
+2.61), `draft-suffix: on` (no-op), lookup-only `spec-ngram: 5` (28.50 / 1.31) all lose doc;
+`dspark-walk: on` refused at startup on Metal (no `dflash_markov_greedy_f32` row). Spec-off
+fallback `draft-min-accept: 1.6` wins haiku **32.50** (+15 %) but gates doc at verify 2 (ewma
+1.25 vs 1.6) → doc **24.49 / 1.03**; `kAccWarm` 4 still gates doc at ewma 1.50 → doc 36.02,
+haiku 30.80; reverted, not landed. **29×37 is one prefill + one decode step** (`steps_total=2`;
+`ahead=1` is a flag on the decode step). The decode verify costs ~48 ms (M=4 lawless 3) and its
+host sync (`step_advance` / `Ctx::host_join` on unified Metal) lands either in the prefill's
+`issue_ahead` before first token (fast: pred_ms 9.0–9.4, prompt 294) or in the decode step's
+`issue_block_drafter` (slow: pred_ms 48.2–53.4, prompt 231–253); prompt+predicted unchanged
+(~280–307 ms) — 92b's 30.5 ms/step was `(73.35−12.36)/2` on that one step. Added env-gated
+per-step timer `RADIANCE_STEP_TIMING=1` (`core/engine.cpp/.h`) splitting `draft`/`ahead`/
+`finish`/`tail`; no behavior change. Report `docs/reports/139-decode-spec.md`; gate see below;
+fork `night/139-decode-spec`; no merge.
