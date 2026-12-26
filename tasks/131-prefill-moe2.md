@@ -33,8 +33,8 @@ Review fix `night/131-fix` (`131-fix`): the Status line above now states the mis
 len 98 vs `M2=0` md5 `8968a114` len 78, each same-arm repeatable 2/2; the flip is the known
 ≤1-ULP association-drift greedy re-baseline) and on current `mac/metal` `4176c766` (default
 knobs: 137 `q128` masks M2, both arms `8968a114` len 78; `Q128=0 HOT=0` isolates 131's knob,
-both arms `17b28504` len 98); report §6.1/§7. Fix gate **`1e91c697ab150d21` PASS** on the
-working tree (docs-only); fork `night/131-fix`; no merge.
+both arms `17b28504` len 98); report §6.1/§7. Fix gate **`6453bbce48b76541` PASS** on `b96d7dc0`
+(docs-only); fork `night/131-fix`; no merge.
 
 ## What
 

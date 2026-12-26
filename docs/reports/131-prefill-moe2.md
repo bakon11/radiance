@@ -175,6 +175,6 @@ arithmetic and both isolated arms land on `17b28504`.
   known ccache `__FILE__` trap: `text_test`/`quant_test`/`recipe_test` objects rebuilt with
   `CCACHE_DISABLE=1`; build-mac, smoke-mac). Final gate on this commit:
   **`b555fdd2195acb34` PASS** on `c39f081e` (27.9 s: build-host 202 tests, build-mac 5.1 s,
-  smoke-mac ok). 131-fix gate: **`1e91c697ab150d21` PASS** on the working tree (docs-only:
+  smoke-mac ok). 131-fix gate: **`6453bbce48b76541` PASS** on `b96d7dc0` (docs-only:
   build-host 202/202 after the same ccache `__FILE__` rebuild of the three objects, build-mac
-  5.7 s on the shared 131-tree build, smoke-mac `radiance-on-mac-ok`).
+  5.0 s on the shared 131-tree build, smoke-mac `radiance-on-mac-ok`).
