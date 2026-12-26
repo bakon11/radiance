@@ -1181,11 +1181,11 @@ private:
      * snapshot after collect_step's wait, so it reports a finished verify, not an enqueue. */
     void couple_verify_evidence(int step);
 
-    /* Step-time attribution, Debug only (see the barrier in step_loop): time per scheduler phase.
-     * The nine phases sum to the whole step, including the readback, commit and drafter after the
-     * join. */
-    enum Ph { PH_PLAN, PH_BEGIN, PH_BUILD, PH_PRE, PH_RANKS, PH_SAVE, PH_COLLECT, PH_COMMIT,
-              PH_DRAFT, PH_N };
+    /* Step-time attribution, Debug or RADIANCE_STEP_TIMING (see the barrier in step_loop): time
+     * per phase. The phases sum to the whole step, including the readback, commit and drafter
+     * after the join. */
+    enum Ph { PH_PLAN, PH_BEGIN, PH_BUILD, PH_PRE, PH_RANKS, PH_SAVE, PH_DRAFT_ISSUE, PH_AHEAD,
+              PH_COLLECT, PH_COMMIT, PH_FINISH, PH_TAIL, PH_N };
     double phase_us_[PH_N] = {};
     int    phase_n_ = 0;
     std::chrono::steady_clock::time_point phase_t_{};
