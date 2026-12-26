@@ -3361,6 +3361,7 @@ TEST(op_vocabulary) {
         "mtp_enter",
         "mhc_mix", "mhc_collapse", "router_scored_topk", "ds41_rope_rows", "quant_roundtrip", "softmax_pool", "attn_sparse_sink", "index_score", "index_candidates", "index_topk", "entry_store", "token_map", "stream_gate_add", "embed_lookup_planes",
         "mhc_pre", "mhc_pre_partial", "mhc_pre_finish", "mhc_post", "mhc_contract", "mhc_head",
+        "mhc_collapse_rmsnorm", "mhc_post_collapse_rmsnorm",
         "swiglu_clamped", "relu2_clamped", "router_sigmoid_topk", "router_ernie_topk", "dsa_pool", "dsa_query", "dsa_score", "mla_attn", "mla_project", "gemm_nt_f32",
         "swiglu_step", "router_sigmoid_group_topk", "mla_attn_paged",
         "kda_update", "ssd_update", "rda_v_scale", "gdp_update", "gdp_chunk",
@@ -16348,6 +16349,11 @@ std::vector<Geo> geometries() {
         G("mhc_mix", "M", 3, a.i("M", R).i("n", 8).i("hc", 4).i("iterations", 20).d("eps", 1e-5)
                              .d("hc_eps", 1e-6).s("dtype", "f32")),
         G("mhc_collapse", "M", 3, a.i("M", R).i("n", 8).i("hc", 4).s("dtype", "f32")),
+        G("mhc_collapse_rmsnorm", "M", 3,
+          a.i("M", R).i("n", 8).i("hc", 4).d("eps", 1e-6).s("dtype", "bf16")),
+        G("mhc_post_collapse_rmsnorm", "M", 3,
+          a.i("M", R).i("n", 8).i("hc", 4).d("eps", 1e-6).i("iterations", 20)
+              .d("hc_eps", 1e-6).s("dtype", "bf16")),
         G("mhc_head", "M", 3, a.i("M", R).i("n", 8).i("hc", 4).d("eps", 1e-6).d("hc_eps", 1e-6)
                               .i("eps_outside", 1).s("dtype", "f32")),
         G("kda_update", "M", 3, a.i("M", R).i("heads", 2).i("head_k", 8).i("head_v", 8)

@@ -1007,7 +1007,7 @@ int mhc_mix_m(const RadArgs* a, RadStream s) {
     args.cs = comb->stride[1]; args.rows = rows;
     args.width = (int32_t)width; args.hc = (int32_t)hc; args.iters = (int32_t)iters;
     args.eps = eps; args.heps = heps;
-    const int64_t chunks = (width + 1023) / 1024, split_need = rows * chunks * (mix + 1) * 4;
+    const int64_t split_need = rows * 8 * (mix + 1) * 4;
     /* Split arm engages iff the caller passes a->scratch with scratch_bytes >= split_need and it
      * resolves to a Metal buffer via mspan; otherwise the fused single-launch kernel below runs. */
     if (a->scratch && a->scratch_bytes >= split_need &&
@@ -1421,7 +1421,10 @@ int mhc_post_collapse_norm_m(const RadArgs* a, RadStream s) {
                 ma.pos = po->stride[1]; ma.cp = cb->stride[0]; ma.cs = cb->stride[1];
                 ma.n = (int)n; ma.hc = (int)hc; ma.wf32 = w->dtype == RAD_F32 ? 1 : 0;
                 ma.iters = (int)iters; ma.eps = eps; ma.wadd = wadd; ma.mult = mult; ma.heps = heps;
-                if (rows <= 8 && hc <= 4) {
+                /* the qf kernel loads out as 32-bit atomics over bf16 pairs: even width and row
+                 * stride and a 4-byte aligned base; odd shapes fall back to the single-TG pcn+mix. */
+                if (rows <= 8 && hc <= 4 && (width & 1) == 0 && (o->stride[0] & 1) == 0 &&
+                    (qo[4] & 3) == 0) {
                     const long Q = mix + 1;
                     if (void* cnt = mix_cnt_buf(s, (long)rows * (Q + 2))) {
                         void* nb[14];
@@ -1625,8 +1628,7 @@ extern "C" int64_t r4d_rad_mhc_mix_scratch(const RadArgs* a) {
     const long long M = r4d_geti_or(a, "M", 0), n = r4d_geti_or(a, "n", 0);
     const long long hc = r4d_geti_or(a, "hc", 0);
     if (M < 1 || n < 1 || hc < 2 || hc > 8 || hc * n > (1LL << 30)) return 0;
-    const long long chunks = (hc * n + 1023) / 1024;
-    return (int64_t)(M * chunks * (hc * (hc + 2) + 1) * (long long)sizeof(float));
+    return (int64_t)(M * 8 * (hc * (hc + 2) + 1) * (long long)sizeof(float));
 }
 extern "C" int r4d_rad_mhc_collapse(const RadArgs* a, RadStream s) {
     return mhc_collapse_m(a, s);

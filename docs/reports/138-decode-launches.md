@@ -53,8 +53,11 @@ rec113 8/8, rec116 8/8). Code gate **`6b9ba6146f945506` PASS** on `78d98ed0`; no
   re-issue `mix_a` after `cv_fold`; the test counts those extra ops.
 - `tests/deepseek41_test.cpp`: the GLP fold-count expectation includes the re-issued `mix_a` on
   `pcn_a_mix` layers; 23,999 checks over 33 cases pass.
-- No new kernel **row** (the new symbols are internal to existing ops; `mhc_mix_bf16` in rec78
-  still passes), so no new `data/kbench_rows` fixture (132/122 precedent).
+- No new **op/row** (the new symbols are internal to existing op rows), but 138-fix adds the
+  committed kbench fixtures that run and value-check them: `rec138_fuse` (6 cases) and
+  `rec138_pcn_hc3` (2 cases), backed by new `libref`/`libavx` host rows for
+  `mhc_collapse_rmsnorm` / `mhc_post_collapse_rmsnorm` (plus `ref_test`/`avx_cases` entries) and
+  coverage ratchets under `data/kbench_rows/`.
 - Rollback: **`RADIANCE_DEC_FUSE=0`** restores every old path — arch pcn fold off, host qf/CNORM/pcn
   qf off, old `mhc_mix` split and old pcn+mix declarations (launch probe reads 1265 again).
 
@@ -122,8 +125,13 @@ the uncorrected mean (−4.47) / median (−3.82); causal/ matched-content gain 
 - `data/kbench_rows/rec113_dec256.rkb` **8/8** (1.652e-05)
 - `data/kbench_rows/rec116_slots.rkb` **8/8** (7.785e-05)
 
-No new fixture: the new kernels are internal to existing op rows (`mhc_mix_bf16` rec78 included
-above); 132/122 precedent.
+138-fix fixtures (Mac build, `--kernels libr4d,libref --all-rows --coverage data/kbench_rows`):
+
+- `data/kbench_rows/rec138_fuse.rkb` **12/12** (6 cases × libr4d/libref; worst rel_l2
+  6.758e-05; 6/6 in guarded allocations, 0 overruns). `RAD_R4D_TRACE=1`: `ds_mhc_mix_qf` ×2,
+  `ds_mhc_collapse_norm` ×2, `ds_pcn_mix_qf` ×1, `ds_mhc_post_collapse_norm` ×1 (9-op case).
+- `data/kbench_rows/rec138_pcn_hc3.rkb` **4/4** (2 cases; worst rel_l2 8.093e-08; 0 overruns):
+  `ds_pcn_mix_qf` at hc=3/n=512 and the even-width guard fallback `ds_pcn_mix` at hc=3/n=513.
 
 ## Gate
 
@@ -135,6 +143,11 @@ above); 132/122 precedent.
   `strings` carries `ds_pcn_mix_qf`; `build/bin/radiance` is unchanged (plugin-only change; the
   binary was already 18:55 and the engine A/B ran on the same libr4d).
 - Report/task/MEMORY commit gate runs after this file (see session summary).
+- 138-fix: gate **`412f70af0a088a0f` PASS** on the working tree (build-host 202/202 with 2 known
+  skips, build-mac passed, smoke-mac `radiance-on-mac-ok`); post-gate
+  `build/radiance_home/kernels/libr4d.so` mtime 01:20 local and `strings` carries
+  `ds_mhc_mix_qf`, `ds_mhc_collapse_norm`, `ds_pcn_mix_qf`; `:8000` daily untouched, no `:8020`
+  server started.
 
 ## Files
 
@@ -143,6 +156,38 @@ above); 132/122 precedent.
 - `abi/rad_op_schemas.h`, `libr4d/r4d_ds41_elem_shapes.inc`, `arch/deepseek41/deepseek41.cpp`,
   `tests/deepseek41_test.cpp`
 - `docs/reports/138-decode-launches.md`, `tasks/138-decode-launches.md`, `MEMORY.md`
+- 138-fix: `data/kbench_rows/rec138_fuse.{rkb,md}`, `data/kbench_rows/rec138_pcn_hc3.{rkb,md}`,
+  `data/kbench_rows/kbench_rows_rec138_{fuse,pcn_hc3}_{libr4d,libref}.txt`,
+  `libref/ref_{mhc.cpp,ops.h,registry.cpp,shapes.cpp}`, `libavx/avx_{glm,cases,registry}.cpp`,
+  `libavx/avx_isa.h`, `tests/ref_test.cpp`, `abi/rad_op_schemas.h` (post/comb inout),
+  `docs/OPS.md`, `arch/deepseek41/deepseek41.cpp`
+
+## 138-fix — review fixes
+
+- **Fixtures/ratchets (finding 1):** committed `rec138_fuse.rkb` + `rec138_pcn_hc3.rkb` with
+  manifests and coverage ratchets; they actually dispatch and value-check `ds_mhc_mix_qf`
+  (hc=4/3), `ds_mhc_collapse_norm` (hc=4/3), `ds_pcn_mix_qf` (hc=4, hc=3), the odd-width
+  `ds_pcn_mix` fallback and the 9-op `mhc_post_collapse_rmsnorm` via libref oracle rows
+  (replay 12/12 and 4/4, worst rel_l2 6.758e-05 / 8.093e-08, 0 guarded-alloc overruns).
+  `mhc_post_collapse_rmsnorm`'s `post`/`comb` operands are now `inout` in the schema (they are
+  written in place, and the fixture compares them too); `docs/OPS.md` and the arch comment updated.
+- **Narrow-width scratch bug found by the fixture:** `ds_mhc_mix_qf` and the old
+  `ds_mhc_mix_part[_q]`/`ds_mhc_mix_fin` addressed scratch as `row * chunks * Q` while writing
+  8 warp partials per row (`sg in 0..7`), so when `chunks < 8` (e.g. n=512 hc=4, width 2048,
+  chunks 2) rows overlapped and the kernel wrote past `r4d_rad_mhc_mix_scratch` (guarded replay:
+  wrote 256 B past scratch, values 3.0e-2 off). Fixed the Metal stride to `row * 8 * Q` and the
+  scratch need to `M * 8 * Q * 4`; fixture now 12/12 with 0 overruns. (Production-width shapes
+  with chunks ≥ 8 were unaffected.)
+- **Odd-width guard (finding 2):** `mhc_post_collapse_norm_m` now requires `(width & 1) == 0 &&
+  (o->stride[0] & 1) == 0 && (qo[4] & 3) == 0` for `ds_pcn_mix_qf`, falling back to the old
+  single-TG `ds_pcn_mix` otherwise; `rec138_pcn_hc3` case 1 (n=513, odd) proves the fallback
+  path and passes 4/4.
+- **Comment (finding 3):** the `ds_pcn_mix_qf` header now describes the pcn TG writing out/xc/y
+  and a device-scope flag, the q TGs spinning on it and loading `out` with 32-bit atomic loads
+  over bf16 pairs (even width/stride + aligned base required), and states the pcn-before-q
+  scheduling assumption (no formal Metal cross-threadgroup ordering guarantee).
+- **Scope honesty (finding 4):** the Result keeps −171 launches, matched-content 1.2–2.75 ms,
+  ≥4 ms only on the uncorrected mean, and the non-quiet `:8020` A/B.
 
 ## Risks / notes
 
@@ -162,3 +207,10 @@ above); 132/122 precedent.
   `rope_rows_roundtrip` 55, `rmsnorm` 48, `gemm_nt_f32` 46, `swiglu_clamped` 46,
   `router_scored_topk` 43, `ds41_rope_rows` 43, per-layer MoE/glue 40s.
 - `RADIANCE_DEC_FUSE=0` rollback checked by launch probe (1265) and spec-OFF content (`7e6de7fe`).
+- **Narrow-width `mhc_mix` scratch bug existed only on Metal's copy** (fixed here); the HIP
+  `r4d_rad_mhc_mix_scratch`/kernels still use the old `row * chunks * Q` layout, so the same
+  narrow-n (`chunks < 8`) overlap/OOB remains there. Wide production shapes (chunks ≥ 8) are
+  unaffected.
+- **Fixture weights are plain `f32` tensors** (`has_enc = 0`), so these fixtures check values
+  but not quantized weight layouts; hc=3 pcn cases are split into `rec138_pcn_hc3` due to the
+  kbench sampled-weight key collision noted in its manifest.

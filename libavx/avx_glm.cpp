@@ -525,6 +525,106 @@ AVX_KERNEL(mhc_contract) {
  * the pre gates written to `pre` for a later mhc_collapse. */
 AVX_KERNEL(mhc_mix) { return mhc_pre_or_mix(a, false); }
 
+extern "C" int AVX_FN(avx_rmsnorm)(const RadArgs*, RadStream);
+extern "C" int AVX_FN(avx_mhc_collapse)(const RadArgs*, RadStream);
+
+/* mhc_collapse_rmsnorm: mhc_collapse (h, pre -> x), then rmsnorm (x, w -> y), as libref's row. */
+AVX_KERNEL(mhc_collapse_rmsnorm) {
+    if (!rad_args_have(a, 5)) return RAD_E_INVAL;
+    const int64_t n = p_int(a, "n", 0), hc = p_int(a, "hc", 0);
+    if (n < 1 || hc < 2 || hc > 8) return RAD_E_SHAPE;
+    const RadParam cp[] = { RAD_INT("n", n), RAD_INT("hc", hc) };
+    const RadTensor ct[] = { a->t[0], a->t[1], a->t[2] };
+    RadArgs ca{};
+    ca.t = ct;
+    ca.n_t = 3;
+    ca.p = cp;
+    ca.n_p = 2;
+    ca.rank = a->rank;
+    ca.world_size = a->world_size;
+    int rc = AVX_FN(avx_mhc_collapse)(&ca, nullptr);
+    if (rc < 0) return rc;
+    const RadParam rp[] = { RAD_INT("n", n), RAD_F64("eps", p_f32(a, "eps", 1e-6f)),
+                            RAD_F64("wadd", p_f32(a, "wadd", 0.0f)),
+                            RAD_F64("mult", p_f32(a, "mult", 1.0f)),
+                            RAD_STR("dtype", p_str(a, "dtype", "bf16")) };
+    const RadTensor rt[] = { a->t[2], a->t[3], a->t[4] };
+    RadArgs ra{};
+    ra.t = rt;
+    ra.n_t = 3;
+    ra.p = rp;
+    ra.n_p = 5;
+    ra.rank = a->rank;
+    ra.world_size = a->world_size;
+    return AVX_FN(avx_rmsnorm)(&ra, nullptr);
+}
+
+/* mhc_post_collapse_rmsnorm: mhc_post, mhc_collapse and rmsnorm, then the optional following
+ * mhc_mix over out, as libref's row. */
+AVX_KERNEL(mhc_post_collapse_rmsnorm) {
+    if (!rad_args_have(a, 9)) return RAD_E_INVAL;
+    const int64_t n = p_int(a, "n", 0), hc = p_int(a, "hc", 0);
+    if (n < 1 || hc < 2 || hc > 8) return RAD_E_SHAPE;
+    const RadParam cp[] = { RAD_INT("n", n), RAD_INT("hc", hc) };
+    {
+        const RadTensor pt[] = { a->t[0], a->t[1], a->t[2], a->t[3], a->t[4] };
+        RadArgs pa{};
+        pa.t = pt;
+        pa.n_t = 5;
+        pa.p = cp;
+        pa.n_p = 2;
+        pa.rank = a->rank;
+        pa.world_size = a->world_size;
+        int rc = AVX_FN(avx_mhc_post)(&pa, nullptr);
+        if (rc < 0) return rc;
+        const RadTensor ct[] = { a->t[4], a->t[5], a->t[6] };
+        RadArgs ca{};
+        ca.t = ct;
+        ca.n_t = 3;
+        ca.p = cp;
+        ca.n_p = 2;
+        ca.rank = a->rank;
+        ca.world_size = a->world_size;
+        rc = AVX_FN(avx_mhc_collapse)(&ca, nullptr);
+        if (rc < 0) return rc;
+    }
+    {
+        const RadParam rp[] = { RAD_INT("n", n), RAD_F64("eps", p_f32(a, "eps", 1e-6f)),
+                                RAD_F64("wadd", p_f32(a, "wadd", 0.0f)),
+                                RAD_F64("mult", p_f32(a, "mult", 1.0f)),
+                                RAD_STR("dtype", p_str(a, "dtype", "bf16")) };
+        const RadTensor rt[] = { a->t[6], a->t[7], a->t[8] };
+        RadArgs ra{};
+        ra.t = rt;
+        ra.n_t = 3;
+        ra.p = rp;
+        ra.n_p = 5;
+        ra.rank = a->rank;
+        ra.world_size = a->world_size;
+        int rc = AVX_FN(avx_rmsnorm)(&ra, nullptr);
+        if (rc < 0) return rc;
+    }
+    const RadTensor *pm = rad_arg_in(a, 9), *fn = rad_arg_in(a, 12), *sc = rad_arg_in(a, 13),
+                    *bs = rad_arg_in(a, 14);
+    const int64_t iters = p_int(a, "iterations", 0);
+    const float heps = p_f32(a, "hc_eps", 0.0f);
+    if (pm && fn && sc && bs && iters >= 1 && iters <= 256 && std::isfinite(heps)) {
+        const RadParam mp[] = { RAD_INT("n", n), RAD_INT("hc", hc), RAD_INT("iterations", iters),
+                                RAD_F64("eps", p_f32(a, "eps", 0.0f)),
+                                RAD_F64("hc_eps", heps) };
+        const RadTensor mt[] = { a->t[4], *fn, *sc, *bs, *pm, a->t[2], a->t[3] };
+        RadArgs ma{};
+        ma.t = mt;
+        ma.n_t = 7;
+        ma.p = mp;
+        ma.n_p = 5;
+        ma.rank = a->rank;
+        ma.world_size = a->world_size;
+        return AVX_FN(avx_mhc_mix)(&ma, nullptr);
+    }
+    return RAD_OK;
+}
+
 /* x[i] = sum over the hc streams of pre[s] h[s, i] (libref's mhc_collapse), the streams in order,
  * eight or sixteen columns at a time. */
 AVX_KERNEL(mhc_collapse) {

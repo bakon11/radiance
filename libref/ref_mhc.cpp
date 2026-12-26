@@ -298,6 +298,107 @@ int ref_mhc_collapse(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* mhc_collapse_rmsnorm: mhc_collapse (h, pre -> x) then rmsnorm (x, w -> y), x rounded to its
+ * dtype between the two steps as the fused kernels do. */
+int ref_mhc_collapse_rmsnorm(const RadArgs* a, RadStream) {
+    if (!have(a, 5)) return RAD_E_INVAL;
+    const int64_t n = p_int(a, "n", 0), hc = p_int(a, "hc", 0);
+    if (n <= 0 || hc < 2 || hc > 8) return RAD_E_SHAPE;
+    const auto &h = a->t[0], &pre = a->t[1], &x = a->t[2], &w = a->t[3], &y = a->t[4];
+    const RadParam cp[] = { RAD_INT("n", n), RAD_INT("hc", hc) };
+    const RadTensor ct[] = { h, pre, x };
+    RadArgs ca{};
+    ca.t = ct;
+    ca.n_t = 3;
+    ca.p = cp;
+    ca.n_p = 2;
+    ca.rank = a->rank;
+    ca.world_size = a->world_size;
+    int rc = ref_mhc_collapse(&ca, nullptr);
+    if (rc < 0) return rc;
+    const RadParam rp[] = { RAD_INT("n", n), RAD_F64("eps", p_f32(a, "eps", 1e-6f)),
+                            RAD_F64("wadd", p_f32(a, "wadd", 0.0f)),
+                            RAD_F64("mult", p_f32(a, "mult", 1.0f)),
+                            RAD_STR("dtype", p_str(a, "dtype", "bf16")) };
+    const RadTensor rt[] = { x, w, y };
+    RadArgs ra{};
+    ra.t = rt;
+    ra.n_t = 3;
+    ra.p = rp;
+    ra.n_p = 5;
+    ra.rank = a->rank;
+    ra.world_size = a->world_size;
+    return ref_rmsnorm(&ra, nullptr);
+}
+
+/* mhc_post_collapse_rmsnorm: mhc_post (x, h, post, comb -> out), mhc_collapse (out, pre -> xc),
+ * rmsnorm (xc, w -> y), each step storing before the next reads it. With the optional trailing
+ * operands it also runs mhc_mix over out into pre_mix and in-place post/comb, as the fused form. */
+int ref_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream) {
+    if (!have(a, 9)) return RAD_E_INVAL;
+    const int64_t n = p_int(a, "n", 0), hc = p_int(a, "hc", 0);
+    if (n <= 0 || hc < 2 || hc > 8) return RAD_E_SHAPE;
+    const auto &xi = a->t[0], &h = a->t[1], &post = a->t[2], &comb = a->t[3], &out = a->t[4],
+               &pre = a->t[5], &xc = a->t[6], &w = a->t[7], &y = a->t[8];
+    const RadParam cp[] = { RAD_INT("n", n), RAD_INT("hc", hc) };
+    {
+        const RadTensor pt[] = { xi, h, post, comb, out };
+        RadArgs pa{};
+        pa.t = pt;
+        pa.n_t = 5;
+        pa.p = cp;
+        pa.n_p = 2;
+        pa.rank = a->rank;
+        pa.world_size = a->world_size;
+        int rc = ref_mhc_post(&pa, nullptr);
+        if (rc < 0) return rc;
+        const RadTensor ct[] = { out, pre, xc };
+        RadArgs ca{};
+        ca.t = ct;
+        ca.n_t = 3;
+        ca.p = cp;
+        ca.n_p = 2;
+        ca.rank = a->rank;
+        ca.world_size = a->world_size;
+        rc = ref_mhc_collapse(&ca, nullptr);
+        if (rc < 0) return rc;
+    }
+    {
+        const RadParam rp[] = { RAD_INT("n", n), RAD_F64("eps", p_f32(a, "eps", 1e-6f)),
+                                RAD_F64("wadd", p_f32(a, "wadd", 0.0f)),
+                                RAD_F64("mult", p_f32(a, "mult", 1.0f)),
+                                RAD_STR("dtype", p_str(a, "dtype", "bf16")) };
+        const RadTensor rt[] = { xc, w, y };
+        RadArgs ra{};
+        ra.t = rt;
+        ra.n_t = 3;
+        ra.p = rp;
+        ra.n_p = 5;
+        ra.rank = a->rank;
+        ra.world_size = a->world_size;
+        int rc = ref_rmsnorm(&ra, nullptr);
+        if (rc < 0) return rc;
+    }
+    const RadTensor *pm = t_in(a, 9), *fn = t_in(a, 12), *sc = t_in(a, 13), *bs = t_in(a, 14);
+    const int64_t iters = p_int(a, "iterations", 0);
+    const float heps = p_f32(a, "hc_eps", 0.0f);
+    if (pm && fn && sc && bs && iters >= 1 && iters <= 256 && std::isfinite(heps)) {
+        const RadParam mp[] = { RAD_INT("n", n), RAD_INT("hc", hc), RAD_INT("iterations", iters),
+                                RAD_F64("eps", p_f32(a, "eps", 0.0f)),
+                                RAD_F64("hc_eps", heps) };
+        const RadTensor mt[] = { out, *fn, *sc, *bs, *pm, post, comb };
+        RadArgs ma{};
+        ma.t = mt;
+        ma.n_t = 7;
+        ma.p = mp;
+        ma.n_p = 5;
+        ma.rank = a->rank;
+        ma.world_size = a->world_size;
+        return ref_mhc_mix(&ma, nullptr);
+    }
+    return RAD_OK;
+}
+
 /* ERNIE-5.5 learned mHC output contraction:
  *   inv = 1 / (sqrt(mean(h^2)) + eps)   [or rsqrt(mean + eps) when eps_outside=0]
  *   p_m = sigmoid((h . fn[m]) * inv * scale[m] + base[m]) + hc_eps

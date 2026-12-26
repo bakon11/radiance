@@ -524,7 +524,7 @@ static const RadOperandSpec kRadSo_155[] = { RAD_SO_IN("x"), RAD_SO_IN("h"), RAD
  * streams feed): pre_f/post/comb are the mix's outputs (post and comb also its inputs, written in
  * place), and fn/scale/base are its weights. The 9-operand form is unchanged. */
 static const RadParamSpec kRadSp_pcn_mix[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("hc"), RAD_SP_F("eps"), RAD_SP_S("dtype"), RAD_SP_FO("wadd"), RAD_SP_FO("mult"), RAD_SP_IO("iterations"), RAD_SP_FO("hc_eps") };
-static const RadOperandSpec kRadSo_pcn_mix[] = { RAD_SO_IN("x"), RAD_SO_IN("h"), RAD_SO_IN("post"), RAD_SO_IN("comb"), RAD_SO_OUT("out"), RAD_SO_IN("pre"), RAD_SO_OUT("xc"), RAD_SO_WGT("w"), RAD_SO_OUT("y"), RAD_SO_OUTO("pre_mix"), RAD_SO_OUTO("post_mix"), RAD_SO_OUTO("comb_mix"), RAD_SO_WGTO("fn"), RAD_SO_WGTO("scale"), RAD_SO_WGTO("base") };
+static const RadOperandSpec kRadSo_pcn_mix[] = { RAD_SO_IN("x"), RAD_SO_IN("h"), RAD_SO_IO("post"), RAD_SO_IO("comb"), RAD_SO_OUT("out"), RAD_SO_IN("pre"), RAD_SO_OUT("xc"), RAD_SO_WGT("w"), RAD_SO_OUT("y"), RAD_SO_OUTO("pre_mix"), RAD_SO_OUTO("post_mix"), RAD_SO_OUTO("comb_mix"), RAD_SO_WGTO("fn"), RAD_SO_WGTO("scale"), RAD_SO_WGTO("base") };
 static const RadOperandSpec kRadSo_156[] = { RAD_SO_IN("h"), RAD_SO_WGT("fn"), RAD_SO_WGT("scale"), RAD_SO_WGT("base"), RAD_SO_OUT("x"), RAD_SO_OUT("post"), RAD_SO_OUT("comb") };
 static const RadOperandSpec kRadSo_157[] = { RAD_SO_IN("part"), RAD_SO_IN("h"), RAD_SO_WGT("scale"), RAD_SO_WGT("base"), RAD_SO_OUT("x"), RAD_SO_OUT("post"), RAD_SO_OUT("comb") };
 static const RadOperandSpec kRadSo_158[] = { RAD_SO_IN("h"), RAD_SO_WGT("fn"), RAD_SO_OUT("part") };

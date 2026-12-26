@@ -96,6 +96,7 @@ int         avx_par_force(int threads);
     X(gemm_nt_ggml)         X(gemm_nt_ggml2)        X(gemm_nt_ggml8)       X(moe_gemm_ggml)      \
     X(logits_gemm_ggml)     X(embed_lookup_ggml)                                                  \
     X(mhc_mix)              X(mhc_collapse)                                                       \
+    X(mhc_collapse_rmsnorm) X(mhc_post_collapse_rmsnorm)                                          \
     X(router_scored_topk)                                                                         \
     X(rope_rows)                                                                                  \
     X(quant_roundtrip)      X(softmax_pool)                                                       \

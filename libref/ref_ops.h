@@ -72,6 +72,8 @@ REF_OP_DECL(ref_mhc_post);
 REF_OP_DECL(ref_mhc_contract);
 REF_OP_DECL(ref_mhc_mix);
 REF_OP_DECL(ref_mhc_collapse);
+REF_OP_DECL(ref_mhc_collapse_rmsnorm);
+REF_OP_DECL(ref_mhc_post_collapse_rmsnorm);
 REF_OP_DECL(ref_kda_update);
 REF_OP_DECL(ref_rda_v_scale);
 REF_OP_DECL(ref_ssd_update);

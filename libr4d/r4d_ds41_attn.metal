@@ -1780,11 +1780,14 @@ static inline void ds_pcn_mix_body(device const ushort* xi, device const ushort*
         default: ds_pcn_mix_body<8>(xi,h,post,comb,out,pre,x,w,y,fn,scale,base,preout,a,m,tid,wsum,mpart,tb); break;
     }
 }
-/* Slice 138: pcn + mix in one launch with the mix spread as the 25 q-warps of a 256-thread TG.
- * One TG per row runs the pcn part; Q TGs per row each do one q (8 warps = the 8 part_q partials,
- * summed 0..7 like fin); the last TG to pass the row's counter does fin. The q TGs recompute the
- * post value from the read-only pcn inputs (h, xi, cb, pk, pj) so they never read out across TGs;
- * that value is bit-identical to pcn's out element (same j-order and roundings). */
+/* Slice 138: pcn + mix in one launch. One TG per row runs the pcn part into out/xc/y and stores a
+ * device-scope flag; Q TGs per row each do one q (8 warps = the 8 part_q partials, summed 0..7
+ * like fin); the last of the Q to pass the row's counter does fin. The q TGs read out across TGs:
+ * they spin on the pcn TG's flag and load out with 32-bit device atomic loads (one word a bf16
+ * pair), so the launcher requires an even out width and row stride. Scheduling assumes the pcn
+ * TG is dispatched and reaches its flag store while the q TGs wait; Metal gives no formal
+ * cross-threadgroup dispatch-order guarantee, so the design relies on the decode grid
+ * (rows*(Q+1) TGs) being small enough for the pcn TGs to be resident and progressing. */
 template <int HC>
 static inline void ds_pcn_mix_qf_fin(device float* post, device float* comb, device const float* scale,
                                      device const float* base, device float* preout,
@@ -2269,8 +2272,7 @@ static inline void ds_mix_part_body(device const ushort* h, device const float* 
         }
         acc[MIX] = acc[MIX] + v * v;
     }
-    const long chunks = ((long)a.width + 1023) / 1024;
-    device float* part = scratch + row * chunks * Q + (long)sg * Q;
+    device float* part = scratch + row * 8 * Q + (long)sg * Q;
 #pragma unroll
     for (int j = 0; j < Q; ++j) {
         const float s = ds_wave_sum(acc[j]);
@@ -2292,10 +2294,7 @@ static inline void ds_mix_part_q_body(device const ushort* h, device const float
         acc = acc + v * w;
     }
     const float s = ds_wave_sum(acc);
-    if (lane == 0) {
-        const long chunks = ((long)a.width + 1023) / 1024;
-        scratch[row * chunks * Q + (long)sg * Q + (long)q] = s;
-    }
+    if (lane == 0) scratch[row * 8 * Q + (long)sg * Q + (long)q] = s;
 }
 [[kernel]] void ds_mhc_mix_part_q(device const ushort* h [[buffer(0)]], device const float* fn [[buffer(1)]],
                                   device float* scratch [[buffer(2)]], constant DsMixA* a [[buffer(3)]],
@@ -2341,8 +2340,7 @@ static inline void ds_mix_fin_body(device const float* scratch, device const flo
                                    device float* comb, DsMixA a, long row, uint tid,
                                    threadgroup float* tb) {
     constexpr int MIX = HC * (HC + 2), NN = HC * HC, Q = MIX + 1;
-    const long chunks = ((long)a.width + 1023) / 1024;
-    const device float* part = scratch + row * chunks * Q;
+    const device float* part = scratch + row * 8 * Q;
     if (tid < (uint)Q) {
         float s = part[tid];
         for (uint u = 1; u < 8; ++u) s = s + part[u * Q + tid];
@@ -2451,9 +2449,8 @@ static inline void ds_mix_qf_body(device const ushort* h, device const float* fn
         acc = acc + v * w;
     }
     const float s = ds_wave_sum(acc);
-    const long chunks = ((long)a->width + 1023) / 1024;
     if (lane == 0) {
-        atomic_store_explicit(scratch + row * chunks * Q + (long)sg * Q + (long)q,
+        atomic_store_explicit(scratch + row * 8 * Q + (long)sg * Q + (long)q,
                               as_type<uint>(s), memory_order_relaxed);
         const uint old = atomic_fetch_add_explicit(cnt + row, 1u, memory_order_relaxed);
         *last = (old + 1u == 8u * (uint)Q) ? 1u : 0u;
@@ -2461,7 +2458,7 @@ static inline void ds_mix_qf_body(device const ushort* h, device const float* fn
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!*last) return;
     if (lane == 0) atomic_fetch_sub_explicit(cnt + row, 8u * (uint)Q, memory_order_relaxed);
-    const device atomic_uint* part = scratch + row * chunks * Q;
+    const device atomic_uint* part = scratch + row * 8 * Q;
     if (lane < (uint)Q) {
         float t = as_type<float>(atomic_load_explicit(part + lane, memory_order_relaxed));
         for (uint u = 1; u < 8; ++u)
