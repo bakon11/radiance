@@ -356,6 +356,9 @@ struct Layer {
      * col_f + norm_f, issued for post_a; pcn_a = the previous layer's post_f + this layer's col_a +
      * norm_a, issued for that post_f (so before this layer's Engram-free tap and mix_a). */
     rad_op pcn_f = 0, pcn_a = 0;
+    /* Slice 138: the fused form already ran the following mhc_mix (the connection the streams
+     * feed), so the step skips issuing mix_f / mix_a; set only where the mixed form resolved. */
+    bool pcn_a_mix = false, pcn_f_mix = false;
     /* Slice 122: the fused window key (kv_f + kv_st, rmsnorm_rope_roundtrip_store; all rows), and
      * the projection waves gemm_nt_ggml2 (q_a / kv_g) and gemm_nt_ggml8 (wo_a's eight groups),
      * issued at the decode band only. */
@@ -1123,9 +1126,28 @@ static rad_op collapse_norm(RadBuilder* b, const Model& m, int64_t rows, rad_wei
 }
 /* mhc_post (in, h, post, comb -> out), mhc_collapse (out, pre -> x), rmsnorm (x, w -> y), as one
  * op. */
+static bool dec_fuse_env() {
+    const char* e = std::getenv("RADIANCE_DEC_FUSE");
+    return !(e && e[0] == '0' && e[1] == 0);
+}
 static rad_op post_collapse_norm(RadBuilder* b, const Model& m, int64_t rows, rad_weight w,
                                  rad_buf in, rad_buf h, rad_buf out, rad_buf pre, rad_buf x,
-                                 rad_buf y) {
+                                 rad_buf y, rad_weight fn = 0, rad_weight sc = 0,
+                                 rad_weight bs = 0, rad_buf preout = 0, bool* folded = nullptr) {
+    if (folded) *folded = false;
+    /* Slice 138: on the single-device, non-CED graph, fold the following mhc_mix into the post
+     * (mhc_post_collapse_rmsnorm's optional trailing operands): post/comb are read then written
+     * and preout is the mix's pre, all bit-identical to running mhc_mix after the post. */
+    if (fn && sc && bs && preout && m.g.world == 1 && dec_fuse_env()) {
+        const rad_op h2 = fused(b, "mhc_post_collapse_rmsnorm",
+                                { RAD_RANGE("M", 1, rows), RAD_INT("n", m.c.n_embd), RAD_INT("hc", m.c.hc),
+                                  RAD_F64("eps", m.c.eps), RAD_STR("dtype", "bf16"),
+                                  RAD_INT("iterations", m.c.hc_iters),
+                                  RAD_F64("hc_eps", m.c.hc_eps) },
+                                { w, fn, sc, bs }, { in, h, m.post, m.comb, pre },
+                                { out, x, y, preout, m.post, m.comb });
+        if (h2) { if (folded) *folded = true; return h2; }
+    }
     return fused(b, "mhc_post_collapse_rmsnorm",
                  { RAD_RANGE("M", 1, rows), RAD_INT("n", m.c.n_embd), RAD_INT("hc", m.c.hc),
                    RAD_F64("eps", m.c.eps), RAD_STR("dtype", "bf16") },
@@ -1917,7 +1939,8 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
          * block (above) rewrites h0 between them. */
         if (l > 0 && !L.e_ids)
             L.pcn_a = post_collapse_norm(b, m, T, L.attn_norm, m.act.x, m.h1, m.h0, m.pre_f,
-                                         m.xcol, m.xn);
+                                         m.xcol, m.xn, L.hc_a_fn, L.hc_a_scale, L.hc_a_base,
+                                         m.pre_a, &L.pcn_a_mix);
         if (l > 0 && !L.e_ids && ar_pcn_world(m))
             L.ar_pcn_a = ar_post_collapse_norm(b, m, T, 0, L.attn_norm, m.act.x, m.h1, m.post,
                                                m.comb, m.h0, m.pre_f, m.xcol, m.xn);
@@ -2226,7 +2249,8 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                  { m.pre_f, m.post, m.comb });
     L.ffn_norm = w("blk.%d.ffn_norm.weight", RAD_F32, { D });
     L.pcn_f = post_collapse_norm(b, m, T, L.ffn_norm, m.attn_out, m.h0, m.h1, m.pre_a, m.xcol,
-                                 m.act.x);
+                                  m.act.x, L.hc_f_fn, L.hc_f_scale, L.hc_f_base, m.pre_f,
+                                  &L.pcn_f_mix);
     /* Three ranks, opted in (ar_pcn_world), the attention's all-reduce goes into it as the MoE's
      * goes into ar_pcn_a. Every rank declares pcn_f, so every rank declares this collective.
      * Not at four ranks, whose program stays the stock one. */
@@ -3695,6 +3719,7 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
              *   alone at the layer's start; on the attention-zero rank it follows the collapse. */
             const bool late = !m.zero;
             const auto mix_a = [&] {
+                if (!L.pcn_a_mix || steer)
                 RAD_ISSUE_N(x, L.mix_a, T, brows(m.h0, T), RAD_W(L.hc_a_fn), RAD_W(L.hc_a_scale),
                             RAD_W(L.hc_a_base), brows(m.pre_a, T), brows(m.post, T), brows(m.comb, T));
             };
@@ -3951,10 +3976,17 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
                 RAD_ISSUE_N(x, L.ar_pcn_f, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
                             brows(m.comb, T), brows(m.h1, T), brows(m.pre_a, T), brows(m.xcol, T),
                             RAD_W(L.ffn_norm), brows(m.act.x, T));
-            else if (L.pcn_f)   /* post_a, col_f and norm_f in one */
-                RAD_ISSUE_N(x, L.pcn_f, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
-                            brows(m.comb, T), brows(m.h1, T), brows(m.pre_a, T), brows(m.xcol, T),
-                            RAD_W(L.ffn_norm), brows(m.act.x, T));
+            else if (L.pcn_f) {   /* post_a, col_f and norm_f in one (slice 138: + the next mix) */
+                if (L.pcn_f_mix)
+                        RAD_ISSUE_N(x, L.pcn_f, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
+                                                brows(m.comb, T), brows(m.h1, T), brows(m.pre_a, T), brows(m.xcol, T),
+                                                RAD_W(L.ffn_norm), brows(m.act.x, T), brows(m.pre_f, T), brows(m.post, T),
+                                                brows(m.comb, T), RAD_W(L.hc_f_fn), RAD_W(L.hc_f_scale), RAD_W(L.hc_f_base));
+                else
+                        RAD_ISSUE_N(x, L.pcn_f, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
+                                                brows(m.comb, T), brows(m.h1, T), brows(m.pre_a, T), brows(m.xcol, T),
+                                                RAD_W(L.ffn_norm), brows(m.act.x, T));
+            }
             else
                 RAD_ISSUE_N(x, L.post_a, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
                             brows(m.comb, T), brows(m.h1, T));
@@ -3976,7 +4008,7 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
             col_f();
             MixBeside mb{ &L, &m, T };
             MoeQ::Beside bs;
-            bs.fn = mix_f_beside;
+            bs.fn = L.pcn_f_mix ? nullptr : mix_f_beside;
             bs.arg = &mb;
             if (band) {
                 /* The band's rows are its own [0, T) of the staged planes, so the block runs over
@@ -3994,10 +4026,18 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
                 RAD_ISSUE_N(x, nx->ar_pcn_a, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
                             brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
                             RAD_W(nx->attn_norm), brows(m.xn, T));
-            else if (nx && nx->pcn_a)
-                RAD_ISSUE_N(x, nx->pcn_a, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
-                            brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
-                            RAD_W(nx->attn_norm), brows(m.xn, T));
+            else if (nx && nx->pcn_a) {
+                if (nx->pcn_a_mix)
+                        RAD_ISSUE_N(x, nx->pcn_a, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
+                                                brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
+                                                RAD_W(nx->attn_norm), brows(m.xn, T), brows(m.pre_a, T), brows(m.post, T),
+                                                brows(m.comb, T), RAD_W(nx->hc_a_fn), RAD_W(nx->hc_a_scale),
+                                                RAD_W(nx->hc_a_base));
+                else
+                        RAD_ISSUE_N(x, nx->pcn_a, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
+                                                brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
+                                                RAD_W(nx->attn_norm), brows(m.xn, T));
+            }
             else if (!nx && m.pcn_fin)
                 RAD_ISSUE_N(x, m.pcn_fin, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
                             brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
@@ -4197,6 +4237,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
          *   alone at the layer's start; on the attention-zero rank it follows the collapse. */
         const bool late = !m.zero;
         const auto mix_a = [&] {
+            if (!L.pcn_a_mix || steer)
             RAD_ISSUE_N(x, L.mix_a, T, brows(m.h0, T), RAD_W(L.hc_a_fn), RAD_W(L.hc_a_scale),
                         RAD_W(L.hc_a_base), brows(m.pre_a, T), brows(m.post, T), brows(m.comb, T));
         };
@@ -4482,10 +4523,17 @@ static void step(RadCtx* x, const RadBatch* batch) {
             RAD_ISSUE_N(x, L.ar_pcn_f, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h1, T), brows(m.pre_a, T), brows(m.xcol, T),
                         RAD_W(L.ffn_norm), brows(m.act.x, T));
-        else if (L.pcn_f)   /* post_a, col_f and norm_f in one */
-            RAD_ISSUE_N(x, L.pcn_f, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
-                        brows(m.comb, T), brows(m.h1, T), brows(m.pre_a, T), brows(m.xcol, T),
-                        RAD_W(L.ffn_norm), brows(m.act.x, T));
+        else if (L.pcn_f) {   /* post_a, col_f and norm_f in one (slice 138: + the next mix) */
+            if (L.pcn_f_mix)
+                    RAD_ISSUE_N(x, L.pcn_f, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
+                                            brows(m.comb, T), brows(m.h1, T), brows(m.pre_a, T), brows(m.xcol, T),
+                                            RAD_W(L.ffn_norm), brows(m.act.x, T), brows(m.pre_f, T), brows(m.post, T),
+                                            brows(m.comb, T), RAD_W(L.hc_f_fn), RAD_W(L.hc_f_scale), RAD_W(L.hc_f_base));
+            else
+                    RAD_ISSUE_N(x, L.pcn_f, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
+                                            brows(m.comb, T), brows(m.h1, T), brows(m.pre_a, T), brows(m.xcol, T),
+                                            RAD_W(L.ffn_norm), brows(m.act.x, T));
+        }
         else
             RAD_ISSUE_N(x, L.post_a, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h1, T));
@@ -4507,7 +4555,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
         col_f();
         MixBeside mb{ &L, &m, T };
         MoeQ::Beside bs;
-        bs.fn = mix_f_beside;
+        bs.fn = L.pcn_f_mix ? nullptr : mix_f_beside;
         bs.arg = &mb;
         L.moe.step(x, batch, bs);
         /* post_f, or post_f with the next collapse + norm (the next layer's pcn_a, or pcn_fin). */
@@ -4518,10 +4566,18 @@ static void step(RadCtx* x, const RadBatch* batch) {
             RAD_ISSUE_N(x, nx->ar_pcn_a, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
                         RAD_W(nx->attn_norm), brows(m.xn, T));
-        else if (nx && nx->pcn_a)
-            RAD_ISSUE_N(x, nx->pcn_a, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
-                        brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
-                        RAD_W(nx->attn_norm), brows(m.xn, T));
+        else if (nx && nx->pcn_a) {
+            if (nx->pcn_a_mix)
+                    RAD_ISSUE_N(x, nx->pcn_a, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
+                                            brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
+                                            RAD_W(nx->attn_norm), brows(m.xn, T), brows(m.pre_a, T), brows(m.post, T),
+                                            brows(m.comb, T), RAD_W(nx->hc_a_fn), RAD_W(nx->hc_a_scale),
+                                            RAD_W(nx->hc_a_base));
+            else
+                    RAD_ISSUE_N(x, nx->pcn_a, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
+                                            brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
+                                            RAD_W(nx->attn_norm), brows(m.xn, T));
+        }
         else if (!nx && m.pcn_fin)
             RAD_ISSUE_N(x, m.pcn_fin, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),

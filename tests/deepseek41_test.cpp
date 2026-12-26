@@ -1944,7 +1944,11 @@ TEST(ds41_glp_vector_folds_after_each_steered_layer_and_projects_the_writer_one_
                     /* the writer's layers trade the fused all-reduce + post for the pair */
                     CHECK_EQ(count_issued(got, "ar_mhc_post_collapse_rmsnorm"),
                              count_issued(base, "ar_mhc_post_collapse_rmsnorm") - ar_f);
-                    CHECK_EQ(got.size(), base.size() + (size_t)(folds + writers + redo + ar_f));
+                    /* slice 138: a steered step issues mix_a again on layers whose pcn_a
+                     * already folded it, after the previous layer's cv_fold projects h0 */
+                    size_t extra_mix = 0;
+                    for (int l = 0; l < 4; ++l) extra_mix += m.layers[(size_t)l].pcn_a_mix ? 1 : 0;
+                    CHECK_EQ(got.size(), base.size() + (size_t)(folds + writers + redo + ar_f) + extra_mix);
                     redo_seen += redo;
                     for (size_t k = 0; world == 3 && k < got.size(); ++k)
                         if (got[k] == "hc_project") CHECK(k > 0 && got[k - 1] == "all_reduce");
