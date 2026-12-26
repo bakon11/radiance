@@ -1102,7 +1102,6 @@ struct DsAttnA {
     int nwbt, bs, ncbt, cbs, ratio, S, M, H, win, nk, cslot, lf8, comp;
     float scale;
     int splits;
-    int wslot_n;
     long o_cp, o_cst, o_tab, ops;
     int o_rot, o_off, o_block;
     int fuse;

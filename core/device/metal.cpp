@@ -9,6 +9,7 @@
  * into that buffer order against the dispatches beside them, and an event's signal/wait ordering
  * is the Metal event's. */
 #include "metal.h"
+#include "rad_metal.h"
 
 #if defined(RAD_WITH_METAL) && RAD_WITH_METAL
 
@@ -299,6 +300,11 @@ struct MEvent {
     Clock::time_point   stamp{};
 };
 
+/* Kernel-plugin callbacks for per-stream resources (rad_metal_on_stream_destroy). */
+typedef void (*StreamDestroyHook)(RadStream);
+static std::vector<StreamDestroyHook> g_stream_hooks;
+static std::mutex g_stream_hooks_mu;
+
 int check_stream(RadStream s, const char* who) {
     if (s) return RAD_OK;
     device_set_error("%s: null stream -- radiance does not use the default stream, "
@@ -387,6 +393,10 @@ void m_stream_destroy(RadStream st) {
     {
         std::lock_guard<std::mutex> lk(s->m);
         (void)sync_locked(s);
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_stream_hooks_mu);
+        for (auto fn : g_stream_hooks) fn(st);
     }
     if (s->q) [s->q release];
     delete s;
@@ -1023,6 +1033,12 @@ extern "C" int rad_metal_dispatch(RadStream stream, void* pipeline, void* const*
 
 extern "C" uint64_t rad_metal_launches(void) {
     return rad::g_launches.load(std::memory_order_relaxed);
+}
+
+extern "C" void rad_metal_on_stream_destroy(void (*fn)(RadStream)) {
+    if (!fn) return;
+    std::lock_guard<std::mutex> lk(rad::g_stream_hooks_mu);
+    rad::g_stream_hooks.push_back(fn);
 }
 
 #endif  /* RAD_WITH_METAL */

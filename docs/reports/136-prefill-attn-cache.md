@@ -6,14 +6,16 @@
 bench. The tile's remaining 13 ms is the scattered LF8 key read (~2.1 GB of 544-byte entries a
 call at ~27 % sector efficiency); a probe shows the pre-widened bf16 cache cuts it to 12.1 ms, but
 a per-key `kslot < n` fallback branch costs ~5 ms (the inlined decode fallback blows the tile's
-registers), so the landed knob widens **exactly the call's block-table pitch `ncbt`** (the widest
+registers; re-run ablation `bench136w_fix.log`: 17.36 / 17.01 ms with the branch vs 12.12 / 12.60
+without), so the landed knob widens **exactly the call's block-table pitch `ncbt`** (the widest
 selection list the batch holds; `S == 1`, `cbs == ratio`) and the fast kernel has no per-key
 fallback. Landed in `libr4d/r4d_ds41_attn.metal` + `_metal.mm`: **`ds_attn_widen_lf8`** (one
 threadgroup a selected entry; E4M3 codes x block scale to bf16 via the same `e4a` arithmetic,
 bit-identical) + **`ds_attn_sparse_sink_nax_lf8_w`** (bf16 key read, one 8-byte load a key, no
 scale/e4a in the QK loop; `kslot` carries the selection's logical entry), into a per-stream
-monotonic MTLBuffer (cap power-of-two entries, `ncbt x 1 KiB`). Row bench at the chunk shape:
-**18.74 → 12.53 ms (1.50×) ratio 1**, **18.60 → 13.09 (1.42×) ratio 2** (all-valid: 1.53×/1.46×;
+monotonic MTLBuffer (cap power-of-two entries, `ncbt x 1 KiB`), released when the stream is
+destroyed. Row bench against the committed `r4d_ds41_attn.metal` at the chunk shape:
+**18.71 → 12.53 ms (1.49×) ratio 1**, **18.60 → 13.09 (1.42×) ratio 2** (all-valid: 1.52×/1.46×;
 256-valid: 1.47×/1.40×; M=2048: 1.50×/1.41×), **bitdiff 0** on all 201 326 592 + 67 108 864
 outputs, non-finite 0. Same-binary quiet `:8020` profile A/B (`RADIANCE_ATTN_KW=0/1`, two pairs,
 `:8000` untouched): **`attn_sparse_sink` 4-chunk sum 2386.0 / 2381.5 → 1633.7 / 1636.2 ms
@@ -36,15 +38,17 @@ ms**), 160 attention calls: **`attn_sparse_sink` 2386.0 ms** — ratio 1 (20 cal
 `moe_gemm_ggml` 888.1 (34.3 %), **`attn_sparse_sink` 589.4 (22.8 %)**, `gemm_nt_ggml` 391.4
 (15.1 %, post-135), `gemm_nt_f32` 196.3, `mhc_mix` 124.2, `gemm_nt` 100.7, `index_score` 53.3.
 
-## 2. Where the 18.7 ms tile goes now (`~/m136/bench136p.mm`, probe on the production `.metal`)
+## 2. Where the 18.7 ms tile goes now (`~/m136/bench136w.mm` against `attn_probe136.metal` for the branch ablation; `~/m136/bench136f.mm` against the committed `r4d_ds41_attn.metal` for the landed numbers)
 
 Row-bench ablations at the chunk shape (M=6144, H=64, D=512, win=128, topk=512, lf8, 4 TGs a row,
-512 valid `sel`, wused=128, best of 3×2): full tile **18.74 ms** (ratio 1) / **18.60** (ratio 2);
-`nokey` (loaders return 0) **5.53 / 5.47 ms** → key load+decode is **13.1 ms (70 %)**; `wide` (a
-bf16 read from a pre-widened buffer, no e4a/scale) with a per-key `kslot < n` fallback branch
-**17.36 / 17.04 ms**, and the same wide kernel **without the branch 12.09 / 12.65 ms** — the
-landed widened kernel is **12.53 / 13.10 ms** (the branch's inlined decode fallback costs ~5 ms;
-the branch itself and the production wrapper ~0.4 ms). The key read is **sector/transaction
+512 valid `sel`, wused=128, best of 3×2): full tile **18.71 ms** (ratio 1) / **18.60** (ratio 2);
+slice 128's `nokey` probe (`docs/reports/128-prefill-attn.md`) put the two key reads at 78 % of the
+29.45 ms pre-KC tile; on the existing probe (`bench136w` against `attn_probe136.metal`, log
+`bench136w_fix.log`): `wide` (a bf16 read from a pre-widened buffer, no e4a/scale) with a per-key
+`kslot < n` fallback branch **17.36 / 17.01 ms**, and the same wide kernel **without the branch
+12.12 / 12.60 ms** — the landed widened kernel (`bench136f` against the committed
+`r4d_ds41_attn.metal`, log `bench136_fix.log`) is **12.53 / 13.09 ms** (the branch's inlined
+decode fallback costs ~5 ms; the branch itself and the production wrapper ~0.4 ms). The key read is **sector/transaction
 bound**, not ALU: each key's 128-dim slice is 4 lanes x 16 B codes + a separate scale-byte
 gather; the widened entry turns that into one aligned 32 B/key/warp request and drops the
 `e4a` scale decode entirely (the widen kernel decodes every entry once a call: **0.051 ms** at
@@ -68,7 +72,10 @@ noise), u32 code load (128: 3 %), widen with a fallback branch (cost above), wid
 `libr4d/r4d_ds41_attn_metal.mm`:
 - `g_pipe_nax_lf8_w` / `g_pipe_widen_lf8` (optional, loaded like the other NAX rows);
   `attn_kw_on()` (`RADIANCE_ATTN_KW=0` = rollback + A/B arm), `attn_kw_buf` per-stream buffer
-  (`std::map<RadStream,...>`, mutex, capacity a power of two of `ncbt*1024` B).
+  (`std::map<RadStream,...>`, mutex, capacity a power of two of `ncbt*1024` B). Grown-out buffers
+  are retired until stream destroy; `attn_kw_release` (registered via `rad_metal_on_stream_destroy`
+  in `metal_init`) frees the current and retired `MTLBuffer`s and erases the stream entry from
+  `m_stream_destroy` (`core/device/metal.cpp`, after its sync; new host hook in `abi/rad_metal.h`).
 - Dispatch (after the NAX gate, before slice-128's `pn`): when `lf8 && attn_kc_on() &&
   attn_kw_on() && S == 1 && cbs == ratio && ncbt > 0` it launches `ds_attn_widen_lf8` over
   `ncbt` entries then `ds_attn_sparse_sink_nax_lf8_w` on the same stream; otherwise slice 128's
@@ -77,7 +84,7 @@ noise), u32 code load (128: 3 %), widen with a fallback branch (cost above), wid
   22k chunks' ratio 1 and `3584/6656/9728/11264` ratio 2), and the kernel treats `col >= ncbt`
   as invalid. `RADIANCE_ATTN_KC=0` still reaches `ds_attn_sparse_sink_nax_lf8_old`.
 
-## 4. Row bench (`~/m136/bench136p.mm`; log `m136/bench136_final.log`, `bench136_final_b.log`)
+## 4. Row bench (`~/m136/bench136f.mm` against the committed `r4d_ds41_attn.metal`; log `m136/bench136_fix.log`)
 
 Real chunk geometry (M rows, H=64, D=512, win=128, topk=512, lf8, 4 TGs a row, `sel` random valid
 prefix then -1; selmode 1 all-valid over the full cache, selmode 3 256-valid; wused=128; widen and
@@ -86,20 +93,20 @@ same metal source):
 
 | shape | 128 ms | 136 ms (widen+wide) | speedup | bitdiff |
 |---|---:|---:|---:|---:|
-| M=6144, 512 valid, ratio 1 | 18.74 | **12.53** | **1.50×** | 0 / 201 326 592 |
+| M=6144, 512 valid, ratio 1 | 18.71 | **12.53** | **1.49×** | 0 / 201 326 592 |
 | M=6144, 512 valid, ratio 2 | 18.60 | **13.09** | **1.42×** | 0 |
-| M=6144, all-valid full cache, ratio 1 | 19.67 | **12.90** | **1.53×** | 0 / 201 326 592 |
-| M=6144, all-valid full cache, ratio 2 | 20.26 | **13.91** | **1.46×** | 0 |
-| M=6144, 256 valid, ratio 1 | 10.09 | **6.87** | **1.47×** | 0 |
+| M=6144, all-valid full cache, ratio 1 | 19.67 | **12.91** | **1.52×** | 0 / 201 326 592 |
+| M=6144, all-valid full cache, ratio 2 | 20.28 | **13.92** | **1.46×** | 0 |
+| M=6144, 256 valid, ratio 1 | 10.09 | **6.88** | **1.47×** | 0 |
 | M=6144, 256 valid, ratio 2 | 10.24 | **7.32** | **1.40×** | 0 |
 | M=2048, 512 valid, ratio 1 | 5.87 | **3.92** | **1.50×** | 0 / 67 108 864 |
 | M=2048, 512 valid, ratio 2 | 5.30 | **3.75** | **1.41×** | 0 |
-| M=2048, 256 valid, ratio 1 | 3.37 | **2.35** | **1.43×** | 0 |
-| M=2048, 256 valid, ratio 2 | 3.25 | **2.39** | **1.36×** | 0 / 67 108 864 |
+| M=2048, 256 valid, ratio 1 | 3.36 | **2.34** | **1.44×** | 0 |
+| M=2048, 256 valid, ratio 2 | 3.26 | **2.39** | **1.37×** | 0 / 67 108 864 |
 
-Widen alone: 0.047–0.061 ms per call at M=6144; non-finite 0 everywhere. `bench136w` probe logs
-(`m136/bench136w.mm`) hold the 12.09/12.65 ms no-fallback wide arm and the 17.36/17.04 ms
-fallback-arm measurement.
+Widen alone: 0.044–0.062 ms per call at M=6144; non-finite 0 everywhere. `bench136w` probe log
+(`m136/bench136w_fix.log`) holds the 12.12/12.60 ms no-branch wide arm and the 17.36/17.01 ms
+fallback-arm measurement (probe `attn_probe136.metal`).
 
 ## 5. Quiet engine A/B (same binary; `RADIANCE_ATTN_KW=0` vs `1`; `:8020`, profile-ops)
 
@@ -141,7 +148,8 @@ exact fail, 2.520e-03), `rec74 --op index` **10/10** exact, `rec93b_prefill` **1
 (7.390e-03), `rec97_nax_i8` **4/4** (7.390e-03), `rec113_dec256` **8/8** (1.652e-05),
 `rec116_slots` **8/8** (7.785e-05). `rec93b_prefill` lf8 case runs the wide path (`RAD_R4D_TRACE=1`:
 `ds_attn_sparse_sink_nax_lf8_w grid=4 x 65 tg=128 (widen 66)`) and passes at the same 7.390e-03
-floor; `RADIANCE_ATTN_KW=0` gives the same numbers on rec93b (16/16, 7.390e-03), rec91c_attn
+floor (re-checked on the 136-fix clean-tree build: 16/16, 7.390e-03); `RADIANCE_ATTN_KW=0` gives
+the same numbers on rec93b (16/16, 7.390e-03), rec91c_attn
 (144/144, 4.236e-04) and rec91c_attn_m3 (56/56, 1.635e-04). The exactness oracles for the new
 path are the row bench (bitdiff 0: output bits equal slice-128's kernel) and the spec-OFF
 byte-identical engine continuations.
@@ -150,16 +158,20 @@ byte-identical engine continuations.
 
 - **Rollback knob:** `RADIANCE_ATTN_KW=0` (env, read once in `attn_kw_on()`) restores slice 128's
   `ds_attn_sparse_sink_nax_lf8` decode-on-read kernel; default on. `RADIANCE_ATTN_KC=0` still
-  reaches slice 99's `..._old`. No config change, no ABI/row/schema change.
+  reaches slice 99's `..._old`. No config/row/schema change; adds one host Metal bridge export
+  `rad_metal_on_stream_destroy` (`abi/rad_metal.h`) for per-stream buffer release.
 - `deploy/mac/mac-daily.yaml` untouched; `:8000` daily pid 48914 untouched; `:8020` killed after
   every arm; no TF restart; no broad pkill.
-- Gate: **de91a7685d382b58** PASS on the working tree (build-host 202 tests green — the known
-  ccache `__FILE__` trap rebuilt `text_test`/`quant_test`/`recipe_test` with `CCACHE_DISABLE=1` —
-  build-mac, smoke-mac `radiance-on-mac-ok`).
-- Artifacts: Mac `~/m136/` (`bench136p.mm`, `bench136w.mm`, `attn_probe136.metal`,
-  `attn_prod136.metal`, `bench136_final*.log`, `prof136.sh`, `row136.sh`, `prof135_kw*.log`,
+- Code gate (136): **de91a7685d382b58** PASS on the working tree (build-host 202 tests green — the
+  known ccache `__FILE__` trap rebuilt `text_test`/`quant_test`/`recipe_test` with
+  `CCACHE_DISABLE=1` — build-mac, smoke-mac `radiance-on-mac-ok`). 136-fix gate:
+  **2bc41e4a2f57a494** PASS on the working tree (build-host 202/202 after the ccache `__FILE__`
+  rebuild, build-mac from a cleaned shared tree, smoke-mac `radiance-on-mac-ok`).
+- Artifacts: Mac `~/m136/` (`bench136p.mm`, `bench136f.mm`, `bench136w.mm`,
+  `attn_probe136.metal`, `attn_prod136.metal`, `attn_landed136.metal`, `bench136_final*.log`,
+  `bench136_fix.log`, `bench136w_fix.log`, `prof136.sh`, `row136.sh`, `prof135_kw*.log`,
   `qwatch_*.json`, `kb136.sh`, `kb136_final.log`); host
-  `~/.hermes/cache/scratch/m136/` (same logs, `bench136.mm`, report).
+  `~/.hermes/cache/scratch/m136/` (same logs, `bench136.mm`, `bench136f.mm`, report).
 
 ## Skipped / risks
 
@@ -168,9 +180,11 @@ byte-identical engine continuations.
   (`nax_bf`), ratio-0 rows and the decode band (`M < 64`) stay on their existing kernels (correct,
   no change). This covers the 22k chunk target; a future slice can widen per-sequence for S > 1.
 - The per-stream widened buffer is outside the engine arena / VRAM budget accounting (like slice
-  126's `g_i8scr`): power-of-two growth, retired buffers not freed while a batch is open, sum
-  < 2x final capacity (32 MiB at 22k per stream; 512 MiB at 409.6k context — a memory-accounting
-  cleanup if long-context streams run concurrently). Allocation failure falls back to slice 128.
+  126's `g_i8scr`) while the stream lives: power-of-two growth, grown-out buffers retired until
+  the stream is destroyed (sum < 2x final capacity), then current + retired buffers are freed and
+  the map entry erased by `attn_kw_release` on `rad_stream_destroy` (`rad_metal_on_stream_destroy`
+  hook in `m_stream_destroy`). Live footprint 32 MiB at 22k per stream; 512 MiB at 409.6k context.
+  Allocation failure falls back to slice 128.
 - No kbench fixture is added; `rec93b_prefill` (M=65) and rec91c exercise the widened path and
   agree with `KW=0`, and the row bench is the bit-exact oracle.
 - Profiled chunk totals vary ±5 % run to run (pair 1 −8.2 %, pair 2 −6.2 %); the family and

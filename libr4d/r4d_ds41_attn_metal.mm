@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <map>
 #include <mutex>
+#include <vector>
 
 namespace {
 
@@ -51,7 +52,6 @@ struct AttnA {
     int32_t nwbt, bs, ncbt, cbs, ratio, S, M, H, win, nk, cslot, lf8, comp;
     float scale;
     int32_t splits;
-    int32_t wslot_n;
     int64_t o_cp, o_cst, o_tab, ops;
     int32_t o_rot, o_off, o_block;
     int32_t fuse;
@@ -158,6 +158,8 @@ static id<MTLComputePipelineState> g_pipe_dec_merge = nil;
 static std::once_flag g_init_once;
 static bool g_init_ok = false;
 
+static void attn_kw_release(RadStream s);
+
 static void mlog_err(NSError* e) {
     if (!e) return;
     std::fprintf(stderr, "[libr4d metal] %s\n", e.localizedDescription.UTF8String);
@@ -171,6 +173,7 @@ static void metal_init() {
                 std::fprintf(stderr, "[libr4d metal] no Metal device\n");
                 return;
             }
+            rad_metal_on_stream_destroy(attn_kw_release);
             NSString* src = [NSString stringWithUTF8String:kAttnMslSource];
             NSError* err = nil;
             /* MPP tensor ops need MSL 4.0; fall back to the default version (no MPP kernels). */
@@ -625,16 +628,25 @@ static bool attn_kw_on() {
 }
 
 /* One widened cache per stream, capacity a power of two of the call's block-table pitch (ncbt x
- * 1 KiB). Old buffers are retired without an explicit free (no sync point to wait on while a
- * step's batch is open); the sum of the retired sizes is under 2x the final capacity.
- * shortcut: power-of-two per-stream scratch, retired buffers not freed, upgrade if the memory
- * accounting must see it or several long-context streams run at once. */
+ * 1 KiB). A grown buffer is retired until the stream is destroyed (no sync point to wait on while
+ * a step's batch is open); the sum of the retired sizes is under 2x the final capacity. */
 struct AttnKwScr {
     void* buf = nullptr;
     long cap = 0;
+    std::vector<void*> old;
 };
 static std::map<RadStream, AttnKwScr> g_attn_kw;
 static std::mutex g_attn_kw_mu;
+
+/* Called by the Metal backend from rad_stream_destroy, after the stream is synced. */
+static void attn_kw_release(RadStream s) {
+    std::lock_guard<std::mutex> lk(g_attn_kw_mu);
+    auto it = g_attn_kw.find(s);
+    if (it == g_attn_kw.end()) return;
+    if (it->second.buf) CFRelease(it->second.buf);
+    for (void* p : it->second.old) CFRelease(p);
+    g_attn_kw.erase(it);
+}
 
 static void* attn_kw_buf(RadStream s, long need) {
     if (!s || need <= 0) return nullptr;
@@ -651,6 +663,7 @@ static void* attn_kw_buf(RadStream s, long need) {
         b = [d newBufferWithLength:(NSUInteger)cap options:MTLResourceStorageModeShared];
     }
     if (!b) return nullptr;
+    if (sc.buf) sc.old.push_back(sc.buf);
     sc.buf = (void*)CFBridgingRetain(b);
     sc.cap = cap;
     return sc.buf;
@@ -905,7 +918,6 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
                 int64_t o12[12];
                 for (int i = 0; i < 11; ++i) { b12[i] = bufs[i]; o12[i] = offs[i]; }
                 b12[11] = kwb; o12[11] = 0;
-                args.wslot_n = (int32_t)nkw;
                 if (r4d_trace_on())
                     std::fprintf(stderr, "[libr4d metal] attn_sparse_sink: %s grid=%u x %u tg=128 (widen %ld)\n",
                                  "ds_attn_sparse_sink_nax_lf8_w", (unsigned)(H / 16),
