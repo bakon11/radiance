@@ -1,6 +1,6 @@
 # 131 — prefill MoE round 2: `gg_nax_moe_dev_iq2/iq3` (997 ms, ~32 % of the 22k chunk)
 
-**Status:** done · **Size:** L · **Base:** `mac/metal` @ `55b168b4` (129 merged) · **Branch:** `night/131-prefill-moe2`
+**Status:** done — bar missed: −8.6 % family / −2.6 % chunk · **Size:** L · **Base:** `mac/metal` @ `55b168b4` (129 merged) · **Branch:** `night/131-prefill-moe2`
 
 ## Result
 
@@ -27,6 +27,14 @@ rec91c_attn 144/144, rec74 29/30 + index 10/10 pre-existing mhc_mix, rec93b 16/1
 rec97 4/4, rec113 8/8, rec116 8/8; same with M2=0). Report
 `docs/reports/131-prefill-moe2.md`; code gate `19c5ac9ca75cb590` PASS (working tree), final gate
 **`b555fdd2195acb34` PASS** on `c39f081e`; fork `night/131-prefill-moe2`; no merge.
+
+Review fix `night/131-fix` (`131-fix`): the Status line above now states the missed bar; real
+22k spec-OFF engine content hashes recorded on 131's tree (`RADIANCE_MOE_M2=1` md5 `17b28504`
+len 98 vs `M2=0` md5 `8968a114` len 78, each same-arm repeatable 2/2; the flip is the known
+≤1-ULP association-drift greedy re-baseline) and on current `mac/metal` `4176c766` (default
+knobs: 137 `q128` masks M2, both arms `8968a114` len 78; `Q128=0 HOT=0` isolates 131's knob,
+both arms `17b28504` len 98); report §6.1/§7. Fix gate **`6453bbce48b76541` PASS** on `b96d7dc0`
+(docs-only); fork `night/131-fix`; no merge.
 
 ## What
 
