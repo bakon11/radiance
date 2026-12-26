@@ -1,6 +1,6 @@
 # 144 — the coupled-verify step is 3.6 s: `dspark.fc` bf16 gemm_nt + host `sample_topk`
 
-**Status:** open · **Size:** M · **Base:** `mac/metal` @ `8879399b` · **Branch:** `night/144-dspark-verify-ops`
+**Status:** done · **Size:** M · **Base:** `mac/metal` @ `8879399b` · **Branch:** `night/144-dspark-verify-ops`
 
 ## The bug (measured, profiled, reproducible)
 
@@ -83,3 +83,24 @@ prompt is also fast, ~23 ms step).
   `GIT_ASKPASS=$HOME/.config/codeberg/git-askpass.sh GIT_TERMINAL_PROMPT=0 git push -u fork night/144-dspark-verify-ops`.
   Do NOT merge. `touch /home/don/.hermes/cache/scratch/mac_free_144` when done.
 - Harness notes: `~/.hermes/skills/software-development/harbor-gate-workflow/references/mac-harness.md`.
+
+## Result
+
+**Result:** met. `gemm_nt` bf16 `N=5120 K=15360 dspark.fc.weight` was bound at `woff=161780989952`
+(~150.7 GiB) into the shared weight arena with `setBuffer:offset:` — a multi-second GPU page-mapping
+cliff per launch (`bench144` 4 GiB cold: bind 178.5 ms vs arg 101.1 ms; 150 000 MiB: bind 3343 ms;
+hot at offset 0 0.17–0.22 ms). Offsets now ride in the `DsDenseGemm` args (`xoff/woff/yoff`),
+every operand binds at 0; `bench144` bind-vs-arg bitdiff 0. Host `sample_topk n_vocab=129280` was
+libref's O(k·n_vocab) `topk_next` pool loop (k=1024); replaced with one-pass sorted-set scan
+(contract-identical: descending value, ties lower id, NaN skipped, holes -1/-inf), plus the libavx
+copy; `bench144` bitdiff 0, 372.78 → 0.93 ms. Profile before → after on the 172k reasoning request:
+`dspark.fc` 1855 ms (coupled step; 17 calls cumulative 12 287 ms) → 0.12–0.22 ms decode (cumulative
+58.6 ms incl. prefill ~46.6 ms); `sample_topk` 785/797/1267 ms → 1.33/1.37/1.94 ms (cumulative
+15 936 → 25.87 ms / 16 calls); profile step sum 3639.8 → 4.0–12.3 ms. Repro: **0.054 s/token**
+profiled & unprofiled on the reasoning arm (was 3.3–4.4 s/step), fast arm unchanged **0.047 s/token**
+(baseline 0.05); `MTP coupled verify completed: step 30, 3 bound row(s) ... spechub_mtp_trav_verify`
+present. kbench rec140 12/12 (5.307e-05), rec141 14/14 (1.952e-04), `kernels.rkb --op sample_topk`
+7/7 exact (0.0); full kernels.rkb 824/821 with the same three pre-existing failures. Gate
+**`1f45bb46a60862b3` PASS** on code `3c3a7540` (202/202 host, build-mac, smoke-mac
+`radiance-on-mac-ok`). Report `docs/reports/144-dspark-verify-ops.md`; fork
+`night/144-dspark-verify-ops`; no merge; `:8020` killed, `:8000` already dead.
