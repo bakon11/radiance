@@ -1102,7 +1102,6 @@ struct DsAttnA {
     int nwbt, bs, ncbt, cbs, ratio, S, M, H, win, nk, cslot, lf8, comp;
     float scale;
     int splits;
-    int wslot_n;
 };
 /* One threadgroup a (row, head): 512 threads, a query of 512 dims staged to shared memory. Two
  * shared sizes: NKMAX 768 covers the DS41 window + topk (128 + 512) at ~8 KiB, which lets more
