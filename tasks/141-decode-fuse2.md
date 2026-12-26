@@ -67,3 +67,5 @@ objects rebuilt; host 202/202, gate PASS. Report `docs/reports/141-decode-fuse2.
   `radiance-on-mac-ok`). First gate failed `ref_test` (kOps/sweep entries for the two new ops,
   `attn_sparse_sink` optional `o_rope_pos` skip), `avx_check`/`avx_check_general` (libavx lacked
   the two new rows) plus the ccache trap; all fixed before the PASS.
+- Report/task/MEMORY commit `3d3745fb` final gate **`d92cd4739300599d` PASS** (digest cited in
+  the following citation commit).
