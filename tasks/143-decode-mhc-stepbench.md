@@ -1,6 +1,6 @@
 # 143 — direct step-time bench of `mhc_mix` on the current decode tip
 
-**Status:** open · **Size:** S · **Base:** `mac/metal` @ `e6b2547d` · **Branch:** `night/143-decode-mhc-stepbench`
+**Status:** done · **Size:** S · **Base:** `mac/metal` @ `e6b2547d` · **Branch:** `night/143-decode-mhc-stepbench`
 
 The standing goal's last open item is "direct step-time bench of `mhc_mix` (172 launches)".
 Slice 112 measured it in a scratch `.mm` (`bench112mhc`: 86 calls / 172 launches / 0.053 ms/call
@@ -43,3 +43,22 @@ properly on the current tip.
   `GIT_ASKPASS=$HOME/.config/codeberg/git-askpass.sh GIT_TERMINAL_PROMPT=0 git push -u fork night/143-decode-mhc-stepbench`.
   Do NOT merge. `touch /home/don/.hermes/cache/scratch/mac_free_143` when done.
 - Harness notes: `~/.hermes/skills/software-development/harbor-gate-workflow/references/mac-harness.md`.
+
+## Result
+
+**Result:** landed the rerunnable `tools/bench_mhc_step.mm` (compiles repo
+`r4d_ds41_attn.metal` + `r4d_ds41_dense.metal` directly; run command in header) and measured
+`M=6, n=5120, hc=4, iters=20, hc_eps=1e-6`: **106 mhc ops / 106 launches / 5.87 ms/step
+(11.64 % of 50.4 ms)**; mix-bearing calls **86 / 86 launches / 5.42 ms whole-call (10.76 %)** =
+9 `ds_mhc_mix_qf` (0.0447 ms, 1 launch each) + 77 `ds_pcn_mix_qf` folds (0.0652 ms, 1 launch,
+0.1090 ms old risk at M=6: +0.9 µs vs the old 0.0643 3-launch chain). Other 20: 4 plain pcn
+0.0221, 8 cn 0.0331, 5 post 0.0124, 3 contract 0.0094, all 1 launch (0.44 ms/step). Old 112
+86/172/0.0532/4.58 (5.8 % of 78.2); attributed pure-mix share 3.72 ms = −0.86 ms / −18.8 % vs
+112, like-for-like old split rerun 4.42 → −0.70 ms / −15.8 %, attributed to 138
+`ds_mhc_mix_qf` and `ds_pcn_mix_qf` / `mhc_post_collapse_rmsnorm_fold`; whole-call mix-bearing
+flat (5.41→5.42) because fold includes pcn work and is 1.3 µs slower at M=6. 141 folds
+(`ds_attn_dec_sgmm`, `gemm_nt_ggml_rope`, `gemm_nt_ggml_gated`) do not touch mHC; only the step
+baseline moved 78.2→50.4 and total launches 1094→941 (probe at tip 808/11/122 = 941). Counts
+from `~/m143/prof.log` steady-step delta + `RADIANCE_LAUNCH_PROBE=1`; bench diff 0 on all
+compared outputs; no kernel/config change; no regression (whole mHC flat). Report `docs/reports/143-decode-mhc-stepbench.md`; gate **`a61b93c29d49a435` PASS** (host
+202/202 after ccache trap rebuild, build-mac 150 s, smoke-mac ok); no merge.
