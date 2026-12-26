@@ -104,6 +104,8 @@ Measured on the Mac build (Dec 26 2026), committed source, default offset:
   code commit `3c3a7540` (total 166.2 s: build-host 22.3 s — 202/202 100 % pass, 2 known skips
   `declare_matrix_test`, `dflash_couple_row_test`; build-mac 143.4 s; smoke-mac 0.47 s
   `radiance-on-mac-ok`).
+- Report/task/MEMORY commit `171f09a7` final gate **`1ca4bd0a6c5e12e9` PASS** (37.0 s:
+  build-host 31.7 s, build-mac 5.2 s, smoke-mac 0.14 s `radiance-on-mac-ok`).
 - First attempts: `build-host` link failed `No space left on device` on `/home/don/llms/models`
   (separate 1.9 T btrfs, 100 % full from 35 old worktrees' `build-host` dirs); freed 13 completed
   worktrees' `build-host` (not sources) → 75 GB free. Then the ccache `__FILE__` trap:
