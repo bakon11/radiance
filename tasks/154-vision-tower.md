@@ -1,6 +1,6 @@
 # 154 — Mac daily: turn the vision tower on (RAD_WITH_FFMPEG on macOS)
 
-**Status:** open · **Size:** M · **Base:** `mac/metal` @ `21e556af` (+ rebase before Mac turn) · **Branch:** `night/154-vision-tower`
+**Status:** done · **Size:** M · **Base:** `mac/metal` @ `b99a973e` (merged 145–147; rebased clean from `21e556af`) · **Branch:** `night/154-vision-tower`
 
 ## What (Bakon 2026-12-26: "make sure radiance on the m5u is also running the vision tower")
 
@@ -98,3 +98,37 @@ for other machines), rebuild the daily copy from merged `mac/metal`, smoke.**
   starts after 04:15, do the smallest complete path (ffmpeg build + flag + daily smoke) and skip
   stretch; if the flag hasn't arrived by 04:45, note blocked, touch your flag, report.**
 - No TensorFold citations.
+
+
+## Result (154)
+
+- **Met:** `/v1/models` `capabilities.image: true` (was `false`); startup of `:8000` (pid 69052, daily
+  copy rebuilt from the branch) prints `media: images through 'vision'`, `placement: encoder towers
+  (925.85 MiB a rank) vram (default)`, `media staging: 60.00 MiB a rank ... 18.75 MiB for an encoder
+  pass of up to 16380 patches`, `--mm-max-patches 16380 [auto]`, `media     decoders libavformat
+  61.7.100`; `grep -c "media: off"` = **0**.
+- **Image:** 64x64 solid-red PNG, "What color is this image? Reply with one word." → **"Red"**,
+  `finish=stop prompt=199 gen=2 reason=0 ttft=373.61s 104.4 tok/s 373.62s`
+  (`chatcmpl-05f0d870b0c9e0e923f1a595`; prefill `prompt_ms=562.56`, predicted 2 tok `predicted_ms=9.58`).
+  The image contributes 184 prompt tokens (199 total vs 15 for the same text message without it; 546x546
+  upsample, 1521 patches, 169 merged rows). The 373 s is the host encoder pass: the tower's `embed_attn`,
+  `gemm_nt_bias`, `act_mul`, `add` fall
+  to naive libref via `debug-accept-reference-kernels: true` (Metal rows on this branch cover only
+  `ds41_vit_rope2d` / `ds41_pack3x3` / `ds41_span_rows`); quoted as the stretch latency line, not a bar.
+- **Text:** `Reply with exactly: back online.` → `back online.` (`prompt=11 gen=4 ttft=1.82s
+  333.2 tok/s 1.83s`, `chatcmpl-b9dc946bddc859c568b95161`); pre-change same-prompt rows read
+  `331.6` / `332.5 tok/s` → no decode regression.
+- **Built into `~/ff`:** pkgconf 3.0.11 + FFmpeg 7.1.1 minimal CPU-only (`scripts/mac/build-ff.sh`; configure
+  names `image_*_pipe`, runtime names `png_pipe`/`jpeg_pipe`; no `--disable-postproc` in 8.x; no
+  JPEG XL decoder); `pkg-config --modversion libavformat libavcodec libavutil libswscale
+  libswresample` → `61.7.100 61.19.101 59.39.100 8.3.100 5.3.100`.
+- **Repo:** `scripts/mac/mac-build.sh` passes `-DRAD_WITH_FFMPEG=${RAD_WITH_FFMPEG:-AUTO}` and, only
+  when `$HOME/ff` exists, exports `PATH`/`PKG_CONFIG_PATH` and `-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath,$HOME/ff/lib`
+  (OFF-compatible without `~/ff`); new `scripts/mac/build-ff.sh`; `docs/MAC-METAL.md` updated; report
+  `docs/reports/154-vision-tower.md`; no CMakeLists / arch / kernel changes.
+- **Gate:** code commit `c4bb7e8a` **`9af3a7cde28c04d4` PASS** (build-host 673 012 ms, build-mac 97 578 ms,
+  smoke-mac `radiance-on-mac-ok` 484 ms; evidence `/home/don/llms/research/harbor/.harbor/evidence/2026-12-27T08-28-07-024Z-radiance-mac-9af3a7cde28c04d4.json`).
+  Docs+Result+MEMORY commit sits on top of the gated code commit.
+- **Mac state:** `:8000` daily left UP with the new build (`RADIANCE_BIN=~/ai/src/radiance-mac-daily/build/bin/radiance`),
+  no `:8020` server ran beside it, `:8010` untouched, `mac_free_154` touched; fork
+  `night/154-vision-tower` pushed, no merge.
