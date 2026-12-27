@@ -30,6 +30,7 @@ struct DsDenseGemm {
     long x_ld, w_ld, y_ld, M, N, K, ng;
     long xoff, woff, yoff;    /* byte offsets of the bound bases: a setBuffer:offset: above a few GiB costs seconds */
     int yf32;
+    int wmode;                /* slice 148: 0 bf16 W, 1 f32 W (ds_nax_gemm_nt_f32 only) */
 };
 struct DsDenseNorm {
     long x_ld, y_ld, n, M;
@@ -200,11 +201,12 @@ DS_GEMM_KERNEL(ds_gemm_nt_f32_t2, 2, true, float)
 DS_GEMM_KERNEL(ds_gemm_nt_f32_t3, 3, true, float)
 DS_GEMM_KERNEL(ds_gemm_nt_f32_t4, 4, true, float)
 
-/* Slice 148: bf16-weight / f32-output dense GEMM on Metal 4 tensor ops (M >= 64).
- * C[M,N] = A[M,K] @ W[N,K]^T: tile 64x128x32 with 4 simdgroups (128 threads), the proven
- * slice-93 half-staged MMA shape. bf16 is exact in half inside half's normal range; the f32
- * tensor accumulator is stored with cT.store. Used for gemm_nt_f32 (router + compressor) where
- * the scalar c4 warp body was FP32-compute bound. RADIANCE_DENSE_F32_NAX=0 restores it. */
+/* Slice 148: dense GEMM on Metal 4 tensor ops (M >= 64), bf16 activations, bf16 or f32 weights,
+ * f32 output. C[M,N] = A[M,K] @ W[N,K]^T: tile 64x128x32 with 4 simdgroups (128 threads), the
+ * proven slice-93 half-staged MMA shape. bf16 is exact in half inside half's normal range; f32
+ * weights round to half once per tile (rel_l2 ~1e-4), and the f32 tensor accumulator is stored
+ * with cT.store. Used for gemm_nt_f32 (router f32-W + compressor bf16-W) where the scalar c4
+ * warp body was FP32-compute bound. RADIANCE_DENSE_F32_NAX=0 restores it. */
 #if __METAL_VERSION__ >= 400
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -233,25 +235,41 @@ DS_GEMM_KERNEL(ds_gemm_nt_f32_t4, 4, true, float)
     auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
     const bool wall = ((a->w_ld & 7) == 0) && ((((ulong)w) & 15ul) == 0);
     const bool xall = ((a->x_ld & 7) == 0) && ((((ulong)x) & 15ul) == 0);
+    const int wmode = a->wmode;
+    const device uchar* wb = (const device uchar*)w;
     for (long k0 = 0; k0 < K; k0 += 32) {
         {
             const int rw = (int)tid;
             threadgroup half* d = sw + rw * 32;
             if (rw < nv) {
-                const device ushort* wr = w + (long)(n0 + rw) * a->w_ld + k0;
-                if (wall && ((((ulong)wr) & 15ul) == 0)) {
+                if (wmode == 0) {
+                    const device ushort* wr = (const device ushort*)wb + (long)(n0 + rw) * a->w_ld + k0;
+                    if (wall && ((((ulong)wr) & 15ul) == 0)) {
 #pragma unroll
-                    for (int q = 0; q < 4; ++q) {
-                        const uint4 u = *(const device uint4*)(wr + 8 * q);
-                        threadgroup half4* dq = (threadgroup half4*)(d + 8 * q);
-                        dq[0] = half4(float4(as_type<float>(u.x << 16), as_type<float>(u.x & 0xffff0000u),
-                                             as_type<float>(u.y << 16), as_type<float>(u.y & 0xffff0000u)));
-                        dq[1] = half4(float4(as_type<float>(u.z << 16), as_type<float>(u.z & 0xffff0000u),
-                                             as_type<float>(u.w << 16), as_type<float>(u.w & 0xffff0000u)));
+                        for (int q = 0; q < 4; ++q) {
+                            const uint4 u = *(const device uint4*)(wr + 8 * q);
+                            threadgroup half4* dq = (threadgroup half4*)(d + 8 * q);
+                            dq[0] = half4(float4(as_type<float>(u.x << 16), as_type<float>(u.x & 0xffff0000u),
+                                                 as_type<float>(u.y << 16), as_type<float>(u.y & 0xffff0000u)));
+                            dq[1] = half4(float4(as_type<float>(u.z << 16), as_type<float>(u.z & 0xffff0000u),
+                                                 as_type<float>(u.w << 16), as_type<float>(u.w & 0xffff0000u)));
+                        }
+                    } else {
+#pragma unroll
+                        for (int q = 0; q < 32; ++q) d[q] = half(ds77_bf(wr[q]));
                     }
                 } else {
+                    const device float* wr = (const device float*)wb + (long)(n0 + rw) * a->w_ld + k0;
+                    if (((a->w_ld & 3) == 0) && ((((ulong)wr) & 15ul) == 0)) {
 #pragma unroll
-                    for (int q = 0; q < 32; ++q) d[q] = half(ds77_bf(wr[q]));
+                        for (int q = 0; q < 8; ++q) {
+                            const float4 u = *(const device float4*)(wr + 4 * q);
+                            *(threadgroup half4*)(d + 4 * q) = half4(u);
+                        }
+                    } else {
+#pragma unroll
+                        for (int q = 0; q < 32; ++q) d[q] = half(wr[q]);
+                    }
                 }
             } else {
                 for (int q = 0; q < 32; ++q) d[q] = half(0);
