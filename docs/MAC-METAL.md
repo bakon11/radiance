@@ -7,9 +7,12 @@ Reference machine: M5 Ultra (512 GB unified RAM), macOS; needs only Apple clang 
 ## 1. Clone and build
 
 ```bash
-git clone https://codeberg.org/bakon/radiance.git
+# shallow clone of the branch — the full history pack is ~250 MiB and Codeberg's
+# gateway times out on it (HTTP 504); retry once if the clone call itself 504s
+git clone --depth 1 -b mac/metal https://codeberg.org/bakon/radiance.git
 cd radiance
-git checkout mac/metal
+# no git? the source snapshot works too (~90 MiB, same tree):
+#   curl -L -o mac-metal.tar.gz https://codeberg.org/bakon/radiance/archive/mac/metal.tar.gz
 
 # Apple clang, make (no ninja needed), Metal backend on, HIP/FFmpeg off
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
