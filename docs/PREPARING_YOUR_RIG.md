@@ -170,7 +170,7 @@ journalctl -u gpu-tune -b --no-pager | tail -2       # -70mV, cap 210 W on both 
 ## 7. Serve Qwen3.8-Flash-Next
 
 ```sh
-git clone https://codeberg.org/StillDeadcode/radiance.git
+git clone https://github.com/bakon11/radiance.git
 cp -r radiance/deploy/compose ~/radiance-compose && cd ~/radiance-compose
 
 mkdir -p ~/models/rad

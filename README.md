@@ -1,5 +1,7 @@
 # radiance
 
+> **This repository lives on GitHub: [github.com/bakon11/radiance](https://github.com/bakon11/radiance)** — releases, branches and issues are there; the Codeberg repository is kept as a mirror. This tree is Radiance 2.13 with the Apple Silicon Metal backend: one source, AMD ROCm HIP (`RAD_WITH_HIP`) and Apple Metal (`RAD_WITH_METAL`) build flags.
+
 An inference server for AMD GPUs written in C++20 and HIP. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video and 3D generation behind one process and one port.
 
 Its HTTP and WebSocket API speaks OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/images/*`, `/v1/audio/*`, `/v1/videos`, `/v1/realtime`), Anthropic (`/v1/messages`), vLLM (`/v1/rerank`, `/v1/classify`, `/metrics`, `/tokenize`) and llama-server (`/completion`, `/infill`, `/props`). Architectures, kernel libraries and quantisers are `.so` plugins using a stable C ABI ([`docs/PLUGIN.md`](docs/PLUGIN.md)).
@@ -26,7 +28,7 @@ The [`stilldeadcode/radiance`](https://hub.docker.com/r/stilldeadcode/radiance) 
 
 ```sh
 docker pull stilldeadcode/radiance
-git clone https://codeberg.org/StillDeadcode/radiance.git
+git clone https://github.com/bakon11/radiance.git
 cp -r radiance/deploy/compose ~/radiance-compose && cd ~/radiance-compose
 cp .env.example .env                 # set RADIANCE_MODELS, RADIANCE_API_KEY, device GIDs
 docker compose -f tp2.yaml up -d     # tp1.yaml for 1 card, tp2.yaml for 2, tp4.yaml for 4
@@ -48,7 +50,7 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
 Requires Linux, git, CMake 3.21+, Ninja, and C++20 (tested with the `clang` shipped in ROCm 10.1; ROCm 7.2 is also supported; set `ROCM_PATH` if not `/opt/rocm`).
 
 ```sh
-git clone https://codeberg.org/StillDeadcode/radiance.git && cd radiance
+git clone https://github.com/bakon11/radiance.git && cd radiance
 ./build.sh                                                 # build for attached GPUs + fast tests
 ./build.sh --no-hip                                        # host CPU backend only
 cmake -S . -B build -G Ninja -DRAD_GPU_TARGETS='gfx1201'   # cross-compile for specific targets

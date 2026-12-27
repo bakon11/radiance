@@ -10,7 +10,7 @@ This guide covers installing, configuring, tuning, querying and operating Radian
 
 ```sh
 docker pull stilldeadcode/radiance
-git clone https://codeberg.org/StillDeadcode/radiance.git
+git clone https://github.com/bakon11/radiance.git
 cp -r radiance/deploy/compose ~/radiance-compose && cd ~/radiance-compose
 cp .env.example .env
 docker compose -f tp2.yaml up -d

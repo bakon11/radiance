@@ -142,7 +142,7 @@ this repository for its compose files, then start one of them:
 
 ```sh
 docker pull stilldeadcode/radiance
-git clone https://codeberg.org/StillDeadcode/radiance.git
+git clone https://github.com/bakon11/radiance.git
 cp -r radiance/deploy/compose ~/radiance-compose && cd ~/radiance-compose
 cp .env.example .env                         # set RADIANCE_MODELS, RADIANCE_API_KEY, the GIDs
 docker compose -f tp2.yaml up -d             # two cards; tp1.yaml for one (RADIANCE_GPU)
@@ -171,7 +171,7 @@ ROCm 10.1 or 7.2 (`hipcc`; set `ROCM_PATH` if it is not `/opt/rocm`). Clone the 
 build in it:
 
 ```sh
-git clone https://codeberg.org/StillDeadcode/radiance.git && cd radiance
+git clone https://github.com/bakon11/radiance.git && cd radiance
 ./build.sh                                   # configure, build for the cards present, run the fast tests
 ./build.sh --no-hip                          # host backend only
 cmake -S . -B build -G Ninja -DRAD_GPU_TARGETS='gfx1201'   # build for cards this machine lacks

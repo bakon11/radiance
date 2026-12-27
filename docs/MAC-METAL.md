@@ -11,10 +11,10 @@ Reference machine: M5 Ultra (512 GB unified RAM), macOS; needs only Apple clang 
 ```bash
 # shallow clone of the branch — the full history pack is ~250 MiB and Codeberg's
 # gateway times out on it (HTTP 504); retry once if the clone call itself 504s
-git clone --depth 1 -b mac/metal https://codeberg.org/bakon/radiance.git
+git clone --depth 1 -b mac/metal https://github.com/bakon11/radiance.git
 cd radiance
 # no git? the source snapshot works too (~90 MiB, same tree):
-#   curl -L -o mac-metal.tar.gz https://codeberg.org/bakon/radiance/archive/mac/metal.tar.gz
+#   curl -L -o mac-metal.tar.gz https://github.com/bakon11/radiance/archive/refs/heads/mac/metal.tar.gz
 
 # Apple clang, make (no ninja needed), Metal backend on, HIP off, FFmpeg AUTO
 # (text-only unless ~/ff exists -- see "Vision tower" below)
