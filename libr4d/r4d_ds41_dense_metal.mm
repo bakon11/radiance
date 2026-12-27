@@ -21,7 +21,7 @@
 
 namespace {
 
-struct DsDenseGemmA { int64_t x_ld, w_ld, y_ld, M, N, K, ng; int64_t xoff, woff, yoff; int32_t yf32; };
+struct DsDenseGemmA { int64_t x_ld, w_ld, y_ld, M, N, K, ng; int64_t xoff, woff, yoff; int32_t yf32; int32_t wmode; };
 struct DsDenseNormA { int64_t x_ld, y_ld, n, M; int32_t wmode; float eps, wadd, mult; };
 struct DsMhcPostA { int64_t M, n, hc, xp, hp, pp, cp, op; };
 struct DsCastA { int64_t xp, yp, n, M; };
@@ -38,7 +38,7 @@ enum {
     P_GB = 0, P_GB1 = 1, P_GB2 = 2, P_GB3 = 3, P_GB4 = 4, P_GB5 = 5, P_GB6 = 6,
     P_GF = 7, P_GF1 = 8, P_GF2 = 9, P_GF3 = 10, P_GF4 = 11, P_GF5 = 12, P_GF6 = 13,
     P_FT1, P_FT2, P_FT3, P_FT4, P_NORM, P_MHC, P_CAST, P_ARGMAX, P_KVSTORE, P_FILL_BF16, P_FILL_F32,
-    P_GATHER, P_CONTRACT, P_QSA_TAIL, P_QSA_WORK,
+    P_GATHER, P_CONTRACT, P_QSA_TAIL, P_QSA_WORK, P_NAX_F32,
     P_COUNT
 };
 static const char* const kPipeNames[P_COUNT] = {
@@ -50,6 +50,7 @@ static const char* const kPipeNames[P_COUNT] = {
     "ds_rmsnorm_bf16", "ds_mhc_post_bf16", "ds_cast_bf16", "ds_sample_argmax_f32",
     "ds_kv_store_bf16", "ds_fill_bf16", "ds_fill_f32",
     "ds_gather_rows_bf16", "ds_mhc_contract_bf16", "ds_qsa_tail_store_f32", "ds_qsa_work_f32",
+    "ds_nax_gemm_nt_f32",
 };
 
 static id<MTLLibrary> g_lib = nil;
@@ -70,14 +71,20 @@ static void metal_init() {
         if (!dev) { std::fprintf(stderr, "[libr4d metal dense] no Metal device\n"); return; }
         NSString* src = [NSString stringWithUTF8String:kDenseMslSource];
         NSError* err = nil;
-        g_lib = [dev newLibraryWithSource:src options:nil error:&err];
+        MTLCompileOptions* opt = [[MTLCompileOptions alloc] init];
+        opt.languageVersion = (MTLLanguageVersion)(4 << 16);
+        g_lib = [dev newLibraryWithSource:src options:opt error:&err];
+        if (!g_lib) { err = nil; g_lib = [dev newLibraryWithSource:src options:nil error:&err]; }
         if (!g_lib) { mlog_err(err); return; }
         bool ok = true;
         for (int i = 0; i < P_COUNT; ++i) {
             id<MTLFunction> fn = [g_lib newFunctionWithName:
                 [NSString stringWithUTF8String:kPipeNames[i]]];
-            if (!fn) { std::fprintf(stderr, "[libr4d metal dense] missing %s\n", kPipeNames[i]);
-                ok = false; continue; }
+            if (!fn) {
+                std::fprintf(stderr, "[libr4d metal dense] missing %s\n", kPipeNames[i]);
+                if (i == P_NAX_F32) continue;   /* slice 148: optional (M >= 64 gemm_nt_f32 only) */
+                ok = false; continue;
+            }
             NSError* e2 = nil;
             g_pipes[i] = [dev newComputePipelineStateWithFunction:fn error:&e2];
             if (!g_pipes[i]) { mlog_err(e2); ok = false; }
@@ -172,11 +179,27 @@ int dense_gemm_m(const RadArgs* a, RadStream s, bool f32_op) {
     if (ng > UINT32_MAX || (long long)M > (long long)UINT32_MAX) return RAD_E_SHAPE;
     DsDenseGemmA args{};
     args.x_ld = x_ld; args.w_ld = w_ld; args.y_ld = y_ld;
-    args.M = M; args.N = N; args.K = K; args.ng = ng; args.yf32 = yf32;
+    args.M = M; args.N = N; args.K = K; args.ng = ng; args.yf32 = yf32; args.wmode = wmode;
     /* The byte offsets ride in the args (the shader adds them), so each operand binds at offset 0:
      * a setBuffer:offset: past a few GiB pays seconds of GPU page mapping on every cold call. */
     args.xoff = offs[0]; args.woff = offs[1]; args.yoff = offs[2];
     offs[0] = offs[1] = offs[2] = 0;
+    /* Slice 148: gemm_nt_f32 (router f32-W + compressor bf16-W) at M >= 64 on Metal 4 tensor ops
+     * (64x128x32 half-staged MMA) instead of the scalar c4 warp buckets. Rollback
+     * RADIANCE_DENSE_F32_NAX=0 (old path unchanged). */
+    static const bool dense_f32_nax = [] {
+        const char* e = std::getenv("RADIANCE_DENSE_F32_NAX");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    if (f32_op && dense_f32_nax && M >= 64 && (K % 32) == 0) {
+        const long long nm = (M + 63) / 64, nb = (N + 127) / 128;
+        if (nm <= UINT32_MAX && nb <= UINT32_MAX && nm * nb <= 0x7fffffffLL) {
+            if (!g_inited) metal_init();
+            if (g_ok && g_pipes[P_NAX_F32])
+                return mrun(P_NAX_F32, who, s, bufs, offs, 3, &args, sizeof args,
+                            (uint32_t)nm, (uint32_t)nb, 128);
+        }
+    }
     /* Row-tile bucket: M <= 6 gets its exact template, taller matrices tile 8 rows a threadgroup
      * (the weight row read once per tile instead of once per activation row). */
     const int bucket = M == 1 ? 0 : M == 2 ? 1 : M == 3 ? 2 : M == 4 ? 3 : M == 5 ? 4 :

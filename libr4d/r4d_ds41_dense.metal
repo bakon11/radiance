@@ -30,6 +30,7 @@ struct DsDenseGemm {
     long x_ld, w_ld, y_ld, M, N, K, ng;
     long xoff, woff, yoff;    /* byte offsets of the bound bases: a setBuffer:offset: above a few GiB costs seconds */
     int yf32;
+    int wmode;                /* slice 148: 0 bf16 W, 1 f32 W (ds_nax_gemm_nt_f32 only) */
 };
 struct DsDenseNorm {
     long x_ld, y_ld, n, M;
@@ -199,6 +200,110 @@ DS_GEMM_KERNEL(ds_gemm_nt_f32_t1, 1, true, float)
 DS_GEMM_KERNEL(ds_gemm_nt_f32_t2, 2, true, float)
 DS_GEMM_KERNEL(ds_gemm_nt_f32_t3, 3, true, float)
 DS_GEMM_KERNEL(ds_gemm_nt_f32_t4, 4, true, float)
+
+/* Slice 148: dense GEMM on Metal 4 tensor ops (M >= 64), bf16 activations, bf16 or f32 weights,
+ * f32 output. C[M,N] = A[M,K] @ W[N,K]^T: tile 64x128x32 with 4 simdgroups (128 threads), the
+ * proven slice-93 half-staged MMA shape. bf16 is exact in half inside half's normal range; f32
+ * weights round to half once per tile (rel_l2 ~1e-4), and the f32 tensor accumulator is stored
+ * with cT.store. Used for gemm_nt_f32 (router f32-W + compressor bf16-W) where the scalar c4
+ * warp body was FP32-compute bound. RADIANCE_DENSE_F32_NAX=0 restores it. */
+#if __METAL_VERSION__ >= 400
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+[[kernel]] void ds_nax_gemm_nt_f32(device const ushort* x [[buffer(0)]],
+                                  device const ushort* w [[buffer(1)]],
+                                  device float* y [[buffer(2)]],
+                                  constant DsDenseGemm* a [[buffer(3)]],
+                                  uint2 tg [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]]) {
+    using namespace mpp::tensor_ops;
+    const long M = a->M, N = a->N, K = a->K;
+    const int m0 = (int)tg.x * 64, n0 = (int)tg.y * 128;
+    const int mv = ((int)(M - m0) < 64) ? (int)(M - m0) : 64;
+    const int nv = ((int)(N - n0) < 128) ? (int)(N - n0) : 128;
+    if (mv <= 0 || nv <= 0) return;
+    x = (const device ushort*)((const device uchar*)x + a->xoff);
+    w = (const device ushort*)((const device uchar*)w + a->woff);
+    device float* yb = (device float*)((device uchar*)y + a->yoff);
+    constexpr auto D = matmul2d_descriptor(64, 128, 32, false, true, true,
+                                           matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<D, execution_simdgroups<4>> mm;
+    threadgroup half sw[128 * 32];
+    threadgroup half sx[64 * 32];
+    auto tW = tensor(sw, dextents<int32_t, 2>(32, 128), array<int, 2>{1, 32});
+    auto tX = tensor(sx, dextents<int32_t, 2>(32, 64), array<int, 2>{1, 32});
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
+    const bool wall = ((a->w_ld & 7) == 0) && ((((ulong)w) & 15ul) == 0);
+    const bool xall = ((a->x_ld & 7) == 0) && ((((ulong)x) & 15ul) == 0);
+    const int wmode = a->wmode;
+    const device uchar* wb = (const device uchar*)w;
+    for (long k0 = 0; k0 < K; k0 += 32) {
+        {
+            const int rw = (int)tid;
+            threadgroup half* d = sw + rw * 32;
+            if (rw < nv) {
+                if (wmode == 0) {
+                    const device ushort* wr = (const device ushort*)wb + (long)(n0 + rw) * a->w_ld + k0;
+                    if (wall && ((((ulong)wr) & 15ul) == 0)) {
+#pragma unroll
+                        for (int q = 0; q < 4; ++q) {
+                            const uint4 u = *(const device uint4*)(wr + 8 * q);
+                            threadgroup half4* dq = (threadgroup half4*)(d + 8 * q);
+                            dq[0] = half4(float4(as_type<float>(u.x << 16), as_type<float>(u.x & 0xffff0000u),
+                                                 as_type<float>(u.y << 16), as_type<float>(u.y & 0xffff0000u)));
+                            dq[1] = half4(float4(as_type<float>(u.z << 16), as_type<float>(u.z & 0xffff0000u),
+                                                 as_type<float>(u.w << 16), as_type<float>(u.w & 0xffff0000u)));
+                        }
+                    } else {
+#pragma unroll
+                        for (int q = 0; q < 32; ++q) d[q] = half(ds77_bf(wr[q]));
+                    }
+                } else {
+                    const device float* wr = (const device float*)wb + (long)(n0 + rw) * a->w_ld + k0;
+                    if (((a->w_ld & 3) == 0) && ((((ulong)wr) & 15ul) == 0)) {
+#pragma unroll
+                        for (int q = 0; q < 8; ++q) {
+                            const float4 u = *(const device float4*)(wr + 4 * q);
+                            *(threadgroup half4*)(d + 4 * q) = half4(u);
+                        }
+                    } else {
+#pragma unroll
+                        for (int q = 0; q < 32; ++q) d[q] = half(wr[q]);
+                    }
+                }
+            } else {
+                for (int q = 0; q < 32; ++q) d[q] = half(0);
+            }
+        }
+        for (int idx = (int)tid; idx < 64 * 4; idx += 128) {
+            const int r = idx >> 2, q = idx & 3;
+            threadgroup half* d = sx + r * 32 + 8 * q;
+            if (r < mv) {
+                const device ushort* xr = x + (long)(m0 + r) * a->x_ld + k0 + 8 * q;
+                if (xall && ((((ulong)xr) & 15ul) == 0)) {
+                    const uint4 u = *(const device uint4*)xr;
+                    threadgroup half4* dq = (threadgroup half4*)d;
+                    dq[0] = half4(float4(as_type<float>(u.x << 16), as_type<float>(u.x & 0xffff0000u),
+                                         as_type<float>(u.y << 16), as_type<float>(u.y & 0xffff0000u)));
+                    dq[1] = half4(float4(as_type<float>(u.z << 16), as_type<float>(u.z & 0xffff0000u),
+                                         as_type<float>(u.w << 16), as_type<float>(u.w & 0xffff0000u)));
+                } else {
+#pragma unroll
+                    for (int t = 0; t < 8; ++t) d[t] = half(ds77_bf(xr[t]));
+                }
+            } else {
+                for (int t = 0; t < 8; ++t) d[t] = half(0);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mm.run(tX, tW, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    auto tY = tensor(yb + (long)m0 * a->y_ld + n0, dextents<int32_t, 2>(nv, mv),
+                     array<int, 2>{1, (int)a->y_ld});
+    cT.store(tY);
+}
+#endif
 
 /* rmsnorm: y = x * rsqrt(mean(x^2) + eps) * (w + wadd) * mult, bf16 x / y. */
 kernel void ds_rmsnorm_bf16(device const ushort* x [[buffer(0)]],
