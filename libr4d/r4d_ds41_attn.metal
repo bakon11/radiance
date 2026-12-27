@@ -3538,16 +3538,34 @@ struct DsGemmBiasA {
     int has_res;
 };
 
+/* MSL has no erf: Abramowitz & Stegun 7.1.26, |error| < 1.5e-7, far inside bf16. */
+static inline float ds41_erf(float x) {
+    const float s = x < 0.0f ? -1.0f : 1.0f;
+    const float a = fabs(x);
+    const float t = 1.0f / (1.0f + 0.3275911f * a);
+    const float y = 1.0f - (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t
+                             - 0.284496736f) * t + 0.254829592f) * t * precise::exp(-a * a);
+    return s * y;
+}
+
+/* MSL's tanh NaNs past |x| ~ 44 (its exp(2x) overflows); clamping at 20 is exact for f32. */
+static inline float ds41_tanh(float x) {
+    if (x > 20.0f) return 1.0f;
+    if (x < -20.0f) return -1.0f;
+    const float e = precise::exp(2.0f * x);
+    return (e - 1.0f) / (e + 1.0f);
+}
+
 static inline float ds41_gemm_act(int act, float x) {
-    if (act == 1) return 0.5f * x * (1.0f + erf(x * 0.70710678118654752f));
+    if (act == 1) return 0.5f * x * (1.0f + ds41_erf(x * 0.70710678118654752f));
     if (act == 2) {
         const float k0 = 0.7978845608028654f, k1 = 0.044715f;
-        return 0.5f * x * (1.0f + tanh(k0 * (x + k1 * x * x * x)));
+        return 0.5f * x * (1.0f + ds41_tanh(k0 * (x + k1 * x * x * x)));
     }
     if (act == 3) return x < 0.0f ? 0.2f * x : x;
     if (act == 4) {
         const float sp = x > 20.0f ? x : precise::log(1.0f + precise::exp(x));
-        return x * tanh(sp);
+        return x * ds41_tanh(sp);
     }
     if (act == 5) return 1.0f / (1.0f + precise::exp(-x));
     if (act == 6) return x < 0.0f ? 0.01f * x : x;
