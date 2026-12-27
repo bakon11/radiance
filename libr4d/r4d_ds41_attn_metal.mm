@@ -164,6 +164,7 @@ static id<MTLComputePipelineState> g_pipe_nax_lf8_ws = nil;
 static id<MTLComputePipelineState> g_pipe_nax_lf8_wb = nil;
 static id<MTLComputePipelineState> g_pipe_widen_lf8 = nil;
 static id<MTLComputePipelineState> g_pipe_dec_sgmm = nil;
+static id<MTLComputePipelineState> g_pipe_dec_rows = nil;
 static id<MTLComputePipelineState> g_pipe_dec_merge = nil;
 static std::once_flag g_init_once;
 static bool g_init_ok = false;
@@ -258,6 +259,12 @@ static void metal_init() {
                 if (fd) {
                     g_pipe_dec_sgmm = [dev newComputePipelineStateWithFunction:fd error:&e3];
                     if (!g_pipe_dec_sgmm) mlog_err(e3);
+                }
+                e3 = nil;
+                id<MTLFunction> fr = [g_lib newFunctionWithName:@"ds_attn_dec_sgmm_rows"];
+                if (fr) {
+                    g_pipe_dec_rows = [dev newComputePipelineStateWithFunction:fr error:&e3];
+                    if (!g_pipe_dec_rows) mlog_err(e3);
                 }
                 e3 = nil;
                 fd = [g_lib newFunctionWithName:@"ds_attn_dec_sgmm_merge"];
@@ -665,6 +672,27 @@ static bool attn_dec_vec_on() {
     }();
     return on;
 }
+/* Slice 156: one key sweep for the M verify rows. A decode-band call whose rows are one
+ * sequence (S == 1) and M 2..6 runs ds_attn_dec_sgmm_rows: a threadgroup is 8 heads x up to 4
+ * rows (grid (H/8) * ceil(M/4) x splits), staging each 8-key block once instead of once per row.
+ * RADIANCE_ATTN_DEC_ROW=0 restores the slice-121 kernel (rollback / A-B arm). */
+static bool attn_dec_row_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_ATTN_DEC_ROW");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    return on;
+}
+/* The row kernel's grid is (H/8) * ceil(M/4) * splits threadgroups, so target one threadgroup a
+ * core (80 on the M5U) instead of slice 140's 512: each threadgroup already sweeps 4 rows and
+ * more splits only add parts traffic and merge tail. */
+static int attn_dec_row_splits(long long H) {
+    const long long nH = H / 8;
+    long long s = nH > 0 ? 80 / nH : 1;
+    if (s < 2) s = 2;
+    if (s > 16) s = 16;
+    return (int)s;
+}
 static int attn_dec_splits(long long rows, long long H) {
     const long long g = rows * (H / 8);
     if (rows <= 8 && g > 0 && !attn_dec_split_old()) {
@@ -940,6 +968,56 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
      * threadgroup (128 threads, 8 heads), split-K parts + merge; window-only rows (ratio 0) run the
      * same kernel over the window. */
     if (small && q->shape[0] < 64 && (H % 8) == 0 && (!lf8 || (args.cslot & 15) == 0)) {
+        /* Slice 156: the row-shared decode kernel (S == 1 single-sequence band, M 2..6). */
+        if (attn_dec_row_on() && g_pipe_dec_rows && q->shape[0] >= 2 && q->shape[0] <= 6 && S == 1) {
+            const uint64_t groups = (uint64_t)((q->shape[0] + 3) / 4) * (uint64_t)(H / 8);
+            if (groups > UINT32_MAX || H > INT32_MAX / 4) return RAD_E_SHAPE;
+            int splits = attn_dec_row_splits(H);
+            if (splits < 2 && o_rot > 0) splits = 2;
+            const int64_t need = (int64_t)q->shape[0] * splits * H * 514 * (int64_t)sizeof(float);
+            if (splits > 1 && (!g_pipe_dec_merge || !a->scratch || a->scratch_bytes < need ||
+                               !mspan(a->scratch, need, &bufs[11], &offs[11],
+                                      "attn_sparse_sink parts"))) {
+                if (o_rot > 0) return RAD_E_SCRATCH;
+                splits = 1;
+            }
+            if (splits == 1) { bufs[11] = bufs[0]; offs[11] = bufs[0] ? offs[0] : 0; }
+            args.splits = splits;
+            const bool fuse = (o_rot > 0 || (dec_fuse_on() && dec_fuse2_on())) && splits > 1;
+            if (fuse) {
+                void* cnt = mix_cnt_buf(s, 2L * (long)groups);
+                if (!cnt) return RAD_E_NOMEM;
+                bufs[13] = cnt; offs[13] = 0;
+                args.fuse = 1;
+            } else {
+                bufs[13] = bufs[0]; offs[13] = bufs[0] ? offs[0] : 0;
+            }
+            if (o_rot > 0) {
+                if (!mslice_t(cs_rt, &bufs[12], &offs[12], "attn_sparse_sink cs")) return RAD_E_STRIDE;
+            } else {
+                bufs[12] = bufs[0]; offs[12] = bufs[0] ? offs[0] : 0;
+            }
+            const int rc = rad_metal_dispatch(s, (__bridge void*)g_pipe_dec_rows, bufs, offs, 15,
+                                              &args, sizeof args, (uint32_t)groups,
+                                              (uint32_t)splits, 256, 1);
+            if (rc < 0) {
+                std::fprintf(stderr, "[libr4d metal] attn_sparse_sink: launch %s", rad_strerror(rc));
+                return rc;
+            }
+            if (splits > 1 && !fuse) {
+                void* mb[3] = { bufs[11], bufs[9], bufs[10] };
+                int64_t mo[3] = { offs[11], offs[9], offs[10] };
+                const int mr = rad_metal_dispatch(s, (__bridge void*)g_pipe_dec_merge, mb, mo, 3,
+                                                  &args, sizeof args, (uint32_t)(H * 4),
+                                                  (uint32_t)q->shape[0], 32, 1);
+                if (mr < 0) {
+                    std::fprintf(stderr, "[libr4d metal] attn_sparse_sink: launch %s",
+                                 rad_strerror(mr));
+                    return mr;
+                }
+            }
+            return rc;
+        }
         if (g_pipe_dec_sgmm) {
             const uint64_t groups = (uint64_t)q->shape[0] * (uint64_t)(H / 8);
             if (groups > UINT32_MAX || H > INT32_MAX / 4) return RAD_E_SHAPE;
