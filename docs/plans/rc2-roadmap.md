@@ -104,3 +104,10 @@ named by the slices: extend M≤6 wave/gated ops to T>6; MoE at N=4 is 49.5 ms (
 rows for the vision tower (`embed_attn`, `gemm_nt_bias`, `act_mul`, `add`) to cut the 374 s image
 TTFT; decode-attn key-row sharing / 16-head tile. RC2 BetterBench `--quick` on `:8020` is running
 from this tip.
+
+
+**Known issue (2026-12-27 08:37):** the first RC2 BetterBench attempt took one `EXC_BAD_ACCESS` in
+`rad::adv_row` <- `step_advance` <- `Engine::advance_all` <- `issue_block_drafter` (thread
+step_loop, `radiance-2026-12-27-083728.ips`) 20 s into the run, at the second streaming chat
+request. Not reproduced in 40+ probes since (sequential, 4-parallel, 3k prefill, streaming, 12x
+200-tok chat): treated as a rare drafter race for now; `core/sched` is unchanged since RC1.
