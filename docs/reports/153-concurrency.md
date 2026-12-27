@@ -101,3 +101,6 @@ build-mac 5.05 s, smoke-mac `radiance-on-mac-ok`; evidence `2026-12-27T11-02-58-
 Fork `night/153-concurrency` pushed so `ls-remote` == `rev-parse` = `f6873a46` (the old stale ref
 `4af0ce11` was deleted and re-created, no `-f`). `:8020` killed, `:8000` daily restored once from
 `~/ai/src/radiance-mac-daily` + smoke `back online.`, lease `mac_free_153` touched. **No merge.**
+
+Docs tip `dc9fe35e` (this addendum + kbench lines) re-gate **`34db1a2bd5211bfb` PASS**
+(27.9 s: build-host 22.7 s, build-mac 5.0 s, smoke-mac 0.14 s).
