@@ -1,6 +1,6 @@
 # 155 — Metal rows for the vision tower's four ref ops (embed_attn, gemm_nt_bias, act_mul, add)
 
-**Status:** ready · **Size:** M · **Base:** `mac/metal` @ `6e00386b` (main == mac/metal, Radiance 2.13.0 + Metal RC2) · **Branch:** `night/155-vision-metal-rows`
+**Status:** merged · **Size:** M · **Base:** `mac/metal` @ `6e00386b` (main == mac/metal, Radiance 2.13.0 + Metal RC2) · **Branch:** `night/155-vision-metal-rows` (tip `f3ae9dcd`, review `night-155-vision-metal-rows-1798405319598.json` verdict merge, merged into `main`/`mac/metal` at `f3ae9dcd`; gate PASS `3ca90ab9a5555e14`)
 
 ## What
 
