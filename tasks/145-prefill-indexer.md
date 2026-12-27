@@ -1,6 +1,6 @@
 # 145 — long-context prefill: indexer wide tiles + candidate-block gather
 
-**Status:** open · **Size:** M–L · **Base:** `mac/metal` @ `21e556af` (docs-only since 144 merge; code tip gate `6453bbce48b76541`) · **Branch:** `night/145-prefill-indexer`
+**Status:** done — 130k `index_score` family −26.57 % (target ≥25 % met; stretch ≥40 % missed), 22k flat, 175k TTFT not run · **Size:** M–L · **Base:** `mac/metal` @ `21e556af` (docs-only since 144 merge; code tip gate `6453bbce48b76541`) · **Branch:** `night/145-prefill-indexer`
 
 ## What
 
@@ -82,3 +82,35 @@ unrolled K in the score kernel.** Profile first, then ONE lever (or two if both 
   restored) `touch /home/don/.hermes/cache/scratch/mac_free_145`.
 - Commit early and often, push `fork night/145-prefill-indexer`, Result into this task file + one
   `MEMORY.md` bullet at the end, gate, **no merge**.
+
+## Result (145)
+
+- **Lever landed:** candidate-block gather in `index_score` on the candidate-consuming ratio-1
+  indexer layers (l = 24/28/32/36, CED band rows; layer 20 producer and ratio-2 layers 2/8/14
+  stay full scan). `index_score` gains optional `block` param + optional `keep` input; Metal
+  `ds_index_score_q4` lists kept blocks per grid.y part (≤2048), fills unkept columns `-inf`, dots
+  only kept blocks with the same per-d fma order (bit-exact kept positions). Rollback/A-B env
+  `RADIANCE_INDEX_KEEP=0`; arch declares keep only when `uses && cand_block==8 && cand_blocks<=2048`.
+  Files: `abi/rad_op_schemas.h`, `arch/deepseek41/deepseek41.cpp`, `libr4d/r4d_ds41_attn.metal`,
+  `libr4d/r4d_ds41_attn_metal.mm`, `libr4d/r4d_ds41_sparse_shapes.inc`, `libr3d/r3d_shapes.cpp`,
+  `libref/ref_shapes.cpp`, `libref/ref_sparse_kv.cpp`, `tools/rad_kbench.cpp` (`--kv-cache-dtype
+  fp8`), `tools/bench145.mm`, `data/kbench_rows/rec145_index_gather.{rkb,md}` + coverage txt.
+- **Result:** 130k quiet `:8020` profile arm `KEEP=0` → default: `index_score` 15 480.4 → 10 999.1 ms
+  (−28.95 %), family 16 867.5 → 12 385.1 ms **−26.57 %** (target ≥25 % met; stretch ≥40 % missed),
+  profiled `prompt_ms` 71 429.8 → 65 342.0 ms (−8.52 %); unprofiled 130k `prompt_ms` 69 676.4 →
+  65 198.9 ms **−6.43 %**. 22k flat (live < 32 768 gate off; same kernel path; profiled family
+  541.3 → 543.7 ms +0.4 %; warm pairs ≤0.2–0.95 %, no >2 % regression). 175k not measured.
+- **Exactness:** row bench (`tools/bench145.mm`, committed `.metal` sha256 `5468ad2f…63f4`):
+  130k parts 32 full 14.117 → gather 2.150 ms (6.57×; parts 8 6.93×), kept bitdiff 0 on 4 194 304
+  kept positions, all unkept exactly `-inf`; 22k parts 32 2.619 → 2.046 ms (1.28×). kbench
+  `rec145_index_gather.rkb` 80/80 exact 0.000e+00; rollback arm fails the 8 block-8 device cases
+  (72 passed, 8 failed) — fixture reaches the gather branch. Floors: rows_ggml 22/22, rec78 40/40,
+  rec91c_attn_m3 56/56, rec91c_attn 144/144, rec74 29/30 (pre-existing mhc_mix hc=8) + index
+  10/10 exact, rec93b 16/16, rec97 4/4, rec113 8/8, rec116 8/8, rec121 8/8, rec140 12/12, rec141
+  14/14. Content md5: spec-OFF deterministic 22k `7e6de7fe85a11d871afa0b21c2deb7a4`, 130k
+  `f6d2c105fe70cd8f5a2aeedc6660efc9` in both arms; spec-ON paired 22k `b4892c858d370a8376d9c5674ed8e573`,
+  130k `cc6c3a485fa86b62502238edffc13963` both arms (spec-ON content varies per boot as 132/135/138).
+- **Gate:** code commit `cfc7ba54` gate **`ffb981d8977c4888` PASS** (build-host 202/202,
+  build-mac, smoke-mac). Report `docs/reports/145-prefill-indexer.md`; fork
+  `night/145-prefill-indexer`; no merge. Mac `:8000` listener stopped before any `:8020` serve and
+  kept down through the window; daily restored once and smoked; `:8020` dead; lease touched.

@@ -1,6 +1,6 @@
 // bench145: index_score ds_index_score_q4 candidate-block gather exactness and timing.
 // macOS/Metal only, row kernel directly, no radiance build needed. From the repo root:
-//   clang++ -O2 -std=c++17 -fobjc-arc -framework Metal -framework Foundation \
+//   clang++ -O2 -std=c++17 -framework Metal -framework Foundation \
 //     tools/bench145.mm -o /tmp/bench145
 //   /tmp/bench145 libr4d/r4d_ds41_attn.metal [reps=9]
 // Prints full (block 0) vs gather (block 8) medians at ctx 22147 and 130099, parts 8/32,
