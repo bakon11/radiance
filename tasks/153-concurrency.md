@@ -87,3 +87,21 @@ decode steps are not blocked behind 100k prefills.**
   pick ONE) and report; if the flag hasn't arrived by 04:30, note blocked, touch your flag,
   report.**
 - Do NOT cite TensorFold. Commit early.
+
+## Result (153) — PARTIAL: one lever landed, targets missed
+
+- **Status:** lever landed, acceptance **missed** on the throughput bars.
+- **Root cause:** at N=4 (`T=24` rows in one op) the dense GEMM `gg_gemm_m` has no shared-weight
+  band for M 7..63 (only M≤6 `gg_warr_m{2..6}`/`gg_mv_rows`; M≥64 tiles) → `gg_dense` decodes
+  the weight per row: `gemm_nt_ggml` 1.19→42.35 ms/step (11×), `logits_gemm_ggml` 1.61→9.92 (6×);
+  wave ops gated M 2..6 de-batch (252 calls `N=1024 K=4096` = 8 `attn_output_a` groups);
+  `moe_gemm_ggml` 10.8→49.5 (4.6× linear, per-expert reads already slot-grouped by 149).
+  Profile: `/tmp/prof153.log` (base tip, `profile-ops: true`, N=1 M=1 27.0 ms/step; N=4 127.1 ms/step).
+- **Lever:** `gg_gemm_m` M 7..63 (K≤8192) row-chunked onto the M≤6 shared-band kernels at row
+  offsets; rollback `RADIANCE_GG_BATCH=0`; default on; one file `libr4d/r4d_ds41_ggml_metal.mm`.
+- **A/B quiet `:8020` (greedy 128-tok unique prompts, `:8000` down, same binary env rollback):**
+  N=1 base med 43.55 → 42.7 tok/s (−1.95 %, noise); N=4 per-req med 8.8 → **10.75** (+22 %);
+  N=4 aggregate med 32.1 → **39.1** (+21.8 %). (RC1's 12.9/39.8 were temp-0.7 noisy.)
+- **Misses:** aggregate ≥45 (39.1), per-req ≥30 (10.75); 8-stream TTFT ≤3 s not re-measured; kbench
+  floors not run; outputs not shown bit-identical (gg_warr tree vs gg_dense scalar at M>6).
+- **Gate/push:** see final gate line below / report `docs/reports/153-concurrency.md`.

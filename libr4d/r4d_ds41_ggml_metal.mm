@@ -744,6 +744,38 @@ int gg_gemm_m(const RadArgs* a, RadStream s, const char* nN, const char* nK, boo
         return metal_launch("gemm_nt_ggml", metal_pipe(30 + mi + (logits ? 5 : 0)), s, bufs, offs, 3,
                             &ma, sizeof ma, (int)N, 1, true, 32);
     }
+    /* M 7..63 decode batch (multi-stream rows): split into <=6-row chunks on the M<=6
+     * shared-weight kernels at their row offsets, so one weight decode serves up to six rows
+     * (the gg_dense fallback decodes every row's weight again). Env rollback RADIANCE_GG_BATCH=0. */
+    static const bool gg_batch = [] {
+        const char* e = std::getenv("RADIANCE_GG_BATCH");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    if (gg_batch && M >= 7 && M <= 63 && K <= 8192 && ty >= 0 && ty <= 6) {
+        long long r0 = 0;
+        while (r0 < M) {
+            const int c = (int)std::min<long long>(6, M - r0);
+            void* cb[3] = {bufs[0], bufs[1], bufs[2]};
+            int64_t co[3] = {offs[0] + r0 * x_ld * 2, offs[1], offs[2] + r0 * y_ld * (logits ? 4 : 2)};
+            GgMatArgsM bm = ma;
+            bm.M = c;
+            if (c == 1) {
+                const long long ng = K / 8;
+                const int which = ng <= 256 ? 4 : ng <= 512 ? 5 : ng <= 640 ? 6 : ng <= 768 ? 7 : 8;
+                const long long R = which == 4 ? 32 : which == 5 ? 16 : which == 6 ? 12 : which == 7 ? 10 : 8;
+                const int rc = metal_launch("gemm_nt_ggml", metal_pipe(which + (logits ? 10 : 0)), s,
+                                            cb, co, 3, &bm, sizeof bm, (int)((N + R - 1) / R), 1, true,
+                                            (int)(R * 32));
+                if (rc != RAD_OK) return rc;
+            } else {
+                const int rc = metal_launch("gemm_nt_ggml", metal_pipe(30 + (c - 2) + (logits ? 5 : 0)), s,
+                                            cb, co, 3, &bm, sizeof bm, (int)N, 1, true, 32);
+                if (rc != RAD_OK) return rc;
+            }
+            r0 += c;
+        }
+        return RAD_OK;
+    }
     /* M >= 64 prefill: BM=64 x 128-col tiled kernels (gg_tile_*), same arithmetic as gg_dot.
      * Only q8_0 / q5_K / q6_K have a tiled instantiation (q6_K f32 writes logits). */
     if (M >= 64) {
