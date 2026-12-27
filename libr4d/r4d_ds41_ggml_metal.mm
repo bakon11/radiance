@@ -79,6 +79,7 @@ static id<MTLComputePipelineState> g_pipe_moe_dev[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_moe_dev_m2[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_moe_dev_hot[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_moe_dev_q128[2] = {nil, nil};
+static id<MTLComputePipelineState> g_pipe_moe_dev_q128w[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_moe_qm = nil;
 static id<MTLComputePipelineState> g_pipe_unpack[3] = {nil, nil, nil};
 static id<MTLComputePipelineState> g_pipe_unp128[3] = {nil, nil, nil};
@@ -232,6 +233,8 @@ static void metal_init() {
             g_pipe_moe_dev_hot[1] = make_pipe_i8(dev, @"gg_nax_moe_dev_iq3_hot");
             g_pipe_moe_dev_q128[0] = make_pipe_i8(dev, @"gg_nax_moe_dev_iq2_q128");
             g_pipe_moe_dev_q128[1] = make_pipe_i8(dev, @"gg_nax_moe_dev_iq3_q128");
+            g_pipe_moe_dev_q128w[0] = make_pipe_i8(dev, @"gg_nax_moe_dev_iq2_q128w");
+            g_pipe_moe_dev_q128w[1] = make_pipe_i8(dev, @"gg_nax_moe_dev_iq3_q128w");
             g_pipe_moe_qm = make_pipe_i8(dev, @"gg_quant_moesort_i8");
             g_pipe_unpack[0] = make_pipe(dev, @"gg_unpack_i8_q8");
             g_pipe_unpack[1] = make_pipe(dev, @"gg_unpack_i8_q5");
@@ -1049,10 +1052,21 @@ int gg_moe_m(const RadArgs* a, RadStream s, bool gated = false) {
                 const char* e = std::getenv("RADIANCE_MOE_Q128");
                 return !(e && e[0] == '0' && e[1] == 0);
             }();
-            id<MTLComputePipelineState> pmoe = (moe_q128 && g_pipe_moe_dev_q128[mt]) ? g_pipe_moe_dev_q128[mt]
-                                              : (moe_hot && g_pipe_moe_dev_hot[mt]) ? g_pipe_moe_dev_hot[mt]
-                                              : (moe_m2 && g_pipe_moe_dev_m2[mt]) ? g_pipe_moe_dev_m2[mt]
-                                                                                  : g_pipe_moe_dev[mt];
+            /* Slice 146: 64-col warp-active q128 tile (16x64x128 per-simdgroup MMA, idle warps
+             * skip MMA, 128-row chunks). Bit-identical to slice-137 q128; RADIANCE_MOE_Q128W=0
+             * rolls back to the slice-137 q128 kernel. Needs N % 64 == 0 (panel width). */
+            static const bool moe_q128w = [] {
+                const char* e = std::getenv("RADIANCE_MOE_Q128W");
+                return !(e && e[0] == '0' && e[1] == 0);
+            }();
+            const bool use_w = moe_q128w && moe_q128 && g_pipe_moe_dev_q128w[mt] &&
+                               (N % 64) == 0 && (K % 128) == 0;
+            id<MTLComputePipelineState> pmoe = use_w ? g_pipe_moe_dev_q128w[mt]
+                                          : (moe_q128 && g_pipe_moe_dev_q128[mt]) ? g_pipe_moe_dev_q128[mt]
+                                          : (moe_hot && g_pipe_moe_dev_hot[mt]) ? g_pipe_moe_dev_hot[mt]
+                                          : (moe_m2 && g_pipe_moe_dev_m2[mt]) ? g_pipe_moe_dev_m2[mt]
+                                                                              : g_pipe_moe_dev[mt];
+            const long long ngrid = use_w ? (N / 64) : nb;
             const bool useq = moe_qxq && pq && pmoe &&
                               (long long)((Tp + 7) / 8) * nb <= 0xffffffffLL;
             if (useq) {
@@ -1075,7 +1089,7 @@ int gg_moe_m(const RadArgs* a, RadStream s, bool gated = false) {
                         void* mb[6] = {xb, xsb, bufs[1], bufs[2], bufs[4], bufs[5]};
                         int64_t mo[6] = {0, 0, offs[1], offs[2], offs[4], offs[5]};
                         return metal_launch("moe_gemm_ggml", pmoe, s, mb, mo, 6,
-                                            &ma, sizeof ma, (int)nb, (int)ne, true, 256);
+                                            &ma, sizeof ma, (int)ngrid, (int)ne, true, 256);
                     }
                 }
             }
