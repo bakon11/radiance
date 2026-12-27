@@ -1,0 +1,67 @@
+# 157 — verify depth A/B: draft-depth-lawless 4 / 5 with the 156 h16 tile
+
+**Status:** ready · **Size:** S · **Base:** `mac/metal` @ `77d81cd5` (after 156 merge) · **Branch:** `night/157-verify-depth`
+
+## What
+
+Slice 156 landed the 16-head decode SGMM tile (`ds_attn_dec_sgmm_h16`, gate `M 2..6`): attention at
+the M=4 verify band is ~1.03× (noise), but at **M=5 1.31× FOLD / 1.39× KERNEL and M=6 1.44× / 1.55×**
+(bit-exact; `docs/reports/156-decode-attn-verify.md`). The daily runs `draft-depth-lawless: 3`
+→ **M=4 verify rows** (1 + 3 drafts, `deploy/mac/mac-daily.yaml` line 35: "123 A/B +11–21 %").
+
+Question this slice answers on the merged build, no kernel change: **does a deeper greedy verify
+band (lawless 4 → M=5, lawless 5 → M=6) now pay, with the h16 tile making the extra attention
+cheap?** If yes, the daily config changes to the winning depth; if no, record NO-CHANGE and keep 3.
+
+## Method (all on `:8020`, one build `77d81cd5`, same window, fresh prefix cache per rep)
+
+- Arms: `draft-depth-lawless` = 3 (current daily), 4, 5 (optionally 6 if 5 is still winning).
+  Change only that yaml key per arm; everything else = `deploy/mac/mac-daily.yaml` (port 8020, your
+  `build/radiance_home`). `draft-depth-lawless` is valid 1..15 (`tests/config_test.cpp` rejects 16).
+- Probes: greedy, temperature 0 — (a) a ~120-token decode probe with ~1–2k-token prompt (e.g. the
+  rc2b/151 doc prompt + "Summarize…" or the short novel slice the prior slices used), 3 reps per
+  arm; (b) one ~2–3k-prompt coding prompt if cheap. Record per rep: `predicted_n`, `predicted_ms`,
+  tok/s, `prompt_ms`, and **tok/step** (predicted_n ÷ decode steps) + acceptance if the log prints it.
+- Report per arm: median tok/s, tok/step, step ms (predicted_ms ÷ steps), and the base-vs-arm
+  paired delta. Also 2-3 shows of output text: greedy outputs are expected to differ between depths
+  (different verify order is fine) — check they're coherent English, not garbled.
+- Quality: not a bit-identity slice. If a winning arm is chosen, run the cheap checks the daily
+  gates use for config-only changes (e.g. `tools/kbench` not needed; at least the same probes'
+  outputs read clean, and `curl :8000/v1/models` + text smoke on the restored daily).
+- Rollback is the config value itself (lawless 3).
+
+## Deliverable / acceptance
+
+- A `docs/reports/157-verify-depth.md` with the full table (arm, lawless, M, tok/step, step ms,
+  tok/s medians, ±, prompt_ms) and the verdict: **CHANGE** (one arm beats lawless 3 by ≥ 3 % paired
+  decode tok/s with clean output and no prompt_ms regression) or **NO-CHANGE**.
+- On CHANGE: edit `deploy/mac/mac-daily.yaml` line 35 to the winning value with a short comment
+  citing 157; on NO-CHANGE: leave the yaml untouched. Either way the report + Result + one
+  `MEMORY.md` line; gate PASS on your final tip; push `fork night/157-verify-depth` (own terminal
+  call, askpass, no -f token); no merge.
+- Stretch: decode ≥ 61 tok/s on the probe; lawless 5/6 also wins.
+
+## Files (bounded)
+
+- `deploy/mac/mac-daily.yaml` (only on CHANGE), `docs/reports/157-verify-depth.md`,
+  `tasks/157-verify-depth.md`, `MEMORY.md`, plus optional probe script under `tools/` only if small.
+
+## Harness (same as 155/156)
+
+- Mac `hlabs@192.168.1.165`, key `~/.ssh/id_ed25519_mac`. **The daily `:8000` is UP when you start —
+  stop it (lsof -tiTCP:8000 -sTCP:LISTEN | xargs kill) before ANY `:8020` serve/build and leave it
+  down at the end; the parent restarts it.** Never touch `:8010`. One engine at a time.
+- `:8020` serve: copy `deploy/mac/mac-daily.yaml`, sed port → 8020, sed `radiance-home:` to your
+  build's `radiance_home`; run `RADIANCE_HOME=… build/bin/radiance --config <tmp>` from a script
+  file (the terminal tool rejects `&` in a foreground command); poll `/v1/models` for 200; kill by
+  recorded PID between arms. Build: `scripts/mac/mac-build.sh` from the worktree (the shared tree
+  already holds `77d81cd5`; a rebuild should be quick).
+- Base tip `77d81cd5` carries gate PASS `bade26ee9621d7ba`; gate your final tip only. Gate:
+  `CCACHE_BASEDIR=$PWD CCACHE_NOHASHDIR=1 CMAKE_ARGS="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
+  bun /home/don/llms/research/harbor/workflow/src/cli.ts gate radiance-mac --repo "$PWD"`.
+  Known ccache `__FILE__` trap: if the ONLY failures are `text_test`/`quant_test`/`recipe_test`,
+  rebuild those `.o` with `CCACHE_DISABLE=1` and re-gate; never edit tests.
+  If `build-host` is missing in a fresh worktree it is created by the gate (first run ~70 s + build-mac).
+- `fork` is GitHub (main repo); `~/.config/codeberg/git-askpass.sh` answers github.com too.
+  Commit early; push `fork` with `GIT_ASKPASS=$HOME/.config/codeberg/git-askpass.sh
+  GIT_TERMINAL_PROMPT=0`, verify `ls-remote fork refs/heads/night/157-verify-depth` == `rev-parse HEAD`.
