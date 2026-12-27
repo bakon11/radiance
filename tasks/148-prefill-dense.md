@@ -1,6 +1,6 @@
 # 148 — long-context prefill: dense family + chunk tails
 
-**Status:** open · **Size:** M · **Base:** `mac/metal` @ `21e556af` (+ rebase before Mac turn) · **Branch:** `night/148-prefill-dense`
+**Status:** done · **Size:** M · **Base:** `mac/metal` @ `21e556af` (rebased clean onto `7638990b` merge 151, no conflicts) · **Branch:** `night/148-prefill-dense`
 
 ## What
 
@@ -62,3 +62,12 @@ stale row. (mhc 124 ms/chunk is a separate slice only if dense hits its bar easi
   starts after 04:00, do the smallest complete lever and report; if the lease flag hasn't arrived
   by 04:30, note blocked, touch your flag, report.**
 - Do NOT cite TensorFold. Commit early.
+
+## Result
+
+- Row bench `tools/bench148.mm` on committed `libr4d/r4d_ds41_dense.metal` (sha256 `db017c6d…`): bf16-W compressor shape 20.418 → 1.337 ms (15.28×, rel_l2 6.188e-07), router bf16 7.683 → 0.389 (19.73×), f32-W router shape 7.666 → 0.432 ms (17.73×, rel_l2 2.133e-04); 8 shapes, nonfinite 0.
+- Quiet `:8020` profiled paired A/B at 130k (fresh 130 064 tokens; `RADIANCE_DENSE_F32_NAX=0` base c0 vs default b1, same build, `:8000` down): dense family (`gemm_nt_ggml`+`gemm_nt_f32`) mean per 6 144-token chunk **848.52 → 587.89 ms, −30.72 %** (`gemm_nt_f32` 275.82 → 21.95 ms −92.04 %; `gemm_nt_ggml` 572.70 → 565.95 flat) — **acceptance ≥12 % and stretch ≥20 % met**. Profiled `prompt_ms` 82 832.9 → 77 247.0 ms (−6.75 %); unprofiled clean pair 82 671.3 → 77 400.3 ms (−6.38 %; one base read 91 330.0 ms at 193.01 GiB `already held` reported separately). Stretch `prompt_ms` ≤64 s **not met**.
+- 22k profiled pair 14 599.2 → 12 446.7 ms (faster; no >2 % regression). Determinism: 3 identical greedy 22k requests in one process → same md5 `b4892c858d370a8376d9c5674ed8e573`; same md5 on base and lever unprofiled at 130k (f32→half router rounding did not move the completion).
+- Kbench floors all pass: rows_ggml 22/22, rec78 40/40, rec91c_attn 144/144, rec91c_attn_m3 56/56, rec74 `--op index` 10/10, rec93b 16/16, rec97 4/4, rec113 8/8, rec116 8/8, rec121 8/8, rec140 12/12, rec141 14/14 (worst rel_l2 quoted in report).
+- New fixture `data/kbench_rows/rec148_dense_f32.rkb` (46 cases, sha256 `9848272e…`): `--all-rows` **92 checked, 92 passed, worst rel_l2 2.640e-04**; rollback `RADIANCE_DENSE_F32_NAX=0` 92/92 worst 1.857e-06 (fixture distinguishes the new path); recording's own container check 23/23 rel_l2 2.071e-04.
+- Gate **GATE_PENDING**; report `docs/reports/148-prefill-dense.md`; push `fork night/148-prefill-dense`; no merge; `:8020` killed, `:8000` daily restored+smoked; `mac_free_148` touched.
