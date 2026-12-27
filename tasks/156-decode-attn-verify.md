@@ -122,6 +122,6 @@ gain and exact-enough outputs. Stretch: ≥ 2× attention, step ≥ 4 %.**
 - **kbench:** `data/kbench_rows/rec156_attn_dec_h16.rkb` (+ `.md`, 74 cases, libref oracle),
   replay libr4d+libref **144/144 pass, worst rel_l2 4.236e-04**; coverage ratchets committed,
   kernel ratchet unchanged; rec140 still 12/12 (5.307e-05).
-- **Gate:** radiance-mac PASS — see MEMORY line for digest/sha.
+- **Gate:** `radiance-mac` **PASS digest `ffea16f142847eaa`** on `dd62895b` (build-host 197 tests / 2 skipped, build-mac, smoke-mac `radiance-on-mac-ok`); default-on branch proven on that build by `RADIANCE_ATTN_DEC_ROW_DBG=1` printing `dec rows sel: M=4 rows-equal=0 of 3` during a live `:8020` request. Commit after the gate edits docs only.
 - Report `docs/reports/156-decode-attn-verify.md`; fork `night/156-decode-attn-verify`; no merge;
   `:8020` killed, `:8000` left down, `:8010` untouched.

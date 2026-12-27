@@ -117,8 +117,11 @@ sha256 `35a0d569…9ee36`). Replay:
 
 ## Gate
 
-`radiance-mac` on the tip: see Result line in `tasks/156-decode-attn-verify.md` (digest added
-after the gate run; host build + fast tests, Mac build, Mac smoke).
+`radiance-mac` **PASS digest `ffea16f142847eaa`** on `dd62895b` (the code tip: `build-host` 197
+tests / 2 skipped, `build-mac` rc 0, `smoke-mac` `radiance-on-mac-ok`; 33.7 s with ccache warm).
+Default-on proof on that build: `:8020` with `RADIANCE_ATTN_DEC_ROW_DBG=1` answered a live
+request and printed `[libr4d metal] dec rows sel: M=4 rows-equal=0 of 3` (the new branch ran).
+The commit after the gate edits only this report, the task Result and the MEMORY line.
 
 ## Mac state
 
