@@ -1354,6 +1354,7 @@ struct DsAttnA {
     long o_cp, o_cst, o_tab, ops;
     int o_rot, o_off, o_block;
     int fuse;
+    int vec;
 };
 /* One threadgroup a (row, head): 512 threads, a query of 512 dims staged to shared memory. Two
  * shared sizes: NKMAX 768 covers the DS41 window + topk (128 + 512) at ~8 KiB, which lets more
@@ -3915,6 +3916,14 @@ static inline void ds_part_put(device atomic_uint* p, bool fuse, ulong ix, float
 static inline float ds_part_get(device atomic_uint* p, ulong ix) {
     return ((device coherent float*)p)[ix];
 }
+static inline void ds_part_put2(device atomic_uint* p, bool fuse, ulong ix, float v0, float v1) {
+    const float2 v = float2(v0, v1);
+    if (fuse) *(device coherent float2*)((device coherent float*)p + ix) = v;
+    else *(device float2*)((device float*)p + ix) = v;
+}
+static inline float2 ds_part_get2(device atomic_uint* p, ulong ix) {
+    return *(const device coherent float2*)((const device coherent float*)p + ix);
+}
 
 static inline uint4 ds_sgmm_key8(device const ushort* wc, device const ushort* cc,
                                  constant DsAttnA* a, int src, u32 off, uint dim,
@@ -4255,44 +4264,63 @@ static inline void ds_attn_sgmm_body(device const ushort* q, device const ushort
         const ulong bh = ((ulong)r * (ulong)splits + (ulong)split) * (ulong)a->H + (ulong)h0;
         if (sg == 0u && lane < DS_SGMM_GRP) {
             const ulong hpi = (bh + (ulong)lane) * (ulong)DS_SGMM_PART;
-            ds_part_put(parts, a->fuse, hpi, have ? shm[lane] : -INFINITY);
-            ds_part_put(parts, a->fuse, hpi + 1ul, have ? shl[lane] : 0.0f);
+            if (a->vec) ds_part_put2(parts, a->fuse, hpi, have ? shm[lane] : -INFINITY, have ? shl[lane] : 0.0f);
+            else { ds_part_put(parts, a->fuse, hpi, have ? shm[lane] : -INFINITY); ds_part_put(parts, a->fuse, hpi + 1ul, have ? shl[lane] : 0.0f); }
         }
         if (have) {
             const ulong dbi = (bh + (ulong)fm) * (ulong)DS_SGMM_PART + 2ul + d0;
 #define DS_PART_STORE(k, v) ds_part_put(parts, a->fuse, dbi + (ulong)(k), (v))
-            DS_PART_STORE(0u * 8u + fn, acc0.thread_elements()[0]);
-            DS_PART_STORE(0u * 8u + fn + 1u, acc0.thread_elements()[1]);
-            DS_PART_STORE(1u * 8u + fn, acc1.thread_elements()[0]);
-            DS_PART_STORE(1u * 8u + fn + 1u, acc1.thread_elements()[1]);
-            DS_PART_STORE(2u * 8u + fn, acc2.thread_elements()[0]);
-            DS_PART_STORE(2u * 8u + fn + 1u, acc2.thread_elements()[1]);
-            DS_PART_STORE(3u * 8u + fn, acc3.thread_elements()[0]);
-            DS_PART_STORE(3u * 8u + fn + 1u, acc3.thread_elements()[1]);
-            DS_PART_STORE(4u * 8u + fn, acc4.thread_elements()[0]);
-            DS_PART_STORE(4u * 8u + fn + 1u, acc4.thread_elements()[1]);
-            DS_PART_STORE(5u * 8u + fn, acc5.thread_elements()[0]);
-            DS_PART_STORE(5u * 8u + fn + 1u, acc5.thread_elements()[1]);
-            DS_PART_STORE(6u * 8u + fn, acc6.thread_elements()[0]);
-            DS_PART_STORE(6u * 8u + fn + 1u, acc6.thread_elements()[1]);
-            DS_PART_STORE(7u * 8u + fn, acc7.thread_elements()[0]);
-            DS_PART_STORE(7u * 8u + fn + 1u, acc7.thread_elements()[1]);
-            DS_PART_STORE(8u * 8u + fn, acc8.thread_elements()[0]);
-            DS_PART_STORE(8u * 8u + fn + 1u, acc8.thread_elements()[1]);
-            DS_PART_STORE(9u * 8u + fn, acc9.thread_elements()[0]);
-            DS_PART_STORE(9u * 8u + fn + 1u, acc9.thread_elements()[1]);
-            DS_PART_STORE(10u * 8u + fn, acc10.thread_elements()[0]);
-            DS_PART_STORE(10u * 8u + fn + 1u, acc10.thread_elements()[1]);
-            DS_PART_STORE(11u * 8u + fn, acc11.thread_elements()[0]);
-            DS_PART_STORE(11u * 8u + fn + 1u, acc11.thread_elements()[1]);
-            DS_PART_STORE(12u * 8u + fn, acc12.thread_elements()[0]);
-            DS_PART_STORE(12u * 8u + fn + 1u, acc12.thread_elements()[1]);
-            DS_PART_STORE(13u * 8u + fn, acc13.thread_elements()[0]);
-            DS_PART_STORE(13u * 8u + fn + 1u, acc13.thread_elements()[1]);
-            DS_PART_STORE(14u * 8u + fn, acc14.thread_elements()[0]);
-            DS_PART_STORE(14u * 8u + fn + 1u, acc14.thread_elements()[1]);
-            DS_PART_STORE(15u * 8u + fn, acc15.thread_elements()[0]);
-            DS_PART_STORE(15u * 8u + fn + 1u, acc15.thread_elements()[1]);
+            if (a->vec) {
+            ds_part_put2(parts, a->fuse, dbi + (ulong)(0u * 8u + fn), acc0.thread_elements()[0], acc0.thread_elements()[1]);
+            ds_part_put2(parts, a->fuse, dbi + (ulong)(1u * 8u + fn), acc1.thread_elements()[0], acc1.thread_elements()[1]);
+            ds_part_put2(parts, a->fuse, dbi + (ulong)(2u * 8u + fn), acc2.thread_elements()[0], acc2.thread_elements()[1]);
+            ds_part_put2(parts, a->fuse, dbi + (ulong)(3u * 8u + fn), acc3.thread_elements()[0], acc3.thread_elements()[1]);
+            ds_part_put2(parts, a->fuse, dbi + (ulong)(4u * 8u + fn), acc4.thread_elements()[0], acc4.thread_elements()[1]);
+            ds_part_put2(parts, a->fuse, dbi + (ulong)(5u * 8u + fn), acc5.thread_elements()[0], acc5.thread_elements()[1]);
+            ds_part_put2(parts, a->fuse, dbi + (ulong)(6u * 8u + fn), acc6.thread_elements()[0], acc6.thread_elements()[1]);
+            ds_part_put2(parts, a->fuse, dbi + (ulong)(7u * 8u + fn), acc7.thread_elements()[0], acc7.thread_elements()[1]);
+            ds_part_put2(parts, a->fuse, dbi + (ulong)(8u * 8u + fn), acc8.thread_elements()[0], acc8.thread_elements()[1]);
+            ds_part_put2(parts, a->fuse, dbi + (ulong)(9u * 8u + fn), acc9.thread_elements()[0], acc9.thread_elements()[1]);
+            ds_part_put2(parts, a->fuse, dbi + (ulong)(10u * 8u + fn), acc10.thread_elements()[0], acc10.thread_elements()[1]);
+            ds_part_put2(parts, a->fuse, dbi + (ulong)(11u * 8u + fn), acc11.thread_elements()[0], acc11.thread_elements()[1]);
+            ds_part_put2(parts, a->fuse, dbi + (ulong)(12u * 8u + fn), acc12.thread_elements()[0], acc12.thread_elements()[1]);
+            ds_part_put2(parts, a->fuse, dbi + (ulong)(13u * 8u + fn), acc13.thread_elements()[0], acc13.thread_elements()[1]);
+            ds_part_put2(parts, a->fuse, dbi + (ulong)(14u * 8u + fn), acc14.thread_elements()[0], acc14.thread_elements()[1]);
+            ds_part_put2(parts, a->fuse, dbi + (ulong)(15u * 8u + fn), acc15.thread_elements()[0], acc15.thread_elements()[1]);
+            } else {
+                ds_part_put(parts, a->fuse, dbi + (ulong)(0u * 8u + fn), acc0.thread_elements()[0]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(0u * 8u + fn + 1u), acc0.thread_elements()[1]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(1u * 8u + fn), acc1.thread_elements()[0]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(1u * 8u + fn + 1u), acc1.thread_elements()[1]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(2u * 8u + fn), acc2.thread_elements()[0]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(2u * 8u + fn + 1u), acc2.thread_elements()[1]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(3u * 8u + fn), acc3.thread_elements()[0]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(3u * 8u + fn + 1u), acc3.thread_elements()[1]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(4u * 8u + fn), acc4.thread_elements()[0]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(4u * 8u + fn + 1u), acc4.thread_elements()[1]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(5u * 8u + fn), acc5.thread_elements()[0]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(5u * 8u + fn + 1u), acc5.thread_elements()[1]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(6u * 8u + fn), acc6.thread_elements()[0]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(6u * 8u + fn + 1u), acc6.thread_elements()[1]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(7u * 8u + fn), acc7.thread_elements()[0]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(7u * 8u + fn + 1u), acc7.thread_elements()[1]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(8u * 8u + fn), acc8.thread_elements()[0]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(8u * 8u + fn + 1u), acc8.thread_elements()[1]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(9u * 8u + fn), acc9.thread_elements()[0]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(9u * 8u + fn + 1u), acc9.thread_elements()[1]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(10u * 8u + fn), acc10.thread_elements()[0]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(10u * 8u + fn + 1u), acc10.thread_elements()[1]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(11u * 8u + fn), acc11.thread_elements()[0]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(11u * 8u + fn + 1u), acc11.thread_elements()[1]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(12u * 8u + fn), acc12.thread_elements()[0]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(12u * 8u + fn + 1u), acc12.thread_elements()[1]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(13u * 8u + fn), acc13.thread_elements()[0]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(13u * 8u + fn + 1u), acc13.thread_elements()[1]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(14u * 8u + fn), acc14.thread_elements()[0]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(14u * 8u + fn + 1u), acc14.thread_elements()[1]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(15u * 8u + fn), acc15.thread_elements()[0]);
+                ds_part_put(parts, a->fuse, dbi + (ulong)(15u * 8u + fn + 1u), acc15.thread_elements()[1]);
+            }
 #undef DS_PART_STORE
         }
         return;
@@ -4353,7 +4381,8 @@ static inline void ds_attn_sgmm_merge_part(device atomic_uint* parts, device con
     bool any = false;
     for (int sp = 0; sp < splits; ++sp) {
         const ulong hb = (row_base + (ulong)sp * (ulong)a->H + hh) * (ulong)DS_SGMM_PART;
-        const float ms = ds_part_get(parts, hb), ls = ds_part_get(parts, hb + 1ul);
+        const float2 ml = ds_part_get2(parts, hb);
+        const float ms = ml.x, ls = ml.y;
         if (ms == -INFINITY && ls == 0.0f) continue;
         m_max = any ? ds_sgmm_max(m_max, ms) : ms;
         any = true;
@@ -4362,14 +4391,17 @@ static inline void ds_attn_sgmm_merge_part(device atomic_uint* parts, device con
     const uint off0 = 2u + d0 + 2u * lane, off1 = off0 + 64u;
     for (int sp = 0; sp < splits; ++sp) {
         const ulong hb = (row_base + (ulong)sp * (ulong)a->H + hh) * (ulong)DS_SGMM_PART;
-        const float ms = ds_part_get(parts, hb), ls = ds_part_get(parts, hb + 1ul);
+        const float2 ml = ds_part_get2(parts, hb);
+        const float ms = ml.x, ls = ml.y;
         if (ms == -INFINITY && ls == 0.0f) continue;
         const float f = precise::exp(ms - m_max);
         l_tot = fma(ls, f, l_tot);
-        a0 = fma(ds_part_get(parts, hb + off0), f, a0);
-        a1 = fma(ds_part_get(parts, hb + off0 + 1ul), f, a1);
-        b0 = fma(ds_part_get(parts, hb + off1), f, b0);
-        b1 = fma(ds_part_get(parts, hb + off1 + 1ul), f, b1);
+        const float2 t0 = ds_part_get2(parts, hb + off0);
+        const float2 t1 = ds_part_get2(parts, hb + off1);
+        a0 = fma(t0.x, f, a0);
+        a1 = fma(t0.y, f, a1);
+        b0 = fma(t1.x, f, b0);
+        b1 = fma(t1.y, f, b1);
     }
     const float sk = sink[(long)hh * a->sks];
     const float top = sk > m_max ? sk : m_max;
@@ -4494,7 +4526,8 @@ void ds_attn_dec_sgmm_merge(device const float* parts [[buffer(0)]],
     bool any = false;
     for (int sp = 0; sp < splits; ++sp) {
         const device float* hp = parts + (row_base + (ulong)sp * (ulong)a->H + hh) * (ulong)DS_SGMM_PART;
-        const float ms = hp[0], ls = hp[1];
+        const float2 ml = *(const device float2*)hp;
+        const float ms = ml.x, ls = ml.y;
         if (ms == -INFINITY && ls == 0.0f) continue;
         m_max = any ? ds_sgmm_max(m_max, ms) : ms;
         any = true;
@@ -4503,14 +4536,17 @@ void ds_attn_dec_sgmm_merge(device const float* parts [[buffer(0)]],
     const uint off0 = 2u + d0 + 2u * lane, off1 = off0 + 64u;
     for (int sp = 0; sp < splits; ++sp) {
         const device float* hp = parts + (row_base + (ulong)sp * (ulong)a->H + hh) * (ulong)DS_SGMM_PART;
-        const float ms = hp[0], ls = hp[1];
+        const float2 ml = *(const device float2*)hp;
+        const float ms = ml.x, ls = ml.y;
         if (ms == -INFINITY && ls == 0.0f) continue;
         const float f = precise::exp(ms - m_max);
         l_tot = fma(ls, f, l_tot);
-        a0 = fma(hp[off0], f, a0);
-        a1 = fma(hp[off0 + 1u], f, a1);
-        b0 = fma(hp[off1], f, b0);
-        b1 = fma(hp[off1 + 1u], f, b1);
+        const float2 t0 = *(const device float2*)(hp + off0);
+        const float2 t1 = *(const device float2*)(hp + off1);
+        a0 = fma(t0.x, f, a0);
+        a1 = fma(t0.y, f, a1);
+        b0 = fma(t1.x, f, b0);
+        b1 = fma(t1.y, f, b1);
     }
     const float sk = sink[(long)hh * a->sks];
     const float top = sk > m_max ? sk : m_max;

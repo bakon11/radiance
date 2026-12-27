@@ -57,6 +57,7 @@ struct AttnA {
     int64_t o_cp, o_cst, o_tab, ops;
     int32_t o_rot, o_off, o_block;
     int32_t fuse;
+    int32_t vec;
 };
 struct RopeA {
     int64_t xp, cp, cst, ps, M, tab_rows;
@@ -650,6 +651,15 @@ static bool attn_dec_split_old() {
     }();
     return old;
 }
+/* Slice 151: f32x2 part stores/loads in the decode SGMM. RADIANCE_ATTN_DEC_VEC=0 restores the
+ * scalar part I/O (rollback / A-B arm); output bits are identical. */
+static bool attn_dec_vec_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_ATTN_DEC_VEC");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    return on;
+}
 static int attn_dec_splits(long long rows, long long H) {
     const long long g = rows * (H / 8);
     if (rows <= 8 && g > 0 && !attn_dec_split_old()) {
@@ -917,6 +927,7 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
     args.ops = (int64_t)ops;
     args.o_rot = (int32_t)o_rot; args.o_off = (int32_t)o_off; args.o_block = (int32_t)o_block;
     args.fuse = 0;
+    args.vec = attn_dec_vec_on();
     const bool small = args.nk <= 768;
     /* Prefill rows (M >= 64): 16 heads per threadgroup on Metal 4 tensor units (slice 99). */
     if (!g_init_ok) metal_init();
