@@ -100,6 +100,7 @@ static id<MTLComputePipelineState> g_pipe_warr[5][2] = {};
 static id<MTLComputePipelineState> g_pipe_g8[5] = {};
 static id<MTLComputePipelineState> g_pipe_rope[5] = {};
 static id<MTLComputePipelineState> g_pipe_ggated[5] = {};
+static id<MTLComputePipelineState> g_pipe_nb[3] = {};  /* slice 150 narrow-B verify GEMM, q8/q5/q6 */
 static std::once_flag g_init_once;
 static bool g_init_ok = false;
 
@@ -274,6 +275,9 @@ static void metal_init() {
                 g_pipe_sl = make_pipe_dec(dev, @"gg_dec_moe_slotlist");
                 g_pipe_cp = make_pipe_dec(dev, @"gg_dec_down_combpost");
                 g_pipe_mma_q8 = make_pipe_dec(dev, @"gg_mmawk8_q8_bf16");
+                g_pipe_nb[0] = make_pipe_dec(dev, @"gg_nb_q8_bf16");
+                g_pipe_nb[1] = make_pipe_dec(dev, @"gg_nb_q5_bf16");
+                g_pipe_nb[2] = make_pipe_dec(dev, @"gg_nb_q6_bf16");
             }
             for (int m = 2; m <= 6; ++m) {
                 g_pipe_warr[m - 2][0] = make_pipe(dev, [NSString stringWithFormat:@"gg_warr_m%d_bf16", m]);
@@ -736,6 +740,21 @@ int gg_gemm_m(const RadArgs* a, RadStream s, const char* nN, const char* nK, boo
         if (pm)
             return metal_launch("gemm_nt_ggml", pm, s, bufs, offs, 3, &ma, sizeof ma,
                                 (int)((N + 7) / 8), 1, true, 256);
+    }
+    /* Slice 150: narrow-B verify GEMM (M=4 greedy verify band) on Metal 4 matmul2d 8x32x32.
+     * Row bench150 on M5 Ultra: slower than gg_warr_m4 on every dense row at M=4 (see report
+     * 150), so the gate stays closed unless RADIANCE_GG_NARROW=1 (opt-in probe; default off =
+     * old bit-identical path). Deterministic half-staging MMA (not bit-exact). */
+    static const bool gg_narrow = [] {
+        const char* e = std::getenv("RADIANCE_GG_NARROW");
+        return e && e[0] == '1' && e[1] == 0;
+    }();
+    if (gg_narrow && M == 4 && ty >= 0 && ty <= 2 && !logits && K <= 8192 && (K % 256) == 0) {
+        if (!g_init_ok) metal_init();
+        id<MTLComputePipelineState> pn = g_init_ok ? g_pipe_nb[ty] : nil;
+        if (pn)
+            return metal_launch("gemm_nt_ggml", pn, s, bufs, offs, 3, &ma, sizeof ma,
+                                (int)((N + 31) / 32), 1, true, 128);
     }
     /* M = 2..6 batch: warp per output row, lane l owns the chain of 32-value weight units
      * U = l, l+32, ... (TensorFold's 32-chain + 5-step-tree order, no smem, no barrier). */

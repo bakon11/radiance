@@ -1837,3 +1837,101 @@ kernel void gg_mmawk8_q8_bf16(device const ushort* x [[buffer(0)]],
     }
 }
 #endif
+
+/* ---- Slice 150: narrow-B dense verify GEMM on Metal 4 matmul2d --------------------------
+ * One threadgroup owns 32 output (weight) rows x 8 token columns (tokens padded to 8), K chunk
+ * = one full 256-K weight block (8 units of 32) per iteration. 128 threads (SG=4): lanes
+ * uin=tid&7 cover the 8 units of one block of the same row, so 8 lanes share a block's cache
+ * lines (same block-coalesced pattern as gg_warr's lane-per-unit but with the tensor pipe doing
+ * the M-row FMAs). Each lane decodes its unit into slab-major half A (8x32x32); 8 token rows
+ * stage x at the matching goff(u,G) K order; 8 matmul2d 8x32x32 calls accumulate fp32 cT.
+ * Deterministic; not bit-exact (half staging + MMA tree). Rollback RADIANCE_GG_NARROW=0. */
+template <int T>
+static inline void gg_nb_mm(device const ushort* x, device const uchar* w, device void* y,
+                            constant GgMatArgs* a, threadgroup half* sw, threadgroup half* sx,
+                            uint tg, uint tid) {
+    using Q = Gg<T>;
+    const int M = (int)a->M, N = (int)a->N, K = (int)a->K;
+    const int n0 = (int)tg * 32;
+    const int nv = (N - n0) < 32 ? (N - n0) : 32;
+    if (nv <= 0) return;
+    using namespace mpp::tensor_ops;
+    constexpr auto D = matmul2d_descriptor(8, 32, 32, false, true, true,
+                                           matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<D, execution_simdgroups<4>> mm;
+    auto cT = mm.template get_destination_cooperative_tensor<
+        decltype(tensor(sx, dextents<int32_t, 2>(32, 8), array<int, 2>{1, 32})),
+        decltype(tensor(sw, dextents<int32_t, 2>(32, 32), array<int, 2>{1, 32})), float>();
+    const int uin = (int)(tid & 7u);
+    const int nc = K / 256;
+    for (int c = 0; c < nc; ++c) {
+        for (int it = 0; it < 2; ++it) {
+            const int lp = (int)(tid >> 3u) + 16 * it;
+            const int krow = lp * 32;
+            if (lp < nv) {
+                uint raw[Q::NR];
+                const device uchar* blk;
+                if (T == 0) {
+                    blk = w + (long)(n0 + lp) * a->w_ld + (long)c * 272 + (long)uin * 34;
+                } else {
+                    blk = w + (long)(n0 + lp) * a->w_ld + (long)c * Q::BB;
+                }
+                Q::load(blk, T == 0 ? 0 : uin, raw);
+                float wv[8];
+                const int sb = uin * 1024 + krow;
+                Q::template dec<0>(raw, T == 0 ? 0 : uin, wv);
+                for (int t = 0; t < 8; ++t) sw[sb + t] = (half)wv[t];
+                Q::template dec<1>(raw, T == 0 ? 0 : uin, wv);
+                for (int t = 0; t < 8; ++t) sw[sb + 8 + t] = (half)wv[t];
+                Q::template dec<2>(raw, T == 0 ? 0 : uin, wv);
+                for (int t = 0; t < 8; ++t) sw[sb + 16 + t] = (half)wv[t];
+                Q::template dec<3>(raw, T == 0 ? 0 : uin, wv);
+                for (int t = 0; t < 8; ++t) sw[sb + 24 + t] = (half)wv[t];
+            } else {
+                const int sb = uin * 1024 + krow;
+                for (int t = 0; t < 32; ++t) sw[sb + t] = half(0.0f);
+            }
+        }
+        for (int i = (int)tid; i < 8 * 8 * 32; i += 128) {
+            const int ux = i >> 8, mx = (i >> 5) & 7, kk = i & 31;
+            const int Gx = kk >> 3, tx = kk & 7;
+            half xv = half(0.0f);
+            if (mx < M) {
+                const int gS = c * 8 + ux;
+                const int gb = gS / Q::UPB, gu = gS - gb * Q::UPB;
+                const int koff = gb * Q::QK + Q::goff(gu, Gx) + tx;
+                xv = (half)gg_bf2f(x[(long)mx * a->x_ld + koff]);
+            }
+            sx[ux * 256 + mx * 32 + kk] = xv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int ux = 0; ux < 8; ++ux) {
+            auto tW = tensor(sw + ux * 1024, dextents<int32_t, 2>(32, 32), array<int, 2>{1, 32});
+            auto tX = tensor(sx + ux * 256, dextents<int32_t, 2>(32, 8), array<int, 2>{1, 32});
+            mm.run(tX, tW, cT);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    device ushort* yb = (device ushort*)y;
+    const short cap = cT.get_capacity();
+    for (short ii = 0; ii < cap; ++ii) {
+        if (!cT.is_valid_element(ii)) continue;
+        auto co = cT.get_multidimensional_index(ii);
+        const int n = (int)co[0], tm = (int)co[1];
+        if (tm < M && n < nv)
+            yb[(long)tm * a->y_ld + n0 + n] = gg_bf16(cT[ii]);
+    }
+}
+
+#define GG_NB_KERNEL(NAME, T)                                                                  \
+kernel void NAME(device const ushort* x [[buffer(0)]], device const uchar* w [[buffer(1)]],   \
+                 device void* y [[buffer(2)]], constant GgMatArgs* a [[buffer(3)]],            \
+                 uint tg [[threadgroup_position_in_grid]],                                    \
+                 uint tid [[thread_index_in_threadgroup]]) {                                  \
+    threadgroup half sw[8 * 1024];                                                             \
+    threadgroup half sx[8 * 256];                                                              \
+    gg_nb_mm<T>(x, w, y, a, sw, sx, tg, tid);                                                  \
+}
+GG_NB_KERNEL(gg_nb_q8_bf16, 0)
+GG_NB_KERNEL(gg_nb_q5_bf16, 1)
+GG_NB_KERNEL(gg_nb_q6_bf16, 2)
