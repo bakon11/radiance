@@ -1,6 +1,6 @@
 # 149 — decode: MoE per-expert slot grouping (verify band M=1+depth)
 
-**Status:** open · **Size:** L · **Base:** `mac/metal` @ `21e556af` (+ rebase before Mac turn) · **Branch:** `night/149-decode-moe-slots`
+**Status:** done — bar missed: MoE family ~4–10 % (goal ≥25 %; stretch ≥35 % missed), step −2.77 % / battery +3.17 % (spec-ON), spec-OFF +0.08 % · **Size:** L · **Base:** `mac/metal` @ `9c5c5612` (rebased clean from `21e556af`) · **Branch:** `night/149-decode-moe-slots`
 
 ## What
 
@@ -72,3 +72,41 @@ without regressing spec-OFF decode >2 %; report a committed step-time bench + pr
   starts after 04:00, do the smallest complete lever; if the flag hasn't arrived by 04:30, note
   blocked, touch your flag, report.**
 - Do NOT cite TensorFold. Commit early.
+
+## Result (149)
+
+- **Result:** base already carries slice 116's per-expert slot grouping (M=4 gated 0.1814 ms/call
+  == profile ~0.182), so the brief's per-routed-row premise is stale. 149 adds GPU slot-list
+  compaction (`gg_dec_moe_slotlist`, parallel 32-thread prefix → `slots[]` + indirect args),
+  `gg_dec_moe_slg/slgg_*` kernels on `grid.z = nslots` via `dispatchThreadgroupsWithIndirectBuffer`,
+  and a 16-B aligned `uint4` bf16 x load (`as_type<<16` == `gg_bf2f`) — bit-identical arithmetic,
+  gated `T > 3*top_k` (M ≥ 4; M=1..3 keep 116 grid), rollback `RADIANCE_MOE_SLOTS=0`.
+  Row bench `tools/bench_moe_decode.mm` (committed; `.metal` sha256 `77e3701f…a234d80`), M=4
+  14 slots: gated iq2 0.1744 → 0.1723, iq3 0.1850 → 0.1863, down iq2 0.1033 → 0.0948,
+  down iq3 0.1072 → 0.1035 ms (bitdiff 0 everywhere); vs pre-change base old (0.1814 / 0.1884 /
+  0.1056 / 0.1091) = **−5.0 / −1.1 / −10.2 / −5.1 % → family ≈ −4…−10 % — bar ≥25 % MISSED**
+  (stretch ≥35 % missed). Quiet `:8020` same-binary A/B (old `RADIANCE_MOE_SLOTS=0` vs new):
+  step `decode_step_seconds_recent` 0.052333 → 0.050886 s (**−2.77 %**), `decode_tokens_per_second`
+  46.35 → 49.83, battery 53.87 → 55.58 tok/s (**+3.17 %**), draft 330/accepted 186 unchanged;
+  `~/m149/base` snapshot (mac/metal @9c5c5612, own plugins): 55.41 tok/s, step 0.051675 s
+  (hello/doc md5 differ — boot-dependent spec-ON content per 147; paired arms matched).
+- **Spec-OFF:** `num-speculative-tokens: 0` + `draft-hybrid: off` + `draft-depth: fixed` +
+  `draft-coupling: off` (adaptive keys refuse with depth 0): old 0.038663 s/step, 25.645 tok/s,
+  26.73 tok/s battery; new 0.038693 s (+0.08 %), 25.638 tok/s, 26.71 tok/s → **no regression
+  >2 %**; content md5 identical both arms (doc `29b3ce6a`, hello `a771e398`; 29x37 `390e9825`,
+  haiku `b9744b10`, 17x23 `78fde286`, code `c2f6cbc4`), `draft_tokens_total` 0,
+  unspeculated rows 294.
+- **Exactness/kbench:** `data/kbench_rows/*.rkb` all pass: **rec116_slots 8/8 rel_l2
+  7.785e-05** (fixture for the new kernel path), rec113_dec256 8/8, rec121 8/8, rec122 64/64,
+  rec138_fuse 14/14, rec138_pcn_hc3 4/4, rec140 12/12 (2 vacuous), rec141 14/14,
+  rec145_index_gather 80/80 exact, rec78 40/40, rec93b 16/16, rec97 4/4 (rel_l2 1.886e-2);
+  named floors rows_ggml / rec91c_attn / m3 / rec74 fixtures are not in this tree (`find` empty).
+- **Determinism:** old/new arms byte-identical content md5 (spec ON and OFF); bench bitdiff 0
+  all cases; gate build-mac + smoke-mac ok.
+- **Gate:** code commit `a6f661ec` gate **`69fbf3fb78ca8d77` PASS** (build-host 677.2 s, 197
+  tests / 2 skipped; build-mac 5.1 s; smoke-mac `radiance-on-mac-ok`; evidence
+  `2026-12-27T09-38-18-290Z-radiance-mac-69fbf3fb78ca8d77.json`). Report
+  `docs/reports/149-decode-moe-slots.md`.
+- **Mac state:** `:8020` killed (no listener), `:8000` daily restored from
+  `~/ai/src/radiance-mac-daily` + smoke, lease `mac_free_149` touched; fork
+  `night/149-decode-moe-slots` pushed without `-f`; **no merge**.
