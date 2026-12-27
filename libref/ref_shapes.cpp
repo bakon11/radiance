@@ -1994,12 +1994,15 @@ SHAPE_FN(index_score) {
     if (kf < 0 || kslots < 1 || kslots % ratio) return RAD_E_UNSUPPORTED;
     /* A run (row_part p) scores rows [p M, p M + M) of a step that holds them. */
     const int64_t part = G("row_part"), Mq = part > 0 ? (part + 1) * M : M;
+    const int64_t block = G("block");
     Opd o;
     o.t(D, { Mq, H * Dm }).t(D, { Mq, H });
     o.t(kf > 0 ? (uint32_t)RAD_F8E4M3 : D,
         { ncb, 1, ratio, kslots / ratio });  /* index cache: an entry a block */
     o.idx({ 1, ncb }, ncb).idx({ Mq }, Mq)
      .t_idx({ 2 }, Mq, -1, (uint32_t)RAD_OPD_F_IDX_CU).f32({ M, C });
+    if (block > 0) o.idx_c({ Mq, ref_keep_words(C, block) }, 0x00555555);  /* an even-block bit pattern */
+    else o.skip();
     return o.finish("index_score", operand, out);
 }
 
