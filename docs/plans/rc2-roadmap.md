@@ -81,20 +81,26 @@ Working rules: `scripts/mac/mac-build.sh` daily copy after merges (radiance-home
 fixtures for new kernels, tools/bench_<family>.mm committed for step benches, no TensorFold
 references, gate applies to all slices.
 
-## Outcome (2026-12-27 ~05:45 CST) — `mac/metal` = `e74cf192` (merges 145, 146, 147, 154, 149, 153)
+## Outcome (2026-12-27 09:00 CST) — `mac/metal` = `272423da` (merges 145, 146, 147, 154, 149, 153, 150, 151, 148)
 
 | slice | lever | 130k family | whole / step | bar |
 |---|---|---|---|---|
 | 145 | index_score candidate-block gather (ratio-1 CED layers, kept ≤2048 blocks) | 16 867 → 12 385 ms **−26.6 %** (row −28.95 %) | prompt_ms 69 676 → 65 199 (−6.4 %) | ≥25 % **met**; stretch 40 missed |
 | 146 | 64-col warp-active q128 MoE tile (idle warps skip MMA) | 833.1 → 700.1 ms **−16.0 %** | 65 562 → 62 498 (−4.7 %) | ≥15 % **met**; stretch 25 missed |
 | 147 | `lf8_ws` single-pass bf16 PV sparse-sink wide kernel | 8 627.8 → 6 367.6 ms **−26.2 %** | 62 785 → 60 298 (−4.0 %) | ≥20 % **met**; stretch 30 missed |
+| 148 | gemm_nt_f32 M≥64 on Metal 4 tensor ops (f32 router, bf16 compressor) | dense family 848.5 → 587.9 ms **−30.7 %** (gemm_nt_f32 −92 %) | profiled prompt_ms 82.8 → 77.4 s (−6.4 %); 22k faster | ≥12 % **met** (stretch 20 met); prompt ≤64 s not |
 | 149 | decode MoE slot-list compaction + indirect grid (M≥4) | row bench −4…−10 % | step 52.3 → 50.9 ms (−2.8 %), battery 53.9 → 55.6 tok/s (+3.2 %) | ≥25 % **missed** (116 already had slot grouping) |
+| 150 | narrow-B verify tensor GEMM (Metal 4 matmul2d 8×32×32, opt-in `RADIANCE_GG_NARROW=1`) | row family **0.60× (slower)** | default path bit-identical, step 0 % | **miss** — opt-in only |
+| 151 | decode-attn SGMM float2 split-part I/O | kernel **−3.1–3.4 %** (bit-exact) | step ≈ −0.1 % | ≥8 % **missed** (glue already folded 138/141/149) |
 | 153 | M 7..63 dense band row-chunked onto M≤6 shared-weight kernels | — | N=4 per-req 8.8 → 10.75 (+22 %), aggregate 32.1 → 39.1 tok/s (+21.8 %); N=1 −2 % (noise) | agg ≥45 / per-req ≥30 **missed** (partial) |
 | 154 | vision tower on: FFmpeg 7.1.1 + pkgconf in `~/ff`, `RAD_WITH_FFMPEG=AUTO` | — | `/v1/models` image:true; image request answered; text 333 tok/s unchanged | **done** (image TTFT ~374 s — tower ops still libref) |
 
 Prefill trio cumulative at 130k: `prompt_ms` 69 676 → 60 298 ms = **−13.5 %** (1.89k → ≈2.16k tok/s; 22k
-unchanged −4…−5 %). All slices gate-PASS, pushed, merged; daily `:8000` rebuilt on the merged tip
-(image:true, text smoke ok). Not run tonight: 148 (dense prefill), 150 (verify-band GEMM), 151
-(decode glue), 152 (int8 KV). Next levers named by 153/154: extend M≤6 wave/gated ops to T>6;
-MoE at N=4 is 49.5 ms (4.6× linear); Metal rows for the vision tower (`embed_attn`, `gemm_nt_bias`,
-`act_mul`, `add`) to cut the 374 s image TTFT.
+unchanged −4…−5 %); 148's own paired window adds −6.4 % on top of its base (profiled 82.8 → 77.4 s,
+window differs — not additive with the trio number). Decode track net: 149 +3.2 % battery, 151
+−0.1 %, 150 miss — the big decode levers remain. All slices gate-PASS, pushed, merged; daily `:8000`
+rebuilt on the merged tip (image:true, text smoke ok). Not run: 152 (int8 KV, optional). Next levers
+named by the slices: extend M≤6 wave/gated ops to T>6; MoE at N=4 is 49.5 ms (4.6× linear); Metal
+rows for the vision tower (`embed_attn`, `gemm_nt_bias`, `act_mul`, `add`) to cut the 374 s image
+TTFT; decode-attn key-row sharing / 16-head tile. RC2 BetterBench `--quick` on `:8020` is running
+from this tip.
