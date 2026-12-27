@@ -110,8 +110,9 @@ guard is covered beside narrow tails.
 
 ## Gate
 
-`bun /home/don/llms/research/harbor/workflow/src/cli.ts gate radiance-mac --repo <worktree>` — PASS
-(evidence digest in the task Result / MEMORY line; code commit before docs).
+`bun /home/don/llms/research/harbor/workflow/src/cli.ts gate radiance-mac --repo <worktree>` — **PASS
+`f15c78fac253d25e`** on `88b4b613` (3 steps, 150.3 s: build-host 145.06 s, build-mac 5.08 s,
+smoke-mac `radiance-on-mac-ok`); evidence `harbor/.harbor/evidence/2026-12-27T14-25-01-060Z-radiance-mac-f15c78fac253d25e.json`.
 
 ## Files
 
