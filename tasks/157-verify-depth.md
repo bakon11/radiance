@@ -1,6 +1,6 @@
 # 157 — verify depth A/B: draft-depth-lawless 4 / 5 with the 156 h16 tile
 
-**Status:** ready · **Size:** S · **Base:** `mac/metal` @ `77d81cd5` (after 156 merge) · **Branch:** `night/157-verify-depth`
+**Status:** merged · **Size:** S · **Base:** `mac/metal` @ `77d81cd5` (after 156 merge) · **Branch:** `night/157-verify-depth` (tip `d0eaed4b`, review `2026-12-27T23-11-48-896Z-night-157-verify-depth-1798411951598.json` verdict merge, merged into `main`/`mac/metal` at `d0eaed4b`; gate PASS `4c69691cc7129d3f`; NO-CHANGE — lawless 3 stays)
 
 ## What
 
