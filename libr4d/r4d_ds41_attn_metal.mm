@@ -154,6 +154,8 @@ static id<MTLComputePipelineState> g_pipe_nax_lf8 = nil;
 static id<MTLComputePipelineState> g_pipe_nax_lf8_old = nil;
 static id<MTLComputePipelineState> g_pipe_nax_bf = nil;
 static id<MTLComputePipelineState> g_pipe_nax_lf8_w = nil;
+static id<MTLComputePipelineState> g_pipe_nax_lf8_ws = nil;
+static id<MTLComputePipelineState> g_pipe_nax_lf8_wb = nil;
 static id<MTLComputePipelineState> g_pipe_widen_lf8 = nil;
 static id<MTLComputePipelineState> g_pipe_dec_sgmm = nil;
 static id<MTLComputePipelineState> g_pipe_dec_merge = nil;
@@ -224,6 +226,18 @@ static void metal_init() {
                 if (fw) {
                     g_pipe_nax_lf8_w = [dev newComputePipelineStateWithFunction:fw error:&e3];
                     if (!g_pipe_nax_lf8_w) mlog_err(e3);
+                }
+                e3 = nil;
+                id<MTLFunction> fws = [g_lib newFunctionWithName:@"ds_attn_sparse_sink_nax_lf8_ws"];
+                if (fws) {
+                    g_pipe_nax_lf8_ws = [dev newComputePipelineStateWithFunction:fws error:&e3];
+                    if (!g_pipe_nax_lf8_ws) mlog_err(e3);
+                }
+                e3 = nil;
+                id<MTLFunction> fwb = [g_lib newFunctionWithName:@"ds_attn_sparse_sink_nax_lf8_wb"];
+                if (fwb) {
+                    g_pipe_nax_lf8_wb = [dev newComputePipelineStateWithFunction:fwb error:&e3];
+                    if (!g_pipe_nax_lf8_wb) mlog_err(e3);
                 }
                 e3 = nil;
                 id<MTLFunction> fv = [g_lib newFunctionWithName:@"ds_attn_widen_lf8"];
@@ -682,6 +696,16 @@ static bool attn_kw_on() {
     return on;
 }
 
+/* Slice 147: single-pass bf16 PV (kernel ds_attn_sparse_sink_nax_lf8_ws); RADIANCE_ATTN_WS=0
+ * runs slice 136's p1+p2 kernel (the A/B arm and rollback). Read once, like RADIANCE_ATTN_KW. */
+static bool attn_ws_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_ATTN_WS");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    return on;
+}
+
 /* One widened cache per stream, capacity a power of two of the call's block-table pitch (ncbt x
  * 1 KiB). A grown buffer is retired until the stream is destroyed (no sync point to wait on while
  * a step's batch is open); the sum of the retired sizes is under 2x the final capacity. */
@@ -973,11 +997,16 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
                 int64_t o12[12];
                 for (int i = 0; i < 11; ++i) { b12[i] = bufs[i]; o12[i] = offs[i]; }
                 b12[11] = kwb; o12[11] = 0;
+                /* Slice 147: single-pass PV kernel when the knob and pipeline are there; off runs
+                 * the slice-136 base kernel (old partial layout + p1+p2 PV, exact base numerics). */
+                id<MTLComputePipelineState> pw = g_pipe_nax_lf8_w;
+                const char* pwn = "ds_attn_sparse_sink_nax_lf8_w";
+                if (attn_ws_on() && g_pipe_nax_lf8_ws) { pw = g_pipe_nax_lf8_ws; pwn = "ds_attn_sparse_sink_nax_lf8_ws"; }
+                else if (!attn_ws_on() && g_pipe_nax_lf8_wb) { pw = g_pipe_nax_lf8_wb; pwn = "ds_attn_sparse_sink_nax_lf8_wb"; }
                 if (r4d_trace_on())
                     std::fprintf(stderr, "[libr4d metal] attn_sparse_sink: %s grid=%u x %u tg=128 (widen %ld)\n",
-                                 "ds_attn_sparse_sink_nax_lf8_w", (unsigned)(H / 16),
-                                 (unsigned)q->shape[0], nkw);
-                const int rc = rad_metal_dispatch(s, (__bridge void*)g_pipe_nax_lf8_w, b12, o12, 12,
+                                 pwn, (unsigned)(H / 16), (unsigned)q->shape[0], nkw);
+                const int rc = rad_metal_dispatch(s, (__bridge void*)pw, b12, o12, 12,
                                                   &args, sizeof args, (uint32_t)(H / 16),
                                                   (uint32_t)q->shape[0], 128, 1);
                 if (rc < 0) std::fprintf(stderr, "[libr4d metal] attn_sparse_sink: launch %s",
