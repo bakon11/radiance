@@ -33,8 +33,9 @@ levers), `docs/reports/NNN-*.md` (per-slice evidence), `tasks/NNN-*.md` (slice c
    (`ps -axo pid,etime,%cpu,command | grep -E 'bench|bin/radiance'`).
 6. **Rebase before you edit.** `git fetch && git rebase fork/mac/metal`. On conflict, abort and
    note it in the report — do not smuggle someone else's fix into your slice.
-7. **Never merge your own branch.** Push `night/<NNN>-<slug>` to the fork, leave the merge to the
-   integrator. `mac/metal` is the only branch the daily is built from.
+7. **Never merge your own branch.** Push `night/<NNN>-<slug>` to `fork` (github.com/bakon11/radiance —
+   the main repo; `mirror` = codeberg.org/bakon/radiance, `origin` = StillDeadcode upstream), leave the
+   merge to the integrator. `mac/metal` is the only branch the daily is built from.
 
 ---
 
