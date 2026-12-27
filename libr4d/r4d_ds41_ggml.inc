@@ -44,9 +44,10 @@ static const RadConstraint cDs41GgMoeGemv32[] = {
     C_IN("type", R4D_DS41_GG_T32), C_IN("dtype", "bf16"),
 };
 /* Slice 109/113/116: Metal decode-band MoE row (moe_gemm_ggml_dec256): iq2/iq3,
- * M<=6 tokens; slice 116 dispatches the sparse band (T < 4*n_expert) to the slot GEMV. */
+ * slice 116 dispatches the sparse band (T < 4*n_expert) to the slot GEMV; slice 158 widened the
+ * sparse slot band from M<=6 (T <= 6*top_k) to M<=64 (T <= 64*top_k; 64 token rows). */
 static const RadConstraint cDs41GgMoeDec256[] = {
-    C_GE("M", 1), C_LE("M", 6), C_GE("N", 3072), C_GE("K", 256), C_DIV("K", 256),
+    C_GE("M", 1), C_LE("M", 64), C_GE("N", 3072), C_GE("K", 256), C_DIV("K", 256),
     C_GE("n_expert", 1), C_LE("n_expert", 1024), C_GE("top_k", 1), C_IN("a_order", "token sorted"),
     C_IN("type", "iq2_xxs iq3_xxs"), C_IN("dtype", "bf16"),
 };
@@ -152,9 +153,10 @@ static const RadConstraint cDs41GgEmbed32[] = {
   "the grouped GEMM's sparse decode band on the Metal path (slice 116): TensorFold-style slot "
   "GEMV - 16 output rows per 32-lane simdgroup (2 lanes a row), KS=8/6 in-threadgroup split-K "
   "over 128-col chunks, runtime m1/m2/m23/multi cnt templates; each expert slot's iq2/iq3 "
-  "weight is decoded once and shared by its routed rows; sparse decode band only (M<=6, "
-  "T <= 6*top_k, T < 4*n_expert); dense routing keeps the slice-109 tensor path",
-  "M 1..6 tokens, N >= 3072, K a multiple of 256", "bf16 a and y; iq2_xxs or iq3_xxs "
+  "weight is decoded once and shared by its routed rows; slice 158 widens the sparse slot band "
+  "from M<=6 to 64 token rows (T = M*top_k <= 64*top_k < 4*n_expert, T < 65536: multi-stream "
+  "decode) while dense routing keeps the slice-109 tensor path",
+  "M 1..64 tokens, N >= 3072, K a multiple of 256", "bf16 a and y; iq2_xxs or iq3_xxs "
   "experts (table or stacked), i32 routing",
   RAD_DOMAIN_DEVICE, 59, ROW(cDs41GgMoeDec256), NOTUNE,
   nullptr, nullptr, r4d_rad_moe_gemm_ggml_gemv, nullptr, R4D_DS41_GG_HOOKS(r4d_shape_moe_gemm_ggml) },
