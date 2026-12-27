@@ -49,6 +49,10 @@ struct IKVManager {
         *waiting_for_fleet = false;
         return ensure_from(seq, n, keep_from);
     }
+    virtual int prereclaim(uint64_t seq, int64_t n_tokens) {
+        (void)seq; (void)n_tokens;
+        return RAD_OK;
+    }
     /* After a committed step, a window group frees what no later query can read
      * (KVManager::trim_window). */
     virtual void trim_window(uint64_t seq, int64_t keep_from) { (void)seq; (void)keep_from; }
@@ -99,6 +103,10 @@ struct IKVManager {
     /* How many blocks a paged group can still hand out, including those lent to the expert slab
      * and recallable on demand. */
     virtual int64_t available_blocks(int32_t group) const = 0;
+    /* Blocks of a paged group only the prefix cache holds (KVManager::cache_only_blocks): what
+     * evicting the whole cache would add to available_blocks. A manager that cannot say answers
+     * without a bound, so a test against it never refuses on its account. */
+    virtual int64_t cache_only_blocks(int32_t group) const { (void)group; return INT64_MAX / 4; }
 
     virtual const std::vector<int32_t>& block_table(uint64_t seq, int32_t group) const = 0;
     virtual int32_t state_slot(uint64_t seq, int32_t group) const = 0;
@@ -128,6 +136,17 @@ struct IKVManager {
     /* A streamed group's RadKVStream for the step batch, or null for a resident group; its addresses
      * are fixed from bring-up. */
     virtual const RadKVStream* stream_view(int32_t group) const { (void)group; return nullptr; }
+    virtual void set_stream_gate(int32_t group, bool open) const { (void)group; (void)open; }
+    virtual bool stream_gate(int32_t group) const { (void)group; return false; }
+    virtual bool stream_identity(int32_t group) const { (void)group; return false; }
+    virtual void reset_stream_identity(int32_t group) const { (void)group; }
+    virtual void note_stream_past_ring(int32_t group, int step_parity, bool past) const {
+        (void)group; (void)step_parity; (void)past;
+    }
+    virtual bool stream_past_ring(int32_t group, int step_parity) const {
+        (void)group; (void)step_parity; return false;
+    }
+    virtual void break_stream_identity(int32_t group) { (void)group; }
     /* The resolve's cumulative traffic and the rings' depth, for the metrics; zero without
      * streaming. */
     virtual int64_t  stream_misses() const { return 0; }
@@ -213,6 +232,18 @@ struct IPrefixCache {
      * null, ends the hit early (HitCap, core/mem/prefix.h). */
     virtual CacheHit lookup(const Request& r, std::vector<std::vector<int32_t>>* blocks_out,
                             const HitCap* cap) const = 0;
+    /* For ordering the waiting queue (throughput admission): the hit a lookup would find now,
+     * and in *off_device how many tokens past it the idle tiers would bring back. Takes nothing
+     * over and asks for no blocks; an estimate, so it ignores the caps admission applies. */
+    virtual CacheHit probe(const Request& r, int64_t* off_device) const {
+        *off_device = 0;
+        return lookup(r, nullptr, nullptr);
+    }
+    /* Read-only, and unlike probe() it also sees entries whose VRAM copy has been given up to the
+     * host tier. Used before encoding to decide whether media rows are already covered. */
+    virtual CacheHit probe_cached(const Request& r, const HitCap* cap) const {
+        return lookup(r, nullptr, cap);
+    }
     virtual const std::vector<int32_t>& cached_groups() const = 0;
     /* The drafter's refill window (Scheduler::init): retention keeps a snapshot that deep below a
      * session's tip, so a refill-capped hit has one to end on (PrefixCache::set_drafter_floor). */
@@ -234,6 +265,11 @@ struct IPrefixCache {
      * whose blocks are shorter than the entry (PrefixCache::blocks_per_entry). Returns the number
      * of entries freed. */
     virtual int64_t trim(int64_t n_entries) = 0;
+    /* Like trim(), sparing entries on the first `n_tokens` of `r` (prompt ++ output) so a
+     * post-publish reserve trim cannot evict unshared head blocks of the chain just published. */
+    virtual int64_t trim_sparing(const Request& /*r*/, int64_t /*n_tokens*/, int64_t n_entries) {
+        return trim(n_entries);
+    }
 
     /* Drop every entry in every tier. Implementations with idle tiers must override this: there,
      * evict() keeps an entry whose host copy has landed. Returns the number of entries dropped. */
@@ -246,6 +282,10 @@ struct IPrefixCache {
         }
         return dropped;
     }
+    /* Release only VRAM-resident entries' KV blocks, preserving host-tiered entries and their
+     * reachable checkpoints when an idle host tier is active (used by Engine::park). */
+    virtual int64_t drop_vram() { return reset(); }
+    virtual int64_t entry_count() const { return 0; }
 
     /* Entries evicted, cumulative. Once the pool fills past the scheduler's reserve (a quarter of
      * it), the cache evicts prefixes about to be reused; this count rises before the hit rate
@@ -262,6 +302,13 @@ struct IPrefixCache {
     /* Entries and snapshots a client released on purpose (release_session). */
     virtual int64_t released() const { return 0; }
     virtual int64_t ckpt_released() const { return 0; }
+    /* Retire any cached checkpoint entry holding `slot` (e.g. after a disk I/O failure). */
+    virtual void retire_ckpt_slot(int32_t) {}
+    /* Entries given up from `from` for `why` (rad::DropFrom, rad::DropWhy), and an entry's tokens. */
+    virtual int64_t dropped(int from, int why) const { (void)from; (void)why; return 0; }
+    virtual int64_t entry_tokens() const { return 0; }
+    /* Snapshots PrefixCache::sweep_dead retired: past a block the cache lost, nothing reaches them. */
+    virtual int64_t ckpt_dead() const { return 0; }
 
     /* Forget one stored conversation now, by the client's label or the engine's session id
      * (PrefixCache::release_session). RAD_E_UNSUPPORTED from a cache without a session table. */
@@ -287,6 +334,7 @@ struct IPrefixCache {
     /* The reserved state is now in its slot. Reservation happens at planning, before the step
      * computes the state, so lookup does not offer the slot until this is called. */
     virtual void commit_checkpoint(const Request& r, int64_t pos) = 0;
+    virtual void abort_checkpoint(const Request&, int64_t) {}
 };
 
 /* ------------------------------------------------------------------ block geometry */
@@ -435,6 +483,7 @@ struct KVBinding final : IKVManager {
     int ensure_admission(uint64_t s, int64_t n, int64_t k, bool* waiting) override {
         return m->ensure(s, n, k, waiting);
     }
+    int prereclaim(uint64_t s, int64_t n) override { return m->prereclaim(s, n); }
     void trim_window(uint64_t s, int64_t k) override { m->trim_window(s, k); }
     int64_t runtime_window_tokens(int32_t g) const override { return m->runtime_window_tokens(g); }
     int  set_window(uint64_t s, int64_t lo, int64_t w) override { return m->set_window(s, lo, w); }
@@ -461,6 +510,7 @@ struct KVBinding final : IKVManager {
     int64_t state_index_width(int32_t g) const override { return m->state_index_width(g); }
     int64_t free_blocks(int32_t g) const override   { return m->free_blocks(g); }
     int64_t available_blocks(int32_t g) const override { return m->available_blocks(g); }
+    int64_t cache_only_blocks(int32_t g) const override { return m->cache_only_blocks(g); }
     int64_t total_blocks(int32_t g) const override  { return m->total_blocks(g); }
     int64_t held_blocks(int32_t g) const override   { return m->held_blocks(g); }
     int64_t held_top_blocks(int32_t g) const override { return m->held_top_blocks(g); }
@@ -468,6 +518,17 @@ struct KVBinding final : IKVManager {
     int64_t pool_bytes_used(int32_t g) const override { return m->pool_bytes_used(g); }
     int64_t pool_bytes_carved(int32_t g) const override { return m->pool_bytes_carved(g); }
     const RadKVStream* stream_view(int32_t g) const override { return m->stream_view(g); }
+    void set_stream_gate(int32_t g, bool open) const override { m->set_stream_gate(g, open); }
+    bool stream_gate(int32_t g) const override       { return m->stream_gate(g); }
+    bool stream_identity(int32_t g) const override   { return m->stream_identity(g); }
+    void reset_stream_identity(int32_t g) const override { m->reset_stream_identity(g); }
+    void note_stream_past_ring(int32_t g, int parity, bool past) const override {
+        m->note_stream_past_ring(g, parity, past);
+    }
+    bool stream_past_ring(int32_t g, int parity) const override {
+        return m->stream_past_ring(g, parity);
+    }
+    void break_stream_identity(int32_t g) override   { m->break_stream_identity(g); }
     int64_t stream_misses() const override { return (int64_t)m->stream_stats().misses; }
     int64_t stream_bytes_in() const override { return (int64_t)m->stream_stats().bytes_in; }
     int64_t stream_resident_blocks() const override {
@@ -516,6 +577,9 @@ inline void media_keys(const Request& r, std::vector<MMContentKey>* out,
      * identity rides in as one span over the whole sequence, so every block overlaps it, and a
      * request that runs without the vector (or a deployment with none) adds no span and hashes
      * exactly as it did. An adapter and a vector are independent spans and compose. */
+    /* With slots each request carries its own vector's salt (Request::cvec_salt), which stands in
+     * place of the deployment's. */
+    if (r.cvec_salt != 0) control_vector_salt = r.cvec_salt;
     if (control_vector_salt != 0 && r.sp.use_control_vector) {
         MMContentKey k;
         k.tok_begin = 0;
@@ -552,8 +616,28 @@ struct PCBinding final : IPrefixCache {
     CacheHit lookup(const Request& r, std::vector<std::vector<int32_t>>* out,
                     const HitCap* cap) const override {
         media_keys(r, &mm_, salt_id);
+        /* Without an output block table this is a read-only gate check (Scheduler::recompute_room);
+         * do not pin checkpoints in handed_, mutate stats/LRU, or take over another session's
+         * snapshots for a request that may not be admitted. */
+        if (!out) return m->probe_hit(r.prompt, mm_, cap);
         /* r.id: the admission takes its conversation's snapshots over. */
         return m->lookup(r.prompt, mm_, out, cap, r.id);
+    }
+
+    CacheHit probe(const Request& r, int64_t* off_device) const override {
+        media_keys(r, &mm_, salt_id);
+        /* Read-only: waiting-queue scoring must not pin checkpoints in handed_, mutate stats,
+         * or advance LRU/resumed clocks. */
+        const CacheHit h = m->probe_hit(r.prompt, mm_);
+        *off_device = restore_fn
+            ? (int64_t)m->restorable_from(r.prompt, mm_).size() * m->block_size() : 0;
+        return h;
+    }
+    CacheHit probe_cached(const Request& r, const HitCap* cap) const override {
+        media_keys(r, &mm_, salt_id);
+        /* Read-only, including host-only entries: restore() would bring them back before the
+         * admission's lookup(), so media coverage may count them. */
+        return m->probe_hit(r.prompt, mm_, cap, /*include_host=*/true);
     }
 
     /* Installed by the engine when the idle tiers are on; empty otherwise. */
@@ -590,6 +674,7 @@ struct PCBinding final : IPrefixCache {
         return want;
     }
     void begin_step() override { m->begin_step(); }
+    void retire_ckpt_slot(int32_t slot) override { m->retire_ckpt_slot(slot); }
     void hold(const Request& r) override {
         media_keys(r, &mm_, salt_id);
         m->hold(r.id, r.prompt, mm_);
@@ -638,11 +723,28 @@ struct PCBinding final : IPrefixCache {
         return k;
     }
     int64_t trim(int64_t n) override { return m->trim(n); }
+    int64_t trim_sparing(const Request& r, int64_t n_tokens, int64_t n) override {
+        if (n <= 0 || n_tokens <= 0) return m->trim(n);
+        const size_t total = r.prompt.size() + r.output.size();
+        const size_t want = (size_t)std::min<int64_t>(n_tokens, (int64_t)total);
+        std::vector<int32_t> toks;
+        toks.reserve(want);
+        const size_t from_prompt = std::min(want, r.prompt.size());
+        toks.insert(toks.end(), r.prompt.begin(), r.prompt.begin() + (ptrdiff_t)from_prompt);
+        if (want > from_prompt) {
+            const size_t from_out = want - from_prompt;
+            toks.insert(toks.end(), r.output.begin(), r.output.begin() + (ptrdiff_t)from_out);
+        }
+        media_keys(r, &mm_, salt_id);
+        return m->trim_sparing(toks, mm_, (int64_t)want, n);
+    }
     int64_t reset() override {
         const int64_t n = m->size();
         m->clear();
         return n;
     }
+    int64_t drop_vram() override { return m->drop_vram(); }
+    int64_t entry_count() const override { return m->size(); }
     int64_t evictions() const override { return m->stats().evictions; }
     int64_t ckpt_evictions() const override { return m->stats().ckpt_evictions; }
     CkptCounts ckpt_counts() const override {
@@ -653,6 +755,12 @@ struct PCBinding final : IPrefixCache {
     int64_t ckpt_expired() const override { return m->stats().ckpt_expired; }
     int64_t released() const override { return m->stats().released; }
     int64_t ckpt_released() const override { return m->stats().ckpt_released; }
+    int64_t dropped(int from, int why) const override {
+        return from >= 0 && from < kDropFroms && why >= 0 && why < kDropWhys
+            ? m->stats().drop[from][why] : 0;
+    }
+    int64_t entry_tokens() const override { return m->block_size(); }
+    int64_t ckpt_dead() const override { return m->stats().ckpt_dead; }
     int release_session(const std::string& label, uint64_t id, int64_t keep_tokens,
                         SessionRelease* out) override {
         return m->release_session(label, id, keep_tokens, out);
@@ -670,6 +778,10 @@ struct PCBinding final : IPrefixCache {
 
     void commit_checkpoint(const Request& r, int64_t pos) override {
         m->commit_checkpoint(prefix_hash(r, pos));
+    }
+
+    void abort_checkpoint(const Request& r, int64_t pos) override {
+        m->abort_checkpoint(prefix_hash(r, pos));
     }
 
 private:

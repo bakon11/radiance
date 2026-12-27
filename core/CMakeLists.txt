@@ -35,33 +35,44 @@ list(APPEND RAD_CORE_SRC ${CMAKE_SOURCE_DIR}/libquant/lq_ggml_planes.cpp
 list(REMOVE_ITEM RAD_CORE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/util/simd.cpp
                               ${CMAKE_CURRENT_SOURCE_DIR}/util/simd_kernels.cpp
                               ${CMAKE_CURRENT_SOURCE_DIR}/util/json.cpp)
+# metal.cpp is Objective-C++ on Apple; a build without Metal does not compile it at all.
+if(APPLE AND RAD_WITH_METAL)
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/device/metal.cpp
+                              PROPERTIES LANGUAGE OBJCXX)
+  set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/device/dispatch.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/device/metal.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/sched/advance.cpp
+    PROPERTIES COMPILE_DEFINITIONS "RAD_WITH_METAL=1")
+else()
+  list(FILTER RAD_CORE_SRC EXCLUDE REGEX "device/metal[.]cpp$")
+endif()
 add_library(rad_core STATIC ${RAD_CORE_SRC})
 target_link_libraries(rad_core PUBLIC rad_abi ${CMAKE_DL_LIBS} Threads::Threads)
+if(APPLE AND RAD_WITH_METAL)
+  target_link_libraries(rad_core PUBLIC "-framework Metal" "-framework Foundation")
+  # The whole archive sees the Metal backend flag: the launch counter (rad_metal_launches) and the
+  # launch probe (ctx.h) are read from engine and runtime files, not only the per-source trio above.
+  target_compile_definitions(rad_core PUBLIC RAD_WITH_METAL=1)
+endif()
+# Hash request identities without retaining authorization headers or cookies.
+find_package(OpenSSL QUIET COMPONENTS Crypto)
+if(TARGET OpenSSL::Crypto)
+  target_link_libraries(rad_core PUBLIC OpenSSL::Crypto)
+  target_compile_definitions(rad_core PUBLIC RAD_HAVE_VISION_DIGEST=1)
+endif()
 
 add_library(rad_simd STATIC ${CMAKE_CURRENT_SOURCE_DIR}/util/simd.cpp)
 target_include_directories(rad_simd PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
                                            ${CMAKE_SOURCE_DIR}/abi)
 set_property(TARGET rad_simd PROPERTY POSITION_INDEPENDENT_CODE ON)
-set(RAD_SIMD_FLAGS_0 "")
-set(RAD_SIMD_FLAGS_1 -msse4.1 -msse4.2 -mpopcnt)
-set(RAD_SIMD_FLAGS_2 -mavx -mpopcnt)
-set(RAD_SIMD_FLAGS_3 -mavx2 -mfma -mf16c -mpopcnt)
-set(RAD_SIMD_FLAGS_4 -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx2 -mfma -mf16c -mpopcnt)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
-  set(RAD_SIMD_LEVELS 0 1 2 3 4)
   target_compile_definitions(rad_simd PRIVATE RAD_SIMD_HAVE_X86_LEVELS=1)
-else()
-  set(RAD_SIMD_LEVELS 0)
 endif()
-foreach(lvl ${RAD_SIMD_LEVELS})
-  add_library(rad_simd_lvl${lvl} OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/util/simd_kernels.cpp)
-  target_compile_definitions(rad_simd_lvl${lvl} PRIVATE RAD_SIMD_LEVEL=${lvl})
-  target_include_directories(rad_simd_lvl${lvl} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
-                             ${CMAKE_SOURCE_DIR}/abi)
-  target_compile_options(rad_simd_lvl${lvl} PRIVATE ${RAD_SIMD_FLAGS_${lvl}})
-  set_property(TARGET rad_simd_lvl${lvl} PROPERTY POSITION_INDEPENDENT_CODE ON)
-  target_sources(rad_simd PRIVATE $<TARGET_OBJECTS:rad_simd_lvl${lvl}>)
-endforeach()
+include(${CMAKE_SOURCE_DIR}/cmake/RadSimdLevels.cmake)
+rad_simd_level_objects(rad_simd ${CMAKE_CURRENT_SOURCE_DIR}/util/simd_kernels.cpp RAD_SIMD_OBJS
+  INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/abi)
+target_sources(rad_simd PRIVATE ${RAD_SIMD_OBJS})
 target_link_libraries(rad_core PUBLIC rad_simd)
 
 # The ordered JSON DOM (util/json.h), its own small library for the same reason rad_simd is:
@@ -75,11 +86,6 @@ set_property(TARGET rad_json PROPERTY POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(rad_json PRIVATE rad_vendor_yyjson rad_simd)
 target_link_libraries(rad_core PUBLIC rad_json)
 target_compile_definitions(rad_core PUBLIC RAD_VERSION="${PROJECT_VERSION}")
-if(RAD_ENABLE_KV_ROLLBACK_TEST_HOOK)
-  # Scheduler is embedded in Engine and its test-only callback changes its class layout.
-  # Propagate the definition to every consumer to keep all translation units ABI-consistent.
-  target_compile_definitions(rad_core PUBLIC RAD_ENABLE_KV_ROLLBACK_TEST_HOOK=1)
-endif()
 target_include_directories(rad_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_SOURCE_DIR}/abi
@@ -98,12 +104,14 @@ endif()
 if(RAD_HIP_FOUND)
   target_compile_definitions(rad_core PUBLIC RAD_HAVE_HIP=1)
   target_link_libraries(rad_core PUBLIC ${RAD_HIP_RUNTIME} ${RAD_HSA_RUNTIME})
-  # Run the ROCm the tree was built against. The HIP driver reports the runtime's directory as an
-  # implicit link directory, so CMake writes no RPATH for it and the loader cache would pick the
-  # system's libamdhip64.so.7. A linker flag instead of CMake's RPATH, because install rewrites the
-  # latter and, next to ROCm 10 clang's entry, leaves an empty element (the current directory).
-  get_filename_component(RAD_HIP_LIBDIR "${RAD_HIP_RUNTIME}" DIRECTORY)
-  target_link_options(rad_core INTERFACE "LINKER:-rpath,${RAD_HIP_LIBDIR}")
+  if(RAD_HIP_RPATH)
+    # Run the ROCm the tree was built against. The HIP driver reports the runtime's directory as an
+    # implicit link directory, so CMake writes no RPATH for it and the loader cache would pick the
+    # system's libamdhip64.so.7. A linker flag instead of CMake's RPATH, because install rewrites the
+    # latter and, next to ROCm 10 clang's entry, leaves an empty element (the current directory).
+    get_filename_component(RAD_HIP_LIBDIR "${RAD_HIP_RUNTIME}" DIRECTORY)
+    target_link_options(rad_core INTERFACE "LINKER:-rpath,${RAD_HIP_LIBDIR}")
+  endif()
   # AQL backend kernels: the copies and fills behind rad_memcpy_async and rad_memset_async.
   target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/device/aql_blit.hip)
   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/device/aql_blit.hip PROPERTIES LANGUAGE HIP)
@@ -116,21 +124,27 @@ if(RAD_HIP_FOUND)
   # Next-layer expert prefetch: prediction, plan and table patches (runtime/xprefetch.h).
   target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/xprefetch.hip)
   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/runtime/xprefetch.hip PROPERTIES LANGUAGE HIP)
+  # The CPU tail's post and merge kernels (runtime/cputail.h).
+  target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/cputail.hip)
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/runtime/cputail.hip PROPERTIES LANGUAGE HIP)
   # Core kernels are built for every AMD GPU family, not only RAD_GPU_TARGETS: every copy and fill
   # runs them, so without a code object the engine cannot start on a card even when a third-party
   # kernel plugin supports it. The loader prefers the exact chip when both exist
   # (core/device/aql_code.cpp).
   set(RAD_CORE_GPU_TARGETS ${RAD_GPU_TARGETS}
       gfx9-generic gfx9-4-generic gfx10-1-generic gfx10-3-generic gfx11-generic gfx12-generic)
+  list(FILTER RAD_CORE_GPU_TARGETS EXCLUDE REGEX "^gfx115[0-9]$")
   list(REMOVE_DUPLICATES RAD_CORE_GPU_TARGETS)
   set_target_properties(rad_core PROPERTIES HIP_ARCHITECTURES "${RAD_CORE_GPU_TARGETS}")
   rad_hip_repeatable(rad_core)
+  rad_hip_uncompressed(rad_core)
   # Executables linking the core export the HIP entry points the backend defines, so a dlopen'ed
   # kernel plugin binds to them instead of real HIP (which does not own the queues). aql.cpp checks
   # this at startup and refuses to run without it.
   foreach(sym hipLaunchKernel hipMemcpy2DAsync hipMemcpyAsync hipMemsetAsync hipMemset hipStreamSynchronize
               hipEventRecord hipStreamWaitEvent hipGetLastError hipPeekAtLastError
-              __hipRegisterFatBinary __hipRegisterFunction __hipUnregisterFatBinary)
+              __hipRegisterFatBinary __hipRegisterFunction __hipUnregisterFatBinary
+              __hipRegisterVar __hipRegisterManagedVar __hipRegisterSurface __hipRegisterTexture)
     target_link_options(rad_core INTERFACE "LINKER:--export-dynamic-symbol=${sym}")
   endforeach()
 endif()
@@ -153,5 +167,7 @@ endif()
 #
 # RAD_PLUGIN_INSTALL=OFF for this subtree only. rad_add_plugin normally installs what it builds,
 # but these plugins exist only for tests and must never be selectable from a real prefix.
-set(RAD_PLUGIN_INSTALL OFF)
-add_subdirectory(plugin)
+if(RAD_BUILD_TESTS)
+  set(RAD_PLUGIN_INSTALL OFF)
+  add_subdirectory(plugin)
+endif()

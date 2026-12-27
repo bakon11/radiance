@@ -97,6 +97,7 @@ private:
 
     [[noreturn]] static void fail(const char* what) { throw exception(what); }
     [[noreturn]] void fail_type(const char* want) const;
+    void destroy_nested() noexcept;
 
     bool is_number_kind() const {
         return std::holds_alternative<int64_t>(v_) || std::holds_alternative<uint64_t>(v_) ||
@@ -110,6 +111,10 @@ private:
 
 public:
     Json() = default;
+    ~Json() {
+        if (std::holds_alternative<array_t>(v_) || std::holds_alternative<object_t>(v_))
+            destroy_nested();
+    }
     /* Assignment copies (or moves) the source out before the old value dies: the source is
      * routinely a child of the target (`n = n["$defs"]`), which the variant's own assignment
      * would read after destroying. the predecessor's assignment was safe the same way. */
@@ -118,6 +123,8 @@ public:
     Json& operator=(const Json& o) {
         if (this != &o) {
             storage_t tmp = o.v_;
+            if (std::holds_alternative<array_t>(v_) || std::holds_alternative<object_t>(v_))
+                destroy_nested();
             v_ = std::move(tmp);
         }
         return *this;
@@ -125,6 +132,8 @@ public:
     Json& operator=(Json&& o) {
         if (this != &o) {
             storage_t tmp = std::move(o.v_);
+            if (std::holds_alternative<array_t>(v_) || std::holds_alternative<object_t>(v_))
+                destroy_nested();
             v_ = std::move(tmp);
         }
         return *this;
@@ -145,11 +154,16 @@ public:
     }
     Json(bool b) : v_(b) {}
     Json(int i) : v_((int64_t)i) {}
-    Json(int64_t i) : v_(i) {}
-    Json(long long i) : v_((int64_t)i) {}
     Json(unsigned u) : v_((uint64_t)u) {}
-    Json(uint64_t u) : v_(u) {}
-    Json(unsigned long long u) : v_((uint64_t)u) {}
+    /* Wider than int through templates, one per signedness: int64_t is `long` on LP64 Linux and
+     * `long long` on Apple silicon, so fixed overloads either collide or leave `long` ambiguous
+     * there. int/unsigned stay concrete so an enum still promotes to them unambiguously. */
+    template <class T, std::enable_if_t<std::is_integral_v<T> && std::is_signed_v<T> &&
+                                        !std::is_same_v<T, bool> && (sizeof(T) > sizeof(int)), int> = 0>
+    Json(T i) : v_((int64_t)i) {}
+    template <class T, std::enable_if_t<std::is_integral_v<T> && std::is_unsigned_v<T> &&
+                                        !std::is_same_v<T, bool> && (sizeof(T) > sizeof(int)), int> = 0>
+    Json(T u) : v_((uint64_t)u) {}
     Json(double d) : v_(d) {}
     Json(float f) : v_((double)f) {}
     Json(const char* s) : v_(string_t(s)) {}
@@ -529,13 +543,20 @@ public:
     const Json& operator[](std::string_view key) const { return at(std::string(key)); }
 
     Json& operator[](size_t idx) {
+        if (idx == SIZE_MAX) fail("json: array index overflow");
         if (is_null()) v_ = array_t();
         if (!is_array()) fail_type("array");
         if (idx >= arr().size()) arr().resize(idx + 1);
         return arr()[idx];
     }
-    Json& operator[](int idx) { return operator[]((size_t)idx); }
-    Json& operator[](int64_t idx) { return operator[]((size_t)idx); }
+    Json& operator[](int idx) {
+        if (idx < 0) fail("json: negative array index");
+        return operator[]((size_t)idx);
+    }
+    Json& operator[](int64_t idx) {
+        if (idx < 0) fail("json: negative array index");
+        return operator[]((size_t)idx);
+    }
     const Json& operator[](size_t idx) const { return at(idx); }
     const Json& operator[](int idx) const { return at((size_t)idx); }
     const Json& operator[](int64_t idx) const { return at((size_t)idx); }
@@ -672,9 +693,12 @@ private:
                 if (it == cur->end()) return nullptr;
                 cur = &*it;
             } else if (cur->is_array()) {
+                if (tok.empty() || tok[0] < '0' || tok[0] > '9' ||
+                    (tok.size() > 1 && tok[0] == '0'))
+                    return nullptr;
                 char* endp = nullptr;
                 const unsigned long long idx = std::strtoull(tok.c_str(), &endp, 10);
-                if (!endp || *endp != '\0' || tok.empty() || idx >= cur->size()) return nullptr;
+                if (!endp || *endp != '\0' || idx >= cur->size()) return nullptr;
                 cur = &cur->at((size_t)idx);
             } else {
                 return nullptr;
@@ -890,7 +914,7 @@ public:
 
     /* The bounded read core/server's parse_json_bounded is built on: at most `budget`
      * values (containers count once, keys not at all), nothing nested deeper than
-     * max_depth below the root (root depth 0). Sets *over/*deep and returns null instead
+     * max_depth below the root (root depth 0). Sets *over / *deep and returns null instead
      * of a tree when a bound trips; returns discarded on a syntax error. */
     static Json parse_bounded(std::string_view text, int64_t budget, int max_depth, bool* over,
                               bool* deep);

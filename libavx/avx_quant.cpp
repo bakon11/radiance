@@ -40,13 +40,15 @@ using namespace avx;
 /* Codes are stored with out_row; for RAD_I8 that is the vectorised clamp + cvtps/packs path
  * (avx_vec.h), bit-exact with libref's nearbyintf-and-clamp. */
 
-/* Scale a row by a scalar, in place. */
-static inline void scale_row(float* v, int64_t n, float s) {
+/* Scale [k0, k1) of `v` into `dst` (may alias `v`). */
+static inline void scale_copy(const float* v, float* dst, int64_t k0, int64_t k1, float s) {
     const vf vs = vf_set1(s);
-    int64_t i = 0;
-    for (; i + VF_N <= n; i += VF_N) vf_storeu(v + i, vf_mul(vf_loadu(v + i), vs));
-    for (; i < n; ++i) v[i] *= s;
+    int64_t i = k0;
+    for (; i + VF_N <= k1; i += VF_N) vf_storeu(dst + i, vf_mul(vf_loadu(v + i), vs));
+    for (; i < k1; ++i) dst[i] = v[i] * s;
 }
+
+static inline void scale_row(float* v, int64_t n, float s) { scale_copy(v, v, 0, n, s); }
 
 /* The rotated per-row int8 forms store their codes in the card's step order (libref's
  * i8_step_pos): byte c of each sixteen holds column c with bits 2 and 3 swapped, so the two middle
@@ -56,6 +58,65 @@ static inline void scale_row(float* v, int64_t n, float s) {
 static inline void i8_step_perm(float* v, int64_t n) {
     for (int64_t k = 0; k < n; k += 16)
         for (int64_t j = 0; j < 4; ++j) std::swap(v[k + 4 + j], v[k + 8 + j]);
+}
+
+/* Rotate, step-permute, scale by amax/127, and emit int8 codes + per-row scale. */
+static inline void had_emit_i8(float* buf, int64_t n, int64_t g, float norm,
+                               const RadTensor* q, const RadTensor* s, int64_t r,
+                               bool dense_i8 = false) {
+    fwht_row(buf, n, g);
+    i8_step_perm(buf, n);
+    const float amax = row_amax(buf, n);
+    const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+    if (dense_i8) {
+        cvt_scaled_f32_to_i8(buf, inv, (int8_t*)byte_at(q->data, q->dtype, rowoff(q, r, n)), n);
+    } else {
+        scale_row(buf, n, inv);
+        out_row(q, rowoff(q, r, n), n, buf);
+    }
+    stt(s, r * laststride(s), amax / 127.0f * norm);
+}
+
+/* Gain with `wadd` folded in, widened once per launch (as in avx_norm.cpp). */
+static float* widen_gain(const RadTensor* w, int64_t n, float wadd) {
+    float* gain = (float*)scratch_raw((size_t)n * sizeof(float));
+    const int64_t ws = laststride(w);
+    if (ws == 1) row_to_f32(w->dtype, w->data, gain, n);
+    else for (int64_t i = 0; i < n; ++i) gain[i] = ldt(w, i * ws);
+    if (wadd != 0.0f) for (int64_t i = 0; i < n; ++i) gain[i] += wadd;
+    return gain;
+}
+
+/* Optional residual add + RMSNorm into `buf`, using caller's `src` and `tmp` scratch.
+ * `ss_pre_narrow`: take variance from the unrounded sum (rmsnorm_had_quant_i8) vs narrowed sum
+ * (rmsnorm_quant_fp8). */
+static inline void rmsnorm_row(const RadTensor* x, const RadTensor* res, const float* gain,
+                               int64_t r, int64_t n, float eps, bool ss_pre_narrow,
+                               float* src, float* buf, float* tmp) {
+    float ss = 0.0f;
+    if (res) {
+        const float* xv = in_row(x, rowoff(x, r, n), n, src);
+        const float* rv = in_row(res, rowoff(res, r, n), n, tmp);
+        for (int64_t i = 0; i < n; ++i) buf[i] = xv[i] + rv[i];
+        out_row(res, rowoff(res, r, n), n, buf);
+        if (ss_pre_narrow) ss = row_sumsq(buf, n);
+        if (res->dtype != RAD_F32) {
+            row_from_f32(res->dtype, buf, tmp, n);
+            row_to_f32(res->dtype, tmp, buf, n);
+        }
+        std::memcpy(src, buf, (size_t)n * sizeof(float));
+        if (!ss_pre_narrow) ss = row_sumsq(src, n);
+    } else {
+        const float* xv = in_row(x, rowoff(x, r, n), n, src);
+        if (xv != src) std::memcpy(src, xv, (size_t)n * sizeof(float));
+        ss = row_sumsq(src, n);
+    }
+    const float sc = 1.0f / std::sqrt(ss / (float)n + eps);
+    const vf vsc = vf_set1(sc);
+    int64_t i = 0;
+    for (; i + VF_N <= n; i += VF_N)
+        vf_storeu(buf + i, vf_mul(vf_mul(vf_loadu(src + i), vsc), vf_loadu(gain + i)));
+    for (; i < n; ++i) buf[i] = src[i] * sc * gain[i];
 }
 
 /* ------------------------------------------------------------------ quant_act_i8 */
@@ -129,14 +190,8 @@ AVX_KERNEL(quant_act_i8g) {
             const float amax = row_amax(v + k0, k1 - k0);
             const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
             const float inv = 1.0f / sc;
-            if (dense_i8) {
-                cvt_scaled_f32_to_i8(v + k0, inv, qb + k0, k1 - k0);
-            } else {
-                const vf vi = vf_set1(inv);
-                int64_t i = k0;
-                for (; i + VF_N <= k1; i += VF_N) vf_storeu(w + i, vf_mul(vf_loadu(v + i), vi));
-                for (; i < k1; ++i) w[i] = v[i] * inv;
-            }
+            if (dense_i8) cvt_scaled_f32_to_i8(v + k0, inv, qb + k0, k1 - k0);
+            else          scale_copy(v, w, k0, k1, inv);
             stt(s, rowoff(s, r, ngrp) + gi * laststride(s), sc);
         }
         if (!dense_i8) out_row(q, rowoff(q, r, n), n, w);
@@ -159,23 +214,7 @@ AVX_KERNEL(had_quant_act_i8) {
     if (rows <= 0 || numel(q) < rows * n || numel(s) < rows) return RAD_E_SHAPE;
     const float norm = 1.0f / std::sqrt((float)g);
 
-    /* Dense i8: one fused scale+encode call per row. */
-    if (q->dtype == RAD_I8 && dense_row(q)) {
-        AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
-        for (int64_t r = 0; r < rows; ++r) {
-            float* buf = scratch_f32((size_t)n);
-            const float* v = in_row(x, rowoff(x, r, n), n, buf);
-            if (v != buf) std::memcpy(buf, v, (size_t)n * sizeof(float));
-            fwht_row(buf, n, g);
-            i8_step_perm(buf, n);
-            const float amax = row_amax(buf, n);
-            cvt_scaled_f32_to_i8(buf, amax > 0.0f ? 127.0f / amax : 0.0f,
-                                 (int8_t*)byte_at(q->data, q->dtype, rowoff(q, r, n)), n);
-            stt(s, r * laststride(s), amax / 127.0f * norm);
-        }
-        return RAD_OK;
-    }
-
+    const bool dense_i8 = q->dtype == RAD_I8 && dense_row(q);
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
         float* buf = scratch_f32((size_t)n);
@@ -183,12 +222,7 @@ AVX_KERNEL(had_quant_act_i8) {
          * so the input is not modified. */
         const float* v = in_row(x, rowoff(x, r, n), n, buf);
         if (v != buf) std::memcpy(buf, v, (size_t)n * sizeof(float));
-        fwht_row(buf, n, g);
-        i8_step_perm(buf, n);
-        const float amax = row_amax(buf, n);
-        scale_row(buf, n, amax > 0.0f ? 127.0f / amax : 0.0f);
-        out_row(q, rowoff(q, r, n), n, buf);
-        stt(s, r * laststride(s), amax / 127.0f * norm);
+        had_emit_i8(buf, n, g, norm, q, s, r, dense_i8);
     }
     return RAD_OK;
 }
@@ -220,56 +254,16 @@ AVX_KERNEL(rmsnorm_had_quant_i8) {
     if (ob && numel(ob) < rows * n) return RAD_E_SHAPE;
     const float norm = 1.0f / std::sqrt((float)g);
 
-    /* Gain with `wadd` folded in, widened once per launch (as in avx_norm.cpp). */
-    float* gain = (float*)scratch_raw((size_t)n * sizeof(float));
-    {
-        const int64_t ws = laststride(w);
-        if (ws == 1) row_to_f32(w->dtype, w->data, gain, n);
-        else for (int64_t i = 0; i < n; ++i) gain[i] = ldt(w, i * ws);
-        if (wadd != 0.0f) for (int64_t i = 0; i < n; ++i) gain[i] += wadd;
-    }
+    float* gain = widen_gain(w, n, wadd);
 
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
         float* src = scratch_f32((size_t)n);
         float* buf = scratch_f32_b((size_t)n);
         float* tmp = scratch_f32_c((size_t)n);
-
-        float ss;
-        if (res) {
-            /* x + residual, stored, its variance taken, then narrowed through the residual's
-             * dtype in scratch. */
-            const float* xv = in_row(x, rowoff(x, r, n), n, src);
-            const float* rv = in_row(res, rowoff(res, r, n), n, tmp);
-            for (int64_t i = 0; i < n; ++i) buf[i] = xv[i] + rv[i];
-            out_row(res, rowoff(res, r, n), n, buf);
-            ss = row_sumsq(buf, n);
-            if (res->dtype != RAD_F32) {
-                row_from_f32(res->dtype, buf, tmp, n);
-                row_to_f32(res->dtype, tmp, buf, n);
-            }
-            std::memcpy(src, buf, (size_t)n * sizeof(float));
-        } else {
-            const float* xv = in_row(x, rowoff(x, r, n), n, src);
-            if (xv != src) std::memcpy(src, xv, (size_t)n * sizeof(float));
-            ss = row_sumsq(src, n);
-        }
-
-        const float sc = 1.0f / std::sqrt(ss / (float)n + eps);
-        const vf vsc = vf_set1(sc);
-        int64_t i = 0;
-        for (; i + VF_N <= n; i += VF_N)
-            vf_storeu(buf + i, vf_mul(vf_mul(vf_loadu(src + i), vsc), vf_loadu(gain + i)));
-        for (; i < n; ++i) buf[i] = src[i] * sc * gain[i];
-
+        rmsnorm_row(x, res, gain, r, n, eps, true, src, buf, tmp);
         if (ob) out_row(ob, rowoff(ob, r, n), n, buf);   /* post-norm, pre-rotation */
-
-        fwht_row(buf, n, g);
-        i8_step_perm(buf, n);
-        const float amax = row_amax(buf, n);
-        scale_row(buf, n, amax > 0.0f ? 127.0f / amax : 0.0f);
-        out_row(q, rowoff(q, r, n), n, buf);
-        stt(s, r * laststride(s), amax / 127.0f * norm);
+        had_emit_i8(buf, n, g, norm, q, s, r);
     }
     return RAD_OK;
 }
@@ -331,12 +325,7 @@ AVX_KERNEL(gated_had_quant_i8) {
             out[i] = (act == 1 ? sg : gt * sg) * uv[i];
         }
 
-        fwht_row(out, n, g);
-        i8_step_perm(out, n);
-        const float amax = row_amax(out, n);
-        scale_row(out, n, amax > 0.0f ? 127.0f / amax : 0.0f);
-        out_row(q, rowoff(q, r, n), n, out);
-        stt(s, r * laststride(s), amax / 127.0f * norm);
+        had_emit_i8(out, n, g, norm, q, s, r);
     }
     return RAD_OK;
 }
@@ -355,10 +344,15 @@ AVX_KERNEL(dequant_w4) {
     const int64_t group = p_int(a, "group", 128);
     const int64_t twos  = p_int(a, "twos", 1);
     if (N <= 0 || K <= 0 || N % 16 || K % 64 || group < 1 || K % group) return RAD_E_SHAPE;
+    if (!rad_tensor_is_contiguous(wq) || !rad_tensor_is_contiguous(ws)) return RAD_E_STRIDE;
+    const int64_t nkb = K / 64, ng = K / group;
+    if (rad_dtype_bytes(wq->dtype, numel(wq)) < (N * K / 8) * 4 ||
+        rad_dtype_bytes(ws->dtype, numel(ws)) < N * ng * 4)
+        return RAD_E_SHAPE;
     static const int kOff[8] = { 0, 8, 1, 9, 2, 10, 3, 11 };
     const uint32_t* Wq = (const uint32_t*)wq->data;
     const uint32_t* Ws = (const uint32_t*)ws->data;
-    const int64_t nkb = K / 64, ng = K / group;
+    const int64_t y_s0 = y->stride[0], y_s1 = y->stride[1];
 
     AVX_PARALLEL_FOR_IF(N * K >= AVX_PAR_MIN)
     for (int64_t idx = 0; idx < N * K / 8; ++idx) {
@@ -372,7 +366,7 @@ AVX_KERNEL(dequant_w4) {
         for (int i = 0; i < 8; ++i) {
             const int n = (int)((w >> (4 * i)) & 0xF);
             const float q = twos ? (float)((n ^ 8) - 8) : (float)n;
-            stt(y, row * K + kbase + kOff[i], (q - (twos ? 0.f : zero)) * sc);
+            stt(y, row * y_s0 + (kbase + kOff[i]) * y_s1, (q - (twos ? 0.f : zero)) * sc);
         }
     }
     return RAD_OK;
@@ -405,11 +399,7 @@ AVX_KERNEL(dequant) {
             const int64_t k0 = gi * g;
             if (k0 >= n) break;
             const int64_t k1 = (k0 + g < n) ? k0 + g : n;
-            const float sc = ldt(s, sb + gi * ss);
-            const vf vs = vf_set1(sc);
-            int64_t i = k0;
-            for (; i + VF_N <= k1; i += VF_N) vf_storeu(out + i, vf_mul(vf_loadu(v + i), vs));
-            for (; i < k1; ++i) out[i] = v[i] * sc;
+            scale_copy(v, out, k0, k1, ldt(s, sb + gi * ss));
         }
         /* Elements past the described groups use the last group's scale, as libref clamps
          * (`gi < ngrp ? gi : ngrp - 1`). */
@@ -443,6 +433,8 @@ AVX_KERNEL(quant_act_fp8) {
     if (g <= 0 || g > n) g = n;
     const int64_t ngrp = (n + g - 1) / g;
     if (numel(s) < rows * ngrp) return RAD_E_SHAPE;
+    /* `ue8m0` 1: each scale rounded up to a power of two (MXFP8's E8M0 scales). */
+    const bool ue8m0 = p_int(a, "ue8m0", 0) != 0;
 
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
@@ -452,7 +444,7 @@ AVX_KERNEL(quant_act_fp8) {
         for (int64_t gi = 0; gi < ngrp; ++gi) {
             const int64_t k0 = gi * g, k1 = (k0 + g < n) ? k0 + g : n;
             float sc;
-            fp8_group(v, out, k0, k1, &sc);
+            fp8_group(v, out, k0, k1, &sc, 448.0f, ue8m0);
             stt(s, rowoff(s, r, ngrp) + gi * laststride(s), sc);
         }
         out_row(q, rowoff(q, r, n), n, out);
@@ -523,42 +515,14 @@ AVX_KERNEL(rmsnorm_quant_fp8) {
     if (res && numel(res) < rows * n) return RAD_E_SHAPE;
     if (ob && numel(ob) < rows * n) return RAD_E_SHAPE;
 
-    /* Gain with `wadd` folded in, widened once on the calling thread (as in avx_norm.cpp). */
-    float* gain = (float*)scratch_raw((size_t)n * sizeof(float));
-    {
-        const int64_t ws = laststride(w);
-        if (ws == 1) row_to_f32(w->dtype, w->data, gain, n);
-        else for (int64_t i = 0; i < n; ++i) gain[i] = ldt(w, i * ws);
-        if (wadd != 0.0f) for (int64_t i = 0; i < n; ++i) gain[i] += wadd;
-    }
+    float* gain = widen_gain(w, n, wadd);
 
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
         float* src = scratch_f32((size_t)n);
         float* buf = scratch_f32_b((size_t)n);
         float* tmp = scratch_f32_c((size_t)n);
-
-        if (res) {
-            const float* xv = in_row(x, rowoff(x, r, n), n, src);
-            const float* rv = in_row(res, rowoff(res, r, n), n, tmp);
-            for (int64_t i = 0; i < n; ++i) buf[i] = xv[i] + rv[i];
-            out_row(res, rowoff(res, r, n), n, buf);
-            if (res->dtype != RAD_F32) {
-                row_from_f32(res->dtype, buf, tmp, n);
-                row_to_f32(res->dtype, tmp, buf, n);
-            }
-            std::memcpy(src, buf, (size_t)n * sizeof(float));
-        } else {
-            const float* xv = in_row(x, rowoff(x, r, n), n, src);
-            if (xv != src) std::memcpy(src, xv, (size_t)n * sizeof(float));
-        }
-
-        const float sc = 1.0f / std::sqrt(row_sumsq(src, n) / (float)n + eps);
-        const vf vsc = vf_set1(sc);
-        int64_t i = 0;
-        for (; i + VF_N <= n; i += VF_N)
-            vf_storeu(buf + i, vf_mul(vf_mul(vf_loadu(src + i), vsc), vf_loadu(gain + i)));
-        for (; i < n; ++i) buf[i] = src[i] * sc * gain[i];
+        rmsnorm_row(x, res, gain, r, n, eps, false, src, buf, tmp);
         narrow_bf16(buf, n, tmp);
         fp8_emit(buf, src, n, g, q, s, ob, r);
     }
@@ -574,10 +538,14 @@ AVX_KERNEL(gated_quant_fp8) {
     const RadTensor *gu = &a->t[0], *q = &a->t[1], *s = &a->t[2];
     const RadTensor* ob = rad_arg_in(a, 3);
     const int64_t n = p_int(a, "n", 0);
-    static const char* kActs[] = { "silu", "sigmoid" };
-    const int act = p_enum(a, "act", kActs, 2, (int)p_int(a, "mode", 0));
+    static const char* kActs[] = { "silu", "sigmoid", "situ" };
+    const int act = p_enum(a, "act", kActs, 3, (int)p_int(a, "mode", 0));
+    const float gcap = p_f32(a, "gate_cap", 0.0f), ucap = p_f32(a, "up_cap", 0.0f);
+    const bool ue8m0 = q->dtype != RAD_I8 && p_int(a, "ue8m0", 0) != 0;
     if (n <= 0) return RAD_E_SHAPE;
-    if (act != 0 && act != 1) return RAD_E_INVAL;
+    if (act < 0 || act > 2) return RAD_E_INVAL;
+    if (!(gcap >= 0.0f) || !(ucap >= 0.0f) || !std::isfinite(gcap) || !std::isfinite(ucap))
+        return RAD_E_INVAL;
     int64_t g = p_int(a, "group", 0);
     if (g <= 0 || g > n) g = n;
     const int64_t ngrp = (n + g - 1) / g;
@@ -591,8 +559,215 @@ AVX_KERNEL(gated_quant_fp8) {
         float* out  = scratch_f32_b((size_t)n);
         float* tmp  = scratch_f32_c((size_t)n);
         const float* gv = in_row(gu, rowoff(gu, r, 2 * n), 2 * n, gbuf);
-        gate_bf16(gv, gv + n, out, n, act, tmp);
-        fp8_emit(out, tmp, n, g, q, s, ob, r);
+        const float* uv = gv + n;
+        if (act != 2) {
+            gate_bf16(gv, uv, out, n, act, tmp);
+        } else {
+            for (int64_t i = 0; i < n; ++i) {
+                const float gt = gv[i];
+                const float ga_ = gcap > 0 ? gcap * std::tanh(gt / gcap) : gt;
+                const float ua_ = ucap > 0 ? ucap * std::tanh(uv[i] / ucap) : uv[i];
+                out[i] = ga_ * (1.0f / (1.0f + std::exp(-gt))) * ua_;
+            }
+            narrow_bf16(out, n, tmp);
+        }
+        fp8_emit(out, tmp, n, g, q, s, ob, r, ue8m0);
+    }
+    return RAD_OK;
+}
+
+/* Shared helper: optional unrotated BF16 store, width-128 Walsh-Hadamard rotation, and per-group
+ * symmetric int8 quantisation (amax / 127). Rotates `buf` in place. */
+static inline void had_i8g_emit(float* buf, float* codes, int64_t n, int64_t g,
+                                const RadTensor* q, const RadTensor* s, const RadTensor* ob,
+                                int64_t r) {
+    if (ob) out_row(ob, rowoff(ob, r, n), n, buf);
+    const int64_t rw = g > 128 ? 128 : g;
+    fwht_row(buf, n, rw);
+    fp8_emit(buf, codes, n, g, q, s, nullptr, r, false);
+}
+
+/* Tanh-clamped squared ReLU narrowed to BF16: max(limit * tanh(x / limit), 0)^2. Scalar libm
+ * tanh matches libref's intermediate rounding. */
+static inline void relu2_clamped_bf16(const float* xv, float* dst, int64_t n, float limit,
+                                      bool round) {
+    for (int64_t i = 0; i < n; ++i) {
+        float t = limit * std::tanh(xv[i] / limit);
+        if (round) t = rad_bf16_to_f32(rad_f32_to_bf16(t));
+        if (!(t >= 0.0f) && !std::isnan(t)) t = 0.0f;
+        dst[i] = rad_bf16_to_f32(rad_f32_to_bf16(t * t));
+    }
+}
+
+/* ------------------------------------------------------------- relu2_clamped_quant_fp8 */
+AVX_KERNEL(relu2_clamped_quant_fp8) {
+    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *q = &a->t[1], *s = &a->t[2];
+    const RadTensor* ob = rad_arg_in(a, 3);
+    const RadTensor* ar = rad_arg_in(a, 4);
+    const int64_t n = p_int(a, "n", 0);
+    const float limit = p_f32(a, "limit", 0.0f);
+    const bool round = p_int(a, "round", 0) != 0;
+    const bool ue8m0 = q->dtype != RAD_I8 && p_int(a, "ue8m0", 0) != 0;
+    if (n <= 0 || !std::isfinite(limit) || !(limit > 0.0f)) return RAD_E_SHAPE;
+    int64_t g = p_int(a, "group", 0);
+    if (g <= 0 || g > n) g = n;
+    const int64_t ngrp = (n + g - 1) / g;
+    const int64_t rows = numel(x) / n;
+    if (rows <= 0 || numel(q) < rows * n || numel(s) < rows * ngrp) return RAD_E_SHAPE;
+    if (ob && numel(ob) < rows * n) return RAD_E_SHAPE;
+    int64_t active = rows;
+    if (ar) {
+        if (ar->dtype != RAD_I32 || numel(ar) < 1) return RAD_E_SHAPE;
+        const int64_t v = (int64_t)((const int32_t*)ar->data)[0];
+        active = v < 0 ? 0 : (v < rows ? v : rows);
+    }
+
+    AVX_PARALLEL_FOR_IF(active * n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < active; ++r) {
+        float* xbuf = scratch_f32((size_t)n);
+        float* vbuf = scratch_f32_b((size_t)n);
+        float* codes = scratch_f32_c((size_t)n);
+        const float* xv = in_row(x, rowoff(x, r, n), n, xbuf);
+        relu2_clamped_bf16(xv, vbuf, n, limit, round);
+        fp8_emit(vbuf, codes, n, g, q, s, ob, r, ue8m0);
+    }
+    return RAD_OK;
+}
+
+/* ----------------------------------------------------------- relu2_clamped_had_quant_i8g */
+AVX_KERNEL(relu2_clamped_had_quant_i8g) {
+    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *q = &a->t[1], *s = &a->t[2];
+    const RadTensor* ob = rad_arg_in(a, 3);
+    if (q->dtype != RAD_I8) return RAD_E_DTYPE;
+    const int64_t n = p_int(a, "n", 0);
+    const float limit = p_f32(a, "limit", 0.0f);
+    const bool round = p_int(a, "round", 0) != 0;
+    const int64_t g = p_int(a, "group", 128);
+    if (n <= 0 || !std::isfinite(limit) || !(limit > 0.0f)) return RAD_E_SHAPE;
+    if ((g != 128 && g != 256) || n % g != 0) return RAD_E_SHAPE;
+    const int64_t ngrp = n / g;
+    const int64_t rows = numel(x) / n;
+    if (rows <= 0 || numel(q) < rows * n || numel(s) < rows * ngrp) return RAD_E_SHAPE;
+    if (ob && numel(ob) < rows * n) return RAD_E_SHAPE;
+
+    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < rows; ++r) {
+        float* xbuf = scratch_f32((size_t)n);
+        float* vbuf = scratch_f32_b((size_t)n);
+        float* codes = scratch_f32_c((size_t)n);
+        const float* xv = in_row(x, rowoff(x, r, n), n, xbuf);
+        relu2_clamped_bf16(xv, vbuf, n, limit, round);
+        had_i8g_emit(vbuf, codes, n, g, q, s, ob, r);
+    }
+    return RAD_OK;
+}
+
+/* ----------------------------------------------------------- wres_read_had_quant_i8g */
+AVX_KERNEL(wres_read_had_quant_i8g) {
+    if (!rad_args_have(a, 5)) return RAD_E_INVAL;
+    const RadTensor *st = &a->t[0], *rl = &a->t[1], *w = &a->t[2], *q = &a->t[3], *s = &a->t[4];
+    const RadTensor* ob = rad_arg_in(a, 5);
+    if (q->dtype != RAD_I8) return RAD_E_DTYPE;
+    const int64_t n = p_int(a, "n", 0), ns = p_int(a, "streams", 0), g = p_int(a, "group", 128);
+    const float eps = p_f32(a, "eps", 1e-6f), wadd = p_f32(a, "wadd", 0.0f);
+    if (n <= 0 || ns < 1 || ns > 8 || (g != 128 && g != 256) || n % g != 0) return RAD_E_SHAPE;
+    const int64_t hn = ns * n, ngrp = n / g;
+    const int64_t rows = rows_of(q, n);
+    if (rows <= 0 || numel(st) < rows * hn || numel(rl) < ns || numel(w) < n ||
+        numel(s) < rows * ngrp)
+        return RAD_E_SHAPE;
+    if (ob && numel(ob) < rows * n) return RAD_E_SHAPE;
+
+    float f[8];
+    const int64_t rls = laststride(rl);
+    for (int64_t k = 0; k < ns; ++k)
+        f[k] = narrow1(st->dtype, 1.0f / (1.0f + sc_exp(-ldt(rl, k * rls))));
+    float* gain = widen_gain(w, n, wadd);
+
+    AVX_PARALLEL_FOR_IF(rows * hn >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < rows; ++r) {
+        float* sbuf = scratch_f32((size_t)hn);
+        float* rd = scratch_f32_b((size_t)n);
+        float* tmp = scratch_f32_c((size_t)n);
+        const float* srow = in_row(st, rowoff(st, r, hn), hn, sbuf);
+        for (int64_t i = 0; i < n; ++i) rd[i] = 0.0f;
+        for (int64_t k = 0; k < ns; ++k) {
+            const float fk = f[k];
+            const float* sk = srow + k * n;
+            const vf vfk = vf_set1(fk);
+            int64_t i = 0;
+            for (; i + VF_N <= n; i += VF_N)
+                vf_storeu(rd + i, vf_add(vf_loadu(rd + i), vf_mul(vfk, vf_loadu(sk + i))));
+            for (; i < n; ++i) rd[i] = rd[i] + fk * sk[i];
+        }
+        if (st->dtype != RAD_F32) {
+            row_from_f32(st->dtype, rd, tmp, n);
+            row_to_f32(st->dtype, tmp, rd, n);
+        }
+        double ss2 = 0.0;
+        for (int64_t i = 0; i < n; ++i) ss2 += (double)rd[i] * (double)rd[i];
+        const float rs = 1.0f / std::sqrt((float)(ss2 / (double)n) + eps);
+        const vf vrs = vf_set1(rs);
+        int64_t i = 0;
+        for (; i + VF_N <= n; i += VF_N)
+            vf_storeu(rd + i, vf_mul(vf_mul(vf_loadu(rd + i), vrs), vf_loadu(gain + i)));
+        for (; i < n; ++i) rd[i] = rd[i] * rs * gain[i];
+        narrow_bf16(rd, n, tmp);
+        had_i8g_emit(rd, tmp, n, g, q, s, ob, r);
+    }
+    return RAD_OK;
+}
+
+/* ----------------------------------------------------------- gdp_gate_norm_had_quant_i8g */
+AVX_KERNEL(gdp_gate_norm_had_quant_i8g) {
+    if (!rad_args_have(a, 5)) return RAD_E_INVAL;
+    const RadTensor *z = &a->t[0], *o = &a->t[1], *w = &a->t[2], *q = &a->t[3], *s = &a->t[4];
+    const RadTensor* ob = rad_arg_in(a, 5);
+    if (q->dtype != RAD_I8) return RAD_E_DTYPE;
+    const int64_t n = p_int(a, "n", 0), hd = p_int(a, "head_dim", 64), g = p_int(a, "group", 128);
+    const float eps = p_f32(a, "eps", 1e-5f);
+    if (n <= 0 || hd <= 0 || n % hd != 0 || (g != 128 && g != 256) || n % g != 0)
+        return RAD_E_SHAPE;
+    const int64_t ngrp = n / g;
+    const int64_t rows = rows_of(q, n);
+    if (rows <= 0 || numel(z) < rows * n || numel(o) < rows * n || numel(w) < n ||
+        numel(s) < rows * ngrp)
+        return RAD_E_SHAPE;
+    if (ob && numel(ob) < rows * n) return RAD_E_SHAPE;
+
+    float* gain = widen_gain(w, n, 0.0f);
+
+    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < rows; ++r) {
+        float* zbuf = scratch_f32((size_t)n);
+        float* obuf = scratch_f32_b((size_t)n);
+        float* vbuf = scratch_f32_c((size_t)n);
+        const float* zv = in_row(z, rowoff(z, r, n), n, zbuf);
+        const float* ov = in_row(o, rowoff(o, r, n), n, obuf);
+        int64_t i = 0;
+        for (; i + VF_N <= n; i += VF_N)
+            vf_storeu(vbuf + i, vf_mul(vf_silu(vf_loadu(zv + i)), vf_loadu(ov + i)));
+        for (; i < n; ++i)
+            vbuf[i] = (zv[i] * (1.0f / (1.0f + sc_exp(-zv[i])))) * ov[i];
+
+        for (int64_t h0 = 0; h0 < n; h0 += hd) {
+            const float ss2 = row_sumsq(vbuf + h0, hd);
+            const float rs = 1.0f / std::sqrt(ss2 / (float)hd + eps);
+            const vf vrs = vf_set1(rs);
+            int64_t j = 0;
+            for (; j + VF_N <= hd; j += VF_N) {
+                const int64_t k = h0 + j;
+                vf_storeu(vbuf + k, vf_mul(vf_mul(vf_loadu(vbuf + k), vrs), vf_loadu(gain + k)));
+            }
+            for (; j < hd; ++j) {
+                const int64_t k = h0 + j;
+                vbuf[k] = vbuf[k] * rs * gain[k];
+            }
+        }
+        narrow_bf16(vbuf, n, zbuf);
+        had_i8g_emit(vbuf, obuf, n, g, q, s, ob, r);
     }
     return RAD_OK;
 }
@@ -642,19 +817,6 @@ AVX_KERNEL(had_quant_act_i8g) {
     return had_quant_q8(a, 127.0f, 128);
 }
 
-/* ------------------------------------------------------------- givens_rotate */
-/* ParoQuant's activation side for a 16-bit GEMM: each row is divided by its channel scales and
- * rotated by `stages` rounds of disjoint Givens pairs, once per part, parts side by side in y.
- * libref's arithmetic and order (ref_quant.cpp): the divide, then a' = a cos t + b sin t,
- * b' = b cos t - a sin t in f32, stage by stage. The pair walk is a gather/scatter and stays
- * scalar; the cos and sin of each angle are computed once per call. */
-/* --------------------------------------------------------- givens_dense_quant */
-/* Quantising form: the rotation as one dense 128 x 128 f16 matrix per (part, group) (`tdense`,
- * which rad-convert composes from the pairs and angles as the weight's "t.dense" table), then the
- * block-scaled quantiser named by `out`: "fp8" E4M3 with scale amax / 448, or "i8" with scale
- * amax / 127, rounded to nearest; scale 1 for an all-zero group, as libref. The matrices are
- * widened to f32 once per call. Each group is a matrix-vector product summed in f32 (libref uses
- * f64), so a code on a rounding edge can differ from libref's. */
 /* ---------------------------------------------------------------- the Gram accumulator
  *
  * h[k1][k2] += sum over rows of x[m][k1] * x[m][k2], where x is the dequantised E4M3 input, or a
@@ -689,11 +851,7 @@ AVX_KERNEL(gram_accum) {
         const int64_t sb = s ? rowoff(s, r, ngrp) : 0, sst = s ? laststride(s) : 0;
         for (int64_t gi = 0; gi < ngrp; ++gi) {
             const int64_t k0 = gi * g, k1 = (k0 + g < n) ? k0 + g : n;
-            const float sc = s ? ldt(s, sb + gi * sst) : 1.0f;
-            const vf vs = vf_set1(sc);
-            int64_t k = k0;
-            for (; k + VF_N <= k1; k += VF_N) vf_storeu(dst + k, vf_mul(vf_loadu(v + k), vs));
-            for (; k < k1; ++k) dst[k] = v[k] * sc;
+            scale_copy(v, dst, k0, k1, s ? ldt(s, sb + gi * sst) : 1.0f);
         }
     }
 

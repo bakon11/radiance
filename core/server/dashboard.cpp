@@ -13,12 +13,14 @@
 #include "server.h"
 #include "oai.h"
 #include "dashboard_page.h"
+#include "text/tokenizer.h"
 
 #include "rad_internal.h"
 
 #include "util/json.h"
 
 #include <chrono>
+#include <cmath>
 #include <functional>
 #include <vector>
 
@@ -44,13 +46,27 @@ HttpResponse Server::run_job(const HttpRequest& q, HttpResponse (Server::*fn)(co
         jobs_.total_ms.fetch_add(ms, std::memory_order_relaxed);
         jobs_.last_ms.store(ms, std::memory_order_relaxed);
     };
+    struct Guard {
+        std::function<void(bool)> fn;
+        bool armed = true;
+        ~Guard() { if (armed && fn) fn(false); }
+    } guard{ finish, true };
     HttpResponse r = (this->*fn)(q);
     if (!r.streaming()) {
+        guard.armed = false;
         finish(r.status < 400);
         return r;
     }
+    guard.armed = false;
     std::function<void(bool)> prev = std::move(r.on_close);
-    r.on_close = [prev, finish](bool ok) { if (prev) prev(ok); finish(ok); };
+    r.on_close = [prev, finish](bool ok) {
+        struct Done {
+            std::function<void(bool)> f;
+            bool ok;
+            ~Done() { f(ok); }
+        } done{ finish, ok };
+        if (prev) prev(ok);
+    };
     return r;
 }
 
@@ -82,12 +98,10 @@ HttpResponse Server::handle_control_vector(const HttpRequest& req) {
     if (!have) {
         /* 404, like a model the server does not serve: the route exists, this deployment has nothing
          * behind it, and that is what the page tests for before hiding the panel. */
-        ApiError e;
-        e.status  = 404;
-        e.type    = "not_found_error";
-        e.message = "this deployment found no control vector for its model; there is nothing to "
-                    "switch";
-        return error_response(e, req.peer);
+        return error_response(
+            err_not_found("", "this deployment found no control vector for its model; there is "
+                              "nothing to switch"),
+            req.peer);
     }
 
     if (req.method == "POST") {
@@ -101,7 +115,18 @@ HttpResponse Server::handle_control_vector(const HttpRequest& req) {
         if (it == body.end() || !it->is_boolean())
             return error_response(err_bad("enabled", "a boolean is required"), req.peer);
         const bool on = it->get<bool>();
-        if (deps_.control_vector.set_default) deps_.control_vector.set_default(on);
+        /* With slots, true and the default mean the `default` slot, so the default goes on only
+         * over a ready one. */
+        if (on && deps_.control_vector.enable_default) {
+            ApiError e;
+            if (deps_.control_vector.enable_default(&e.message) != RAD_OK) {
+                e.status = 409;
+                e.type   = "conflict_error";
+                return error_response(e, req.peer);
+            }
+        } else if (deps_.control_vector.set_default) {
+            deps_.control_vector.set_default(on);
+        }
         RAD_INFO("control vector: default %s by an admin request%s", on ? "ON" : "OFF",
                  req.peer.empty() ? "" : (" from " + req.peer).c_str());
     }
@@ -111,12 +136,202 @@ HttpResponse Server::handle_control_vector(const HttpRequest& req) {
         200, deps_.control_vector.json ? deps_.control_vector.json() : std::string("{}"));
 }
 
+/* ------------------------------------------------------------- /admin/control-vectors
+ *
+ * The slots of --control-vector-slots (core/cvec.h, CvecSlots). An upload is the GGUF itself
+ * (Content-Type application/octet-stream, with ?name=, ?first= and ?last=, ?strength= optional:
+ * the bytes carry no package JSON, so the range is stated), or a JSON object naming a file on
+ * this machine, whose own JSON applies where the request says nothing. Every change answers with
+ * the listing. Nothing here is kept on disk. */
+namespace {
+
+/* The caller's range, mode and strength from query text; false (*why) for invalid values. */
+bool tune_from_query(const HttpRequest& req, CvecTune* out, std::string* why) {
+    for (const char* key : { "first", "last" }) {
+        const auto it = req.query.find(key);
+        if (it == req.query.end()) continue;
+        const std::string& v = it->second;
+        if (v.empty() || v.size() > 6 || v.find_first_not_of("0123456789") != std::string::npos) {
+            *why = std::string(key) + " must be a layer number";
+            return false;
+        }
+        (std::string(key) == "first" ? out->first : out->last) = std::stoi(v);
+    }
+    if (const auto it = req.query.find("mode"); it != req.query.end()) {
+        CvecMode m = CvecMode::Project;
+        if (!control_vector_mode_parse(it->second, &m) || m == CvecMode::Cast) {
+            *why = "mode must be 'project' or 'add'";
+            return false;
+        }
+        out->mode = m;
+    }
+    if (const auto it = req.query.find("strength"); it != req.query.end()) {
+        const std::string& v = it->second;
+        char* end = nullptr;
+        const float s = std::strtof(v.c_str(), &end);
+        const bool add = out->mode && *out->mode == CvecMode::Add;
+        const bool ok = !v.empty() && end == v.c_str() + v.size() && std::isfinite(s) &&
+                        (add ? (s != 0.0f && std::fabs(s) <= kCvecMaxStrength)
+                             : (s > 0.0f && s <= kCvecMaxStrength));
+        if (!ok) {
+            const std::string cap = std::to_string((int)kCvecMaxStrength);
+            *why = add ? "additive strength must be nonzero and between -" + cap + " and " + cap
+                       : "strength must be a number above 0 and at most " + cap;
+            return false;
+        }
+        out->strength = s;
+    }
+    return true;
+}
+
+/* The same from a JSON body's members. When `mode` is omitted, a negative strength is allowed here
+ * so a re-tune of an additive slot (or a path upload whose package JSON states `add`) can pass one;
+ * `CvecSlots` and the loader refuse a negative strength when the effective mode is `project`. */
+bool tune_from_json(const json& body, CvecTune* out, std::string* why) {
+    for (const char* key : { "first", "last" }) {
+        const auto it = body.find(key);
+        if (it == body.end() || it->is_null()) continue;
+        if (!it->is_number_integer() || it->get<double>() < 0 || it->get<double>() > 999999) {
+            *why = std::string(key) + " must be a layer number";
+            return false;
+        }
+        (std::string(key) == "first" ? out->first : out->last) = it->get<int>();
+    }
+    if (const auto it = body.find("mode"); it != body.end() && !it->is_null()) {
+        CvecMode m = CvecMode::Project;
+        if (!it->is_string() || !control_vector_mode_parse(it->get<std::string>(), &m) ||
+            m == CvecMode::Cast) {
+            *why = "mode must be 'project' or 'add'";
+            return false;
+        }
+        out->mode = m;
+    }
+    if (const auto it = body.find("strength"); it != body.end() && !it->is_null()) {
+        const double s = it->is_number() ? it->get<double>() : 0.0;
+        const bool proj = out->mode && *out->mode == CvecMode::Project;
+        const bool ok = it->is_number() && std::isfinite(s) &&
+                        (proj ? (s > 0.0 && s <= (double)kCvecMaxStrength && (float)s > 0.0f)
+                              : (s != 0.0 && std::fabs(s) <= (double)kCvecMaxStrength &&
+                                 (float)s != 0.0f));
+        if (!ok) {
+            const std::string cap = std::to_string((int)kCvecMaxStrength);
+            *why = proj ? "strength must be a number above 0 and at most " + cap
+                        : "strength must be a nonzero number between -" + cap + " and " + cap;
+            return false;
+        }
+        out->strength = (float)s;
+    }
+    return true;
+}
+
+}  // namespace
+
+HttpResponse Server::handle_control_vectors(const HttpRequest& req) {
+    const auto fail = [&](int status, const char* type, const std::string& why) {
+        ApiError e;
+        e.status  = status;
+        e.type    = type;
+        e.message = why;
+        return error_response(e, req.peer);
+    };
+    const auto bad = [&](const std::string& why) {
+        return fail(400, "invalid_request_error", why);
+    };
+    if (opt_.api_key.empty() && !local_operator(req))
+        return fail(403, "permission_error",
+                    "without --api-key, control vectors are read and changed only from a "
+                    "loopback client naming this machine; start the server with --api-key to "
+                    "reach them from elsewhere");
+    const Deps::ControlVectorSwitch& cv = deps_.control_vector;
+    if (!cv.list)
+        return fail(404, "not_found_error",
+                    "this deployment has no control-vector slots (--control-vector-slots)");
+
+    const auto param = req.params.find("name");
+    const std::string who = req.peer.empty() ? std::string() : " from " + req.peer;
+    std::string why;
+    int rc = RAD_OK;
+    if (req.method == "GET") {
+        /* The listing below. */
+    } else if (req.method == "DELETE") {
+        if (param == req.params.end()) return bad("name a control vector in the path");
+        rc = cv.remove(param->second, &why);
+        if (rc == RAD_OK) RAD_INFO("control vectors: delete by an admin request%s", who.c_str());
+    } else {
+        const bool upload = param == req.params.end();
+        if ((int64_t)req.body.size() > kCvecUploadMaxBytes)
+            return fail(413, "invalid_request_error",
+                        "a control vector is at most " +
+                            std::to_string(kCvecUploadMaxBytes >> 20) + " MiB");
+        std::string type = req.header("Content-Type");
+        type = type.substr(0, type.find(';'));
+        while (!type.empty() && type.back() == ' ') type.pop_back();
+        type = ascii_lower(std::move(type));
+        CvecTune tune;
+        if (upload && type == "application/octet-stream") {
+            const auto q = req.query.find("name");
+            const std::string name = q == req.query.end() ? std::string() : q->second;
+            if (name.empty()) return bad("a raw upload names its slot: ?name=");
+            if (!control_vector_name_ok(name)) return bad(kCvecNameRule);
+            if (!tune_from_query(req, &tune, &why)) return bad(why);
+            if (!tune.first || !tune.last)
+                return bad("a raw upload states its layer range (?first=&last=): the bytes carry "
+                           "no package JSON to take it from");
+            rc = cv.upload(name, std::vector<uint8_t>(req.body.begin(), req.body.end()), tune,
+                           &why);
+        } else {
+            if (upload && type != "application/json")
+                return fail(415, "invalid_request_error",
+                            "send the GGUF as application/octet-stream, or a JSON object as "
+                            "application/json");
+            bool over = false, deep = false;
+            const json body = parse_json_bounded(req.body.empty() ? "{}" : req.body, 0, &over,
+                                                 &deep);
+            if (body.is_discarded() || over || deep || !body.is_object())
+                return bad("the body is not a small JSON object");
+            for (const auto& [key, value] : body.items()) {
+                (void)value;
+                if (key != "model" && key != "strength" && key != "first" && key != "last" &&
+                    key != "mode" && !(upload && (key == "name" || key == "path")))
+                    return bad("unknown field '" + key + "'");
+            }
+            if (!tune_from_json(body, &tune, &why)) return bad(why);
+            if (upload) {
+                const auto n = body.find("name"), p = body.find("path");
+                if (n == body.end() || !n->is_string() || p == body.end() || !p->is_string() ||
+                    p->get<std::string>().empty())
+                    return bad("expected {\"name\": ..., \"path\": ...}");
+                if (!control_vector_name_ok(n->get<std::string>())) return bad(kCvecNameRule);
+                rc = cv.upload_path(n->get<std::string>(), p->get<std::string>(), tune, &why);
+            } else {
+                if (tune.empty()) return bad("give strength, first, last or mode");
+                rc = cv.retune(param->second, tune, &why);
+            }
+        }
+        if (rc == RAD_OK)
+            RAD_INFO("control vectors: %s by an admin request%s", upload ? "upload" : "re-tune",
+                     who.c_str());
+    }
+    switch (rc) {
+        case RAD_OK:            break;
+        case RAD_E_INVAL:       return bad(why);
+        case RAD_E_NOTFOUND:
+        case RAD_E_UNSUPPORTED: return fail(404, "not_found_error", why);
+        case RAD_E_STATE:
+        case RAD_E_FULL:        return fail(409, "conflict_error", why);
+        default:                return fail(500, "internal_server_error", why);
+    }
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, cv.list());
+}
+
 /* ------------------------------------------------------------------ /sessions
  *
  * A separate route, not a /stats field: /stats is polled every second, while a stored session
  * changes on the scale of its idle thresholds (tens of seconds at the fastest), and the view that
  * reads this is usually off screen. */
-HttpResponse Server::handle_sessions(const HttpRequest&) {
+HttpResponse Server::handle_sessions(const HttpRequest& req) {
+    const bool privileged = !opt_.api_key.empty() || local_operator(req);
     json o;
     std::vector<SessionStat> v;
     SessionOccupancy occ;
@@ -125,11 +340,13 @@ HttpResponse Server::handle_sessions(const HttpRequest&) {
     int64_t dev = 0, host = 0, bytes = 0;
     int64_t snaps = 0;
     json a = json::array();
+    size_t idx = 0;
     for (const SessionStat& s : v) {
         json e;
-        e["id"]        = s.id;
+        if (privileged) e["id"] = s.id;
+        else            e["id"] = "session-" + std::to_string(++idx);
         e["model"]     = s.model;
-        if (!s.label.empty()) e["label"] = s.label;
+        if (privileged && !s.label.empty()) e["label"] = s.label;
         if (!s.lora.empty()) e["lora"] = s.lora;
         e["tokens"]    = s.n_tokens;
         e["bytes"]     = s.bytes;
@@ -239,6 +456,10 @@ HttpResponse Server::handle_session_release(const HttpRequest& req) {
     if (label.empty() && id == 0)
         return error_response(err_bad("label", "name the session: DELETE /sessions/<label>, "
                                                "?label=<label> or ?id=<engine id>"), req.peer);
+    if (!label.empty() && id != 0)
+        return error_response(err_bad("id", "specify either label or id, not both"), req.peer);
+    if (utf8_valid_prefix(label) != label.size())
+        return error_response(err_bad("label", "expected valid UTF-8"), req.peer);
     int64_t keep_tokens = 0;
     const std::string keep_s = req.param("keep_tokens");
     if (!keep_s.empty()) {
@@ -256,12 +477,10 @@ HttpResponse Server::handle_session_release(const HttpRequest& req) {
             "declares no cacheable KV group)"), req.peer);
     const std::string who = label.empty() ? "id " + std::to_string(id) : "'" + label + "'";
     if (rc == RAD_E_NOTFOUND) {
-        ApiError e;
-        e.status = 404;
-        e.type = "not_found_error";
-        e.param = label.empty() ? "id" : "label";
-        e.message = "no stored session " + who + "; GET /sessions lists them";
-        return error_response(e, req.peer);
+        return error_response(
+            err_not_found(label.empty() ? "id" : "label",
+                          "no stored session " + who + "; GET /sessions lists them"),
+            req.peer);
     }
     if (rc == RAD_E_STATE) {
         ApiError e;
@@ -292,7 +511,8 @@ HttpResponse Server::handle_session_release(const HttpRequest& req) {
     return HttpResponse::json_body(200, json_dump(o));
 }
 
-HttpResponse Server::handle_stats(const HttpRequest&) {
+HttpResponse Server::handle_stats(const HttpRequest& req) {
+    const bool privileged = !opt_.api_key.empty() || local_operator(req);
     json o;
     o["model"]     = opt_.model_id;
     o["version"]   = opt_.version;
@@ -301,7 +521,20 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
      * dashboard's own control asks /admin/control-vector, which also reports this. */
     if (deps_.control_vector.json) {
         try {
-            o["control_vector"] = json::parse(deps_.control_vector.json());
+            json cv = json::parse(deps_.control_vector.json());
+            if (!privileged && cv.is_object()) {
+                cv.erase("file");
+                cv.erase("source");
+                if (cv.contains("slots") && cv["slots"].is_array()) {
+                    for (json& sl : cv["slots"]) {
+                        if (sl.is_object()) {
+                            sl.erase("file");
+                            sl.erase("source");
+                        }
+                    }
+                }
+            }
+            o["control_vector"] = std::move(cv);
         } catch (const std::exception&) {
             /* A malformed snapshot is not worth failing /stats over; the field is omitted. */
         }
@@ -362,6 +595,27 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
                                  { "adopt_failed", m.hit_cut_adopt },
                                  { "resumed_below", m.hit_cut_resumed_below } };
         o["hit_cut_tokens"]  = (double)m.hit_cut_tokens;
+        /* Every token of KV given up, as radiance:kv_dropped_tokens_total names it: from vram and
+         * host lose it, vram_to_host moves it, running is a sequence preempted by recompute, hit
+         * is cached prompt computed again for want of a snapshot. Counters; the sampler turns
+         * them into the Performance page's rates. */
+        {
+            json kd = json::object();
+            for (int f = 0; f < kDropFroms; ++f) {
+                json w = json::object();
+                for (int y = 0; y < kDropWhys; ++y) w[drop_why_name(y)] = (double)m.kv_dropped[f][y];
+                kd[drop_from_name(f)] = std::move(w);
+            }
+            kd["running"] = { { "preempt", (double)m.preempted_tokens } };
+            kd["hit"]     = { { "no_snapshot", (double)m.hit_cut_tokens } };
+            o["kv_dropped"] = std::move(kd);
+        }
+        /* And the snapshots, by why (radiance:kv_snapshots_dropped_total). */
+        o["snapshots_dropped"] = { { "retention", m.prefix_ckpt_retired },
+                                   { "store_full", m.prefix_ckpt_lru },
+                                   { "ttl", m.prefix_ckpt_expired },
+                                   { "release", m.prefix_ckpt_released },
+                                   { "dead", m.prefix_ckpt_dead } };
         o["prefill_tps"]     = m.prefill_tps;
         o["decode_tps"]      = m.decode_tps;
         o["draft_accept"]    = m.draft_acceptance;
@@ -443,6 +697,7 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
             j["draft"]     = q.n_draft;
             j["slot"]      = q.slot;
             if (!q.lora.empty()) j["lora"] = q.lora;
+            if (!q.session_id.empty()) j["session_id"] = q.session_id;
             j["age_s"]     = q.age_s;
             if (q.ttft_s >= 0) j["ttft_s"] = q.ttft_s;
             if (q.prefill_s >= 0) j["prefill_s"] = q.prefill_s;
@@ -517,6 +772,12 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
             e["flex_bytes"]    = (double)s.experts.flex_bytes;
             e["flex_capacity"] = (double)s.experts.flex_capacity;
             e["starved_pool"] = s.experts.starved_pool;
+            e["pool_claims"]         = s.experts.pool_claims;
+            e["pool_returns"]        = s.experts.pool_returns;
+            e["pool_starved_full"]   = s.experts.pool_starved_full;
+            e["pool_squeezes"]       = s.experts.pool_squeezes;
+            e["pool_gap_bytes"]      = s.experts.pool_gap_bytes;
+            e["pool_claimed_bytes"]  = s.experts.pool_claimed_bytes;
             e["quarantined"] = s.experts.quarantined;
             e["stage_layers"]   = s.experts.stage_layers;
             e["staged_units"]   = s.experts.staged_units;

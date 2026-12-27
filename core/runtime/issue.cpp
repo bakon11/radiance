@@ -216,6 +216,17 @@ int Ctx::ensure_weight_table(uint64_t key, rad_weight first, int64_t n, size_t* 
         }
     }
     std::memset(t.host, 0, (size_t)n * sizeof(void*));
+    /* The device array is uploaded whole at the op's first issue. Until then it holds nulls, not
+     * what its block held before (rad_dev_alloc does not clear; after a reload that can be an
+     * earlier context's pointers into the same pools): the expert prefetch reads every table a
+     * weight is in, an op's that has not been issued included (xp_unit_slot). */
+    if (rad_memset_async(t.dev, 0, arr, cur_stream()) < 0) {
+        if (!t.carved) {
+            rad_dev_free(t.host, RAD_MEM_HOST_PINNED);
+            rad_dev_free(t.dev,  RAD_MEM_DEVICE);
+        }
+        return RAD_E_DEVICE;
+    }
     t.pend.reserve((size_t)n);
     *slot_out = wtabs_.size();
     if (wmemb_head_.size() < program_->weights.size())
@@ -305,10 +316,6 @@ int Ctx::bind_weight_tables() {
 }
 
 static const bool g_dbg_issue = std::getenv("RADIANCE_DEBUG_ISSUE") != nullptr;
-/* RADIANCE_DEBUG_ISSUE: entries walked and wall time spent in weight-table refreshes, reported
- * separately from the rest of `own`. */
-static double g_wtab_us = 0.0, g_wtab_us_p = 0.0;
-static long   g_wtab_e  = 0,   g_wtab_e_p  = 0;
 
 int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n,
                               RadTensor* out) {
@@ -344,8 +351,13 @@ int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n
     ce.slot = slot;
     WeightTable& t = wtabs_[slot];
     /* While recording, the refresh is host work: cut the tape and name the table, so a play
-     * refreshes it on this lane with whatever the mover has changed by then. */
-    if (rec_) {
+     * refreshes it on this lane with whatever the mover has changed by then. A table that can
+     * never move (no stager and no residency table, e.g. --placement all_vram) needs no named
+     * refresh point, but its first issue still uploads the pointer array; keep that host copy out
+     * of the recording, or the first pass carries dispatches a later pass does not and the audit
+     * refuses it. */
+    const bool tape_table = rec_ && (stager_ || residency_);
+    if (tape_table) {
         tape_cut();
         TapeStep st;
         st.kind = kTapeTable;
@@ -354,8 +366,8 @@ int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n
         st.a = (int32_t)slot;
         st.b = (int32_t)h;
         rec_->steps.push_back(st);
-        tape_pause(true);
     }
+    if (rec_) tape_pause(true);
     int rc = RAD_OK;
     if (!t.checked || t.full || !t.pend.empty()) rc = table_refresh(h, operand, t);
     if (rec_) tape_pause(false);
@@ -409,7 +421,18 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
             t.host[e] = t.cur[(size_t)e];
         }
         walked = t.n;
-        const int rc = rad_memcpy_async(t.dev, t.host, t.n * (int64_t)sizeof(void*), cur_stream());
+        int rc = RAD_OK;
+        if (device_unified()) {
+            /* Metal stores GPU addresses in the table; a temp array is safe there because the
+             * backend's copy is synchronous. Other backends upload the stable host array, which
+             * their asynchronous copies may read after this function returns. */
+            std::vector<void*> dv((size_t)t.n);
+            for (int64_t e = 0; e < t.n; ++e) dv[(size_t)e] = dev_stored_ptr(t.host[e]);
+            rc = rad_memcpy_async(t.dev, dv.data(), t.n * (int64_t)sizeof(void*), cur_stream());
+            if (rc == RAD_OK) rc = rad_stream_sync(cur_stream());
+        } else {
+            rc = rad_memcpy_async(t.dev, t.host, t.n * (int64_t)sizeof(void*), cur_stream());
+        }
         if (rc < 0)
             return abort_step_msg(h, rc,
                                   fmt("operand %d: the weight table could not be uploaded", operand));
@@ -417,21 +440,32 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
     } else {
         /* Entries that may have moved: resolve each (which also orders the stream behind an
          * in-flight transfer) and patch only those whose pointer differs. Into the op's gather
-         * when there is one (wtab_flush), else a dispatch of this table's own. */
-        WtabPatch own;
-        WtabPatch& pt = wtab_gather_ ? wtab_acc_ : own;
+         * when there is one (wtab_flush), else a dispatch of this table's own. `t.cur` is updated
+         * only when the patch dispatch succeeds, so a partial failure never desynchronises `t.cur`
+         * from `t.dev`. */
+        WtabBatch own;
+        WtabBatch& b = wtab_gather_ ? wtab_acc_ : own;
+        const size_t slot = (size_t)(&t - wtabs_.data());
         auto one = [&](int64_t e) -> int {
             void* p = nullptr;
             RAD_TRY(resolve(e, &p));
             ++walked;
+            void* dp = dev_stored_ptr(p);
+            for (uint32_t i = 0; i < b.patch.n; ++i)
+                if (b.slot[i] == slot && b.ent[i] == e) { b.patch.val[i] = dp; b.hval[i] = p; return RAD_OK; }
             if (t.cur[(size_t)e] == p) return RAD_OK;
-            t.cur[(size_t)e] = p;
-            pt.dst[pt.n] = static_cast<void**>(t.dev) + e;
-            pt.val[pt.n] = p;
-            if (++pt.n == (uint32_t)kWtabPatch) {
-                RAD_TRY(wtab_patch(pt, cur_stream()));
-                ++n_wtab_patches_;
-                pt.n = 0;
+            const uint32_t k = b.patch.n;
+            b.patch.dst[k] = static_cast<void**>(t.dev) + e;
+            b.patch.val[k] = dp;
+            b.hval[k] = p;
+            b.slot[k] = slot;
+            b.ent[k] = e;
+            if (++b.patch.n == (uint32_t)kWtabPatch) {
+                const int rc = wtab_dispatch(b);
+                if (rc < 0)
+                    return abort_step_msg(h, rc,
+                                          fmt("operand %d: the weight table could not be patched",
+                                              operand));
             }
             return RAD_OK;
         };
@@ -441,8 +475,7 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
             for (int32_t e : t.pend) RAD_TRY(one(e));
         }
         if (!wtab_gather_) {
-            if (pt.n > 0) ++n_wtab_patches_;
-            const int rc = wtab_patch(pt, cur_stream());
+            const int rc = wtab_dispatch(b);
             if (rc < 0)
                 return abort_step_msg(h, rc,
                                       fmt("operand %d: the weight table could not be patched",
@@ -452,20 +485,28 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
     t.full = false;
     t.pend.clear();
     if (wt_time) {
-        g_wtab_us += std::chrono::duration<double, std::micro>(
-                         std::chrono::steady_clock::now() - t_wt0).count();
-        g_wtab_e  += walked;
+        dbg_wtab_us_ += std::chrono::duration<double, std::micro>(
+                            std::chrono::steady_clock::now() - t_wt0).count();
+        dbg_wtab_e_  += walked;
     }
     return RAD_OK;
 }
 
+int Ctx::wtab_dispatch(WtabBatch& b) {
+    if (b.patch.n == 0) return RAD_OK;
+    const int rc = wtab_patch(b.patch, cur_stream());
+    if (rc == RAD_OK) {
+        ++n_wtab_patches_;
+        b.commit(wtabs_);
+    } else {
+        b.rollback(wtabs_);
+    }
+    return rc;
+}
+
 /* Dispatches what the op's tables gathered (ctx.h, wtab_acc_) on the current stream. */
 int Ctx::wtab_flush() {
-    if (wtab_acc_.n == 0) return RAD_OK;
-    ++n_wtab_patches_;
-    const int rc = wtab_patch(wtab_acc_, cur_stream());
-    wtab_acc_.n = 0;
-    return rc;
+    return wtab_dispatch(wtab_acc_);
 }
 
 /* Queues the residency table's changes against every table holding each weight. A weight also
@@ -504,7 +545,8 @@ int Ctx::weight_table_tensor(rad_op h, int operand, const WeightTable& t, const 
     out->rank      = e0.rank + 1;
     out->shape[0]  = t.n;
     out->stride[0] = 0;
-    out->data      = t.dev;
+    out->data      = (int)op_domain_[h].load(std::memory_order_relaxed) == RAD_DOMAIN_HOST
+                     ? (void*)t.host : t.dev;
     return RAD_OK;
 }
 
@@ -529,12 +571,7 @@ void Ctx::free_weight_tables() {
  * is the plugin shim plus HIP. Costs two clock reads (~50 ns) per issue when enabled.
  *
  * Reported per window, not as a running mean, so load and the first prefill do not dominate, and
- * per op, so host launch time is charged to the op that spent it. */
-struct IssOp { double lau = 0.0, own = 0.0; long n = 0; };
-static std::unordered_map<uint32_t, IssOp> g_iss_by_op;
-static double g_iss_own = 0.0, g_iss_lau = 0.0;
-static double g_iss_own_p = 0.0, g_iss_lau_p = 0.0;
-static long   g_iss_n   = 0;
+ * per op, so host launch time is charged to the op that spent it. Accumulators live on Ctx. */
 
 /* Wraps issue_body with the stager's calls on a pass it armed for. before_op runs before the
  * op's tables are resolved, followed by sync_residency if the stager changed the residency table.
@@ -592,7 +629,7 @@ int Ctx::issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     /* The adapter ops run in the gemm's domain and read the pools, which are device buffers: on a
      * card that is the device domain, and on the host backend every domain is host memory. */
     const int dom = (int)op_domain_[h].load(std::memory_order_relaxed);
-    if (dom != RAD_DOMAIN_DEVICE && !device_is_host())
+    if (dom != RAD_DOMAIN_DEVICE && !device_is_host() && !device_unified())
         return abort_step_msg(h, RAD_E_UNSUPPORTED,
                               "a LoRA-targeted gemm was placed on the host, and the adapter pools "
                               "are on the card");
@@ -693,8 +730,11 @@ int Ctx::issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         slot.rows = nc;
         RadOperand tv = RAD_B_N(t, 0, nc);
         if (rv < s.R) tv.cols = rv;
-        const RadOperand sh[5] = { x, a_s, slot, RAD_B(pool.a), tv };
-        int rc = issue_body((rad_op)sh_op, sh, 5, nc);
+        const RadOperand sh[6] = { x, a_s, slot, RAD_B(pool.a), tv,
+                                   pool.r_scale ? RAD_B(pool.r_scale) : RAD_NONE };
+        const int n_sh = (sh_op < program_->ops.size() && program_->ops[sh_op].schema &&
+                          program_->ops[sh_op].schema->n_operands >= 6) ? 6 : 5;
+        int rc = issue_body((rad_op)sh_op, sh, n_sh, nc);
         if (rc < 0) return rc;
         const RadOperand ex[5] = { tv, slot, RAD_B(pool.b), RAD_B(pool.scale), y };
         rc = issue_body((rad_op)ex_op, ex, 5, nc);
@@ -757,7 +797,10 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
                 return abort_step_msg(h, js, "joining the second lane outside its window failed");
         }
     }
-    if (lane_ == 1 && names_buf) lane1_pending_ = true;
+    if (lane_ == 1) {
+        lane1_used_ = true;
+        if (names_buf) lane1_pending_ = true;
+    }
 
     /* The row's DIV on the ranged parameter held at the band's upper bound, maybe not here. */
     if (ip.ranged_div > 1 && n % ip.ranged_div != 0)
@@ -951,7 +994,17 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
                                           "the core cannot size an element it was never told about",
                                           i, (long long)o.offset));
             std::memset(&tt, 0, sizeof tt);
-            tt.data  = o.raw;
+            if (o.offset) {
+                int64_t delta = 0;
+                if (!byte_delta(rad_dtype_bits(o.dtype), o.offset, &delta))
+                    return abort_step_msg(h, RAD_E_ALIGN,
+                                          fmt("operand %d raw element offset %lld is not byte-aligned "
+                                              "for dtype %u", i, (long long)o.offset,
+                                              (unsigned)o.dtype));
+                tt.data = static_cast<char*>(o.raw) + delta;
+            } else {
+                tt.data = o.raw;
+            }
             tt.dtype = o.dtype;   /* RAD_DT_INVALID unless given; libref reads positions,
                                    * cu_seqlens and num_accepted through the tensor's dtype. */
             /* On a raw operand `cols` is the second extent, not a column slice (RAD_P_T2), e.g.
@@ -1182,7 +1235,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     if (hold) {
         const int hs = rad_link_hold(cur_stream(), 1);
         if (hs < 0) return abort_step(h, b, dom, ip, n, hs);
-        if (ip.gate_p) {
+        if (hs == RAD_OK && ip.gate_p) {
             gate_args = ip.args;
             gate_args.p = ip.gate_p;
             gate_args.n_p = ip.gate_n_p;
@@ -1214,46 +1267,51 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
             ps.op = (int32_t)h;
             ps.lane = (uint8_t)lane_;
             rad_event_record(ps.a, cur_stream());
+            const uint64_t pl0 = probe_launches();
             s = ip.launch(la, cur_stream());
+            if ((size_t)h < prof_launches_.size())
+                prof_launches_[(size_t)h] += (int64_t)(probe_launches() - pl0);
             rad_event_record(ps.b, cur_stream());
         } else {
             prof_overflowed_ = true;
             s = ip.launch(la, cur_stream());
         }
-    /* Rank 0 only: these file-scope accumulators (including an unordered_map) are not
-     * thread-safe, and every rank thread runs this. */
+    /* Rank 0 only: per-Ctx accumulators avoid cross-context races, and reporting only on rank 0
+     * keeps tensor-parallel ranks from duplicating stderr output. */
     } else if (g_dbg_issue && rank() == 0) {
         const auto ta = std::chrono::steady_clock::now();
         s = ip.launch(la, cur_stream());
         const auto tb = std::chrono::steady_clock::now();
         using us = std::chrono::duration<double, std::micro>;
-        g_iss_own += us(ta - t_iss0).count();
-        g_iss_lau += us(tb - ta).count();
-        IssOp& io = g_iss_by_op[(uint32_t)h];
+        dbg_iss_own_ += us(ta - t_iss0).count();
+        dbg_iss_lau_ += us(tb - ta).count();
+        IssOp& io = dbg_iss_by_op_[(uint32_t)h];
         io.own += us(ta - t_iss0).count();
         io.lau += us(tb - ta).count();
         ++io.n;
-        if (++g_iss_n % 200000 == 0) {
+        if (++dbg_iss_n_ % 200000 == 0) {
             const double w = 200000.0;
             std::fprintf(stderr, "D issue: %ld issues -- this window: own %.3f us, launch %.3f us "
                                  "an issue (%.3f total)\n",
-                         g_iss_n, (g_iss_own - g_iss_own_p) / w, (g_iss_lau - g_iss_lau_p) / w,
-                         (g_iss_own - g_iss_own_p + g_iss_lau - g_iss_lau_p) / w);
+                         dbg_iss_n_, (dbg_iss_own_ - dbg_iss_own_p_) / w,
+                         (dbg_iss_lau_ - dbg_iss_lau_p_) / w,
+                         (dbg_iss_own_ - dbg_iss_own_p_ + dbg_iss_lau_ - dbg_iss_lau_p_) / w);
             /* The table walk is part of `own`. */
             std::fprintf(stderr, "D issue:   of which weight tables: %.3f us an issue over "
                                  "%.1f entries (%.1f ns an entry)\n",
-                         (g_wtab_us - g_wtab_us_p) / w,
-                         (double)(g_wtab_e - g_wtab_e_p) / w,
-                         (g_wtab_e - g_wtab_e_p) > 0
-                             ? (g_wtab_us - g_wtab_us_p) * 1000.0 / (double)(g_wtab_e - g_wtab_e_p)
+                         (dbg_wtab_us_ - dbg_wtab_us_p_) / w,
+                         (double)(dbg_wtab_e_ - dbg_wtab_e_p_) / w,
+                         (dbg_wtab_e_ - dbg_wtab_e_p_) > 0
+                             ? (dbg_wtab_us_ - dbg_wtab_us_p_) * 1000.0 /
+                                   (double)(dbg_wtab_e_ - dbg_wtab_e_p_)
                              : 0.0);
             /* Top ops by total host launch time, with the per-issue mean beside it. */
             std::vector<std::pair<double, uint32_t>> ord;
-            ord.reserve(g_iss_by_op.size());
-            for (const auto& kv : g_iss_by_op) ord.push_back({kv.second.lau, kv.first});
+            ord.reserve(dbg_iss_by_op_.size());
+            for (const auto& kv : dbg_iss_by_op_) ord.push_back({kv.second.lau, kv.first});
             std::sort(ord.begin(), ord.end(), std::greater<>());
             for (size_t i = 0; i < ord.size() && i < 12; ++i) {
-                const IssOp& io = g_iss_by_op[ord[i].second];
+                const IssOp& io = dbg_iss_by_op_[ord[i].second];
                 const OpInfo* oi = (size_t)ord[i].second < plans_.size()
                                        ? plans_[ord[i].second].info : nullptr;
                 std::fprintf(stderr,
@@ -1262,11 +1320,11 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
                              oi ? oi->op.c_str() : "<?>", io.n, io.lau / (double)io.n,
                              io.own / (double)io.n, io.lau);
             }
-            g_iss_by_op.clear();
-            g_wtab_us_p = g_wtab_us;
-            g_wtab_e_p  = g_wtab_e;
-            g_iss_own_p = g_iss_own;
-            g_iss_lau_p = g_iss_lau;
+            dbg_iss_by_op_.clear();
+            dbg_wtab_us_p_ = dbg_wtab_us_;
+            dbg_wtab_e_p_  = dbg_wtab_e_;
+            dbg_iss_own_p_ = dbg_iss_own_;
+            dbg_iss_lau_p_ = dbg_iss_lau_;
         }
     } else {
         s = ip.launch(la, cur_stream());
@@ -1445,7 +1503,13 @@ int Ctx::host_join_wait(bool drain) {
     ++n_host_syncs_;
     if (drain) {
         ++n_host_drains_;
-        return rad_stream_sync(cur_stream());
+        RAD_TRY(rad_stream_sync(cur_stream()));
+        host_touch_pending_[lane_] = false;
+        if (lane1_) {
+            RAD_TRY(rad_stream_sync(lane_ ? stream_ : lane1_));
+            host_touch_pending_[lane_ ^ 1] = false;
+        }
+        return RAD_OK;
     }
     for (int l = 0; l < 2; ++l) {
         if (!host_touch_pending_[l]) continue;
@@ -1468,13 +1532,28 @@ int Ctx::abort_step(rad_op h, int band, int dom, const IssuePlan& ip, int64_t n,
     const Resolved& r     = o.bands[(size_t)band].dom[dom];
     const char*     key   = o.ranged_key.empty() ? "n" : o.ranged_key.c_str();
 
-    /* Allocating is fine here: the step is already lost, and the diagnostic must be complete. */
+    /* Allocating is fine here: the step is already lost, and the diagnostic must be complete. The
+     * operands as issued say which one a dtype or shape refusal is about. */
+    std::string opds;
+    for (int i = 0; i < ip.args.n_t; ++i) {
+        const RadTensor& t = ip.args.t[i];
+        opds += i ? " " : "";
+        if (!t.data) {
+            opds += "null";
+            continue;
+        }
+        opds += rad_dtype_name(t.dtype);
+        opds += '[';
+        for (uint32_t d = 0; d < t.rank && d < RAD_MAX_RANK; ++d)
+            opds += (d ? "," : "") + std::to_string(t.shape[d]);
+        opds += ']';
+    }
     step_fail_ = fmt("kernel %s (%s, %s, %s domain) refused op '%s' at %s=%lld "
-                     "[band %s<=%lld] geometry {%s}: %s",
+                     "[band %s<=%lld] geometry {%s} operands {%s}: %s",
                      kname, pname, r.choice.empty() ? "no tunables" : r.choice.c_str(),
                      dom == RAD_DOMAIN_HOST ? "host" : "device",
                      o.op.c_str(), key, (long long)n, key,
-                     (long long)o.bands[(size_t)band].hi, r.geom.str().c_str(),
+                     (long long)o.bands[(size_t)band].hi, r.geom.str().c_str(), opds.c_str(),
                      rad_strerror(status));
 
     /* A kernel refusing at issue is a selection bug, not a runtime condition: the step fails
@@ -1552,6 +1631,11 @@ int rad_step_fail(RadCtx* c, const char* what) {
 
 const RadBatch* rad_batch(RadCtx* c)      { return c ? static_cast<rad::Ctx*>(c)->batch() : nullptr; }
 
+const RadVideoGenCont* rad_video_gen_cont(RadCtx* c) {
+    const RadBatch* b = rad_batch(c);
+    return b && b->vgen_b ? &rad::VideoGenPass::of(b->vgen_b)->cont : nullptr;
+}
+
 int64_t rad::Ctx::kv_layer_index(rad_kvgroup g, int layer) const {
     if (g >= kv_.size() || !kv_[g].base || layer < 0) return -1;
     const std::vector<int32_t>& ls = kv_[g].layer_slot;
@@ -1606,6 +1690,10 @@ int             rad_ctx_wgp_count(RadCtx* c) {
 }
 RadStream       rad_stream(RadCtx* c)     { return c ? static_cast<rad::Ctx*>(c)->stream() : nullptr; }
 
+int rad_op_domain(RadCtx* c, rad_op op) {
+    return c ? static_cast<rad::Ctx*>(c)->op_domain(op) : RAD_E_INVAL;
+}
+
 /* The second lane. `rad_lane` selects the lane subsequent issues launch on; `rad_lane_join`
  * orders one behind the other with an event, blocking neither the host nor a stream. The runtime
  * joins lane 1 back into lane 0 at the end of every step, so a missing join costs performance,
@@ -1637,6 +1725,15 @@ int rad_expert_prefetch_mark(RadCtx* c) {
 }
 int rad_expert_prefetch_step(RadCtx* c, int layer) {
     return c ? static_cast<rad::Ctx*>(c)->xp_step(layer) : RAD_E_INVAL;
+}
+int rad_cpu_tail_on(RadCtx* c) {
+    return c && static_cast<rad::Ctx*>(c)->ct_on() ? 1 : 0;
+}
+int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d) {
+    return c ? static_cast<rad::Ctx*>(c)->ct_post(d) : 0;
+}
+int rad_cpu_tail_merge(RadCtx* c, rad_buf edn, int64_t n_embd) {
+    return c ? static_cast<rad::Ctx*>(c)->ct_merge(edn, n_embd) : RAD_E_INVAL;
 }
 
 void* rad_weight_ptr(RadCtx* c, rad_weight w) {

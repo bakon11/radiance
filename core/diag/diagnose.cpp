@@ -451,8 +451,7 @@ json interference_report(const std::vector<StepRecord>& steps, int64_t from_ns, 
 std::string workload_fingerprint(const json& p) {
     /* FNV-1a over the canonical dump: stable across builds, and the parameters are few. */
     const std::string d = p.dump();
-    uint64_t h = 1469598103934665603ull;
-    for (unsigned char c : d) { h ^= c; h *= 1099511628211ull; }
+    const uint64_t h = fnv1a64(d);
     char b[24];
     std::snprintf(b, sizeof b, "%016llx", (unsigned long long)h);
     return b;
@@ -1041,6 +1040,7 @@ std::vector<std::string> env_allowlist(char* const* env) {
         "RADIANCE_CALIB_DIR",     "RADIANCE_CALIB_TOKENS", "RADIANCE_HOME",
         "RADIANCE_HOST_DEVICES",  "RADIANCE_HOST_VRAM_MIB", "RADIANCE_KERNELS",
         "RADIANCE_LOG",           "RADIANCE_LOG_STEPS",    "RADIANCE_PINNED_NUMA_NODE",
+        "RADIANCE_PINNED_NUMA_POLICY",
         "RADIANCE_PROFILE_EVERY", "RADIANCE_TUNE",         "ROCR_VISIBLE_DEVICES",
     };
     std::vector<std::string> out;

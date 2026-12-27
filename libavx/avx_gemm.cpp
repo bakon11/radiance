@@ -33,6 +33,7 @@
 #include "avx_rows.h"
 
 #include <algorithm>
+#include <cmath>
 #include <vector>
 
 using namespace avx;
@@ -107,6 +108,9 @@ static const float* pack_rows(const Mat& m, int64_t r0, int64_t nrows, int64_t K
  * With the scales folded into the rows each product rounds once, where libref rounds each
  * group's sub-sum once; the two differ within the tolerance. */
 
+namespace avx {
+inline namespace AVX_SUFFIX {
+
 /* Rows of codes and one scale (avx_planes.h: ScaledRows), `K` wide. */
 struct HeadDec final : RowDecoder {
     avxp::ScaledRows sr;
@@ -160,6 +164,9 @@ struct ZpDec final : RowDecoder {
         *bytes = ((k1 - k0 + gw - 1) / gw) * group * bits / 8;
     }
 };
+
+}  /* inline namespace AVX_SUFFIX */
+}  /* namespace avx */
 
 /* ================================================================== the driver
  *
@@ -314,7 +321,12 @@ static void gemm_epilogue(const RadTensor* Y, const RadTensor* res, int act, int
             else if (act == 2) {
                 v = 0.5f * v * (1.0f + sc_tanh(0.7978845608028654f * (v + 0.044715f * v * v * v)));
                 stt(Y, o, v);
-            }
+            } else if (act == 3) stt(Y, o, v < 0.0f ? 0.2f * v : v);       /* lrelu (ESRGAN's) */
+            else if (act == 4) {                                              /* mish */
+                const float sp = v > 20.0f ? v : sc_log1p(sc_exp(v));
+                stt(Y, o, v * sc_tanh(sp));
+            } else if (act == 5) stt(Y, o, 1.0f / (1.0f + sc_exp(-v)));     /* sigmoid */
+            else if (act == 6) stt(Y, o, v < 0.0f ? 0.01f * v : v);         /* lrelu001 */
             if (res) stt(Y, o, ldt(res, m * rr + n * rs) + ldt(Y, o));
         }
 }
@@ -362,9 +374,10 @@ static int gemm_nt_impl(const RadArgs* a, bool bias_operand, const char* nkey, c
     const RadTensor *A = &a->t[0], *B = &a->t[1], *Y = &a->t[nt - 1];
     const RadTensor* bias = bias_operand ? rad_arg_in(a, 2) : nullptr;
     const RadTensor* res  = bias_operand ? rad_arg_in(a, 3) : nullptr;
-    static const char* kActs[] = { "none", "gelu", "gelu_tanh" };
-    const int act = bias_operand ? p_enum(a, "act", kActs, 3, 0) : 0;
-    if (act < 0 || act > 2) return RAD_E_INVAL;
+    static const char* kActs[] = { "none", "gelu", "gelu_tanh", "lrelu", "mish", "sigmoid",
+                                   "lrelu001" };
+    const int act = bias_operand ? p_enum(a, "act", kActs, 7, 0) : 0;
+    if (act < 0 || act > 6) return RAD_E_INVAL;
 
     const int64_t K = p_int(a, kkey, B->rank >= 2 ? B->shape[B->rank - 1] : 0);
     const int64_t N = p_int(a, nkey, B->rank >= 2 ? B->shape[B->rank - 2] : 0);
@@ -1011,6 +1024,9 @@ static int gemm_ntq_impl(const RadArgs* a, bool bias_operand) {
     if (numel(A) < M * K || numel(B) < N * K) return RAD_E_SHAPE;
     if (bias && numel(bias) < N) return RAD_E_SHAPE;
 
+    if (B->dtype == rad_host_trellis::kCodes)
+        return bias_operand ? RAD_E_UNSUPPORTED : gemm_trellis(a, M, N, K);
+
     /* quant_act_i8's codes arrive with the middle two dwords of every 16-byte step exchanged;
      * exchange them back into a contiguous copy. */
     RadTensor Ac;
@@ -1078,6 +1094,44 @@ static int gemm_ntq_impl(const RadArgs* a, bool bias_operand) {
 
 AVX_KERNEL(gemm_nt)        { return gemm_nt_impl(a, false, "N", "K"); }
 AVX_KERNEL(gemm_nt_bias)   { return gemm_nt_impl(a, true,  "N", "K"); }
+/* Up to three gemm_nt at one M, K and dtype in one launch: each slice goes through the same
+ * gemm_nt_impl over its own weight, output and activation (a0, or a1 when src<i> is 1), so its
+ * bytes are gemm_nt's for that linear. */
+AVX_KERNEL(gemm_nt_multi) {
+    if (!a || !a->t || a->n_t < 5) return RAD_E_INVAL;
+    const int64_t K = p_int(a, "K", 0), M = p_int(a, "M", 0);
+    const char* dtype = p_str(a, "dtype", nullptr);
+    if (K <= 0 || M <= 0 || !dtype) return RAD_E_SHAPE;
+    int64_t n_out[3] = { 0, 0, 0 };
+    int n = 0;
+    for (int i = 0; i < 3; ++i) {
+        const char* key = i == 0 ? "N0" : i == 1 ? "N1" : "N2";
+        n_out[i] = p_int(a, key, 0);
+        if (n_out[i] <= 0) break;
+        if (!rad_arg_in(a, 1 + i) || !rad_arg_in(a, 4 + i)) return RAD_E_INVAL;
+        ++n;
+    }
+    if (n == 0) return RAD_E_SHAPE;
+    const RadTensor* in[2] = { rad_arg_in(a, 0), rad_arg_in(a, 7) };
+    for (int i = 0; i < n; ++i) {
+        const char* key = i == 0 ? "src0" : i == 1 ? "src1" : "src2";
+        const int src = (int)p_int(a, key, 0);
+        if (src < 0 || src > 1 || !in[src]) return RAD_E_INVAL;
+        const RadParam ps[] = { RAD_INT("M", M), RAD_INT("N", n_out[i]), RAD_INT("K", K),
+                                RAD_STR("dtype", dtype) };
+        const RadTensor ts[] = { *in[src], *rad_arg_in(a, 1 + i), *rad_arg_in(a, 4 + i) };
+        RadArgs sub{};
+        sub.t = ts;
+        sub.n_t = 3;
+        sub.p = ps;
+        sub.n_p = (int)(sizeof ps / sizeof ps[0]);
+        sub.rank = a->rank;
+        sub.world_size = a->world_size;
+        const int rc = gemm_nt_impl(&sub, false, "N", "K");
+        if (rc < 0) return rc;
+    }
+    return RAD_OK;
+}
 AVX_KERNEL(gemm_nt_q)      { return gemm_ntq_impl(a, false); }
 AVX_KERNEL(gemm_nt_q_bias) { return gemm_ntq_impl(a, true); }
 
@@ -1144,6 +1198,113 @@ AVX_KERNEL(gemm_nt_q_gated) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------- gemm_nt_q_quant_fp8 */
+AVX_KERNEL(gemm_nt_q_quant_fp8) {
+    if (a->n_t < 6) return RAD_E_INVAL;
+    const RadTensor *A = &a->t[0], *B = &a->t[2], *q = &a->t[4], *s = &a->t[5];
+    const RadTensor* as_ = rad_arg_in(a, 1);
+    const RadTensor* bs_ = rad_arg_in(a, 3);
+    const RadTensor* ob  = rad_arg_in(a, 6);
+    if (!A->data || !B->data || !q->data || !s->data) return RAD_E_INVAL;
+
+    const int64_t K = p_int(a, "K", B->rank >= 2 ? B->shape[B->rank - 1] : 0);
+    const int64_t N = p_int(a, "N", B->rank >= 2 ? B->shape[B->rank - 2] : 0);
+    if (K <= 0 || N <= 0) return RAD_E_SHAPE;
+    int64_t og = p_int(a, "out_group", 0);
+    if (og <= 0 || og > N) og = N;
+    const bool ue8m0 = q->dtype != RAD_I8 && p_int(a, "ue8m0", 0) != 0;
+    const int64_t ngrp = (N + og - 1) / og;
+    const int64_t M = numel(q) / N;
+    if (M <= 0 || numel(A) < M * K || numel(B) < N * K) return RAD_E_SHAPE;
+    if (numel(s) < M * ngrp) return RAD_E_SHAPE;
+    if (ob && numel(ob) < M * N) return RAD_E_SHAPE;
+
+    const bool mx = B->dtype == RAD_FP4E2M1;
+    const Scales SA = make_scales(as_, M, K, false);
+    const Scales SB = make_scales(bs_, N, K, mx);
+    const Mat ma = as_mat(A, K), mb = as_mat(B, K);
+
+    static thread_local std::vector<float> plane;
+    if (plane.size() < (size_t)(M * N)) plane.resize((size_t)(M * N));
+    RadTensor Y{};
+    Y.data = plane.data();
+    Y.dtype = RAD_F32;
+    Y.rank = 2;
+    Y.shape[0] = M; Y.shape[1] = N;
+    Y.stride[0] = N; Y.stride[1] = 1;
+    const int rc = gemm_q_drive(ma, mb, &SA, &SB, &Y, nullptr, M, N, K);
+    if (rc != RAD_OK) return rc;
+
+    const float* P = plane.data();
+    AVX_PARALLEL_FOR_IF(M * N >= AVX_PAR_MIN)
+    for (int64_t m = 0; m < M; ++m) {
+        float* row = scratch_f32((size_t)N);
+        float* tmp = scratch_f32_b((size_t)N);
+        for (int64_t j = 0; j < N; ++j) row[j] = rad_bf16_to_f32(rad_f32_to_bf16(P[m * N + j]));
+        fp8_emit(row, tmp, N, og, q, s, ob, m, ue8m0);
+    }
+    return RAD_OK;
+}
+
+/* ----------------------------------------------------------- gemm_nt_q_relu2_had_i8g */
+AVX_KERNEL(gemm_nt_q_relu2_had_i8g) {
+    if (a->n_t < 6) return RAD_E_INVAL;
+    const RadTensor *A = &a->t[0], *B = &a->t[2], *q = &a->t[4], *s = &a->t[5];
+    const RadTensor* as_ = rad_arg_in(a, 1);
+    const RadTensor* bs_ = rad_arg_in(a, 3);
+    const RadTensor* ob  = rad_arg_in(a, 6);
+    if (!A->data || !B->data || !q->data || !s->data) return RAD_E_INVAL;
+    if (q->dtype != RAD_I8) return RAD_E_DTYPE;
+
+    const int64_t K = p_int(a, "K", B->rank >= 2 ? B->shape[B->rank - 1] : 0);
+    const int64_t N = p_int(a, "N", B->rank >= 2 ? B->shape[B->rank - 2] : 0);
+    const float limit = p_f32(a, "limit", 0.0f);
+    const bool round = p_int(a, "round", 0) != 0;
+    const int64_t g = p_int(a, "group", 128);
+    if (K <= 0 || N <= 0 || !std::isfinite(limit) || !(limit > 0.0f)) return RAD_E_SHAPE;
+    if ((g != 128 && g != 256) || N % g != 0) return RAD_E_SHAPE;
+    const int64_t ngrp = N / g;
+    const int64_t M = numel(q) / N;
+    if (M <= 0 || numel(A) < M * K || numel(B) < N * K) return RAD_E_SHAPE;
+    if (numel(s) < M * ngrp) return RAD_E_SHAPE;
+    if (ob && numel(ob) < M * N) return RAD_E_SHAPE;
+
+    const bool mx = B->dtype == RAD_FP4E2M1;
+    const Scales SA = make_scales(as_, M, K, false);
+    const Scales SB = make_scales(bs_, N, K, mx);
+    const Mat ma = as_mat(A, K), mb = as_mat(B, K);
+
+    static thread_local std::vector<float> plane;
+    if (plane.size() < (size_t)(M * N)) plane.resize((size_t)(M * N));
+    RadTensor Y{};
+    Y.data = plane.data();
+    Y.dtype = RAD_F32;
+    Y.rank = 2;
+    Y.shape[0] = M; Y.shape[1] = N;
+    Y.stride[0] = N; Y.stride[1] = 1;
+    const int rc = gemm_q_drive(ma, mb, &SA, &SB, &Y, nullptr, M, N, K);
+    if (rc != RAD_OK) return rc;
+
+    const float* P = plane.data();
+    const int64_t rw = g > 128 ? 128 : g;
+    AVX_PARALLEL_FOR_IF(M * N >= AVX_PAR_MIN)
+    for (int64_t m = 0; m < M; ++m) {
+        float* row = scratch_f32((size_t)N);
+        float* tmp = scratch_f32_b((size_t)N);
+        for (int64_t j = 0; j < N; ++j) {
+            const float x = rad_bf16_to_f32(rad_f32_to_bf16(P[m * N + j]));
+            float t = limit * std::tanh(x / limit);
+            if (round) t = rad_bf16_to_f32(rad_f32_to_bf16(t));
+            if (!(t >= 0.0f) && !std::isnan(t)) t = 0.0f;
+            row[j] = rad_bf16_to_f32(rad_f32_to_bf16(t * t));
+        }
+        if (ob) out_row(ob, rowoff(ob, m, N), N, row);
+        fwht_row(row, N, rw);
+        fp8_emit(row, tmp, N, g, q, s, nullptr, m, false);
+    }
+    return RAD_OK;
+}
+
 /* gemm_nt's arithmetic as a separate op: lm_head has its own access class (RAD_ACCESS_VOCAB) and
  * the sampler fuses against it, so the two must be selectable apart. N and K are n_vocab and
  * n_embd. */
@@ -1188,11 +1349,22 @@ static int embed_impl(const RadArgs* a) {
     const int64_t voff = p_int(a, "vocab_offset", 0);
     if (n_embd <= 0 || n_vocab <= 0 || voff < 0) return RAD_E_SHAPE;
     const int64_t M = numel(x) / n_embd;
-    if (M <= 0 || numel(tok) < M || numel(wte) < n_vocab * n_embd) return RAD_E_SHAPE;
+    const bool joined = !QUANT && avxp::joined_embedding(wte);
+    if (M <= 0 || numel(tok) < M || (!joined && numel(wte) < n_vocab * n_embd)) return RAD_E_SHAPE;
+    avxp::ScaledRows table;
+    if (joined) {
+        const int st = avxp::scaled_rows(wte, n_vocab, n_embd, &table);
+        if (st != RAD_OK) return st;
+    }
     /* An absent scale is 1 (see ref_embed_lookup_q). embed_lookup's `mult` is the same multiply
      * as a parameter. */
     const float scale = QUANT ? (sc->data && numel(sc) >= 1 ? ldt(sc, 0) : 1.0f)
                               : p_f32(a, "mult", 1.0f);
+    /* With one scale entry a table row (`n_vocab` of them) the scale is per row, x[m] =
+     * decode(wte[id]) * scale[id - vocab_offset]; one entry keeps its old meaning, any other
+     * count is refused (ref_embed_lookup_q). */
+    const bool per_row = QUANT && sc->data && n_vocab > 1 && numel(sc) == n_vocab;
+    if (QUANT && sc->data && numel(sc) > 1 && !per_row) return RAD_E_SHAPE;
 
     /* Validated before the loop; an OpenMP body cannot return. */
     if (voff == 0 && a->world_size <= 1)
@@ -1203,7 +1375,7 @@ static int embed_impl(const RadArgs* a) {
     const int64_t wc = wte->rank >= 2 ? wte->stride[wte->rank - 1] : 1;
     /* Byte copy when nothing changes (same dtype, no scale), the usual case for the unquantised
      * gather. Whole-byte dtypes only: a sub-byte row can start mid-byte. */
-    const bool copy = !QUANT && scale == 1.0f && wte->dtype == x->dtype && wc == 1 &&
+    const bool copy = !QUANT && !joined && scale == 1.0f && wte->dtype == x->dtype && wc == 1 &&
                       laststride(x) == 1 && rad_dtype_bits(x->dtype) % 8 == 0;
     const size_t rowb = copy ? (size_t)((rad_dtype_bits(x->dtype) * n_embd) / 8) : 0;
 
@@ -1218,20 +1390,22 @@ static int embed_impl(const RadArgs* a) {
             else          std::memset(dst, 0, rowb);
             continue;
         }
+        const float rscale = per_row && have_row ? ldt(sc, offlin(sc, id)) : scale;
         float* s = scratch_f32((size_t)n_embd);
         if (!have_row) {
             for (int64_t i = 0; i < n_embd; ++i) s[i] = 0.0f;
-        } else if (wc == 1) {
-            row_to_f32(wte->dtype, byte_at(wte->data, wte->dtype, id * ws), s, n_embd);
-            if (scale != 1.0f) {
-                const vf vs = vf_set1(scale);
+        } else if (joined || wc == 1) {
+            if (joined) scaled_row(table, id, n_embd, s);
+            else row_to_f32(wte->dtype, byte_at(wte->data, wte->dtype, id * ws), s, n_embd);
+            if (rscale != 1.0f) {
+                const vf vs = vf_set1(rscale);
                 int64_t i = 0;
                 for (; i + VF_N <= n_embd; i += VF_N) vf_storeu(s + i, vf_mul(vf_loadu(s + i), vs));
-                for (; i < n_embd; ++i) s[i] *= scale;
+                for (; i < n_embd; ++i) s[i] *= rscale;
             }
         } else {
             for (int64_t i = 0; i < n_embd; ++i)
-                s[i] = ld_elem(wte->data, wte->dtype, id * ws + i * wc) * scale;
+                s[i] = ld_elem(wte->data, wte->dtype, id * ws + i * wc) * rscale;
         }
         out_row(x, xb, n_embd, s);
     }
@@ -1243,8 +1417,9 @@ AVX_KERNEL(embed_lookup)   { return embed_impl<false>(a); }
 /* ================================================================== a table's affine planes
  *
  * embed_lookup_planes: x[m, i] = v * scale[id, i / group] * mult, v = table[code] when a table is
- * given, else the code (ref_embed_lookup_planes). Both multiplies run in libref's order on the
- * same f32 operands, so every value -- and the output's one rounding of it -- is libref's.
+ * given, an E4M3 code's own value, else the code (ref_embed_lookup_planes). Both multiplies run in
+ * libref's order on the same f32 operands, so every value -- and the output's one rounding of it
+ * -- is libref's.
  *
  * The form a GPU deployment runs on the host, every step, is a table too large for any device pool
  * read in place from the container's mapping: DeepSeek-V4.1's Engram, IQ4_NL imported as u4 codes,
@@ -1270,11 +1445,12 @@ static int embed_planes_impl(const RadArgs* a) {
         cd->shape[1] != E || sc->rank != 2 || sc->shape[0] < V || sc->shape[1] != E / G)
         return RAD_E_SHAPE;
     const uint32_t cdt = cd->dtype;
-    const int bits = (cdt == RAD_U4 || cdt == RAD_I4) ? 4 : (cdt == RAD_U8 || cdt == RAD_I8) ? 8
-        : 0;
+    const bool fp8 = cdt == RAD_F8E4M3;
+    const int bits = (cdt == RAD_U4 || cdt == RAD_I4) ? 4
+        : (cdt == RAD_U8 || cdt == RAD_I8 || fp8) ? 8 : 0;
     if (!bits) return RAD_E_DTYPE;
     /* A table is indexed by an unsigned code and must hold every one of them. */
-    if (tab && (cdt == RAD_I4 || cdt == RAD_I8 || numel(tb) < (int64_t)1 << bits))
+    if (tab && (cdt == RAD_I4 || cdt == RAD_I8 || fp8 || numel(tb) < (int64_t)1 << bits))
         return RAD_E_DTYPE;
     const int64_t rb = rad_dtype_bytes(cdt, E);
     const int64_t M = numel(x) / E;
@@ -1284,10 +1460,14 @@ static int embed_planes_impl(const RadArgs* a) {
         for (int64_t m = 0; m < M; ++m)
             if (ldi(tok, offlin(tok, m)) >= V) return RAD_E_INVAL;
 
-    /* The table's values as f32, read the way libref reads them (element `code`). */
+    /* The table's values as f32, read the way libref reads them (element `code`); E4M3 codes
+     * look up all 256 of their own values, decoded once a call. */
     float lut[256];
-    const int nl = tab ? 1 << bits : 0;
-    for (int c = 0; c < nl; ++c) lut[c] = ld_elem(tb->data, tb->dtype, c);
+    const int nl = tab ? 1 << bits : fp8 ? 256 : 0;
+    for (int c = 0; c < nl; ++c) {
+        const uint8_t b = (uint8_t)c;
+        lut[c] = tab ? ld_elem(tb->data, tb->dtype, c) : ld_elem(&b, RAD_F8E4M3, 0);
+    }
     const int64_t ss = laststride(sc);
 #if AVX_LEVEL >= 3
     const bool vec = cdt == RAD_U4 && tab && E % 16 == 0 && G % 16 == 0;
@@ -1364,7 +1544,7 @@ static int embed_planes_impl(const RadArgs* a) {
                 const int u = (row[i >> 1] >> ((i & 1) * 4)) & 15;
                 code = cdt == RAD_I4 ? (u ^ 8) - 8 : u;
             }
-            const float v = tab ? lut[code] : (float)code;
+            const float v = nl ? lut[code] : (float)code;
             s[i] = v * ldt(sc, sb + (i / G) * ss) * mult;
         }
         out_row(x, xb, E, s);
@@ -1387,9 +1567,102 @@ AVX_KERNEL(embed_lookup_planes) { return embed_planes_impl(a); }
  * look up one code at a time.
  *
  * Every row is a cache miss, so each row's lines are prefetched kAhead rows before its decode. */
-static void decode_e4m3_rows(const uint8_t* const* src, uint16_t* const* dst, int64_t count,
-                             int64_t n, const uint16_t* lut) {
+static void decode_e4m3_rows(const uint8_t* const* src, uint16_t* const* dst, const int64_t* dm,
+                             int64_t count, int64_t n, const DecodeTab* tab) {
     constexpr int64_t kAhead = 8;
+    const uint16_t* lut = tab->lut;
+    if (tab->per_row) {
+        /* A scale a row: bf16(decode(code) * scale[id]), the product in f32 rounded once.
+         * Decoded directly in registers (no f32 scratch bounce), with dm[r] eliminating the
+         * per-row 64-bit division and kAhead software prefetching on both rows and scales. */
+        const RowScale& rs = *tab->per_row;
+        const size_t sc_bytes = (size_t)(rad_dtype_bits(rs.dtype) / 8);
+        const auto load_scale = [&](int64_t idx) -> float {
+            if (rs.dtype == RAD_F32)  return ((const float*)rs.scale)[idx];
+            if (rs.dtype == RAD_BF16) return rad_bf16_to_f32(((const uint16_t*)rs.scale)[idx]);
+            return rad_load_f32(rs.scale, rs.dtype, idx);
+        };
+#if AVX_LEVEL == 3
+        const __m512i c7f   = _mm512_set1_epi32(0x7f);
+        const __m512i cbias = _mm512_set1_epi32(120 << 23);
+        const __m512i c8    = _mm512_set1_epi32(8);
+        const __m512i c80   = _mm512_set1_epi32(0x80);
+        const __m512  chalf = _mm512_set1_ps(0.0078125f);
+        const __m512  ctwo  = _mm512_set1_ps(2.0f);
+        const __m512  cnan  = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fc00000));
+#elif AVX_LEVEL == 2
+        const __m256i c7f   = _mm256_set1_epi32(0x7f);
+        const __m256i cbias = _mm256_set1_epi32(120 << 23);
+        const __m256i c8    = _mm256_set1_epi32(8);
+        const __m256i c80   = _mm256_set1_epi32(0x80);
+        const __m256  chalf = _mm256_set1_ps(0.0078125f);
+        const __m256  ctwo  = _mm256_set1_ps(2.0f);
+        const __m256  cnan  = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fc00000));
+#endif
+        for (int64_t r = 0; r < count; ++r) {
+            if (r + kAhead < count) {
+                const uintptr_t p = (uintptr_t)src[r + kAhead];
+                for (uintptr_t q = p & ~(uintptr_t)63; q < p + (uintptr_t)n; q += 64)
+                    __builtin_prefetch((const void*)q);
+                const int64_t pid = (int64_t)rs.ids[dm[r + kAhead]] - rs.voff;
+                __builtin_prefetch((const uint8_t*)rs.scale + (size_t)(pid * rs.stride) * sc_bytes);
+            }
+            const int64_t id = (int64_t)rs.ids[dm[r]] - rs.voff;
+            const float sc = load_scale(id * rs.stride);
+            const uint8_t* s = src[r];
+            uint16_t*      d = dst[r];
+            int64_t i = 0;
+#if AVX_LEVEL == 3
+            const __m512 vsc = _mm512_set1_ps(sc);
+            for (; i + 16 <= n; i += 16) {
+                const __m512i b = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(s + i)));
+                const __m512i mag = _mm512_and_si512(b, c7f);
+                const __m512i u = _mm512_add_epi32(_mm512_slli_epi32(mag, 20), cbias);
+                __m512 f = _mm512_castsi512_ps(u);
+                const __mmask16 sub = _mm512_cmplt_epi32_mask(mag, c8);
+                f = _mm512_mask_blend_ps(sub, f, _mm512_mul_ps(_mm512_sub_ps(f, chalf), ctwo));
+                f = _mm512_mask_blend_ps(_mm512_cmpeq_epi32_mask(mag, c7f), f, cnan);
+                const __m512i sign = _mm512_slli_epi32(_mm512_and_si512(b, c80), 24);
+                f = _mm512_mul_ps(_mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(f), sign)), vsc);
+                const __m512i w = bf16_round_bits(f);
+                _mm256_storeu_si256((__m256i*)(d + i), _mm512_cvtepi32_epi16(w));
+            }
+#elif AVX_LEVEL == 2
+            const __m256 vsc = _mm256_set1_ps(sc);
+            for (; i + 8 <= n; i += 8) {
+                const __m256i b = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(s + i)));
+                const __m256i mag = _mm256_and_si256(b, c7f);
+                const __m256i u = _mm256_add_epi32(_mm256_slli_epi32(mag, 20), cbias);
+                __m256 f = _mm256_castsi256_ps(u);
+                const __m256i sub = _mm256_cmpgt_epi32(c8, mag);
+                f = _mm256_blendv_ps(f, _mm256_mul_ps(_mm256_sub_ps(f, chalf), ctwo),
+                                     _mm256_castsi256_ps(sub));
+                f = _mm256_blendv_ps(f, cnan, _mm256_castsi256_ps(_mm256_cmpeq_epi32(mag, c7f)));
+                const __m256i sign = _mm256_slli_epi32(_mm256_and_si256(b, c80), 24);
+                f = _mm256_mul_ps(_mm256_castsi256_ps(_mm256_or_si256(_mm256_castps_si256(f), sign)), vsc);
+                const __m256i w = bf16_round_bits(f);
+                _mm_storeu_si128((__m128i*)(d + i),
+                                 _mm_packus_epi32(_mm256_castsi256_si128(w),
+                                                  _mm256_extracti128_si256(w, 1)));
+            }
+#elif AVX_LEVEL == 1
+            const __m256 vsc = _mm256_set1_ps(sc);
+            for (; i + 8 <= n; i += 8) {
+                const __m256 f = _mm256_mul_ps(
+                    _mm256_setr_ps(avx_fp8e4m3_tab[s[i]],     avx_fp8e4m3_tab[s[i + 1]],
+                                   avx_fp8e4m3_tab[s[i + 2]], avx_fp8e4m3_tab[s[i + 3]],
+                                   avx_fp8e4m3_tab[s[i + 4]], avx_fp8e4m3_tab[s[i + 5]],
+                                   avx_fp8e4m3_tab[s[i + 6]], avx_fp8e4m3_tab[s[i + 7]]),
+                    vsc);
+                const __m128i lo = bf16_round_bits128(_mm256_castps256_ps128(f));
+                const __m128i hi = bf16_round_bits128(_mm256_extractf128_ps(f, 1));
+                _mm_storeu_si128((__m128i*)(d + i), _mm_packus_epi32(lo, hi));
+            }
+#endif
+            for (; i < n; ++i) d[i] = rad_f32_to_bf16(avx_fp8e4m3_tab[s[i]] * sc);
+        }
+        return;
+    }
 #if AVX_LEVEL >= 3
     __m512i t[8];
     for (int k = 0; k < 8; ++k) t[k] = _mm512_loadu_si512((const void*)(lut + 32 * k));
@@ -1431,14 +1704,14 @@ static void decode_e4m3_rows(const uint8_t* const* src, uint16_t* const* dst, in
 }
 
 /* A bf16 table's rows are the output: the decode is a copy. */
-static void decode_bf16_rows(const uint8_t* const* src, uint16_t* const* dst, int64_t count,
-                             int64_t n, const uint16_t*) {
+static void decode_bf16_rows(const uint8_t* const* src, uint16_t* const* dst, const int64_t*,
+                             int64_t count, int64_t n, const DecodeTab*) {
     for (int64_t r = 0; r < count; ++r) std::memcpy(dst[r], src[r], (size_t)n * sizeof(uint16_t));
 }
 
 /* Fills `g` for avx_ngram.cpp's gather, or returns false: i32 ids, a dense E4M3 table with a
  * scale or a dense bf16 table without, bf16 output rows at one pitch. */
-static bool rows_form(const RadArgs* a, RowGather* g) {
+static bool rows_form(const RadArgs* a, RowGather* g, RowScale* rs) {
     /* The scale (operand 2) is optional. */
     if (!rad_arg_in(a, 0) || !rad_arg_in(a, 1) || !rad_arg_in(a, 3)) return false;
     const RadTensor* tok = &a->t[0];
@@ -1454,6 +1727,10 @@ static bool rows_form(const RadArgs* a, RowGather* g) {
     const int64_t n_embd = p_int(a, "n_embd", wte->rank >= 2 ? wte->shape[wte->rank - 1] : 0);
     const int64_t n_vocab = p_int(a, "n_vocab", wte->rank >= 2 ? wte->shape[wte->rank - 2] : 0);
     if (n_embd <= 0 || n_vocab <= 0) return false;
+    /* A scale a table row (Engram's): `n_vocab` entries, contiguous. Any other count above one is
+     * the generic path's to refuse. */
+    const bool per_row = scaled && n_vocab > 1 && numel(sc) == n_vocab;
+    if (scaled && numel(sc) > 1 && (!per_row || !rad_tensor_is_contiguous(sc))) return false;
     int64_t ld = -1;
     if (rad_tensor_is_contiguous(x))                                        ld = n_embd;
     else if (x->rank == 2 && x->shape[1] == n_embd && x->stride[1] == 1)   ld = x->stride[0];
@@ -1474,12 +1751,23 @@ static bool rows_form(const RadArgs* a, RowGather* g) {
     g->n_ahead = ahead ? numel(ahd) : 0;
     g->rank = a->rank;
     g->world_size = a->world_size;
+    g->row_scale = nullptr;
+    g->instance = a->instance;
+    if (per_row) {
+        rs->ids = g->ids;
+        rs->voff = g->voff;
+        rs->scale = sc->data;
+        rs->dtype = sc->dtype;
+        rs->stride = 1;
+        g->row_scale = rs;
+    }
     return true;
 }
 
 AVX_KERNEL(embed_lookup_q) {
     RowGather g;
-    if (!rows_form(a, &g)) return embed_impl<true>(a);
+    RowScale rs;
+    if (!rows_form(a, &g, &rs)) return embed_impl<true>(a);
     if (g.voff < 0 || g.M <= 0 || numel(&a->t[0]) < g.M || numel(&a->t[1]) < g.n_vocab * g.n_embd)
         return RAD_E_SHAPE;
     /* Checked before the gather so a refusal never leaves the output half written. Same bound

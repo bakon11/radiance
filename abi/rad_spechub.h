@@ -26,7 +26,7 @@
 typedef struct RadMtpCoupleDraw {
     uint64_t seed, base, seq;
     int32_t  card;
-    uint32_t mode;
+    uint32_t mode;   /* bit 0: 1 = sample x~Q, 0 = greedy; bits 8..31: optional request temp in milli-units (0 = use op q_temp) */
 } RadMtpCoupleDraw;
 /* status 1: x sampled from the exact q[] stored here; 0: greedy proposal kept; -1: malformed
  * shortlist or row identity, greedy proposal kept. `pos` is the verify row's output position, bound
@@ -40,14 +40,14 @@ typedef struct RadMtpCoupleState {
     /* The node drafted `nkids` children, sampled without replacement from q, and ids[0 .. nkids)
      * are them in draft order (x == ids[0]; ids[nkids .. count) the rest of the support).
      * nkids <= 1 is the linear chain's single draw, whose ids keep the shortlist's order, and what
-     * the serial MTP head writes (abi/rad_mtp_rrs.h states the siblings' law; the traversal walk of
-     * abi/rad_mtp_traversal.h reads it). Zero from every writer that is not a sibling draw. */
+     * the serial MTP head writes (abi/rad_spechub.h (and plugin/spechub/rad_mtp_rrs.h) states the siblings' law; the traversal walk of
+     * abi/rad_spechub.h (and plugin/spechub/rad_mtp_traversal.h) reads it). Zero from every writer that is not a sibling draw. */
     int32_t  nkids;
     /* The sibling scheme of those children: 0 = Gumbel-top-k without replacement (the only one a
      * writer in this engine produces), m + 1 = RheoSampling's m deterministic top-q children plus
-     * one sampled from the tail law (abi/rad_mtp_rrs.h). Zero from every other writer. */
+     * one sampled from the tail law (abi/rad_spechub.h (and plugin/spechub/rad_mtp_rrs.h)). Zero from every other writer. */
     int32_t  scheme;
-    /* --draft-verify block (abi/rad_mtp_block.h): the length g of the block this row's chain is
+    /* --draft-verify block (abi/rad_spechub.h (and plugin/spechub/rad_mtp_block.h)): the length g of the block this row's chain is
      * verified as one (the rows 0 .. g-1 bound to rounds 1 .. g, staged on every row of it); 0 for
      * token-by-token verification. Written by the sampler's staging only; zero from the device. */
     int32_t  blk;
@@ -56,7 +56,7 @@ typedef struct RadMtpCoupleState {
 #define RAD_MTP_COUPLE_MAX_RHEO_M 7
 #define RAD_MTP_COUPLE_DRAW_WORDS  (sizeof(RadMtpCoupleDraw) / 4)
 #define RAD_MTP_COUPLE_STATE_WORDS (sizeof(RadMtpCoupleState) / 4)
-#define RAD_MTP_COUPLE_MAX_ROUNDS 8
+#define RAD_MTP_COUPLE_MAX_ROUNDS 15
 /* Draft stream of round r: seed ^ (KEY_DRAFT + r) at coordinate `base`. Acceptance and the
  * residual draw use RAD_SAMPLE_KEY_ACCEPT / RAD_SAMPLE_KEY_RESID at the verify position. */
 #define RAD_MTP_COUPLE_KEY_DRAFT 0x4d5450434f55504cull
@@ -81,6 +81,21 @@ static_assert(offsetof(RadMtpCoupleState, q) % 8 == 0, "MTP coupling q alignment
 #define RAD_SPECHUB_HD
 #endif
 
+static inline RAD_SPECHUB_HD uint32_t rad_mtp_couple_pack_mode(int sampled, float temp) {
+    if (!sampled) return 0u;
+    if (!(temp > 0.0f)) return 1u;
+    double t = (double)temp;
+    if (t < 0.01) t = 0.01;
+    if (t > 65.0) t = 65.0;
+    uint32_t tm = (uint32_t)(t * 1000.0 + 0.5);
+    if (tm < 10u) tm = 10u;
+    return 1u | (tm << 8);
+}
+static inline RAD_SPECHUB_HD float rad_mtp_couple_eff_temp(uint32_t mode, float fallback) {
+    const uint32_t tm = mode >> 8;
+    return tm > 0u ? (float)tm * 0.001f : fallback;
+}
+
 static inline RAD_SPECHUB_HD double rad_spechub_positive(double a) { return a > 0 ? a : 0; }
 static inline RAD_SPECHUB_HD bool rad_spechub_finite(double x) {
     return x == x && x <= 1.7976931348623157e308 && x >= -1.7976931348623157e308;
@@ -99,7 +114,7 @@ static inline RAD_SPECHUB_HD double rad_spechub_uniform(uint64_t seed, uint64_t 
  * and the engine's bind check refuse a row by this rule, on the device and on the host. */
 static inline RAD_SPECHUB_HD bool rad_mtp_couple_state_valid(const RadMtpCoupleState& s,
                                                              int64_t vocab) {
-    if (s.status != 1 || s.draw.mode != 1 || s.count < 1 || s.count > 8 || s.round < 1 ||
+    if (s.status != 1 || (s.draw.mode & 0xFFu) != 1u || s.count < 1 || s.count > 8 || s.round < 1 ||
         s.round > RAD_MTP_COUPLE_MAX_ROUNDS)
         return false;
     double sum = 0;
@@ -348,12 +363,15 @@ static inline RAD_SPECHUB_HD int32_t rad_dflash_couple_step(
     s->count = 0;
     s->nkids = 0;   /* a walk's position is one draw: the chain's wire */
     s->scheme = 0;
+    s->blk = 0;
+    s->pad_ = 0;
     for (int i = 0; i < 8; ++i) { s->ids[i] = -1; s->q[i] = 0; }
-    if (d.mode != 1) {
+    if ((d.mode & 0xFFu) != 1u) {
         s->status = 0;
         s->x = greedy_x;
         return greedy_x;
     }
+    const float eff_q = rad_mtp_couple_eff_temp(d.mode, q_temp);
     s->status = -1;
     if (card_ok) {
         int32_t kid[8];
@@ -370,7 +388,7 @@ static inline RAD_SPECHUB_HD int32_t rad_dflash_couple_step(
             if (best < 0) break;
             taken |= 1u << best;
             kid[n] = id[best];
-            kv[n] = sc[best] / q_temp;
+            kv[n] = sc[best] / eff_q;
         }
         for (int i = n; i < 8; ++i) { kid[i] = -1; kv[i] = -INFINITY; }
         if (n > 0 && rad_mtp_couple_build_q(kid, kv, vocab, s)) {
@@ -409,7 +427,7 @@ static inline void rad_dflash_couple_walk(const int32_t* cand, const float* unar
     for (int64_t l = 0; l < steps; ++l) {
         RadMtpCoupleState* s = reinterpret_cast<RadMtpCoupleState*>(state + l * st_round);
         const int32_t* id = cand + l * ld_cand;
-        if (d.mode == 1) {
+        if ((d.mode & 0xFFu) == 1u) {
             const float* un = unary + l * ld_unary;
             const bool ok = pid >= 0 && pid < vocab;
             for (int64_t r = 0; r < R; ++r)

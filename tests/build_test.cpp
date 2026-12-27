@@ -116,6 +116,64 @@ BufferInfo make_buf(const char* name, int64_t bytes, int kind, int32_t lo, int32
     return b;
 }
 
+RadBufDecl buf_1d(uint32_t dtype, int64_t n, int kind = RAD_BUF_TRANSIENT,
+                  int domain = RAD_DOMAIN_DEVICE) {
+    RadBufDecl d{};
+    d.dtype = dtype; d.rank = 1; d.shape[0] = n; d.kind = kind; d.domain = domain;
+    return d;
+}
+
+RadBufDecl buf_2d(uint32_t dtype, int64_t d0, int64_t d1, int kind = RAD_BUF_TRANSIENT,
+                  int domain = RAD_DOMAIN_DEVICE) {
+    RadBufDecl d{};
+    d.dtype = dtype; d.rank = 2; d.shape[0] = d0; d.shape[1] = d1; d.kind = kind; d.domain = domain;
+    return d;
+}
+
+RadDrafterDecl serial_drafter(const char* name, int32_t depth) {
+    RadDrafterDecl d{};
+    d.kind = RAD_DRAFT_SERIAL; d.name = name; d.depth = depth;
+    return d;
+}
+
+RadDrafterDecl block_drafter(const char* name, int32_t depth, rad_buf prop,
+                             int32_t pitch = 0, int32_t block = 0) {
+    RadDrafterDecl d{};
+    d.kind = RAD_DRAFT_BLOCK; d.name = name; d.depth = depth; d.block = block;
+    d.mask_token = 5; d.proposal = prop; d.proposal_pitch = pitch;
+    return d;
+}
+
+RadVideoGenDecl make_video_decl(const char* name = "video-only") {
+    RadVideoGenDecl d{};
+    d.max_text = 8; d.fps_num = 24; d.fps_den = 1;
+    d.frames_per_chunk = 4; d.frames_tail = 1;
+    d.latents_per_chunk = 1; d.latents_tail = 1; d.dec_latents = 2;
+    d.min_chunks = d.default_chunks = 1; d.max_chunks = 3;
+    d.latent_scale = 16; d.latent_channels = 48; d.patch = 2;
+    d.size_multiple = d.min_side = 32; d.max_area = 64 * 64; d.max_aspect = 2;
+    d.default_width = 64; d.default_height = 32;
+    d.default_steps = d.max_steps = 4; d.shift_video = 5.0; d.max_lanes = 1;
+    d.name = name; d.tmpl = "{prompt}";
+    return d;
+}
+
+int try_declare_video(RadVideoGenDecl decl, bool with_audio = false, int64_t frame_mult = -1) {
+    Registry registry;
+    RadModelMeta meta{};
+    RadBuildCtx ctx{};
+    Builder builder(registry, meta, ctx);
+    const int64_t mult = frame_mult >= 0
+        ? frame_mult : (decl.frames_per_chunk + std::max<int64_t>(0, decl.frames_tail));
+    const RadBufDecl frames = buf_1d(RAD_U8, mult * decl.max_area * 3, RAD_BUF_PERSIST);
+    decl.frames_out = builder.decl_buffer("frames", &frames);
+    if (with_audio) {
+        const RadBufDecl audio = buf_1d(RAD_F32, 100000, RAD_BUF_PERSIST);
+        decl.audio_out = builder.decl_buffer("audio", &audio);
+    }
+    return builder.declare_video_generator(&decl);
+}
+
 }  /* namespace */
 
 /* Leaves a case when the radtest_* plugins do not load; otherwise the assertions would walk
@@ -126,6 +184,35 @@ BufferInfo make_buf(const char* name, int64_t bytes, int kind, int32_t lo, int32
     if (load(reg) < 0) ARTIFACT_MISSING("the test plugins in " + kernels_dir());
 
 /* ================================================================== the bucket table */
+TEST(builder_shares_only_proven_equal_bf16_matrices) {
+    Registry reg;
+    Builder b(reg, make_meta(), make_ctx());
+    const uint8_t a[] = {0, 1, 2, 3, 4, 5, 6, 7};
+    uint8_t copy[sizeof a];
+    std::memcpy(copy, a, sizeof a);
+    b.set_sources([&](const std::string& name, const Program&, WeightSource* out) {
+        if (name == "missing") return RAD_E_NOTFOUND;
+        out->enc = rad_enc_plain(name == "wrong_dtype" ? RAD_F16 : RAD_BF16);
+        out->rank = 2;
+        out->shape[0] = name == "wrong_shape" ? 1 : 2;
+        out->shape[1] = name == "wrong_shape" ? 4 : 2;
+        out->data = name == "unknown" ? nullptr : name == "target" ? a : copy;
+        out->bytes = name == "short" ? 7 : sizeof a;
+        return RAD_OK;
+    });
+    auto same = [&](const char* name) { return rad_same_bf16_matrix(&b, "target", name, 2, 2); };
+    CHECK(same("draft"));
+    for (const char* name : {"missing", "unknown", "short", "wrong_shape", "wrong_dtype"})
+        CHECK(!same(name));
+    CHECK(!rad_same_bf16_matrix(&b, "target", "draft", INT64_MAX, 2));
+    copy[7] ^= 1;
+    CHECK(!same("draft"));
+    copy[7] ^= 1;
+    const std::set<std::string> adapters{"target"};
+    b.set_lora_targets(&adapters);
+    CHECK(!same("draft"));
+}
+
 TEST(bucket_table_resolves_per_band) {
     NEED_PLUGIN(reg)
     Builder b(reg, make_meta(), make_ctx());
@@ -377,75 +464,26 @@ TEST(host_and_device_buffers_get_separate_offset_spaces) {
 }
 
 TEST(a_video_only_declaration_requires_consistent_soundtrack_fields) {
-    RadVideoGenDecl d{};
-    d.max_text = 8;
-    d.fps_num = 24;
-    d.fps_den = 1;
-    d.frames_per_chunk = 4;
-    d.frames_tail = 1;
-    d.latents_per_chunk = 1;
-    d.latents_tail = 1;
-    d.dec_latents = 2;
-    d.min_chunks = d.default_chunks = 1;
-    d.max_chunks = 3;
-    d.latent_scale = 16;
-    d.latent_channels = 48;
-    d.patch = 2;
-    d.size_multiple = d.min_side = 32;
-    d.max_area = 64 * 64;
-    d.max_aspect = 2;
-    d.default_width = 64;
-    d.default_height = 32;
-    d.default_steps = d.max_steps = 4;
-    d.shift_video = 5.0;
-    d.max_lanes = 1;
-    d.name = "video-only";
-    d.tmpl = "{prompt}";
-
-    auto declare = [](RadVideoGenDecl decl) {
-        Registry registry;
-        RadModelMeta meta{};
-        RadBuildCtx ctx{};
-        Builder builder(registry, meta, ctx);
-        RadBufDecl frames{};
-        frames.dtype = RAD_U8;
-        frames.rank = 1;
-        frames.shape[0] = (decl.frames_per_chunk + std::max<int64_t>(0, decl.frames_tail)) * decl.max_area * 3;
-        frames.kind = RAD_BUF_PERSIST;
-        frames.domain = RAD_DOMAIN_DEVICE;
-        decl.frames_out = builder.decl_buffer("frames", &frames);
-        return builder.declare_video_generator(&decl);
-    };
-
-    CHECK_EQ(declare(d), RAD_OK);
-    RadVideoGenDecl incomplete = d;
-    incomplete.audio_rate = 40;
-    CHECK_EQ(declare(incomplete), RAD_E_INVAL);
-    incomplete = d;
-    incomplete.audio_out = 1;
-    CHECK_EQ(declare(incomplete), RAD_E_INVAL);
-    incomplete = d;
-    incomplete.audio_streams = 1;
-    CHECK_EQ(declare(incomplete), RAD_E_INVAL);
-
-    incomplete = d;
-    incomplete.max_ref_audios = 1;
-    CHECK_EQ(declare(incomplete), RAD_E_INVAL);
-    incomplete = d;
-    incomplete.max_enc_samples = 1;
-    CHECK_EQ(declare(incomplete), RAD_E_INVAL);
+    const RadVideoGenDecl d = make_video_decl();
+    CHECK_EQ(try_declare_video(d), RAD_OK);
+    for (void (*tweak)(RadVideoGenDecl&) : {
+             +[](RadVideoGenDecl& x) { x.audio_rate = 40; },
+             +[](RadVideoGenDecl& x) { x.audio_out = 1; },
+             +[](RadVideoGenDecl& x) { x.audio_streams = 1; },
+             +[](RadVideoGenDecl& x) { x.max_ref_audios = 1; },
+             +[](RadVideoGenDecl& x) { x.max_enc_samples = 1; },
+         }) {
+        RadVideoGenDecl incomplete = d;
+        tweak(incomplete);
+        CHECK_EQ(try_declare_video(incomplete), RAD_E_INVAL);
+    }
 }
 
 TEST(buffer_uses_drive_liveness) {
     NEED_PLUGIN(reg)
     Builder b(reg, make_meta(), make_ctx());
 
-    RadBufDecl bd{};
-    bd.dtype = RAD_I8;
-    bd.rank = 1;
-    bd.shape[0] = 4096;
-    bd.kind = RAD_BUF_TRANSIENT;
-    bd.domain = RAD_DOMAIN_DEVICE;
+    const RadBufDecl bd = buf_1d(RAD_I8, 4096);
     rad_buf x = b.decl_buffer("x", &bd);
     rad_buf y = b.decl_buffer("y", &bd);
     CHECK(x == 1 && y == 2);
@@ -705,7 +743,8 @@ TEST(an_op_with_no_host_kernel_is_a_miss_per_band_not_a_failure) {
 
 /* A device hole is decided per instance. Of two declarations of one op, the weighted one's device
  * miss is covered by its host kernel (the planner moves it to the host by placing its weight
- * there), so on a card only the weightless instance's miss is a hole. */
+ * there), so on a card only the weightless instance's miss is a hole. A weighted instance whose
+ * buffers live in the card's arena cannot move, so on a card its miss is a hole too. */
 TEST(a_device_hole_is_decided_per_instance) {
     Program p;
     p.ops.resize(3);
@@ -730,10 +769,23 @@ TEST(a_device_hole_is_decided_per_instance) {
     CHECK_EQ((int)p.device_holes(false).size(), 1);
     CHECK_EQ(p.device_holes(false)[0]->index, 1);
     CHECK_EQ((int)p.device_holes(true).size(), 0);    /* the host backend runs both on the host */
+    CHECK_EQ((int)p.device_holes(false, true).size(), 0);  /* unified memory: the host kernel reads the arena */
 
     p.misses.push_back(miss(2, RAD_DOMAIN_HOST));     /* no host kernel for the weighted one */
     CHECK_EQ((int)p.device_holes(true).size(), 1);
     CHECK_EQ(p.device_holes(true)[0]->index, 2);
+    CHECK_EQ((int)p.device_holes(false, true).size(), 1);  /* still no host kernel for it */
+
+    Program q;
+    q.ops.resize(2);
+    q.ops[1].op = "rmsnorm";
+    q.ops[1].index = 1;
+    q.ops[1].weights = { 1 };
+    q.ops[1].device_bufs = true;                      /* reads and writes the card's arena */
+    q.misses.push_back(miss(1, RAD_DOMAIN_DEVICE));
+    CHECK_EQ((int)q.device_holes(false).size(), 1);
+    CHECK_EQ((int)q.device_holes(true).size(), 0);    /* the host backend's arena is host memory */
+    CHECK_EQ((int)q.device_holes(false, true).size(), 0);  /* unified memory: the host kernel reads it */
 }
 
 /* ================================================================== init, after the whole graph */
@@ -763,6 +815,23 @@ TEST(a_refusing_init_becomes_a_miss_and_not_an_abort) {
     CHECK(b.program().op(h_gemm)->bands[0].dom[RAD_DOMAIN_DEVICE]);
     CHECK_EQ(b.op_resolved(h_eq), 0);
     CHECK_EQ(b.op_resolved(h_gemm), 1);
+}
+
+TEST(init_failure_stops_initialising_later_ops) {
+    NEED_PLUGIN(reg)
+    Builder b(reg, make_meta(), make_ctx());
+
+    rad_weight w = decl_w(b, "w");
+    const RadParam eq[] = { RAD_INT("M", 32), RAD_INT("n", 4096) };
+    rad_op h1 = b.decl_op("t_eq", eq, 2, &w, 1);
+    rad_op h2 = b.decl_op("t_eq", eq, 2, &w, 1);
+    CHECK(h1 == 1);
+    CHECK(h2 == 2);
+
+    const int st = b.finish();
+    CHECK(st < 0);
+    CHECK_EQ((int)b.errors().size(), 1);
+    CHECK(has(b.errors()[0], "init() refused the instance"));
 }
 
 /* ================================================================== scratch and tuning */
@@ -870,6 +939,51 @@ TEST(glm_index_cache_pages_are_sized_by_the_real_pool_consumer) {
     CHECK_OK(b.bind_layer_kv(1, group));
     REQUIRE_EQ(b.finish(), RAD_OK);
     CHECK_EQ(b.program().kv_groups[group].bytes_per_block, (int64_t)(2 * 136));
+}
+
+/* The rotated int4 and int6 caches (kv-cache-dtype i4r, i6r): a token's row in a head is
+ * head_dim + 4 and 1.5 head_dim + 4 bytes, so Qwen3.8-Flash-Next's page at four ranks (4 tokens, one
+ * KV head of 256, 13 layers) is 13 520 and 20 176 bytes, against the int8 cache's 26 832. The host
+ * tier and the streamed mirror copy these pages as bytes, so their entry follows from this figure. */
+TEST(the_rotated_groups_page_at_their_row_bytes_a_token) {
+    Registry reg;
+    REQUIRE_EQ(reg.load_dir(home() + "/kernels", { "libref" }), RAD_OK);
+    const struct { uint32_t dt; const char* name; int64_t row, page; } cases[] = {
+        { RAD_I8, "i8", 516, 26832 }, { RAD_I4R, "i4r", 260, 13520 }, { RAD_I6R, "i6r", 388, 20176 },
+    };
+    for (const auto& c : cases) {
+        Builder b(reg, make_meta(), make_ctx());
+        RadKVGroupDecl kd{};
+        kd.kind = RAD_KV_FULL;
+        kd.dtype = c.dt;
+        kd.n_head_kv = 1;
+        kd.head_dim = 256;
+        const auto group = b.decl_kv_group("kv_attn", &kd);
+        const RadParam params[] = { RAD_RANGE("q_len", 1, 64), RAD_INT("head_dim", 256),
+                                    RAD_INT("gqa", 6), RAD_INT("block_size", 4),
+                                    RAD_INT("causal", 1), RAD_INT("window", 0),
+                                    RAD_STR("q_dtype", "bf16"), RAD_STR("kv_dtype", c.name) };
+        REQUIRE(b.decl_op("attn_paged", params, 8, nullptr, 0));
+        CHECK_EQ(b.kv_block_size(group), 4);
+        CHECK_EQ(b.kv_layer_bytes(group), (int64_t)(4 * c.row));
+        for (int l = 0; l < 13; ++l) CHECK_OK(b.bind_layer_kv(l, group));
+        REQUIRE_EQ(b.finish(), RAD_OK);
+        CHECK_EQ(b.program().kv_groups[group].bytes_per_block, c.page);
+    }
+}
+
+/* A group with no dtype is refused at declare: that is how a plugin's refusal of a
+ * --kv-cache-dtype it does not serve (rad_kv_cache_dtype) arrives. */
+TEST(a_kv_group_with_no_dtype_is_refused) {
+    Registry reg;
+    REQUIRE_EQ(reg.load_dir(home() + "/kernels", { "libref" }), RAD_OK);
+    Builder b(reg, make_meta(), make_ctx());
+    RadKVGroupDecl kd{};
+    kd.kind = RAD_KV_FULL;
+    kd.n_head_kv = 1;
+    kd.head_dim = 256;
+    CHECK(b.decl_kv_group("kv_attn", &kd) == RAD_NULL_HANDLE);
+    CHECK(has(b.errors().back(), "no dtype"));
 }
 
 TEST(a_kv_group_with_no_layers_is_an_error) {
@@ -1110,6 +1224,20 @@ TEST(name_map_and_notes_survive_the_plugin) {
     CHECK_EQ(b.program().notes[0], std::string("48 layers, gqa 8"));
 }
 
+/* Host-only engines may still load GPU plugins. Their schemas survive, but a device-only
+ * fusion must not hide the architecture's existing unfused path. */
+TEST(a_host_only_builder_skips_device_only_ops_but_keeps_their_schemas) {
+    Registry reg;
+    reg.set_no_device_code(true);
+    if (load(reg, { "radtest_base" }) < 0) ARTIFACT_MISSING("the test plugins in " + kernels_dir());
+    Builder b(reg, make_meta(), make_ctx());
+
+    CHECK(reg.schema("t_tie") != nullptr);
+    CHECK_EQ(rad_op_declared(&b, "t_tie"), 0);   /* device rows only */
+    CHECK_EQ(rad_op_declared(&b, "t_gemm"), 1);  /* also has a host row */
+    CHECK_EQ(b.status(), RAD_OK);
+}
+
 TEST(the_c_surface_drives_the_builder) {
     NEED_PLUGIN(reg)
     RadModelMeta meta = make_meta();
@@ -1205,19 +1333,14 @@ TEST(a_block_drafters_short_block_is_shorter_and_still_proposes) {
     }
     {
         Builder b(reg, make_meta(), make_ctx());
-        RadDrafterDecl d{};
-        d.kind = RAD_DRAFT_SERIAL; d.name = "mtp"; d.depth = 4;
+        RadDrafterDecl d = serial_drafter("mtp", 4);
         CHECK_OK(rad_declare_drafter(&b, &d));
         CHECK_EQ(rad_drafter_short_block(&b, 3), RAD_E_STATE);   /* a serial head */
     }
     {
         Builder b(reg, make_meta(), make_ctx());
-        RadBufDecl bd{};
-        bd.dtype = RAD_I32; bd.rank = 2; bd.shape[0] = 256; bd.shape[1] = 4;
-        const rad_buf prop = rad_decl_buffer(&b, "prop", &bd);
-        RadDrafterDecl d{};
-        d.kind = RAD_DRAFT_BLOCK; d.name = "df"; d.depth = 4; d.mask_token = 5;
-        d.proposal = prop; d.proposal_pitch = 4;               /* block 5: the anchor + 4 */
+        const RadBufDecl bd = buf_2d(RAD_I32, 256, 4);
+        RadDrafterDecl d = block_drafter("df", 4, rad_decl_buffer(&b, "prop", &bd), 4);
         CHECK_OK(rad_declare_drafter(&b, &d));
         CHECK_EQ(rad_drafter_short_block(&b, 5), RAD_E_INVAL);   /* not shorter */
         CHECK_EQ(rad_drafter_short_block(&b, 1), RAD_E_INVAL);   /* proposes nothing */
@@ -1233,27 +1356,19 @@ TEST(a_block_drafters_short_block_is_shorter_and_still_proposes) {
  * it. */
 TEST(a_tree_drafter_takes_a_short_block) {
     Registry reg;
+    const RadBufDecl bd = buf_2d(RAD_I32, 256, 15);
     Builder b(reg, make_meta(), make_ctx());
-    RadBufDecl bd{};
-    bd.dtype = RAD_I32; bd.rank = 2; bd.shape[0] = 256; bd.shape[1] = 15;
-    const rad_buf prop = rad_decl_buffer(&b, "prop", &bd);
-    const rad_buf par = rad_decl_buffer(&b, "par", &bd);
-    RadDrafterDecl d{};
-    d.kind = RAD_DRAFT_BLOCK; d.name = "df"; d.depth = 15; d.block = 16; d.mask_token = 5;
-    d.proposal = prop; d.proposal_pitch = 15;
+    RadDrafterDecl d = block_drafter("df", 15, rad_decl_buffer(&b, "prop", &bd), 15, 16);
     CHECK_OK(rad_declare_drafter(&b, &d));
-    CHECK_OK(rad_drafter_tree(&b, par));
+    CHECK_OK(rad_drafter_tree(&b, rad_decl_buffer(&b, "par", &bd)));
     CHECK_EQ(rad_drafter_short_block(&b, 16), RAD_E_INVAL);   /* not shorter */
     CHECK_EQ(rad_drafter_short_block(&b, 1), RAD_E_INVAL);    /* no row to propose */
     CHECK_OK(rad_drafter_short_block(&b, 8));
     CHECK_EQ(b.program().drafter_short_block, 8);
     Builder b7(reg, make_meta(), make_ctx());
-    const rad_buf prop7 = rad_decl_buffer(&b7, "prop", &bd);
-    const rad_buf par7 = rad_decl_buffer(&b7, "par", &bd);
-    RadDrafterDecl d7 = d;
-    d7.depth = 7; d7.proposal = prop7;
+    RadDrafterDecl d7 = block_drafter("df", 7, rad_decl_buffer(&b7, "prop", &bd), 15, 16);
     CHECK_OK(rad_declare_drafter(&b7, &d7));
-    CHECK_OK(rad_drafter_tree(&b7, par7));
+    CHECK_OK(rad_drafter_tree(&b7, rad_decl_buffer(&b7, "par", &bd)));
     CHECK_OK(rad_drafter_short_block(&b7, 8));
     CHECK_EQ(b7.program().drafter_short_block, 8);
 }
@@ -1263,8 +1378,7 @@ TEST(a_tree_drafter_takes_a_short_block) {
 TEST(a_routing_table_is_a_persistent_i32_buffer) {
     Registry reg;
     Builder b(reg, make_meta(), make_ctx());
-    RadBufDecl bd{};
-    bd.dtype = RAD_I32; bd.rank = 2; bd.shape[0] = 4; bd.shape[1] = 8;
+    RadBufDecl bd = buf_2d(RAD_I32, 4, 8);
     const rad_buf transient = rad_decl_buffer(&b, "t", &bd);
     bd.kind = RAD_BUF_PERSIST;
     const rad_buf tab = rad_decl_buffer(&b, "tab", &bd);
@@ -1283,27 +1397,21 @@ TEST(a_routing_table_is_a_persistent_i32_buffer) {
  * defaults to depth, and under depth it is refused, since a row could not hold the proposals. */
 TEST(a_block_drafters_proposal_pitch_holds_its_proposals) {
     Registry reg;
-    RadBufDecl bd{};
-    bd.dtype = RAD_I32; bd.rank = 2; bd.shape[0] = 256; bd.shape[1] = 4;
+    const RadBufDecl bd = buf_2d(RAD_I32, 256, 4);
     {
         Builder b(reg, make_meta(), make_ctx());
-        RadDrafterDecl d{};
-        d.kind = RAD_DRAFT_BLOCK; d.name = "df"; d.depth = 4; d.mask_token = 5;
-        d.proposal = rad_decl_buffer(&b, "prop", &bd);
+        RadDrafterDecl d = block_drafter("df", 4, rad_decl_buffer(&b, "prop", &bd));
         CHECK_OK(rad_declare_drafter(&b, &d));
         CHECK_EQ(b.program().drafter.proposal_pitch, 4);
     }
     {
         Builder b(reg, make_meta(), make_ctx());
-        RadDrafterDecl d{};
-        d.kind = RAD_DRAFT_BLOCK; d.name = "df"; d.depth = 4; d.mask_token = 5;
-        d.proposal = rad_decl_buffer(&b, "prop", &bd); d.proposal_pitch = 3;
+        RadDrafterDecl d = block_drafter("df", 4, rad_decl_buffer(&b, "prop", &bd), 3);
         CHECK_EQ(rad_declare_drafter(&b, &d), RAD_E_INVAL);
     }
     {
         Builder b(reg, make_meta(), make_ctx());
-        RadDrafterDecl d{};
-        d.kind = RAD_DRAFT_SERIAL; d.name = "mtp"; d.depth = 4;
+        RadDrafterDecl d = serial_drafter("mtp", 4);
         CHECK_OK(rad_declare_drafter(&b, &d));
         CHECK_EQ(b.program().drafter.proposal_pitch, 1);
     }
@@ -1320,20 +1428,15 @@ TEST(a_head_that_keeps_no_cache_of_its_own_is_a_serial_one) {
     }
     {
         Builder b(reg, make_meta(), make_ctx());
-        RadBufDecl bd{};
-        bd.dtype = RAD_I32; bd.rank = 2; bd.shape[0] = 256; bd.shape[1] = 4;
-        const rad_buf prop = rad_decl_buffer(&b, "prop", &bd);
-        RadDrafterDecl d{};
-        d.kind = RAD_DRAFT_BLOCK; d.name = "df"; d.depth = 4; d.mask_token = 5;
-        d.proposal = prop; d.proposal_pitch = 4;
+        const RadBufDecl bd = buf_2d(RAD_I32, 256, 4);
+        RadDrafterDecl d = block_drafter("df", 4, rad_decl_buffer(&b, "prop", &bd), 4);
         CHECK_OK(rad_declare_drafter(&b, &d));
         CHECK_EQ(rad_drafter_shared_kv(&b, 0), RAD_E_STATE);   /* a block drafter */
         CHECK(!b.program().drafter_shared_kv);
     }
     {
         Builder b(reg, make_meta(), make_ctx());
-        RadDrafterDecl d{};
-        d.kind = RAD_DRAFT_SERIAL; d.name = "mtp"; d.depth = 4;
+        RadDrafterDecl d = serial_drafter("mtp", 4);
         CHECK_OK(rad_declare_drafter(&b, &d));
         CHECK_EQ(rad_drafter_shared_kv(&b, 2), RAD_E_INVAL);   /* no position a head sits at */
         CHECK(!b.program().drafter_shared_kv);
@@ -1344,8 +1447,7 @@ TEST(a_head_that_keeps_no_cache_of_its_own_is_a_serial_one) {
     {
         /* A drafter that does not ask keeps its own cache. */
         Builder b(reg, make_meta(), make_ctx());
-        RadDrafterDecl d{};
-        d.kind = RAD_DRAFT_SERIAL; d.name = "mtp"; d.depth = 4;
+        RadDrafterDecl d = serial_drafter("mtp", 4);
         CHECK_OK(rad_declare_drafter(&b, &d));
         CHECK(!b.program().drafter_shared_kv);
         CHECK_EQ(b.program().drafter_pos_offset, 0);
@@ -1851,6 +1953,51 @@ TEST(a_two_plane_weight_needs_a_kernel_that_joins_its_planes) {
                  "t_lay_host");
         CHECK_OK(b.finish());
         CHECK_EQ(b.program().weight(w)->layout_tag, std::string("tiled"));
+    }
+}
+
+/* A fused op whose device kernels cannot read a weight's stored form (here a two-plane weight that
+ * only the host kernel reads) is declined when declared optionally: no handle, no miss and no
+ * error, so the plugin's unfused ops read the weight instead. Declared plainly, the same op
+ * records the device miss that stops the engine at bringup. */
+TEST(an_optional_op_the_device_kernel_cannot_read_is_declined_without_a_miss) {
+    NEED_EXTRA(reg)
+    auto sources = [](const std::string& name, const Program&, WeightSource* out) -> int {
+        if (name != "w.q") return RAD_E_NOTFOUND;
+        out->enc = rad_enc_affine(RAD_F8E4M3, RAD_F32, 128, 128);
+        out->rank = 2;
+        out->shape[0] = 256;
+        out->shape[1] = 256;
+        return RAD_OK;
+    };
+    RadWeightDecl d{};
+    d.dtype = RAD_F8E4M3;
+    d.rank = 2;
+    d.shape[0] = 256;
+    d.shape[1] = 256;
+    d.access = RAD_ACCESS_PER_TOKEN;
+    d.group = rad_group_layer(0);
+    const RadParam p[] = { RAD_RANGE("M", 17, 64), RAD_INT("N", 256), RAD_INT("K", 256),
+                           RAD_STR("dtype", "bf16") };
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        b.set_sources(sources);
+        const rad_weight w = b.decl_weight("w.q", &d);
+        CHECK_EQ(b.decl_op("t_lay", p, 4, &w, 1, /*optional=*/true), RAD_NULL_HANDLE);
+        CHECK(b.program().misses.empty());
+        CHECK(b.program().ops.back().optional_declined);
+        CHECK(b.program().ops.back().weights.empty());
+        CHECK(b.errors().empty());
+    }
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        b.set_sources(sources);
+        const rad_weight w = b.decl_weight("w.q", &d);
+        CHECK(b.decl_op("t_lay", p, 4, &w, 1) != RAD_NULL_HANDLE);
+        bool named = false;
+        for (const Program::Miss& m : b.program().misses)
+            if (m.domain == RAD_DOMAIN_DEVICE && m.op == "t_lay") named = true;
+        CHECK(named);
     }
 }
 
@@ -2478,136 +2625,372 @@ TEST(the_architecture_plugin_is_picked_by_id_and_quantisation) {
 }
 
 TEST(a_unipc_declaration_rejects_unsupported_schedule_combinations) {
-    RadVideoGenDecl d{};
-    d.max_text = 8;
-    d.fps_num = 24;
-    d.fps_den = 1;
-    d.frames_per_chunk = 4;
-    d.frames_tail = 1;
-    d.latents_per_chunk = 1;
-    d.latents_tail = 1;
-    d.dec_latents = 2;
-    d.min_chunks = d.default_chunks = 1;
-    d.max_chunks = 3;
-    d.latent_scale = 16;
-    d.latent_channels = 48;
-    d.patch = 2;
-    d.size_multiple = d.min_side = 32;
-    d.max_area = 64 * 64;
-    d.max_aspect = 2;
-    d.default_width = 64;
-    d.default_height = 32;
-    d.default_steps = d.max_steps = 4;
-    d.shift_video = 5.0;
-    d.max_lanes = 1;
-    d.name = "video-only";
-    d.tmpl = "{prompt}";
-
-    auto declare = [](RadVideoGenDecl decl) {
-        Registry registry;
-        RadModelMeta meta{};
-        RadBuildCtx ctx{};
-        Builder builder(registry, meta, ctx);
-        RadBufDecl frames{};
-        frames.dtype = RAD_U8;
-        frames.rank = 1;
-        frames.shape[0] = (decl.frames_per_chunk + std::max<int64_t>(0, decl.frames_tail)) * decl.max_area * 3;
-        frames.kind = RAD_BUF_PERSIST;
-        frames.domain = RAD_DOMAIN_DEVICE;
-        decl.frames_out = builder.decl_buffer("frames", &frames);
-        return builder.declare_video_generator(&decl);
-    };
-
-    CHECK_EQ(declare(d), RAD_OK);
-    RadVideoGenDecl incomplete = d;
-    incomplete.audio_rate = 40;
-    CHECK_EQ(declare(incomplete), RAD_E_INVAL);
-    incomplete = d;
-    incomplete.audio_out = 1;
-    CHECK_EQ(declare(incomplete), RAD_E_INVAL);
-    incomplete = d;
-    incomplete.audio_streams = 1;
-    CHECK_EQ(declare(incomplete), RAD_E_INVAL);
+    RadVideoGenDecl d = make_video_decl();
+    CHECK_EQ(try_declare_video(d), RAD_OK);
+    for (void (*tweak)(RadVideoGenDecl&) : {
+             +[](RadVideoGenDecl& x) { x.audio_rate = 40; },
+             +[](RadVideoGenDecl& x) { x.audio_out = 1; },
+             +[](RadVideoGenDecl& x) { x.audio_streams = 1; },
+         }) {
+        RadVideoGenDecl incomplete = d;
+        tweak(incomplete);
+        CHECK_EQ(try_declare_video(incomplete), RAD_E_INVAL);
+    }
 
     d.sched_kind = RAD_VIDEO_SCHEDULE_UNIPC;
     RadVideoGenDecl negative_tail = d;
     negative_tail.frames_tail = -negative_tail.frames_per_chunk;
-    CHECK_EQ(declare(negative_tail), RAD_E_INVAL);
-    CHECK_EQ(declare(d), RAD_OK);
-    RadVideoGenDecl unsupported = d;
-    unsupported.max_steps = 1001;
-    CHECK_EQ(declare(unsupported), RAD_E_INVAL);
-    unsupported = d;
-    unsupported.dyn_shift = 1;
-    CHECK_EQ(declare(unsupported), RAD_E_INVAL);
-    unsupported = d;
-    unsupported.upscale_max = 2.0;
-    CHECK_EQ(declare(unsupported), RAD_E_INVAL);
-    unsupported = d;
-    unsupported.audio_channels = unsupported.audio_latent_channels = 1;
-    unsupported.sample_rate = 48000;
-    unsupported.audio_rate = 100;
-    CHECK_EQ(declare(unsupported), RAD_E_INVAL);
+    CHECK_EQ(try_declare_video(negative_tail), RAD_E_INVAL);
+    CHECK_EQ(try_declare_video(d), RAD_OK);
+    for (void (*tweak)(RadVideoGenDecl&) : {
+             +[](RadVideoGenDecl& x) { x.max_steps = 1001; },
+             +[](RadVideoGenDecl& x) { x.dyn_shift = 1; },
+             +[](RadVideoGenDecl& x) { x.upscale_max = 2.0; },
+             +[](RadVideoGenDecl& x) {
+                 x.audio_channels = x.audio_latent_channels = 1;
+                 x.sample_rate = 48000; x.audio_rate = 100;
+             },
+         }) {
+        RadVideoGenDecl unsupported = d;
+        tweak(unsupported);
+        CHECK_EQ(try_declare_video(unsupported), RAD_E_INVAL);
+    }
 }
 
-RAD_TEST_MAIN()
+/* Only an encoder's auxiliary outputs are kept alive past their declared uses. The main output
+ * stays reusable scratch (its bytes are read back before any trunk pass), so declaring an
+ * encoder does not grow the memory plan of a model without auxiliary outputs. */
+TEST(encoder_main_output_stays_reusable_scratch_while_auxiliary_outputs_are_kept) {
+    NEED_PLUGIN(reg)
+    for (int with_aux = 0; with_aux < 2; ++with_aux) {
+        auto ctx = make_ctx(); ctx.max_enc_patches = 4;
+        Builder b(reg, make_meta(), ctx);
+        RadBufDecl bd{};
+        bd.dtype = RAD_BF16; bd.rank = 2;
+        bd.shape[0] = 4; bd.shape[1] = 8;
+        bd.kind = RAD_BUF_TRANSIENT; bd.domain = RAD_DOMAIN_DEVICE;
+        const rad_buf out = b.decl_buffer("encoded", &bd);
+        const rad_buf aux = b.decl_buffer("auxiliary", &bd);
+        const rad_buf y = b.decl_buffer("trunk", &bd);
+        const rad_weight w = decl_w(b, "w0");
+        rad_op o[3];
+        for (rad_op& h : o) h = decl_gemm(b, w);
+        CHECK_OK(b.op_writes(o[0], &out, 1));
+        CHECK_OK(b.op_writes(o[0], &aux, 1));
+        CHECK_OK(b.op_reads(o[1], &out, 1));
+        CHECK_OK(b.op_writes(o[2], &y, 1));
+        RadEncoderDecl e{};
+        e.name = "vision"; e.modalities = RAD_MM_IMAGE;
+        e.patch_dim = 12; e.merge = 1; e.max_patches = 4;
+        e.n_embd = 8; e.out = out;
+        if (with_aux) { e.n_aux = 1; e.aux_out[0] = aux; }
+        CHECK_OK(b.declare_encoder(&e));
+        CHECK_OK(b.finish());
+        const BufferInfo* bo = b.program().buffer(out);
+        const BufferInfo* ba = b.program().buffer(aux);
+        const BufferInfo* by = b.program().buffer(y);
+        /* Never extended to the end of the program, with or without auxiliary outputs. */
+        CHECK_EQ(bo->last_use, (int32_t)o[1]);
+        if (with_aux) {
+            CHECK_EQ(ba->last_use, (int32_t)o[2]);
+            CHECK(by->arena_offset >= ba->arena_offset + ba->bytes ||
+                  ba->arena_offset >= by->arena_offset + by->bytes);
+        } else {
+            CHECK_EQ(ba->last_use, (int32_t)o[0]);
+        }
+        /* The trunk buffer takes the main output's bytes. */
+        CHECK(by->arena_offset < bo->arena_offset + bo->bytes &&
+              bo->arena_offset < by->arena_offset + by->bytes);
+    }
+}
+
+/* Auxiliary features are plugin-provided handles, so reject invalid counts and storage
+ * before copying the declaration or planning media buffers. */
+TEST(encoder_auxiliary_features_validate_count_storage_and_output_size) {
+    for (int variant = 0; variant < 8; ++variant) {
+        Registry registry;
+        auto ctx = make_ctx(); ctx.max_enc_patches = 4;
+        Builder builder(registry, make_meta(), ctx);
+        RadBufDecl output{};
+        output.dtype = RAD_BF16; output.rank = 2;
+        output.shape[0] = 4; output.shape[1] = 8;
+        output.kind = RAD_BUF_TRANSIENT; output.domain = RAD_DOMAIN_DEVICE;
+        const auto base = builder.decl_buffer("encoded", &output);
+        if (variant == 3) output.dtype = RAD_F32;
+        if (variant == 4) output.domain = RAD_DOMAIN_HOST;
+        if (variant == 5) output.shape[0] = 3;
+        const auto aux = builder.decl_buffer("auxiliary", &output);
+        RadEncoderDecl encoder{};
+        encoder.name = "vision"; encoder.modalities = RAD_MM_IMAGE;
+        encoder.patch_dim = 12; encoder.merge = 1; encoder.max_patches = 4;
+        encoder.n_embd = 8; encoder.out = base; encoder.n_aux = 1;
+        encoder.aux_out[0] = aux;
+        if (variant == 1) encoder.n_aux = -1;
+        if (variant == 2) encoder.n_aux = INT64_MAX;
+        if (variant == 6) encoder.aux_out[0] = RAD_NULL_HANDLE;
+        if (variant == 7) encoder.n_embd = INT64_MAX;
+        CHECK_EQ(builder.declare_encoder(&encoder), variant == 0 ? RAD_OK : RAD_E_INVAL);
+    }
+}
+
+TEST(rad_map_pad_validates_and_rejects_duplicates) {
+    NEED_PLUGIN(reg)
+    RadBuildCtx ctx = make_ctx();
+    Builder b(reg, make_meta(), ctx);
+
+    auto pad_map = [](const char* declared, const char* src, int dim, int64_t target, int n_src = 1) {
+        RadNameMap m{};
+        m.declared = declared;
+        m.mode = RAD_MAP_PAD;
+        m.n_src = n_src;
+        m.src[0] = src;
+        m.src[1] = src;
+        m.concat_dim = dim;
+        m.src_index[0] = -1;
+        m.src_index[1] = -1;
+        m.src_rows[0] = target;
+        return m;
+    };
+
+    /* Valid 1D / 2D dim-0 and dim-1 pad maps. */
+    {
+        RadNameMap m = pad_map("gate.bias", "visual.blocks.0.mlp.gate_proj.bias", 0, 3424);
+        CHECK_OK(b.decl_name_map(&m));
+    }
+    {
+        RadNameMap m = pad_map("gate.weight", "visual.blocks.0.mlp.gate_proj.weight", 0, 3424);
+        CHECK_OK(b.decl_name_map(&m));
+    }
+    {
+        RadNameMap m = pad_map("down.weight", "visual.blocks.0.mlp.down_proj.weight", 1, 3424);
+        CHECK_OK(b.decl_name_map(&m));
+    }
+    /* Duplicate declared name is rejected. */
+    {
+        RadNameMap m = pad_map("gate.weight", "other.weight", 0, 3424);
+        CHECK_EQ(b.decl_name_map(&m), RAD_E_INVAL);
+    }
+    /* n_src == 2 (fallback source) is accepted; n_src > 2 is rejected. */
+    {
+        RadNameMap m = pad_map("ok.alt", "src.weight", 0, 3424, 2);
+        CHECK_OK(b.decl_name_map(&m));
+        RadNameMap m3 = pad_map("bad.nsrc", "src.weight", 0, 3424, 3);
+        CHECK_EQ(b.decl_name_map(&m3), RAD_E_INVAL);
+    }
+    /* Out-of-range concat_dim is rejected. */
+    {
+        RadNameMap m = pad_map("bad.dim_neg", "src.weight", -1, 3424);
+        CHECK_EQ(b.decl_name_map(&m), RAD_E_INVAL);
+        RadNameMap m2 = pad_map("bad.dim_hi", "src.weight", RAD_MAX_RANK, 3424);
+        CHECK_EQ(b.decl_name_map(&m2), RAD_E_INVAL);
+    }
+    /* Non-positive target extent is rejected. */
+    {
+        RadNameMap m = pad_map("bad.zero", "src.weight", 0, 0);
+        CHECK_EQ(b.decl_name_map(&m), RAD_E_INVAL);
+        RadNameMap m2 = pad_map("bad.neg", "src.weight", 0, -4);
+        CHECK_EQ(b.decl_name_map(&m2), RAD_E_INVAL);
+    }
+
+    /* Shape mismatch against resolved source is caught by decl_weight. */
+    WeightSourceFn src_fn = [](const std::string& name, const Program& prog, WeightSource* out) {
+        for (const auto& nm : prog.name_map) {
+            if (nm.declared && name == nm.declared && nm.mode == RAD_MAP_PAD) {
+                out->enc = rad_enc_plain(RAD_BF16);
+                out->rank = 2;
+                out->shape[0] = (nm.concat_dim == 0) ? nm.src_rows[0] : 16;
+                out->shape[1] = (nm.concat_dim == 1) ? nm.src_rows[0] : 16;
+                return (int)RAD_OK;
+            }
+        }
+        return (int)RAD_E_NOTFOUND;
+    };
+    Builder b2(reg, make_meta(), ctx);
+    b2.set_sources(src_fn);
+    RadNameMap m_ok = pad_map("pad.w", "raw.w", 0, 32);
+    CHECK_OK(b2.decl_name_map(&m_ok));
+    CHECK_EQ(decl_w(b2, "pad.w", 30, 16), RAD_NULL_HANDLE);   /* mismatch: 30 != 32 */
+    RadNameMap m_ok2 = pad_map("pad.w2", "raw.w", 0, 32);
+    CHECK_OK(b2.decl_name_map(&m_ok2));
+    CHECK(decl_w(b2, "pad.w2", 32, 16) != RAD_NULL_HANDLE);
+}
 
 
 TEST(a_causal_video_declaration_bounds_the_trim_and_largest_chunk) {
-    RadVideoGenDecl d{};
-    d.max_text = 8;
-    d.fps_num = 24;
-    d.fps_den = 1;
-    d.frames_per_chunk = 4;
-    d.frames_tail = 1;
-    d.latents_per_chunk = 1;
-    d.latents_tail = 1;
-    d.dec_latents = 2;
-    d.min_chunks = d.default_chunks = 1;
-    d.max_chunks = 3;
-    d.latent_scale = 16;
-    d.latent_channels = 48;
-    d.patch = 2;
-    d.size_multiple = d.min_side = 32;
-    d.max_area = 64 * 64;
-    d.max_aspect = 2;
-    d.default_width = 64;
-    d.default_height = 32;
-    d.default_steps = d.max_steps = 4;
-    d.shift_video = 5.0;
-    d.max_lanes = 1;
-    d.sample_rate = 32000;
-    d.audio_rate = 40;
-    d.audio_channels = 2;
-    d.audio_latent_channels = 8;
-    d.shift_audio = 5;
-    d.name = "causal-video";
-    d.tmpl = "{prompt}";
-
-    auto declare = [](RadVideoGenDecl decl, bool full_buffer) {
-        Registry registry;
-        RadModelMeta meta{};
-        RadBuildCtx ctx{};
-        Builder builder(registry, meta, ctx);
-        RadBufDecl frames{};
-        frames.dtype = RAD_U8;
-        frames.rank = 1;
-        frames.shape[0] = (full_buffer ? decl.frames_per_chunk : 1) * decl.max_area * 3;
-        frames.kind = RAD_BUF_PERSIST;
-        frames.domain = RAD_DOMAIN_DEVICE;
-        decl.frames_out = builder.decl_buffer("frames", &frames);
-        RadBufDecl audio = frames;
-        audio.dtype = RAD_F32;
-        audio.shape[0] = 100000;
-        decl.audio_out = builder.decl_buffer("audio", &audio);
-        return builder.declare_video_generator(&decl);
-    };
+    RadVideoGenDecl d = make_video_decl("causal-video");
+    d.sample_rate = 32000; d.audio_rate = 40; d.audio_channels = 2;
+    d.audio_latent_channels = 8; d.shift_audio = 5;
 
     d.frames_tail = -3;
-    CHECK_EQ(declare(d, true), RAD_OK);
-    CHECK_EQ(declare(d, false), RAD_E_INVAL);
+    CHECK_EQ(try_declare_video(d, true, d.frames_per_chunk), RAD_OK);
+    CHECK_EQ(try_declare_video(d, true, 1), RAD_E_INVAL);
     d.max_chunks = 1;
-    CHECK_EQ(declare(d, false), RAD_OK);
+    CHECK_EQ(try_declare_video(d, true, 1), RAD_OK);
     d.frames_tail = -d.frames_per_chunk;
-    CHECK_EQ(declare(d, true), RAD_E_INVAL);
+    CHECK_EQ(try_declare_video(d, true, d.frames_per_chunk), RAD_E_INVAL);
 }
+
+TEST(weight_alias_shares_whole_bf16_and_validates_constraints) {
+    NEED_PLUGIN(reg)
+    Builder b(reg, make_meta(), make_ctx());
+    RadWeightDecl wd{};
+    wd.dtype = RAD_BF16;
+    wd.rank = 2;
+    wd.shape[0] = 4096;
+    wd.shape[1] = 4096;
+    wd.access = RAD_ACCESS_PER_TOKEN;
+    wd.shard = RAD_SHARD_NONE;
+    wd.group = rad_group_layer(0);
+    const rad_weight whole = b.decl_weight("q_up", &wd);
+    REQUIRE(whole != 0);
+
+    RadWeightDecl ad = wd;
+    ad.shard = RAD_SHARD_ROW;
+    ad.shape[0] = 1536;
+    const rad_weight shard = b.weight_alias(whole, "q_up.shard", &ad, 1024);
+    REQUIRE(shard != 0);
+    CHECK(decl_gemm(b, whole) != 0);
+    {
+        const RadParam p[] = { RAD_RANGE("M", 1, 1), RAD_INT("N", 1536), RAD_INT("K", 4096),
+                               RAD_STR("dtype", "bf16") };
+        CHECK(b.decl_op("t_gemm", p, 4, &shard, 1) != 0);
+    }
+    CHECK_OK(b.finish());
+    const WeightInfo* sw = b.program().weight(shard);
+    REQUIRE(sw != nullptr);
+    CHECK_EQ(sw->alias_of, whole);
+    CHECK_EQ((long long)sw->alias_row_off, 1024LL);
+    CHECK_EQ((long long)sw->alias_byte_off, 1024LL * 4096LL * 2LL);
+
+    /* Column shard, stacked parts, chained alias, and out-of-range row span are refused. */
+    Builder bad(reg, make_meta(), make_ctx());
+    const rad_weight bw = bad.decl_weight("bw", &wd);
+    RadWeightDecl col = wd;
+    col.shard = RAD_SHARD_COL;
+    col.shape[1] = 2048;
+    CHECK_EQ(bad.weight_alias(bw, "bad_col", &col, 0), 0u);
+    CHECK_EQ(bad.weight_alias(bw, "bad_oob", &ad, 3000), 0u);
+    /* A row offset whose sum with the row count wraps int64 is still outside the base. */
+    CHECK_EQ(bad.weight_alias(bw, "bad_wrap", &ad, INT64_MAX - 512), 0u);
+    RadWeightDecl parts = wd;
+    parts.shard = RAD_SHARD_ROW;
+    parts.n_row_parts = 2;
+    parts.row_parts[0] = 512;
+    parts.row_parts[1] = 512;
+    parts.shape[0] = 1024;
+    CHECK_EQ(bad.weight_alias(bw, "bad_parts", &parts, 0), 0u);
+    const rad_weight ok_al = bad.weight_alias(bw, "ok_al", &ad, 0);
+    REQUIRE(ok_al != 0);
+    ad.shape[0] = 512;
+    CHECK_EQ(bad.weight_alias(ok_al, "bad_chain", &ad, 0), 0u);
+
+    /* Fresh builder: signed overflow in row_off + shape[0] must be refused cleanly on its own. */
+    {
+        Builder ov(reg, make_meta(), make_ctx());
+        const rad_weight ow = ov.decl_weight("ow", &wd);
+        REQUIRE(ow != 0);
+        CHECK_EQ(ov.weight_alias(ow, "bad_overflow", &ad, INT64_MAX), 0u);
+        CHECK_EQ(ov.status(), (int)RAD_E_SHAPE);
+        CHECK(!ov.errors().empty());
+        CHECK(has(ov.errors().back(), "outside base"));
+    }
+
+    /* Fresh builder: aliasing a row-reordered identity base must be refused in finish_layouts(). */
+    {
+        Builder ro(reg, make_meta(), make_ctx());
+        RadWeightDecl small = wd;
+        small.shape[0] = 4;
+        small.shape[1] = 16;
+        const rad_weight rw = ro.decl_weight("rw", &small);
+        REQUIRE(rw != 0);
+        const int32_t perm[4] = { 3, 2, 1, 0 };
+        REQUIRE_OK(ro.weight_row_order(rw, perm, 4));
+        RadWeightDecl asmall = small;
+        asmall.shard = RAD_SHARD_ROW;
+        asmall.shape[0] = 2;
+        REQUIRE(ro.weight_alias(rw, "rw.alias", &asmall, 0) != 0);
+        CHECK_EQ(ro.finish(), (int)RAD_E_SHAPE);
+        CHECK(!ro.errors().empty());
+        CHECK(has(ro.errors().back(), "non-contiguous base"));
+    }
+}
+
+TEST(rad_kv_group_row_elems_handles_null) {
+    CHECK_EQ(rad_kv_group_row_elems(nullptr), 0LL);
+}
+
+TEST(audit27_decl_weight_rejects_overflowing_shape_and_oob_row_parts) {
+    Registry reg;
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        RadWeightDecl wd{};
+        wd.dtype = RAD_BF16;
+        wd.rank = 2;
+        wd.shape[0] = (int64_t)1 << 40;
+        wd.shape[1] = (int64_t)1 << 40;
+        CHECK_EQ(b.decl_weight("overflow_w", &wd), RAD_NULL_HANDLE);
+        CHECK_EQ(b.status(), (int)RAD_E_SHAPE);
+    }
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        RadWeightDecl wd{};
+        wd.dtype = RAD_BF16;
+        wd.rank = 2;
+        wd.shape[0] = 64;
+        wd.shape[1] = 64;
+        wd.shard = RAD_SHARD_ROW;
+        wd.n_row_parts = RAD_MAX_ROW_PARTS + 1;
+        CHECK_EQ(b.decl_weight("oob_parts_w", &wd), RAD_NULL_HANDLE);
+        CHECK_EQ(b.status(), (int)RAD_E_INVAL);
+    }
+}
+
+/* On a device backend, an optional op probe (RAD_OP_OPT / decl_op(..., optional=true)) that has
+ * only a non-reference host kernel must still be declined even when it carries weight operands;
+ * otherwise the host-only op strips device availability from shared weights and forces them onto
+ * the mapped tier. On the host backend (no_device_code), the same host kernel resolves cleanly. */
+TEST(optional_op_declines_host_only_match_on_device_backend) {
+    Registry reg;
+    if (load(reg, { "radtest_base" }) == RAD_E_IO) { SKIP("radtest_base not built"); }
+
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        const rad_weight w = decl_w(b, "blk.0.ffn_hc_norm.weight", 1, 2048);
+        REQUIRE(w != RAD_NULL_HANDLE);
+
+        /* radtest_base's t_norm_specialised requires n == 4096; t_norm_host accepts any n. */
+        const RadParam p_miss[] = { RAD_RANGE("M", 1, 16), RAD_INT("n", 2048),
+                                    RAD_STR("dtype", "bf16") };
+        CHECK_EQ(b.decl_op("t_norm", p_miss, 3, &w, 1, /*optional=*/true), RAD_NULL_HANDLE);
+        CHECK(b.program().misses.empty());
+        REQUIRE(b.program().ops.size() == 2);
+        CHECK(b.program().ops[1].optional_declined);
+        CHECK(b.program().ops[1].weights.empty());
+
+        /* With n == 4096, t_norm_specialised matches on the device domain and resolves. */
+        const RadParam p_hit[] = { RAD_RANGE("M", 1, 16), RAD_INT("n", 4096),
+                                   RAD_STR("dtype", "bf16") };
+        const rad_op h = b.decl_op("t_norm", p_hit, 3, &w, 1, /*optional=*/true);
+        CHECK(h != RAD_NULL_HANDLE);
+        CHECK(!b.program().ops[h].optional_declined);
+        CHECK_OK(b.finish());
+    }
+
+    /* Host backend: no GPU code runs, so the optional op resolves against t_norm_host. */
+    Registry hreg;
+    hreg.set_no_device_code(true);
+    if (load(hreg, { "radtest_base" }) == RAD_E_IO) { SKIP("radtest_base not built"); }
+    {
+        Builder b(hreg, make_meta(), make_ctx());
+        const rad_weight w = decl_w(b, "blk.0.ffn_hc_norm.weight", 1, 2048);
+        REQUIRE(w != RAD_NULL_HANDLE);
+        const RadParam p[] = { RAD_RANGE("M", 1, 16), RAD_INT("n", 2048),
+                               RAD_STR("dtype", "bf16") };
+        const rad_op h = b.decl_op("t_norm", p, 3, &w, 1, /*optional=*/true);
+        CHECK(h != RAD_NULL_HANDLE);
+        CHECK(!b.program().ops[h].optional_declined);
+        CHECK_OK(b.finish());
+    }
+}
+
+RAD_TEST_MAIN()

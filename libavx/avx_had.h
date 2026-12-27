@@ -80,12 +80,28 @@ static inline void fwht_row(float* v, int64_t n, int64_t g) {
 }
 
 /* ================================================================== the fp8 group
- * out[k0, k1) = v[k0, k1) / scale, clamped to +-top, with scale = amax / top (1 for an all-zero
- * group): `top` 448 is E4M3's finite range, 127 int8's. */
+ * The UE8M0 scale libref's ue8m0_ceil takes (libref/ref_common.h): `raw` rounded UP to a power of
+ * two by its bits, from FLT_MIN to 2^127, E8M0's finite range. */
+static inline float ue8m0_ceil(float raw) {
+    if (raw < 1.17549435e-38f) raw = 1.17549435e-38f;
+    uint32_t bits = 0;
+    std::memcpy(&bits, &raw, 4);
+    uint32_t e = (bits & 0x7f800000u) + ((bits & 0x7fffffu) ? 0x800000u : 0u);
+    if (e > 0x7f000000u) e = 0x7f000000u;
+    float sc = 1.0f;
+    std::memcpy(&sc, &e, 4);
+    return sc;
+}
+
+/* out[k0, k1) = v[k0, k1) / scale, clamped to +-top, with scale = amax / top (1 for an all-zero
+ * group), rounded up to a power of two when `ue8m0`: `top` 448 is E4M3's finite range, 127
+ * int8's. */
 static inline void fp8_group(const float* v, float* out, int64_t k0, int64_t k1, float* scale_out,
-                             float top = 448.0f) {
+                             float top = 448.0f, bool ue8m0 = false) {
     const float amax = row_amax(v + k0, k1 - k0);
-    const float sc = amax > 0.0f ? amax * (1.0f / top) : 1.0f;
+    const float sc = amax > 0.0f
+        ? (ue8m0 ? ue8m0_ceil(amax * (1.0f / top)) : amax * (1.0f / top))
+        : 1.0f;
     const float inv = 1.0f / sc;
     const vf vi = vf_set1(inv), hi = vf_set1(top), lo = vf_set1(-top);
     int64_t i = k0;
@@ -131,14 +147,15 @@ static inline void gate_bf16(const float* gv, const float* uv, float* out, int64
  * be short), and v itself into `ob` when given. `codes` holds n floats. An int8 `q` takes
  * quant_act_i8g's codes (libref/ref_quant.cpp: fp8_row). */
 static inline void fp8_emit(const float* v, float* codes, int64_t n, int64_t g, const RadTensor* q,
-                            const RadTensor* s, const RadTensor* ob, int64_t r) {
+                            const RadTensor* s, const RadTensor* ob, int64_t r,
+                            bool ue8m0 = false) {
     if (ob) out_row(ob, rowoff(ob, r, n), n, v);
     const int64_t ngrp = (n + g - 1) / g;
     const float top = q->dtype == RAD_I8 ? 127.0f : 448.0f;
     for (int64_t gi = 0; gi < ngrp; ++gi) {
         const int64_t k0 = gi * g, k1 = (k0 + g < n) ? k0 + g : n;
         float sc;
-        fp8_group(v, codes, k0, k1, &sc, top);
+        fp8_group(v, codes, k0, k1, &sc, top, ue8m0);
         stt(s, rowoff(s, r, ngrp) + gi * laststride(s), sc);
     }
     out_row(q, rowoff(q, r, n), n, codes);

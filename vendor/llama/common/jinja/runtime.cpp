@@ -64,6 +64,9 @@ static void ensure_key_type_allowed(const value & val) {
 // execute with error handling
 value statement::execute(context & ctx) {
     try {
+        if (ctx.exec_steps && ++(*ctx.exec_steps) > context::kMaxExecSteps) {
+            throw raised_exception("template exceeded maximum execution step budget");
+        }
         return execute_impl(ctx);
     } catch (const continue_statement::signal & /* ex */) {
         throw;
@@ -181,6 +184,15 @@ value binary_expression::execute_impl(context & ctx) {
         }
         throw std::runtime_error("Cannot perform operation " + op.value + " on undefined values");
     } else if (is_val<value_none>(left_val) || is_val<value_none>(right_val)) {
+        /* Python: `None in [..]` is a membership test like any other (Hy4's template tests
+         * `reasoning_effort not in [...]` before it checks for none). An array on the right
+         * is searched for a `None` element. */
+        if ((op.value == "in" || op.value == "not in") && is_val<value_none>(left_val) &&
+            is_val<value_array>(right_val)) {
+            bool found = false;
+            for (const value & item : right_val->as_array()) found |= is_val<value_none>(item);
+            return mk_val<value_bool>(op.value == "in" ? found : !found);
+        }
         if (op.value == "+" || op.value == "~") {
             value res = mk_val<value_undefined>();
             if (workaround_concat_null_with_str(res)) {
@@ -236,6 +248,10 @@ value binary_expression::execute_impl(context & ctx) {
         if (op.value == "+") {
             auto & left_arr = left_val->as_array();
             auto & right_arr = right_val->as_array();
+            constexpr size_t kMaxArrayConcat = 262144;
+            if (left_arr.size() > kMaxArrayConcat || right_arr.size() > kMaxArrayConcat - left_arr.size()) {
+                throw raised_exception("array concatenation would exceed 262144 elements");
+            }
             auto result = mk_val<value_array>();
             for (const auto & item : left_arr) {
                 result->push_back(item);
@@ -259,8 +275,14 @@ value binary_expression::execute_impl(context & ctx) {
     if ((is_val<value_string>(left_val) || is_val<value_string>(right_val)) &&
             (op.value == "~" || op.value == "+")) {
         JJ_DEBUG("String concatenation with %s operator", op.value.c_str());
-        string output = left_val->as_string();
-        output.append(right_val->as_string());
+        constexpr size_t kMaxConcatBytes = 64ull << 20;
+        const auto & ls = left_val->as_string();
+        const auto & rs = right_val->as_string();
+        if (ls.length() > kMaxConcatBytes || rs.length() > kMaxConcatBytes - ls.length()) {
+            throw raised_exception("string concatenation would produce more than 67108864 bytes");
+        }
+        string output = ls;
+        output.append(rs);
         auto res = mk_val<value_string>();
         res->val_str = std::move(output);
         return res;
@@ -274,14 +296,14 @@ value binary_expression::execute_impl(context & ctx) {
         const auto & str = is_val<value_string>(left_val) ? left_val->as_string() : right_val->as_string();
         const int64_t repeat = is_val<value_int>(right_val) ? right_val->as_int() : left_val->as_int();
         auto res = mk_val<value_string>();
-        if (repeat <= 0) {
+        if (repeat <= 0 || str.length() == 0) {
             return res;
         }
         // RADIANCE: sibling of the range() cap in value.cpp -- repetition is the same
         // attacker-template OOM, one append per step. "x" * 4000000000, and chained
         // repetitions that pass a 64 MiB product at any step, are refused the way range()
         // is: the same exception class, so errors-as-values carries it across the seam.
-        if (str.length() != 0 && repeat > (64ll << 20) / (int64_t)str.length()) {
+        if (repeat > (64ll << 20) / (int64_t)str.length()) {
             throw raised_exception("string repetition would produce more than 67108864 bytes");
         }
         for (int64_t i = 0; i < repeat; ++i) {
@@ -712,12 +734,17 @@ value macro_statement::execute_impl(context & ctx) {
     }
     std::string name = cast_stmt<identifier>(this->name)->val;
 
-    const func_handler func = [this, name, &ctx](const func_args & args) -> value {
+    std::weak_ptr<value_object_t> def_env_weak = ctx.shared_env();
+    const func_handler func = [this, name, def_env_weak](const func_args & args) -> value {
+        if (args.ctx.call_depth >= 64) {
+            throw raised_exception("macro '" + name + "' exceeded maximum recursion depth (64)");
+        }
         size_t expected_count = this->args.size();
         size_t input_count = args.count();
 
         JJ_DEBUG("Invoking macro '%s' with %zu input arguments (expected %zu)", name.c_str(), input_count, expected_count);
-        context macro_ctx(ctx); // new scope for macro execution
+        value_object def_env = def_env_weak.lock();
+        context macro_ctx(args.ctx, def_env ? def_env : args.ctx.shared_env()); // new scope for macro execution
 
         // bind parameters
         for (size_t i = 0; i < expected_count; ++i) {
@@ -750,13 +777,10 @@ value macro_statement::execute_impl(context & ctx) {
                     }
                     std::string param_name = cast_stmt<identifier>(kwarg->key)->val;
                     JJ_DEBUG("  Binding parameter '%s' to default argument of type %s", param_name.c_str(), kwarg->val->type().c_str());
-                    macro_ctx.set_val(param_name, kwarg->val->execute(ctx));
+                    macro_ctx.set_val(param_name, kwarg->val->execute(macro_ctx));
                 } else {
                     throw std::runtime_error("Not enough arguments provided to macro '" + name + "'");
                 }
-                //std::string param_name = cast_stmt<identifier>(default_args[i])->val;
-                //JJ_DEBUG("  Binding parameter '%s' to default", param_name.c_str());
-                //macro_ctx.var[param_name] = default_args[i]->execute(ctx);
             }
         }
 
@@ -885,7 +909,9 @@ value member_expression::execute_impl(context & ctx) {
             } else { // value_string
                 auto str = object->as_string().str();
                 if (index >= 0 && index < static_cast<int64_t>(str.size())) {
-                    val = mk_val<value_string>(std::string(1, str[index]));
+                    auto s = mk_val<value_string>(std::string(1, str[index]));
+                    s->val_str.mark_input_based_on(object->val_str);
+                    val = std::move(s);
                 }
             }
 
@@ -923,6 +949,19 @@ value call_expression::execute_impl(context & ctx) {
     // gather arguments
     func_args args(ctx);
     for (auto & arg_stmt : this->args) {
+        if (auto * kw_spread = cast_stmt<kwargs_spread_expression>(arg_stmt)) {
+            auto mapping = kw_spread->argument->execute(ctx);
+            if (!is_val<value_object>(mapping)) {
+                throw raised_exception("argument after ** must be a mapping, not " + mapping->type());
+            }
+            for (const auto & pair : mapping->as_ordered_object()) {
+                if (!is_val<value_string>(pair.first)) {
+                    throw raised_exception("keywords must be strings, not " + pair.first->type());
+                }
+                args.push_back(mk_val<value_kwarg>(pair.first->as_string().str(), pair.second));
+            }
+            continue;
+        }
         auto arg_val = arg_stmt->execute(ctx);
         JJ_DEBUG("  Argument type: %s", arg_val->type().c_str());
         args.push_back(arg_val);

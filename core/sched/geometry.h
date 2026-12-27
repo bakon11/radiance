@@ -59,6 +59,11 @@ struct ChunkGeometry {
     /* Window checkpoints at interval boundaries too, not only at the tail: every policy but
      * tip-only, which keeps the tail alone and so splits no chunk at the interval. */
     bool window_periodic = false;
+    /* Linear state beside a trunk window (has_window_snapshot): the tail snapshot is taken at
+     * the window's margin too, cut at that position so the linear state is the chunk's last
+     * token's. Without it a prompt shorter than the interval never gets a snapshot and its
+     * next turn re-prefills whole. */
+    bool window_tail = false;
 
     /* --prefix-resume exact (Config::prefix_exact): a prefix hit resumes only where a cold prefill
      * of the same prompt starts a chunk, so the tokens it recomputes are cut into the cold run's

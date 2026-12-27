@@ -79,7 +79,18 @@ int rad_tools_load_plugins(const std::string& radiance_home,
                            const std::string& arch_id,
                            const std::string& quant,
                            LoadedPlugins* out,
-                           bool imported = false);
+                           bool imported = false,
+                           bool load_tune = true);
+
+/* The options every plugin of `radiance_home` declares (rad_abi.h, "plugin options"), read as
+ * rad_tools_load_plugins would find the plugins -- kernels in `hierarchy`, architectures,
+ * quantisers -- but without opening any of them, and with every library closed again. Touches no
+ * process state, so a configuration can be checked before any engine exists, and on a machine that
+ * serves none of the plugins. Returns the first negative status (a missing directory, a plugin
+ * refused), after logging it. */
+int rad_tools_scan_plugin_options(const std::string& radiance_home,
+                                  const std::vector<std::string>& hierarchy,
+                                  std::vector<PluginOptionSchema>* out);
 
 /* The architecture plugin's rad_arch_probe answers, given before declare. */
 /* `gen_max_pixels`, `gen_max_refs`: the probe's inputs (RadArchProbe), the deployment's
@@ -101,6 +112,12 @@ const RadAudioFormat* rad_tools_audio_format(const LoadedPlugins& plugins, const
  * states no rewrite), or the plugin's negative status. */
 int rad_tools_text_prepare(const LoadedPlugins& plugins, int field, const std::string& in,
                            std::string* out);   /* on a refusal, `out` is its reason or "" */
+
+/* How the architecture plugin cuts a transcript into the words its alignment heads time
+ * (rad_arch_align_words): RAD_ALIGN_WORDS_SPACE when it exports none, so a core that times words
+ * always has an answer. */
+int rad_tools_align_words(const LoadedPlugins& plugins, const std::string& lang,
+                          const std::string& text);
 
 /* The architecture plugin's video positions (rad_arch_video_positions), or null when it exports
  * none. */
@@ -134,7 +151,8 @@ int rad_tools_declare(const LoadedPlugins& plugins, const RadModelMeta& meta,
                       const RadBuildCtx& ctx, Program* out,
                       const std::function<int(RadBuilder*, int64_t logits_width)>& also = {},
                       const Program* ref = nullptr, const WeightSourceFn& sources = {},
-                      bool instances = true, const struct LoraDeclare* lora = nullptr);
+                      bool instances = true, const struct LoraDeclare* lora = nullptr,
+                      const std::vector<RadFileProfile>* expert_profile = nullptr);
 
 /* A container's entries as the source of every declaration's encoding. `f` must outlive the
  * declare. */

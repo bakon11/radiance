@@ -292,6 +292,36 @@ TEST(a_weight_is_drawn_from_its_own_identity_and_not_the_case) {
     CHECK(s != kf_weight_seed(other, 0));
 }
 
+/* An int8 cache (RAD_FILL_KV_SCALES) is its codes, then each row's two f16 scales: every scale finite,
+ * positive and normal, and the codes the draw's own. Drawn as plain codes, the scales would be bit
+ * patterns, many of them infinities and NaNs, and attention would compare those. */
+TEST(an_int8_cache_row_ends_in_two_real_scales) {
+    const int64_t hd = 64, row = 2 * hd + 4;
+    KfOperand kv = opd_f32({ 3, 2, 16, row });
+    kv.dtype = RAD_I8;
+    kv.fill = KF_FILL_KV_SCALES;
+    std::vector<KfOperand> opd = { kv };
+    std::vector<uint8_t> b;
+    kf_draw(opd, 0, /*M=*/1, kf_vocab_rows(opd), kf_operand_seed(7, 0), &b);
+    REQUIRE_EQ(b.size(), (size_t)(3 * 2 * 16 * row));
+    int nonzero_codes = 0;
+    for (size_t r = 0; r < b.size() / (size_t)row; ++r) {
+        const uint8_t* p = b.data() + r * (size_t)row;
+        for (int64_t i = 0; i < 2 * hd; ++i) nonzero_codes += p[i] != 0;
+        for (int h = 0; h < 2; ++h) {
+            const uint16_t bits = (uint16_t)(p[2 * hd + 2 * h] | (p[2 * hd + 2 * h + 1] << 8));
+            const int exp = (bits >> 10) & 0x1F;
+            CHECK((bits & 0x8000u) == 0);                      /* positive */
+            CHECK(exp >= 8 && exp <= 11);                       /* [2^-7, 2^-3): normal, finite */
+        }
+    }
+    CHECK(nonzero_codes > 0);
+    /* The same seed draws the same cache: a replay reads what the recording read. */
+    std::vector<uint8_t> again;
+    kf_draw(opd, 0, 1, kf_vocab_rows(opd), kf_operand_seed(7, 0), &again);
+    CHECK(again == b);
+}
+
 /* A weight is drawn at a checkpoint's scale (rms 0.02), not unit variance; at unit variance an fp8
  * quantiser's amax would be orders of magnitude from a real model's. */
 TEST(a_weight_is_drawn_at_the_scale_a_checkpoint_holds) {
@@ -944,8 +974,10 @@ int lay_reverse(const RadParam*, int, int, const RadEncoding*, const int*, const
 }
 int relay_reverse(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor* pl,
                   int, void* dst, int64_t bytes) {
+    const int64_t src_bytes = rad_dtype_bytes(pl[0].dtype, pl[0].shape[0] * pl[0].shape[1]);
     const uint8_t* s = (const uint8_t*)pl[0].data;
-    for (int64_t i = 0; i < bytes; ++i) ((uint8_t*)dst)[i] = s[bytes - 1 - i];
+    for (int64_t i = 0; i < bytes; ++i)
+        ((uint8_t*)dst)[i] = i < src_bytes ? s[src_bytes - 1 - i] : 0;
     return RAD_OK;
 }
 
@@ -1964,9 +1996,10 @@ std::string one_input_fixture(uint32_t version, uint32_t fill, uint8_t flags) {
 
 }  /* namespace */
 
-/* The sampler laws arrived with version 6. A version-6 file carrying them loads; a version-5 file
- * still loads, but one claiming a law that version did not have is corrupt; an index flag or a
- * version this reader does not know is refused rather than drawn as something else. */
+/* The sampler laws arrived with version 6, the cache-scale law with version 7. A file carrying a
+ * law its version has loads; an older file still loads, but one claiming a law that version did not
+ * have is corrupt; an index flag or a version this reader does not know is refused rather than
+ * drawn as something else. */
 TEST(a_law_newer_than_its_file_or_unknown_to_the_reader_is_refused) {
     Kfixture fx;
     REQUIRE_EQ(fx.load(one_input_fixture(6, KF_FILL_SAMPLE_PARAMS, 0)), RAD_OK);
@@ -1984,6 +2017,12 @@ TEST(a_law_newer_than_its_file_or_unknown_to_the_reader_is_refused) {
     CHECK_EQ(fx.load(one_input_fixture(6, KF_FILL_NORMAL, 1 | 32)), RAD_E_FORMAT);
     CHECK_EQ(fx.load(one_input_fixture(6, KF_FILL_SAMPLE_PARAMS + 1, 0)), RAD_E_FORMAT);
     CHECK_EQ(fx.load(one_input_fixture(KF_VERSION + 1, KF_FILL_NORMAL, 0)), RAD_E_FORMAT);
+
+    /* The cache-scale law is version 7's: a version-6 file naming it is corrupt. */
+    REQUIRE_EQ(fx.load(one_input_fixture(7, KF_FILL_KV_SCALES, 0)), RAD_OK);
+    CHECK_EQ(fx.cases[0].opd[0].fill, (int)KF_FILL_KV_SCALES);
+    CHECK_EQ(fx.load(one_input_fixture(6, KF_FILL_KV_SCALES, 0)), RAD_E_FORMAT);
+    CHECK_EQ(fx.load(one_input_fixture(7, KF_FILL_KV_SCALES + 1, 0)), RAD_E_FORMAT);
 }
 
 /* ================================================================== the fallback shape table */
@@ -2027,102 +2066,66 @@ TEST(a_hook_describing_an_impossible_operand_is_refused) {
     CHECK_EQ(rad_operand_shapes_hook(&ki, Geometry{}, 2, &sh), RAD_E_UNSUPPORTED);
 }
 
-/* tools/opshapes.cpp's table is the fallback rad-kbench and rad-tune use when no hook describes an
- * op. A recipe that emits the wrong operand count is refused with only a debug line, so a stale
- * one silently drops the op (rad-tune then never tunes it). Each recipe must emit the
- * schema's count and describe what libref describes. */
-TEST(the_fallback_shape_table_agrees_with_the_reference) {
-    if (!libref_registry()) ARTIFACT_MISSING(libref_path() + " (does not load)");
-    struct G { const char* op; std::vector<std::pair<const char*, const char*>> kv; int64_t M; };
-    const std::vector<G> cases = {
-        { "rmsnorm",      { { "M", "4" }, { "n", "64" }, { "dtype", "bf16" } }, 4 },
-        { "add",          { { "M", "4" }, { "n", "64" }, { "dtype", "bf16" } }, 4 },
-        { "mul",          { { "M", "4" }, { "n", "64" }, { "dtype", "bf16" } }, 4 },
-        { "silu_mul",     { { "M", "4" }, { "n", "64" }, { "dtype", "bf16" } }, 4 },
-        { "softmax",      { { "M", "4" }, { "n", "64" }, { "dtype", "f32" } }, 4 },
-        { "gather_rows",  { { "M", "4" }, { "n", "64" }, { "dtype", "bf16" } }, 4 },
-        { "cast",         { { "M", "4" }, { "n", "64" }, { "from", "bf16" }, { "to", "f32" } }, 4 },
-        { "gemm_nt",      { { "M", "4" }, { "N", "96" }, { "K", "64" }, { "dtype", "bf16" } }, 4 },
-        { "gemm_nt_bias", { { "M", "4" }, { "N", "96" }, { "K", "64" }, { "dtype", "bf16" } }, 4 },
-        { "embed_lookup", { { "M", "4" }, { "n_vocab", "500" }, { "n_embd", "64" },
-                            { "dtype", "bf16" } }, 4 },
-        { "logits_gemm",  { { "M", "4" }, { "n_vocab", "500" }, { "n_embd", "64" },
-                            { "dtype", "bf16" } }, 4 },
-        { "quant_act_fp8", { { "M", "4" }, { "n", "256" }, { "group", "128" },
-                             { "dtype", "bf16" } }, 4 },
-        { "gemm_nt_q",    { { "M", "4" }, { "N", "256" }, { "K", "256" }, { "group", "128" },
-                            { "dtype", "fp8a8" } }, 4 },
-        { "kv_store",     { { "M", "4" }, { "head_dim", "64" }, { "n_head_kv", "2" },
-                            { "block_size", "16" }, { "kv_dtype", "bf16" } }, 4 },
-        { "attn_paged",   { { "q_len", "4" }, { "head_dim", "64" }, { "gqa", "2" },
-                            { "n_head", "4" }, { "block_size", "16" }, { "causal", "1" },
-                            { "window", "0" }, { "q_dtype", "bf16" }, { "kv_dtype", "bf16" } }, 4 },
-        { "gdn_recurrent_update", { { "q_len", "2" }, { "head_k", "16" }, { "head_v", "16" },
-                                    { "n_head_k", "2" }, { "n_head_v", "4" }, { "n_seq", "1" } },
-          2 },
-        { "gdn_gated_rmsnorm", { { "M", "8" }, { "channels", "16" } }, 8 },
-        { "rope",         { { "M", "4" }, { "head_dim", "64" }, { "n_head", "4" },
-                            { "n_head_kv", "2" }, { "rot", "64" }, { "mode", "neox" } }, 4 },
-        { "rmsnorm_add",  { { "M", "4" }, { "n", "64" }, { "dtype", "bf16" } }, 4 },
-        { "layernorm",    { { "M", "4" }, { "n", "64" }, { "dtype", "bf16" } }, 4 },
-        { "gelu",         { { "M", "4" }, { "n", "64" }, { "dtype", "bf16" } }, 4 },
-        { "silu",         { { "M", "4" }, { "n", "64" }, { "dtype", "bf16" } }, 4 },
-        { "sigmoid",      { { "M", "4" }, { "n", "64" }, { "dtype", "bf16" } }, 4 },
-        { "quant_act_i8", { { "M", "4" }, { "n", "64" }, { "group", "64" },
-                            { "dtype", "bf16" } }, 4 },
-        { "dequant",      { { "M", "4" }, { "n", "64" }, { "group", "32" },
-                            { "dtype", "bf16" } }, 4 },
-        { "all_reduce",   { { "numel", "64" }, { "dtype", "bf16" }, { "world_size", "1" } }, 1 },
-        { "all_gather",   { { "numel", "64" }, { "dtype", "bf16" }, { "world_size", "2" } }, 1 },
-        { "gdn_conv_prep", { { "M", "8" }, { "head_k", "16" }, { "head_v", "16" },
-                             { "conv_width", "4" }, { "chunk", "64" }, { "n_head_k", "2" },
-                             { "n_head_v", "4" }, { "n_seq", "1" } }, 8 },
-        { "gdn_kkt_solve", { { "M", "8" }, { "head_k", "16" }, { "chunk", "64" },
-                             { "n_head_k", "2" }, { "n_head_v", "4" }, { "n_seq", "1" } }, 8 },
-        { "gdn_chunk_scan", { { "M", "8" }, { "head_k", "16" }, { "head_v", "16" },
-                              { "chunk", "64" }, { "n_head_k", "2" }, { "n_head_v", "4" },
-                              { "n_seq", "1" } }, 8 },
-        { "gdn_conv_update", { { "q_len", "2" }, { "head_k", "16" }, { "head_v", "16" },
-                               { "conv_width", "4" }, { "n_head_k", "2" }, { "n_head_v", "4" },
-                               { "n_seq", "1" } }, 2 },
-    };
-    for (const G& c : cases) {
-        Geometry g;
-        for (const auto& [k, v] : c.kv) {
-            char* end = nullptr;
-            const long long iv = std::strtoll(v, &end, 10);
-            if (end && *end == '\0') g.set_i(k, iv); else g.set_s(k, v);
-        }
-        std::vector<OpdShape> hook, tab;
-        const RadOpSchema* schema = nullptr;
-        if (!ref_describe(c.op, g, &hook, &schema)) {
-            std::fprintf(stderr, "    %s: libref does not describe it here\n", c.op);
-            CHECK(false);
-            continue;
-        }
-        ShapeCtx sctx;
-        long long v = 0;
-        if (g.get_i("n_head_k", &v)) sctx.n_head_k = v;
-        if (g.get_i("n_head_v", &v)) sctx.n_head_v = v;
-        const int rc = rad_operand_shapes(c.op, g, schema->n_operands, c.M, &tab, &sctx);
-        if (rc != RAD_OK) {
-            std::fprintf(stderr, "    %s: the table refuses it (%s)\n", c.op, rad_strerror(rc));
-            CHECK(false);
-            continue;
-        }
-        REQUIRE_EQ((int)tab.size(), schema->n_operands);
-        for (size_t k = 0; k < tab.size() && k < hook.size(); ++k) {
-            const bool same = tab[k].absent == hook[k].absent &&
-                              (tab[k].absent || (tab[k].dtype == hook[k].dtype &&
-                                                 tab[k].shape == hook[k].shape &&
-                                                 tab[k].is_index == hook[k].is_index));
-            if (!same)
-                std::fprintf(stderr, "    %s operand %zu: the table says %s%s, libref %s%s\n",
-                             c.op, k, rad_dtype_name(tab[k].dtype), tab[k].absent ? " absent" : "",
-                             rad_dtype_name(hook[k].dtype), hook[k].absent ? " absent" : "");
-            CHECK(same);
-        }
+/* Synthetic MAD-trellis fixtures must keep the trellis table consistent with trellis.mad so IQR
+ * layout validation accepts them (kernelcommon/rad_iqr_layout.h kTrellisMad), and non-MAD
+ * trellis/grid tables must avoid int8_t(-128). */
+TEST(kf_draw_planes_derives_mad_trellis_consistently) {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "trellis");
+    rad_enc_copy_str(e.transform, "fwht128");
+    rad_enc_add_plane(&e, "codes", RAD_U4, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+    const int ti = rad_enc_add_table(&e, "trellis", RAD_I8, 65536, 1);
+    e.plane[ti].block[0] = 128;
+    const int mi = rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+    REQUIRE(rad_enc_valid(&e));
+
+    KfOperand d;
+    d.has_enc = true;
+    d.enc = e;
+    d.dtype = RAD_BF16;
+    d.shape = { 128, 256 };
+    for (int i = 0; i < (int)e.n_planes; ++i) {
+        int64_t pr = 0, pc = 0;
+        rad_enc_plane_dims(&e.plane[i], 128, 256, &pr, &pc);
+        d.sel.push_back(i);
+        d.sel_rows.push_back(pr);
+        d.sel_cols.push_back(pc);
     }
+
+    std::vector<std::vector<uint8_t>> p1, p2;
+    kf_draw_planes(d, 42, &p1);
+    kf_draw_planes(d, 42, &p2);
+    CHECK(p1 == p2);
+    REQUIRE_EQ(p1[(size_t)mi].size(), 8u);
+    REQUIRE_EQ(p1[(size_t)ti].size(), 65536u);
+
+    uint32_t ab[2];
+    std::memcpy(ab, p1[(size_t)mi].data(), 8);
+    CHECK((ab[0] & 1u) == 1u);
+    const int8_t* t = reinterpret_cast<const int8_t*>(p1[(size_t)ti].data());
+    int mismatches = 0;
+    for (uint32_t st = 0; st < 65536u; ++st) {
+        const uint32_t h = ((st & 0xFFFFFFu) * (ab[0] & 0xFFFFFFu) + ab[1]) & 0x3F3F3F3Fu;
+        const int want = (int)((h & 0xFFu) + ((h >> 8) & 0xFFu) + ((h >> 16) & 0xFFu) +
+                               (h >> 24)) - 126;
+        if (t[st] != want || t[st] < -127) ++mismatches;
+    }
+    CHECK_EQ(mismatches, 0);
+
+    /* Without trellis.mad, a drawn trellis table must stay in [-127, 127]. */
+    KfOperand plain = d;
+    plain.sel.erase(plain.sel.begin() + mi);
+    plain.sel_rows.erase(plain.sel_rows.begin() + mi);
+    plain.sel_cols.erase(plain.sel_cols.begin() + mi);
+    std::vector<std::vector<uint8_t>> p3;
+    kf_draw_planes(plain, 99, &p3);
+    const int8_t* t3 = reinterpret_cast<const int8_t*>(p3[(size_t)ti].data());
+    int neg128 = 0;
+    for (int i = 0; i < 65536; ++i) if (t3[i] < -127) ++neg128;
+    CHECK_EQ(neg128, 0);
 }
 
 RAD_TEST_MAIN()

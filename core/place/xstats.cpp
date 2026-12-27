@@ -17,7 +17,7 @@
 
 namespace rad {
 
-const char* xs_kind_name(int kind) {
+static const char* xs_kind_name(int kind) {
     switch (kind) {
         case kXsPrefill: return "prefill";
         case kXsDecode:  return "decode";
@@ -348,45 +348,10 @@ std::string xs_json(const XsSnapshot& s) {
 }
 
 int xs_write_atomic(const std::string& path, const std::string& text) {
-    const std::string tmp = path + ".tmp." + std::to_string((long long)getpid());
-    /* Created exclusively and never through a symbolic link: the name is predictable (the pid is
-     * public), and opening it for writing in the ordinary way would follow a link another local
-     * user placed there and truncate the file it names. The mode is the one fopen gives, less the
-     * umask, so whoever could read the file before can read it after the rename. */
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0666);
-    if (fd < 0 && errno == EEXIST) {
-        /* A crash can leave this name behind and a later process can have the same pid. The
-         * name is removed, never written through, and the second create is exclusive as well:
-         * it fails if the name could not be removed or was created again in between. */
-        ::unlink(tmp.c_str());
-        fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0666);
-    }
-    if (fd < 0) {
-        RAD_WARN("cannot create %s: %s", tmp.c_str(), std::strerror(errno));
-        return RAD_E_IO;
-    }
-    FILE* f = ::fdopen(fd, "w");
-    if (!f) {
-        const int err = errno;
-        ::close(fd);
-        ::unlink(tmp.c_str());
-        RAD_WARN("cannot open %s: %s", tmp.c_str(), std::strerror(err));
-        return RAD_E_IO;
-    }
-    const bool wrote = std::fwrite(text.data(), 1, text.size(), f) == text.size() &&
-                       std::fflush(f) == 0 && fsync(fileno(f)) == 0;
-    const int err = errno;
-    if (std::fclose(f) != 0 || !wrote) {
-        RAD_WARN("writing %s failed: %s", tmp.c_str(), std::strerror(wrote ? errno : err));
-        ::unlink(tmp.c_str());
-        return RAD_E_IO;
-    }
-    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
-        RAD_WARN("renaming %s to %s failed: %s", tmp.c_str(), path.c_str(), std::strerror(errno));
-        ::unlink(tmp.c_str());
-        return RAD_E_IO;
-    }
-    return RAD_OK;
+    const int rc = write_file_atomic(path, text, 0666);
+    if (rc != RAD_OK)
+        RAD_WARN("writing %s failed: %s", path.c_str(), std::strerror(errno));
+    return rc;
 }
 
 /* ------------------------------------------------------------------ the engine's side */
@@ -562,24 +527,34 @@ int xs_profile_load(const std::string& path, std::vector<RadFileProfile>* out, i
         *n_trunk = (int32_t)t;
     }
     const auto& rows = j["counts"]["decode"];
-    int64_t kept = 0;
-    for (size_t l = 0; l < rows.size(); ++l) {
-        if (!rows[l].is_array()) continue;
+    /* A draft head's layers (past the trunk's) run in draft passes only, so their decode counts
+     * are zero and would leave them ranked by the container's prefill-heavy profile, cold, while
+     * every drafting step routes through them. Such a layer ranks by its draft-pass counts. */
+    const int64_t trunk = j.contains("n_trunk_layers") && j["n_trunk_layers"].is_number_integer()
+                              ? j["n_trunk_layers"].get<int64_t>()
+                              : -1;
+    const Json* draft = j["counts"].contains("draft") && j["counts"]["draft"].is_array()
+                            ? &j["counts"]["draft"]
+                            : nullptr;
+    int64_t kept = 0, from_draft = 0;
+    /* One layer's shares: false when the layer has no selections in `row`. */
+    auto layer = [&](const Json& row, const char* kind, size_t l, int* rc) {
         /* Counts are unsigned. The arithmetic read casts: a negative read as uint64_t wraps to
          * nearly 2^64, and a wrapped count reads as a share near 100%, steering the planner's
          * pinning at whatever the file's author named. The file is refused by name instead. */
-        for (size_t e = 0; e < rows[l].size(); ++e)
-            if (!rows[l][e].is_number_unsigned()) {
-                RAD_ERR("--expert-profile: %s carries a negative or fractional count at decode "
+        for (size_t e = 0; e < row.size(); ++e)
+            if (!row[e].is_number_unsigned()) {
+                RAD_ERR("--expert-profile: %s carries a negative or fractional count at %s "
                         "layer %zu expert %zu; the format's counts are unsigned",
-                        path.c_str(), l, e);
-                return RAD_E_INVAL;
+                        path.c_str(), kind, l, e);
+                *rc = RAD_E_INVAL;
+                return false;
             }
         uint64_t sum = 0;
-        for (const auto& c : rows[l]) sum += c.get<uint64_t>();
-        if (sum == 0) continue;
-        for (size_t e = 0; e < rows[l].size(); ++e) {
-            const uint64_t n = rows[l][e].get<uint64_t>();
+        for (const auto& c : row) sum += c.get<uint64_t>();
+        if (sum == 0) return false;
+        for (size_t e = 0; e < row.size(); ++e) {
+            const uint64_t n = row[e].get<uint64_t>();
             if (n == 0) continue;
             RadFileProfile p{};
             p.layer = (int32_t)l;
@@ -588,7 +563,21 @@ int xs_profile_load(const std::string& path, std::vector<RadFileProfile>* out, i
             out->push_back(p);
             ++kept;
         }
+        return true;
+    };
+    for (size_t l = 0; l < rows.size(); ++l) {
+        int rc = RAD_OK;
+        const bool got = rows[l].is_array() && layer(rows[l], "decode", l, &rc);
+        if (rc != RAD_OK) return rc;
+        if (got || trunk < 0 || (int64_t)l < trunk || !draft || l >= draft->size() ||
+            !(*draft)[l].is_array())
+            continue;
+        if (layer((*draft)[l], "draft", l, &rc)) ++from_draft;
+        if (rc != RAD_OK) return rc;
     }
+    if (from_draft > 0)
+        RAD_INFO("--expert-profile: %lld draft-head layer(s) ranked by their draft-pass counts",
+                 (long long)from_draft);
     if (kept == 0)
         RAD_WARN("--expert-profile: %s has no decode selections; the planner ranks from the "
                  "container's profile", path.c_str());

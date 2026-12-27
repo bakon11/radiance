@@ -107,6 +107,16 @@ vendor/llama/common/jinja/                   <- llama.cpp common/jinja/
                    appended one step at a time, uncapped, and chained repetitions multiply past
                    any bound -- so a repetition whose result passes 64 MiB throws the same
                    exception, at any step of the chain.
+                   Added 2026-12: positional `str.format` (`{}`, `{0}`, `{{`/`}}`) in value.cpp and
+                   `None in [...]` / `None not in [...]` membership over arrays in runtime.cpp
+                   (required by Hy4-Flash's chat_template.jinja); unparenthesized single test
+                   arguments in parser.cpp and Python identity semantics for `sameas` in value.cpp
+                   (required by Muse Glimmer 1.5's chat_template.jinja).
+                   Added 2026-12 (hardening): parser AST node budget (131072) and nest_guard on
+                   parse_if_expression / parse_logical_negation_expression / parse_call_expression
+                   (parser.cpp); shared execution step budget (4000000) across child/macro contexts
+                   plus 262144-element array `+` and 64 MiB string `~`/`+` caps (runtime.{h,cpp});
+                   overflow-safe bounded count loops in range() and slice() (value.cpp).
 
 vendor/llama/common/chat.{h,cpp}
 vendor/llama/common/chat-auto-parser.h
@@ -115,9 +125,7 @@ vendor/llama/common/chat-auto-parser-helpers.{h,cpp}
 vendor/llama/common/chat-diff-analyzer.cpp
 vendor/llama/common/chat-peg-parser.{h,cpp}
 vendor/llama/common/peg-parser.{h,cpp}
-vendor/llama/common/json-partial.{h,cpp}
-vendor/llama/common/json-schema-to-grammar.{h,cpp}
-vendor/llama/common/regex-partial.{h,cpp}    <- llama.cpp common/*
+vendor/llama/common/json-schema-to-grammar.{h,cpp}    <- llama.cpp common/*
 
     Rendering a message list through a chat template, the differential analysis that finds a
     template's reply delimiters, and the JSON-schema-to-GBNF converter the grammar path needs.
@@ -138,10 +146,8 @@ vendor/llama/common/regex-partial.{h,cpp}    <- llama.cpp common/*
                    whole lift's JSON type is now the tree's own DOM (core/util/json.h,
                    rad::Json) where upstream spells nlohmann::ordered_json (and
                    nlohmann::json in peg-parser's to_json/save, whose text now keeps
-                   insertion order instead of sorting keys), and
-                   json-partial.cpp's error locator is a small structural scanner where
-                   upstream drives nlohmann's SAX interface; a refresh re-applies both by
-                   renaming the type and keeping the scanner.
+                   insertion order instead of sorting keys); a refresh re-applies this
+                   by renaming the type.
 
     On 0003: a `pattern` in a `response_format` reaches _visit_pattern() as client data, and three
     of its paths do not survive that. `front()`/`back()` run on an empty string; `seq.back()` runs
@@ -158,6 +164,11 @@ vendor/llama/common/regex-partial.{h,cpp}    <- llama.cpp common/*
     depth bound helps because the brackets are string content, not JSON nesting. A pattern of
     tens of KB of '(' is an uncatchable stack overflow. A nesting counter caps the recursion
     at 64 groups and records one more error the existing check_errors() turns into a refusal.
+
+    Added 2026-12 (hardening): recursive $ref / combinator cycle and depth cap (128) in visit(),
+    allOf add_component, and common_schema_info::allowed_types() so cyclic local $ref schemas
+    throw a clean error instead of overflowing the worker stack; validate schema["type"] array
+    elements before copying the schema into recursive visit() calls.
 
     On 0004: three things upstream ACCEPTS and then gets wrong, each now refused by name.
     A remote $ref is fetched through a callback the public entry point stubs out, so it silently
@@ -593,6 +604,13 @@ headings name the removed patch files, whose diffs are in git history.
       not stand for `number`, so a `not` is only read as `never` when it is. Every other `not` is
       refused as 0004 refuses it. The comment of 0012 above is_unsatisfiable, which 0013 had left
       above _schema_count, is back beside the function it describes.
+      Added 2026-12: array schemas read minItems/maxItems before visiting `items` and emit an
+      empty-array rule directly when minItems == 0 && maxItems == 0, so always-empty arrays with
+      `never` (`{"not": {}}`) items do not reject the request.
+      MCP tool schemas can express non-null arguments as `{"not":{"type":"null"}}`. The converter
+      builds a union of non-null JSON types and intersects it with a sibling `type` when present.
+      Tagged tool argument parsing uses the same type set. This form allows annotation siblings
+      and retains the refusal for other sibling assertions and general complements.
 
   patches/0015-jinja-print-a-list-or-a-dict-as-its-repr.patch
 
@@ -723,3 +741,53 @@ headings name the removed patch files, whose diffs are in git history.
       arrays too. tests/chat_test.cpp (tojson_sorts_object_keys_when_sort_keys_is_true,
       a_template_that_sorts_its_tools_reports_tool_support,
       inklings_tool_declaration_renders_its_tools_with_sorted_keys).
+
+  patches/0024-jinja-dict-builtin.patch
+
+      llama.cpp's 33c923db ("jinja : add support for dict builtin (#29477)"), after the lifted
+      commit; drop it on the next refresh. The engine had no dict(), so a template calling it
+      compiled but could not render: DeepSeek-V4.1's chat template builds every message with
+      dict(message, key=value), the load-time render failed, and /v1/chat/completions answered
+      501. dict() and namespace() share one builder (toobject): a mapping or a list of
+      (key, value) pairs as the first argument, then keyword arguments added or replacing keys
+      in order. namespace() gains the positional mapping Jinja allows; its kwargs-only form is
+      unchanged. tests/chat_test.cpp (dict_builds_a_mapping_as_python_does,
+      a_template_that_cannot_render_is_refused_at_load_and_not_thrown now calls a function
+      that does not exist, since dict() does).
+
+  patches/0025-chat-mixed-union-parameter-types.patch
+
+      common_schema_info::resolves_to_string() returned true whenever any branch of a schema
+      permitted "string", so tagged/XML tool-call parsers (chat-auto-parser-generator.cpp,
+      chat.cpp, and outside this tree core/text/chatparse.cpp and core/text/chatfmt.cpp) sent
+      mixed unions such as anyOf: [string, array] or type: ["string", "null"] down the
+      unconditional raw-string path and stringified structured JSON values (e.g. ["light"] became
+      "[\"light\"]", null became "null"). common_schema_info::allowed_types() now returns a
+      common_schema_type bitmask across type, type-arrays, anyOf/oneOf/allOf, $ref (with sibling
+      intersection), const, enum, boolean schemas, unsatisfiable schemas, and structural keywords.
+      Pure strings remain raw text; pure non-strings and unconstrained schemas (ALL, such as `{}`
+      or `{"description": "..."}`) keep the JSON path with Python/text fallback; mixed unions parse
+      only valid JSON matching the schema's allowed non-string types (confirmed to end at the value
+      suffix) and keep raw strings, quoted strings, and Python-style literals/containers (e.g.
+      `None`, `['a']`) as text. Typed-tag formats (chat.cpp) allow either tag on a mixed union.
+      tests/chatparse_test.cpp covers mixed unions, unconstrained schemas, leading-newline values,
+      streaming, truncation, and declared-vs-derived grammar parity.
+
+  patches/0026-schema-relax-huge-max-bounds.patch
+
+      Legal tool schemas frequently declare large finite upper bounds such as maxLength: 1048576
+      (1 MiB) or maxItems: 200000. Linearly unrolling those bounds blew past GBNF's 32 MiB compile
+      budget even though Number.MAX_SAFE_INTEGER succeeded as unbounded. Keep exact enforcement for
+      maxLength/maxItems up to 65536 (and keep minLength/minItems exact) while relaxing larger
+      finite upper bounds (when max >= min) to unbounded so legal tool schemas compile cleanly.
+
+  patches/0027-jinja-kwargs-unpack-and-dict-update.patch
+
+      DeepSeek-V4.1's official release chat_template.jinja merges tool schema fields with
+      `dict(schema.d, **{k: v})`. The vendored Jinja parser only recognized single-star `*expr`
+      in call arguments and rejected `**expr` at compile time ("Unexpected token: *"), and
+      `value_object_t` lacked Python's `dict.update()` method. Add `kwargs_spread_expression`
+      in parser.cpp / runtime.{h,cpp} to unpack `**mapping` arguments into `value_kwarg` entries
+      (validating mapping type and string keys), and implement `update()` on `value_object_t`
+      (supporting a positional mapping or pair iterable plus keyword arguments).
+      tests/chat_test.cpp (dict_unpacks_kwargs_mapping_and_supports_update).

@@ -8,12 +8,15 @@
  * The only thing taken from upstream is data: the block geometry of every ggml dtype, needed to
  * compute a tensor's byte size (GgufDtype).
  *
- * The file is mmapped whole and never copied. rad-convert walks the directory, reads tensors
- * through `tensor_data()` and writes the .rad; nothing here interprets tensor content.
+ * A file is mmapped whole and never copied (open_memory parses a buffer the reader owns instead).
+ * rad-convert walks the directory, reads tensors through `tensor_data()` and writes the .rad;
+ * nothing here interprets tensor content.
  */
 #pragma once
 #include "rad_internal.h"
 
+#include <atomic>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -77,6 +80,11 @@ public:
     /* RAD_OK, RAD_E_IO if the file will not open or map, or RAD_E_FORMAT if the magic, version
      * or directory is invalid. */
     int  open(const char* path);
+    /* The same reader over bytes already in memory, which it takes over; `label` names them in
+     * messages. RAD_E_IO for an empty buffer, RAD_E_FORMAT as open(). `require_tensor_alignment`
+     * enforces GGUF's per-tensor alignment rule (false only for callers that read via memcpy). */
+    int  open_memory(std::vector<uint8_t> bytes, const std::string& label,
+                     bool require_tensor_alignment = true);
     void close();
     bool is_open() const { return base_ != nullptr; }
 
@@ -84,7 +92,7 @@ public:
     uint64_t alignment() const { return alignment_; }
     uint64_t data_off()  const { return data_off_; }     /* file offset of the tensor blob */
     uint64_t file_bytes() const { return file_bytes_; }
-    const void* base()   const { return base_; }         /* the mmap, or null */
+    const void* base()   const { return base_; }         /* the mapping or buffer, or null */
     const std::string& path() const { return path_; }
 
     const std::vector<GgufKV>&     kv()      const { return kv_; }
@@ -102,12 +110,21 @@ public:
     bool get_i64s(std::string_view key, std::vector<int64_t>* out) const;
     bool get_f32s(std::string_view key, std::vector<float>* out) const;
 
-    /* A pointer into the mmap, or null if the tensor's extent leaves the file (a corrupt
-     * container, which open() already refuses). */
+    /* A pointer into the mapping or buffer, or null if the tensor's extent leaves the file (a
+     * corrupt container, which open() already refuses). */
     const void* tensor_data(const GgufTensor& t) const;
 
+    /* The keys no lookup (find() and the typed reads) has asked for since open, grouped by prefix
+     * in file order ("general: license, tags; quantize.imatrix: file"), and their count in `n`.
+     * `also` holds keys read another way: a plugin's lookups of the copy meta_from_gguf passes
+     * on. rad-convert prints it, so a key nothing interprets is seen at conversion. */
+    std::string unread_summary(const std::set<std::string>& also, size_t* n) const;
+
 private:
+    int parse(bool require_tensor_alignment = true);   /* base_ and file_bytes_ set; closes on a refusal */
+
     std::string path_;
+    std::vector<uint8_t> owned_;     /* open_memory's bytes; empty for a mapping */
     const uint8_t* base_ = nullptr;
     uint64_t  file_bytes_ = 0;
     uint32_t  version_ = 0;
@@ -115,6 +132,7 @@ private:
     uint64_t  data_off_ = 0;
 
     std::vector<GgufKV>     kv_;
+    mutable std::vector<std::atomic<bool>> read_;   /* per kv_, set by find() */
     std::vector<GgufTensor> tensors_;
     std::unordered_map<std::string, size_t> kv_index_;
     std::unordered_map<std::string, size_t> tensor_index_;

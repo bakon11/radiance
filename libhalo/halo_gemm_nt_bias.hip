@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_gemm_bf16_nt_bias.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_gemm_nt_bias.hip - gemm_bf16_nt_bias_tiled: biased GEMM C = res + act(A @ W^T + bias)
 // over 64-deep K tiles, the K tail staged as zeros (halo_gemm_bf16_nt_tiled's tile, with the
 // epilogue libr4d's row promises):
@@ -8,8 +6,9 @@
 //
 // three RNE roundings in the store, as the unfused chain's tensors would round. The f32
 // accumulation order is the kernel's own (the row's tolerance allows it); what is pinned is
-// the roundings and the activation forms (gelu erf, gelu_tanh). `res` may be the output
-// itself: each element is read by the lane that overwrites it.
+// the roundings and the activation forms (gelu erf, gelu_tanh, and the image filters' lrelu,
+// mish, sigmoid and lrelu001). `res` may be the output itself: each element is read by the lane
+// that overwrites it.
 #include "halo.h"
 #include "halo_gemm_args.h"
 #include "halo_common.h"
@@ -29,6 +28,12 @@ __device__ __forceinline__ float nb_act(int act, float t) {
     const float u = 0.7978845608028654f * (t + 0.044715f * t * t * t);
     return 0.5f * t * (1.0f + tanhf(u));
   }
+  // The image filters' activations, as libr4d's vit_act and libref's gemm_epilogue: 3 leaky ReLU
+  // at 0.2 (ESRGAN's), 4 Mish (softplus x above 20), 5 sigmoid, 6 leaky ReLU at 0.01.
+  if (act == 3) return t < 0.0f ? __fmul_rn(0.2f, t) : t;
+  if (act == 4) return t * tanhf(t > 20.0f ? t : log1pf(expf(t)));
+  if (act == 5) return 1.0f / (1.0f + expf(-t));
+  if (act == 6) return t < 0.0f ? __fmul_rn(0.01f, t) : t;
   return t;
 }
 
@@ -191,6 +196,10 @@ extern "C" int halo_rad_gemm_nt_bias(const RadArgs* a, RadStream s) {
     if (act_s && *act_s) {
         if (!std::strcmp(act_s, "gelu")) act = 1;
         else if (!std::strcmp(act_s, "gelu_tanh")) act = 2;
+        else if (!std::strcmp(act_s, "lrelu")) act = 3;
+        else if (!std::strcmp(act_s, "mish")) act = 4;
+        else if (!std::strcmp(act_s, "sigmoid")) act = 5;
+        else if (!std::strcmp(act_s, "lrelu001")) act = 6;
         else if (std::strcmp(act_s, "none")) return HALO_NO(RAD_E_SCHEMA);
     }
     const char* dt = halo_gets(a, "dtype");

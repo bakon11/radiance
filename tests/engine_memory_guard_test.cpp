@@ -5,6 +5,8 @@
 #include "place/expert_memory.h"
 #include "gen/pass.h"
 #include <chrono>
+#include <cstring>
+#include <filesystem>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -72,19 +74,22 @@ struct EngineMemoryTestAccess {
     static VMem& backing(Engine& e, int rank) { return e.ranks_[rank]->xflex; }
     static void broker(Engine& e, VramBroker* broker) { e.broker_ = broker; }
     static int64_t shrink(Engine& e, int64_t bytes) { return e.xflex_give(bytes); }
-    static void tick(Engine& e) { e.xflex_cap_ = e.ranks_[0]->xflex.size(); e.xflex_tick(true); }
+    static void tick(Engine& e) {
+        e.xflex_cap_ = e.ranks_[0]->xflex.size();
+        e.xflex_tick(true, e.rank_devices());
+    }
     static void producer_state(Engine& e, bool stopped, bool stopping) {
         e.producers_stopped_.store(stopped); e.stopping_.store(stopping);
     }
     static int grow(Engine& e, int64_t bytes, ExpertMemoryOps& mappings) {
-        return e.xflex_grow_to(bytes, mappings);
+        return e.xflex_grow_to(bytes, mappings, e.rank_devices());
     }
     static void idle_tick(Engine& e) {
         e.xflex_cap_ = e.ranks_[0]->xflex.size();
         e.xflex_ns_ = 0;
         e.xflex_busy_ns_ = rad_mono_ns() - 6000000000ull;
         e.xflex_retry_ns_ = 0;
-        e.xflex_tick(false);
+        e.xflex_tick(false, e.rank_devices());
     }
     static int64_t eviction_demand(Engine& e) { return e.xflex_want_.load(); }
 
@@ -99,6 +104,94 @@ struct EngineMemoryTestAccess {
     static int report(Engine& e, std::vector<TierJob>& jobs) {
         return e.report_tier_jobs(jobs, std::vector<char>(jobs.size(), 0), 1);
     }
+    static int setup_cancelled_ckpt_save(Engine& e, uint8_t** slot_ptr_out, int64_t* slot_bytes_out,
+                                         uint64_t* req_id_out) {
+        RAD_TRY(init(e, 1));
+        auto& rk = *e.ranks_[0];
+        rad::Config cfg;
+        cfg.vram_weights_mib = 1;
+        cfg.vram_kv_mib = 4;
+        cfg.max_ctx = 128;
+        cfg.max_seqs = 2;
+        cfg.max_tok = 64;
+        cfg.n_spec = 0;
+        cfg.checkpoint_interval = 64;
+        cfg.checkpoint_slots = 1;
+        cfg.prefix_cache = true;
+        e.cfg_ = cfg;
+
+        auto& alloc = rad::rad_malloc_allocator();
+        RAD_TRY(rk.pools.configure(cfg, 0, &alloc, &alloc));
+
+        rk.program.meta.n_layers = 2;
+        rk.program.meta.n_vocab = 1024;
+        rk.program.kv_groups.resize(3);
+        auto& g1 = rk.program.kv_groups[1];
+        g1.name = "full";
+        g1.decl.kind = RAD_KV_FULL;
+        g1.decl.dtype = RAD_BF16;
+        g1.decl.n_head_kv = 1;
+        g1.decl.head_dim = 8;
+        g1.block_size = 16;
+        g1.layers = {0};
+
+        auto& g2 = rk.program.kv_groups[2];
+        g2.name = "gdn";
+        g2.decl.kind = RAD_KV_LINEAR;
+        g2.decl.dtype = RAD_F32;
+        g2.decl.n_head_kv = 1;
+        g2.decl.state_dim[0] = 8;
+        g2.decl.state_dim[1] = 8;
+        g2.block_size = 0;
+        g2.layers = {1};
+
+        RAD_TRY(rk.kv.configure(rk.program.kv_groups, cfg, rk.pools.kv()));
+        const int64_t ck_bytes = rk.kv.checkpoint_bytes();
+        if (ck_bytes <= 0) return RAD_E_STATE;
+        RAD_TRY(e.ck_store_.open(ck_bytes, ck_bytes));
+        rk.kv.set_checkpoint_store(&e.ck_store_, 0);
+        RAD_TRY(rk.prefix.configure(cfg, &rk.kv, 64));
+
+        e.kv_iface_ = std::make_unique<rad::KVBinding<rad::KVManager>>(&rk.kv);
+        e.pc_iface_ = std::make_unique<rad::PCBinding<rad::PrefixCache>>(&rk.prefix);
+        rad::BatchBuilder::RankIO rio;
+        rio.device = 0;
+        rio.stream = rk.ctx.stream();
+        rio.prog = &rk.program;
+        RAD_TRY(e.sched_.init(rk.program, cfg, e.kv_iface_.get(), e.pc_iface_.get(), {rio}));
+
+        /* Pre-fill checkpoint slot 0 with a known valid sentinel pattern (0xA5). */
+        auto* slot0 = static_cast<uint8_t*>(e.ck_store_.at(0));
+        if (!slot0) return RAD_E_STATE;
+        std::memset(slot0, 0xA5, (size_t)ck_bytes);
+
+        auto req = std::make_unique<rad::Request>();
+        req->id = 42;
+        req->prompt.resize(65, 7);
+        req->max_tokens = 1;
+        RAD_TRY(e.sched_.add(std::move(req)));
+
+        const RadBatch* b = e.sched_.step();
+        if (!b || e.sched_.plan().e.empty()) return RAD_E_STATE;
+        const rad::StepEntry& se = e.sched_.plan().e[0];
+        if (se.ckpt_slot != 0 || se.ckpt_tok < 0) return RAD_E_STATE;
+
+        /* Fill the sequence's live state buffer with 0x5A (corrupted / unrestored state). */
+        const int32_t st_slot = rk.kv.state_slot(42, 2);
+        const rad::KVGroupPlan* gp = rk.kv.plan(2);
+        if (st_slot < 0 || !gp || !gp->base) return RAD_E_STATE;
+        std::memset(static_cast<uint8_t*>(gp->base) + (size_t)st_slot * (size_t)gp->layer_bytes_per_state(),
+                    0x5A, (size_t)gp->layer_bytes_per_state());
+
+        /* Cancel the request while the step is in flight (mirroring acquire_restore failure). */
+        RAD_TRY(e.sched_.cancel(42));
+        *slot_ptr_out = slot0;
+        *slot_bytes_out = ck_bytes;
+        *req_id_out = 42;
+        return RAD_OK;
+    }
+    static int save_checkpoints(Engine& e) { return e.save_checkpoints(); }
+    static int sync_rank0(Engine& e) { return rad_stream_sync(e.ranks_[0]->ctx.stream()); }
 };
 }
 using rad::Engine;
@@ -182,6 +275,13 @@ TEST(follower_transfer_fence_prevents_shared_block_recycling) {
     CHECK(jobs[0].blocks.empty() && jobs[1].blocks.empty());
 }
 TEST(persistent_teardown_fence_exits_before_freeing_device_memory) {
+#if defined(__SANITIZE_THREAD__)
+    SKIP("multithreaded fork() is unsupported under TSan");
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+    SKIP("multithreaded fork() is unsupported under TSan");
+#endif
+#endif
     const pid_t child = fork();
     REQUIRE(child >= 0);
     if (child == 0) {
@@ -202,10 +302,12 @@ TEST(persistent_teardown_fence_exits_before_freeing_device_memory) {
 struct Broker final : rad::VramBroker {
     int calls = 0, settled = 0;
     int64_t requested = 0;
+    int64_t room = INT64_MAX;
     bool allow = true;
-    int grant(const rad::VramAsk&, int64_t*, std::string*) override { return RAD_E_UNSUPPORTED; }
+    int64_t flex_room(const std::vector<int>&) override { return room; }
+    int grant(const rad::VramAsk&, rad::VramGrant*, std::string*) override { return RAD_E_UNSUPPORTED; }
     bool flex_grow(const std::vector<int>&, int64_t bytes) override {
-        ++calls; requested = bytes; return allow;
+        ++calls; requested = bytes; return allow && bytes <= room;
     }
     void flex_done() override { ++settled; }
 };
@@ -314,20 +416,79 @@ TEST(refused_growth_does_not_change_backing_or_loans) {
     CHECK_EQ(broker.settled, 0);
 }
 
-TEST(full_mapping_without_published_loans_is_repaired_by_the_normal_tick) {
+TEST(expert_growth_uses_partial_room_on_all_ranks_and_remains_recallable) {
+    constexpr int64_t mib = int64_t{1} << 20;
     Broker broker;
+    broker.room = 301 * mib;
     Engine e(rad::Config{});
     REQUIRE_EQ(Access::init(e), RAD_OK);
     Access::broker(e, &broker);
-    const int64_t g = rad::VMem::granularity();
-    for (int rank = 0; rank < 2; ++rank) {
-        CHECK_OK(Access::backing(e, rank).reserve(8 * g));
-        CHECK_OK(Access::backing(e, rank).commit(0, 8 * g));
-    }
-    Access::set_loan(e, 2 * g);
+    for (int rank = 0; rank < 2; ++rank)
+        CHECK_OK(Access::backing(e, rank).reserve(1024 * mib));
     Access::tick(e);
-    CHECK_EQ(Access::loan(e, 0), 8 * g);
-    CHECK_EQ(Access::loan(e, 1), 8 * g);
+    CHECK_EQ(Access::charge(e), 256 * mib);
+    CHECK_EQ(Access::eviction_demand(e), 0);
+    CHECK_EQ(broker.requested, 256 * mib);
+    CHECK_EQ(broker.settled, 1);
+    for (int rank = 0; rank < 2; ++rank) {
+        CHECK_EQ(Access::loan(e, rank), 256 * mib);
+        CHECK_EQ(Access::backing(e, rank).committed_suffix(), 256 * mib);
+    }
+    REQUIRE_EQ(Access::shrink(e, 256 * mib), 256 * mib);
+    broker.room = 128 * mib;
+    Access::idle_tick(e);
+    CHECK_EQ(Access::charge(e), 128 * mib);
+    CHECK_EQ(Access::eviction_demand(e), 0);
+    broker.room = INT64_MAX;
+    Access::idle_tick(e);
+    CHECK_EQ(Access::charge(e), 256 * mib);
+    CHECK_EQ(broker.settled, 3);
+}
+
+TEST(expert_growth_preserves_small_ceiling_and_rechecks_admission) {
+    constexpr int64_t mib = int64_t{1} << 20;
+    struct Case {
+        int64_t cap, room;
+        bool allow;
+        int64_t expected;
+    };
+    constexpr Case cases[] = {
+        {2048, 1600, true, 1024}, {1024, 127, true, 0}, {1024, 301, false, 0},
+        {64, 64, true, 64}, {300, 301, true, 300},
+    };
+    for (const auto& [cap, room, allow, expected] : cases) {
+        Broker broker;
+        broker.room = room * mib;
+        broker.allow = allow;
+        Engine e(rad::Config{});
+        REQUIRE_EQ(Access::init(e), RAD_OK);
+        Access::broker(e, &broker);
+        for (int rank = 0; rank < 2; ++rank)
+            CHECK_OK(Access::backing(e, rank).reserve(cap * mib));
+        Access::tick(e);
+        CHECK_EQ(Access::charge(e), expected * mib);
+        CHECK_EQ(Access::eviction_demand(e), expected ? 0 : cap * mib);
+        CHECK_EQ(broker.settled, expected ? 1 : 0);
+        for (int rank = 0; rank < 2; ++rank)
+            CHECK_EQ(Access::loan(e, rank), expected * mib);
+    }
+}
+
+TEST(full_mapping_without_published_loans_is_repaired_by_the_normal_tick) {
+    Broker broker;
+    broker.room = 0;
+    Engine e(rad::Config{});
+    REQUIRE_EQ(Access::init(e), RAD_OK);
+    Access::broker(e, &broker);
+    constexpr int64_t size = int64_t{256} << 20;
+    for (int rank = 0; rank < 2; ++rank) {
+        CHECK_OK(Access::backing(e, rank).reserve(size));
+        CHECK_OK(Access::backing(e, rank).commit(0, size));
+    }
+    Access::set_loan(e, size / 4);
+    Access::tick(e);
+    CHECK_EQ(Access::loan(e, 0), size);
+    CHECK_EQ(Access::loan(e, 1), size);
     CHECK_EQ(broker.calls, 0);
 }
 TEST(final_unload_fence_requires_an_explicit_producer_join) {
@@ -385,5 +546,21 @@ TEST(idle_restore_denied_by_the_broker_does_not_request_peer_eviction) {
     CHECK_EQ(broker.settled, 0);
     CHECK_EQ(Access::eviction_demand(e), 0);
     CHECK_EQ(Access::charge(e), 0);
+}
+
+TEST(save_checkpoints_skips_cancelled_request_and_preserves_existing_slot) {
+    Engine e(rad::Config{});
+    uint8_t* slot0 = nullptr;
+    int64_t ck_bytes = 0;
+    uint64_t req_id = 0;
+    REQUIRE_EQ(Access::setup_cancelled_ckpt_save(e, &slot0, &ck_bytes, &req_id), RAD_OK);
+
+    CHECK_OK(Access::save_checkpoints(e));
+    CHECK_OK(Access::sync_rank0(e));
+
+    int corrupted = 0;
+    for (int64_t i = 0; i < ck_bytes; ++i)
+        if (slot0[i] != 0xA5) ++corrupted;
+    CHECK_EQ(corrupted, 0);
 }
 RAD_TEST_MAIN()

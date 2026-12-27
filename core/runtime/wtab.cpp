@@ -9,8 +9,9 @@ namespace rad {
 int wtab_patch(const WtabPatch& p, RadStream s) {
     if (p.n == 0) return RAD_OK;
     /* A host stream is a queue with a worker: write only after its queued work, which may read
-     * the old table (same reason as step_advance). */
-    if (device_is_host()) {
+     * the old table (same reason as step_advance). Unified memory (Metal) has no HIP patch
+     * kernel and the table is host-addressable, so drain the stream and write it here. */
+    if (device_is_host() || device_unified()) {
         RAD_TRY(rad_stream_sync(s));
         for (uint32_t i = 0; i < p.n; ++i) *p.dst[i] = p.val[i];
         return RAD_OK;

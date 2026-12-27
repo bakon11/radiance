@@ -16,7 +16,9 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <atomic>
 #include <mutex>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -63,6 +65,138 @@ bool inv_upper_lapack(std::vector<double>& a, int64_t k, float* u) {
 }
 
 #endif  /* RAD_LQ_LAPACK */
+
+
+/* Fast multi-threaded fallback for inv_upper_lapack (J H J = L L^T -> U = J L^-1 J) when
+ * OpenBLAS/LAPACK is not linked. Uses std::thread so it parallelises even when called inside
+ * rad-convert's outer OpenMP worker pool. */
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target_clones("avx512f", "avx2", "default")))
+#endif
+static void rank_k_syrk_rows(double* a, int64_t k, int64_t j0, int64_t jb, int64_t r0, int64_t r1) {
+    /* Update lower triangle a[i][c] -= sum_{t=j0..j0+jb-1} a[i][t] * a[c][t] for i in [r0, r1),
+     * c in [j0+jb, i]. Process 4 rows of c or 1 row of i against contiguous t?
+     * Even better: inner loop over c is contiguous in a[i][c], wait: a[c][t] is strided in c.
+     * Instead, for each i, dot(a[i][j0..j0+jb), a[c][j0..j0+jb)) is contiguous in t of length jb! */
+    for (int64_t i = r0; i < r1; ++i) {
+        double* ai = a + (size_t)i * (size_t)k;
+        const double* pi = ai + j0;
+        const int64_t c_start = j0 + jb;
+        for (int64_t c = c_start; c <= i; ++c) {
+            const double* pc = a + (size_t)c * (size_t)k + j0;
+            double sum = 0.0;
+            for (int64_t t = 0; t < jb; ++t) sum += pi[t] * pc[t];
+            ai[c] -= sum;
+        }
+    }
+}
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target_clones("avx512f", "avx2", "default")))
+#endif
+static void trtri_col_range(const double* l, double* linv_t, int64_t k, int64_t j0, int64_t j1) {
+    /* Compute columns j in [j0, j1) of L^-1, stored transposed as linv_t[j][i] = (L^-1)[i][j].
+     * For fixed j, linv_t[j][t] for t in [j, i) is contiguous, and l[i][t] is contiguous! */
+    for (int64_t j = j0; j < j1; ++j) {
+        double* col = linv_t + (size_t)j * (size_t)k;
+        col[j] = 1.0 / l[(size_t)j * (size_t)k + (size_t)j];
+        for (int64_t i = j + 1; i < k; ++i) {
+            const double* li = l + (size_t)i * (size_t)k;
+            double sum = 0.0;
+            for (int64_t t = j; t < i; ++t) sum += li[t] * col[t];
+            col[i] = -sum / li[i];
+        }
+    }
+}
+
+bool inv_upper_fast(std::vector<double>& a, int64_t k, float* u) {
+    std::reverse(a.begin(), a.end());
+    unsigned nthr = std::thread::hardware_concurrency();
+    if (nthr < 1) nthr = 1;
+    if (nthr > 32) nthr = 32;
+    if (k < 256) nthr = 1;
+#ifdef _OPENMP
+    if (omp_in_parallel()) nthr = 1;
+#endif
+
+    /* 1. Blocked right-looking lower Cholesky: A = L L^T in place (lower triangle). */
+    constexpr int64_t kBlk = 64;
+    for (int64_t j0 = 0; j0 < k; j0 += kBlk) {
+        const int64_t jb = std::min<int64_t>(kBlk, k - j0);
+        /* Panel [j0..j0+jb) x [j0..j0+jb) */
+        for (int64_t j = j0; j < j0 + jb; ++j) {
+            double* aj = a.data() + (size_t)j * (size_t)k;
+            double d = aj[j];
+            for (int64_t t = j0; t < j; ++t) d -= aj[t] * aj[t];
+            if (!(d > 0.0)) return false;
+            const double ljj = std::sqrt(d);
+            aj[j] = ljj;
+            const double inv_ljj = 1.0 / ljj;
+            for (int64_t i = j + 1; i < k; ++i) {
+                double* ai = a.data() + (size_t)i * (size_t)k;
+                double s = ai[j];
+                for (int64_t t = j0; t < j; ++t) s -= ai[t] * aj[t];
+                ai[j] = s * inv_ljj;
+            }
+        }
+        /* Trailing lower-triangle update in parallel across rows [j0+jb, k) */
+        const int64_t rem = k - (j0 + jb);
+        if (rem > 0) {
+            if (nthr == 1 || rem < 128) {
+                rank_k_syrk_rows(a.data(), k, j0, jb, j0 + jb, k);
+            } else {
+                std::atomic<int64_t> next_row{j0 + jb};
+                std::vector<std::thread> pool;
+                pool.reserve(nthr);
+                for (unsigned t = 0; t < nthr; ++t) {
+                    pool.emplace_back([&]() {
+                        for (;;) {
+                            const int64_t r0 = next_row.fetch_add(16, std::memory_order_relaxed);
+                            if (r0 >= k) break;
+                            const int64_t r1 = std::min<int64_t>(r0 + 16, k);
+                            rank_k_syrk_rows(a.data(), k, j0, jb, r0, r1);
+                        }
+                    });
+                }
+                for (auto& th : pool) th.join();
+            }
+        }
+    }
+
+    /* 2. Lower triangular inverse L^-1, stored transposed: linv_t[j][i] = (L^-1)[i][j]. */
+    std::vector<double> linv_t((size_t)k * (size_t)k, 0.0);
+    if (nthr == 1) {
+        trtri_col_range(a.data(), linv_t.data(), k, 0, k);
+    } else {
+        std::atomic<int64_t> next_col{0};
+        std::vector<std::thread> pool;
+        pool.reserve(nthr);
+        for (unsigned t = 0; t < nthr; ++t) {
+            pool.emplace_back([&]() {
+                for (;;) {
+                    const int64_t j0 = next_col.fetch_add(16, std::memory_order_relaxed);
+                    if (j0 >= k) break;
+                    const int64_t j1 = std::min<int64_t>(j0 + 16, k);
+                    trtri_col_range(a.data(), linv_t.data(), k, j0, j1);
+                }
+            });
+        }
+        for (auto& th : pool) th.join();
+    }
+
+    /* 3. Scatter U = J L^-1 J: U[i][j] = (L^-1)[k-1-i][k-1-j] = linv_t[k-1-j][k-1-i]. */
+    bool ok = true;
+    for (int64_t i = 0; i < k; ++i) {
+        float* ur = u + (size_t)i * (size_t)k;
+        for (int64_t j = 0; j < i; ++j) ur[j] = 0.0f;
+        const int64_t ri = k - 1 - i;
+        for (int64_t j = i; j < k; ++j) {
+            ur[j] = (float)linv_t[(size_t)(k - 1 - j) * (size_t)k + (size_t)ri];
+        }
+        ok = ok && ur[i] > 0.0f && std::isfinite(ur[i]);
+    }
+    return ok;
+}
 
 /* The single-threaded loops: the reference, and the only path without OpenBLAS. */
 bool chol_lower(std::vector<double>& a, int64_t k) {
@@ -143,7 +277,9 @@ constexpr int64_t kTileCols = 32;
  * one at a time in ascending t, a product then a subtraction, as a row running alone would apply
  * them, so the result does not depend on the vector width, the tile or the threads. Built for each
  * of these instruction sets and chosen at load. */
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target_clones("avx512f", "avx2", "default")))
+#endif
 void gptq_tail(float* w, const float* e, int64_t rows, const float* u, int64_t K, int64_t b0,
                int64_t b1) {
     int64_t j0 = b1;
@@ -285,6 +421,7 @@ Gram factor_impl(const char* dir, const char* name, int64_t K, int64_t domain, d
     std::vector<double> acc;
     const int found = calib_sum(dir, stem, K, domain, &acc);
     if (!found) {
+        calib_note_missing(name);   /* once per weight; rescale and cd note the same name */
         std::fprintf(stderr, "libquant: no calibration for '%s' in %s (looked for gram.r*.%s.bin); "
                              "rounding it to nearest\n", name, dir, stem.c_str());
         return keep(nullptr);
@@ -340,18 +477,27 @@ Gram factor_impl(const char* dir, const char* name, int64_t K, int64_t domain, d
         return keep(u);
     }
 #endif
-    if (!chol_lower(acc, K)) {
-        std::fprintf(stderr, "libquant: the Hessian for '%s' is not positive definite even "
-                             "damped; rounding it to nearest\n", stem.c_str());
-        return keep(nullptr);
+    const char* ref_env = std::getenv("RAD_LQ_LAPACK");
+    if (!(ref_env && ref_env[0] == '0')) {
+        if (!inv_upper_fast(acc, K, u->data())) {
+            std::fprintf(stderr, "libquant: the Hessian for '%s' is not positive definite even "
+                                 "damped; rounding it to nearest\n", stem.c_str());
+            return keep(nullptr);
+        }
+    } else {
+        if (!chol_lower(acc, K)) {
+            std::fprintf(stderr, "libquant: the Hessian for '%s' is not positive definite even "
+                                 "damped; rounding it to nearest\n", stem.c_str());
+            return keep(nullptr);
+        }
+        inv_from_chol(acc, K);
+        if (!chol_upper(acc, K)) {
+            std::fprintf(stderr, "libquant: the inverse Hessian for '%s' would not factor; rounding "
+                                 "it to nearest\n", stem.c_str());
+            return keep(nullptr);
+        }
+        for (size_t i = 0; i < u->size(); ++i) (*u)[i] = (float)acc[i];
     }
-    inv_from_chol(acc, K);
-    if (!chol_upper(acc, K)) {
-        std::fprintf(stderr, "libquant: the inverse Hessian for '%s' would not factor; rounding "
-                             "it to nearest\n", stem.c_str());
-        return keep(nullptr);
-    }
-    for (size_t i = 0; i < u->size(); ++i) (*u)[i] = (float)acc[i];
     if (layer)
         std::fprintf(stderr, "libquant: GPTQ quantises '%s' against %d calibration file(s), "
                              "K=%lld\n", stem.c_str(), found, (long long)K);
@@ -449,36 +595,42 @@ bool gptq_dynamic_ok(const Grid& g, const Scales& s) {
     return (!g.lv2 || g.tcq_L) && g.rule != Grid::FIXED && s.br == 1 && s.bc == 128;
 }
 
-void gptq_tcq_colf(const float* w, Scales& scales, int64_t N, int64_t K) {
+static void gptq_tcq_colf(const float* w, Scales& scales, int64_t N, int64_t K) {
     /* Block kb's factor: the root of its share of the weight's energy over the mean block's; then
      * each row's scale, which was its whole row's rms, is taken against the factors, so its values
      * span the table the same over the row. */
-    const int64_t nb = K / 128;
+    const int64_t nb = (K + 127) / 128;
     std::vector<double> ms((size_t)(N * nb), 0.0), col((size_t)nb, 0.0);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
     for (int64_t r = 0; r < N; ++r)
         for (int64_t b = 0; b < nb; ++b) {
+            const int64_t c0 = b * 128, c1 = std::min(K, c0 + 128), len = c1 - c0;
             double ss = 0.0;
-            for (int64_t c = b * 128; c < b * 128 + 128; ++c) ss += (double)w[r * K + c] * w[r * K + c];
-            ms[(size_t)(r * nb + b)] = ss / 128.0;
+            for (int64_t c = c0; c < c1; ++c) ss += (double)w[r * K + c] * w[r * K + c];
+            ms[(size_t)(r * nb + b)] = ss / (double)len;
         }
     double tot = 0.0;
     for (int64_t b = 0; b < nb; ++b) {
+        const int64_t len = std::min(K, b * 128 + 128) - b * 128;
+        const double wt = (double)len / 128.0;
         for (int64_t r = 0; r < N; ++r) col[(size_t)b] += ms[(size_t)(r * nb + b)];
-        tot += col[(size_t)b];
+        tot += col[(size_t)b] * wt;
     }
     scales.colf.assign((size_t)nb, 1.0f);
     for (int64_t b = 0; b < nb; ++b)
         scales.colf[(size_t)b] = tot > 0.0 && col[(size_t)b] > 0.0
-                                     ? (float)std::sqrt(col[(size_t)b] * (double)nb / tot) : 1.0f;
+                                     ? (float)std::sqrt(col[(size_t)b] * ((double)K / 128.0) / tot)
+                                     : 1.0f;
     for (int64_t r = 0; r < N; ++r) {
         double raw = 0.0, adj = 0.0;
         for (int64_t b = 0; b < nb; ++b) {
+            const int64_t len = std::min(K, b * 128 + 128) - b * 128;
+            const double wt = (double)len / 128.0;
             const double c = scales.colf[(size_t)b];
-            raw += ms[(size_t)(r * nb + b)];
-            adj += ms[(size_t)(r * nb + b)] / (c * c);
+            raw += wt * ms[(size_t)(r * nb + b)];
+            adj += wt * ms[(size_t)(r * nb + b)] / (c * c);
         }
         BlockScale& bs = scales.b[(size_t)(r * scales.nc)];
         const float f = raw > 0.0 ? (float)std::sqrt(adj / raw) : 1.0f;
@@ -492,6 +644,11 @@ void gptq_tcq_colf(const float* w, Scales& scales, int64_t N, int64_t K) {
 int gptq_quantise(const Grid& g, float* w, int32_t* codes, Scales& scales, int64_t N,
                   int64_t K, const float* u, bool dynamic, std::string* why) {
     if (!w || !codes || N <= 0 || K <= 0) return RAD_OK;
+    const int64_t V = g.vq.empty() ? 0 : g.vdim;
+    if (V && K % V) {
+        if (why) *why = "columns are not a multiple of vq vector width";
+        return RAD_E_SHAPE;
+    }
     auto one = [&](int64_t n, int64_t i, float v) -> float {
         const BlockScale& b = scales.at(n, i);
         const int c = grid_code(g, b, v);
@@ -500,7 +657,6 @@ int gptq_quantise(const Grid& g, float* w, int32_t* codes, Scales& scales, int64
     };
 
     /* A vector grid's codeword for the `vdim` columns from i, into codes and `out`. */
-    const int64_t V = g.vq.empty() ? 0 : g.vdim;
     auto vec = [&](int64_t n, int64_t i, const float* v, float* out) {
         const BlockScale& b = scales.at(n, i);
         const int c = grid_vq_code(g, b, v);
@@ -691,6 +847,7 @@ void gptq_rescale_rows(const float* x, float* w, Scales& scales, int64_t N, int6
 void gptq_refine(const Grid& g, const float* x, float* w, int32_t* codes, const Scales& scales,
                  int64_t N, int64_t K, const float* h, double damp, int passes) {
     if (!x || !w || !codes || !h || N <= 0 || K <= 0 || passes <= 0) return;
+    if (!g.vq.empty() && K % g.vdim) return;
     /* Same damping as gptq_factor, so both minimise the same form: lambda is `damp` times the mean
      * diagonal, and an unexercised column takes the mean as its diagonal. `ad` is what the form
      * adds to H's diagonal, `dg` the resulting diagonal. */

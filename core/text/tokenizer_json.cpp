@@ -16,8 +16,11 @@
 #include "util/json.h"
 #include "rad_internal.h"
 
+#include <algorithm>
 #include <cstring>
 #include <new>
+#include <string_view>
+#include <unordered_map>
 
 namespace rad {
 
@@ -72,6 +75,42 @@ struct MergeIds {
         add(s.substr(0, sp), s.substr(sp + 1), out);
     }
 };
+
+/* A SentencePiece BPE vocab's merges from its pieces' scores, as transformers' converter derives a
+ * tokenizer.json from a .model file (SentencePieceExtractor.extract with scores): for every piece,
+ * in id order, each split into two pieces of the vocab, at a character boundary, those of one
+ * piece ordered by the ids of the left and then the right half; then all of them by the piece's
+ * score, highest first, keeping that order among equal scores. Merging by that rank joins the
+ * adjacent pair whose union is the highest-scoring piece, which is SentencePiece's (and
+ * llama.cpp's) bigram rule. Appended to `out.merges`. */
+void spm_merges_from_scores(VocabBuild& out) {
+    std::unordered_map<std::string_view, uint32_t> id_of;
+    id_of.reserve(out.tokens.size() * 2);
+    for (size_t i = 0; i < out.tokens.size(); ++i) id_of.emplace(out.tokens[i], (uint32_t)i);
+    struct M { uint32_t l, r; float score; };
+    std::vector<M> all;
+    std::vector<M> local;
+    for (size_t p = 0; p < out.tokens.size(); ++p) {
+        const std::string_view piece = out.tokens[p];
+        local.clear();
+        for (size_t at = 1; at < piece.size(); ++at) {
+            if (((unsigned char)piece[at] & 0xC0) == 0x80) continue;   /* inside a character */
+            const auto l = id_of.find(piece.substr(0, at));
+            if (l == id_of.end()) continue;
+            const auto r = id_of.find(piece.substr(at));
+            if (r == id_of.end()) continue;
+            local.push_back({ l->second, r->second, out.scores[p] });
+        }
+        std::sort(local.begin(), local.end(), [](const M& a, const M& b) {
+            return a.l != b.l ? a.l < b.l : a.r < b.r;
+        });
+        all.insert(all.end(), local.begin(), local.end());
+    }
+    std::stable_sort(all.begin(), all.end(),
+                     [](const M& a, const M& b) { return a.score > b.score; });
+    out.merges.reserve(out.merges.size() + all.size());
+    for (const M& m : all) out.merges.emplace_back(m.l, m.r);
+}
 
 /* A Metaspace step over U+2581 that always prepends it, as a SentencePiece vocab reads. */
 VocabStep metaspace(uint32_t kind) {
@@ -133,6 +172,97 @@ bool read_id(const json& v, uint64_t limit, int32_t* out) {
     const uint64_t id = v.is_number_unsigned() ? v.get<uint64_t>() : (uint64_t)v.get<int64_t>();
     if (id >= limit || id > (uint64_t)INT32_MAX) return false;
     *out = (int32_t)id;
+    return true;
+}
+
+/* --- the digit-groups3 shape (RAD_PRE_DIGIT_GROUPS3) -------------------------------------- */
+
+/* The digit-groups3 rule, in the two spellings the shape matcher accepts, byte for byte:
+ * \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) and its \d form \d{1,3}(?=(?:\d{3})*(?!\d)). The rule
+ * is the one the llama-3 / o200k and the tiktoken cl100k pre-tokenizers ship: a digit run cut
+ * into a first group of N mod 3 digits (3 when N is a multiple of 3), then groups of three --
+ * the runs grouped from the right, what the positive lookahead says under leftmost-first. The
+ * other spellings of the rule are not accepted: the GPT-2-family negative form
+ * (?!(?:[0-9]{3})+(?![0-9])) and the GLM-family \D-anchored (?:\d{3})*\D are not proven
+ * equivalent to that cut by this matcher, and a pattern carrying one keeps the plain Split and
+ * the compiler's refusal of the wide lookahead, rather than an approximation. HuggingFace's
+ * converters (llama-3's, DeepSeek-V3's) strip the lookahead to the plain \p{N}{1,3}, a
+ * different shape that loads as an ordinary pattern; the unstripped rule appears in the wild
+ * only when a vendor publishes it, Raon-1-mini being the first seen. */
+constexpr std::string_view kDigitGroups3Pn = "\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))";
+constexpr std::string_view kDigitGroups3D  = "\\d{1,3}(?=(?:\\d{3})*(?!\\d))";
+
+/* Whether `a` is exactly `cls` repeated at least once: `cls`, `cls+`, `cls{n}` or `cls{n,m}` /
+ * `cls{n,}` with n >= 1. Such an alternative matches only a non-empty run of `cls`, starting at
+ * one. */
+bool digit_run_only(std::string_view a, std::string_view cls) {
+    if (a.substr(0, cls.size()) != cls) return false;
+    std::string_view q = a.substr(cls.size());
+    if (q.empty() || q == "+") return true;
+    if (q.size() < 3 || q.front() != '{' || q.back() != '}') return false;
+    q = q.substr(1, q.size() - 2);
+    const size_t comma = q.find(',');
+    const std::string_view lo = q.substr(0, comma);
+    const std::string_view hi = comma == std::string_view::npos ? std::string_view() : q.substr(comma + 1);
+    auto digits = [](std::string_view d) {
+        return !d.empty() && std::all_of(d.begin(), d.end(), [](char c) { return c >= '0' && c <= '9'; });
+    };
+    if (!digits(lo) || lo.find_first_not_of('0') == std::string_view::npos) return false;  /* n >= 1 */
+    return hi.empty() || digits(hi);
+}
+
+/* Top-level alternatives of `pat`, split at the `|`s outside any group and any character
+ * class (a class runs to its unescaped `]; a POSIX class's `[:...:]` closes one bracket early
+ * and leaves exactly its final `]` outside, which no splitter cares about). When one or more
+ * of the alternatives is one of the accepted spellings, `rest` gets the pattern without them,
+ * the remaining alternatives joined back by `|`, and true is returned. The alternatives keep
+ * their order, which is the leftmost-first priority the split runs them in. */
+bool strip_digit_groups3(const std::string& pat, std::string* rest) {
+    std::vector<std::string> alts;
+    std::string cur;
+    int depth = 0;
+    bool in_class = false;
+    for (size_t i = 0; i < pat.size(); ) {
+        const char c = pat[i];
+        if (c == '\\') {
+            cur.append(pat, i, i + 1 < pat.size() ? 2 : 1);
+            i += 2;
+            continue;
+        }
+        if (in_class) {
+            if (c == ']') in_class = false;
+            cur += c;
+            ++i;
+            continue;
+        }
+        if (c == '[') in_class = true;
+        else if (c == '(') ++depth;
+        else if (c == ')') { if (depth) --depth; }
+        else if (c == '|' && depth == 0) { alts.push_back(std::move(cur)); cur.clear(); ++i; continue; }
+        cur += c;
+        ++i;
+    }
+    alts.push_back(std::move(cur));
+    std::string out;
+    size_t found = 0;
+    std::string_view cls;   /* the rule's digit class once it has been seen: \p{N} or \d */
+    for (const std::string& a : alts) {
+        if (a == kDigitGroups3Pn || a == kDigitGroups3D) {
+            ++found;
+            cls = a == kDigitGroups3Pn ? std::string_view("\\p{N}") : std::string_view("\\d");
+            continue;
+        }
+        /* An alternative after the rule that can only match a run of the rule's own digit class
+         * never matches: the rule matches at every digit, and leftmost-first takes it first.
+         * Mistral's Tekken v15 pattern carries one (`...(?!\p{N}))|\p{N}{1,2}|...`). Kept, it
+         * would be a remaining alternative that matches digits, which the step's cut assumes
+         * there is none of; dropped, the split is the same. */
+        if (!cls.empty() && digit_run_only(a, cls)) continue;
+        if (!out.empty()) out += '|';
+        out += a;
+    }
+    if (!found) return false;
+    rest->swap(out);
     return true;
 }
 
@@ -229,6 +359,33 @@ int read_pretok(const json& n, std::vector<VocabStep>& out, const char* origin) 
             RAD_ERR("%s: Split pre-tokenizer has no readable pattern", origin);
             return RAD_E_FORMAT;
         }
+        /* The digit-groups3 rule, recognized by shape rather than by the whole pattern: the
+         * exact alternative (one of the two accepted spellings above) as a top-level
+         * alternative of the Split. The step carries the remaining alternatives -- passed to
+         * the ordinary Split handling, including its compile refusal -- and cuts the digit
+         * runs the gaps they leave into the rule's groups. That cut is exact when no
+         * remaining alternative matches a digit, the property of every pattern that ships the
+         * rule: the digit runs are then exactly the gaps and no match can contain one, which
+         * is what the pass re-groups (a pure \p{N} span, nothing else). Isolated and
+         * non-inverted only: the step always runs the split that way. */
+        if (is_regex && !bool_or(n, "invert", false) &&
+            str_or(n, "behavior", "Isolated") == "Isolated") {
+            std::string rest;
+            if (strip_digit_groups3(s.arg0, &rest)) {
+                if (rest.empty()) {
+                    RAD_ERR("%s: a Split that is only the digit-groups3 alternative has no "
+                            "pattern to split by; refusing rather than inventing one", origin);
+                    return RAD_E_UNSUPPORTED;
+                }
+                s.kind  = RAD_PRE_DIGIT_GROUPS3;
+                s.arg0  = std::move(rest);
+                s.flags = 0;
+                s.iarg  = 0;
+                RAD_TRY(check_regex(s.arg0, "Split", origin));
+                out.push_back(s);
+                return RAD_OK;
+            }
+        }
         if (!is_regex) {
             /* A literal delimiter becomes a regex with every metacharacter escaped, so the
              * runtime has one kind of Split. */
@@ -244,6 +401,34 @@ int read_pretok(const json& n, std::vector<VocabStep>& out, const char* origin) 
         const std::string bh = str_or(n, "behavior", "Isolated");
         s.iarg  = behavior_from_name(bh);
         if (s.iarg < 0) return refuse_value(origin, "Split behavior", bh);
+        /* ERNIE-5.5 digit-grouping Split patterns use `\G` or `\A`/`\z` anchors not in TokRegex;
+         * translate them to dedicated RAD_PRE_DIGITS variants rather than relaxing `\G` refusal. */
+        if (is_regex && s.iarg == TOK_SPLIT_ISOLATED && s.flags == 0) {
+            if (s.arg0 == R"(\p{Nd}{1,510}(?=(?>\p{Nd}{510})*(?:\P{Nd}|$))|\G\p{Nd}{510})") {
+                s.kind = RAD_PRE_DIGITS;
+                s.flags = 2;
+                s.iarg = 510;
+                s.arg0.clear();
+                out.push_back(s);
+                return RAD_OK;
+            }
+            if (s.arg0 == R"(\A\p{Nd}{1,2}(?=\p{Nd}{3}+\z))") {
+                s.kind = RAD_PRE_DIGITS;
+                s.flags = 3;
+                s.iarg = 3;
+                s.arg0.clear();
+                out.push_back(s);
+                return RAD_OK;
+            }
+            if (s.arg0 == R"(\A\p{Nd}{3}|\G\p{Nd}{3})") {
+                s.kind = RAD_PRE_DIGITS;
+                s.flags = 4;
+                s.iarg = 3;
+                s.arg0.clear();
+                out.push_back(s);
+                return RAD_OK;
+            }
+        }
         RAD_TRY(check_regex(s.arg0, "Split", origin));
         out.push_back(s);
         return RAD_OK;
@@ -566,7 +751,7 @@ int read_added(const json& arr, VocabBuild& out, const char* origin, uint64_t id
 /* tokenizer_config.json names the special tokens; tokenizer.json does not say which is BOS.
  * The sibling is optional: when it is absent the ids stay -1 and rad-convert can fill them from
  * elsewhere. */
-void read_config_json(const std::string& dir, VocabBuild& out) {
+void read_config_json(const std::string& dir, VocabBuild& out, bool use_post_processor_ids) {
     const std::string path = dir + "tokenizer_config.json";
     /* Container bytes: size-screened and parsed with the container's bounds, like every other
      * file a checkpoint carries. (Streaming with operator>> meant an unbounded DOM.) */
@@ -601,15 +786,15 @@ void read_config_json(const std::string& dir, VocabBuild& out) {
         auto it = id_of.find(text);
         return it == id_of.end() ? -1 : it->second;
     };
-    /* An id the post-processor already gave (interpret_tokenizer_json) stays when the config
-     * names no such token. */
+    /* Qwen3 embeddings pool over the post-processor's final token. Other models' chat
+     * templates use the configured BOS/EOS spellings, so keep their existing precedence. */
     const int32_t bos = token_id("bos_token"), eos = token_id("eos_token");
-    if (bos >= 0 || out.bos < 0) out.bos = bos;
-    if (eos >= 0 || out.eos < 0) out.eos = eos;
+    if (out.bos < 0 || (!use_post_processor_ids && bos >= 0)) out.bos = bos;
+    if (out.eos < 0 || (!use_post_processor_ids && eos >= 0)) out.eos = eos;
     out.pad = token_id("pad_token");
     out.unk = out.unk >= 0 ? out.unk : token_id("unk_token");
     out.sep = token_id("sep_token");
-    out.eot = out.eos;
+    out.eot = eos >= 0 ? eos : out.eos;
     /* The default is what tokenizer.json's post-processor already said (interpret_tokenizer_json). */
     out.add_bos = bool_or(c, "add_bos_token", out.add_bos);
     out.add_eos = bool_or(c, "add_eos_token", out.add_eos);
@@ -648,8 +833,8 @@ void read_chat_template_file(const std::string& dir, VocabBuild& out) {
     out.chat_template = std::move(t);
 }
 
-void read_config(const std::string& dir, VocabBuild& out) {
-    read_config_json(dir, out);
+void read_config(const std::string& dir, VocabBuild& out, bool use_post_processor_ids) {
+    read_config_json(dir, out, use_post_processor_ids);
     read_chat_template_file(dir, out);
 }
 
@@ -658,9 +843,11 @@ void read_config(const std::string& dir, VocabBuild& out) {
 int read_chat_template_path(const char* path, VocabBuild& out) {
     if (!path) return RAD_E_INVAL;
     std::string t;
-    if (!read_file_bytes(path, &t)) {
-        RAD_ERR("tokenizer: cannot read chat template %s", path);
-        return RAD_E_IO;
+    const int rrc = read_text_file(path, t, (size_t)16 << 20);
+    if (rrc != RAD_OK) {
+        RAD_ERR("tokenizer: cannot read chat template %s%s", path,
+                rrc == RAD_E_FORMAT ? " (exceeds 16 MiB limit)" : "");
+        return rrc == RAD_E_FORMAT ? RAD_E_FORMAT : RAD_E_IO;
     }
     while (!t.empty() && (t.back() == '\n' || t.back() == '\r')) t.pop_back();
     if (t.empty()) {
@@ -678,7 +865,7 @@ int read_chat_template_path(const char* path, VocabBuild& out) {
 namespace {
 
 int interpret_tokenizer_json(const json& j, uint64_t id_limit, const char* origin,
-                             VocabBuild& out) {
+                             VocabBuild& out, bool use_post_processor_ids) {
     const json* model = get(j, "model");
     if (!model) {
         RAD_ERR("%s: no \"model\" section", origin);
@@ -732,10 +919,27 @@ int interpret_tokenizer_json(const json& j, uint64_t id_limit, const char* origi
 
     /* What `add_special_tokens` adds, when the post-processor says it. HuggingFace's encode runs
      * the post-processor, so a TemplateProcessing single template `<bos> $A <eos>` is the model's
-     * add-BOS/EOS rule; Gemma states it only there, and an embedding model pools over that <eos>.
-     * Only a special token before and/or after the sequence is read. The config's
-     * add_bos_token / add_eos_token, read later, win where present. */
-    if (const json* pp = get(j, "post_processor")) {
+     * add-BOS/EOS rule, and the tokens it names are the ids it appends; Gemma states the rule
+     * only there, and an embedding model pools over that <eos>. Only a special token before
+     * and/or after the sequence is read. The config's add_bos_token / add_eos_token, read later,
+     * win over the flags where present; read_config_json keeps the ids. */
+    const json* pp = get(j, "post_processor");
+    if (use_post_processor_ids && pp && str_or(*pp, "type", "") == "Sequence") {
+        /* Newer transformers dumps wrap the real processor in a Sequence ([ByteLevel, ...,
+         * TemplateProcessing]); unwrap it so the rules below see the same form as an unwrapped
+         * dump, where they were written. */
+        const json* seq = pp;
+        pp = nullptr;
+        if (const json* procs = get(*seq, "processors"); procs && procs->is_array())
+            for (const json& e : *procs) {
+                const std::string t = str_or(e, "type", "");
+                if (t == "TemplateProcessing" || t == "RobertaProcessing" || t == "BertProcessing") {
+                    pp = &e;
+                    break;
+                }
+            }
+    }
+    if (pp) {
         const std::string ppt = str_or(*pp, "type", "");
         /* RobertaProcessing and BertProcessing frame a sequence as `cls $A sep`; they name the
          * two tokens, which stand for BOS and EOS where the config names none (CLIP's). */
@@ -762,8 +966,28 @@ int interpret_tokenizer_json(const json& j, uint64_t id_limit, const char* origi
             if (single && single->is_array() && !single->empty()) {
                 auto special = [](const json& e) -> bool { return e.is_object() && e.contains("SpecialToken"); };
                 const bool seq_in_middle = single->size() >= 2;
-                if (special(single->front()) && seq_in_middle) out.add_bos = true;
-                if (special(single->back()) && seq_in_middle) out.add_eos = true;
+                /* The id the post-processor appends is the token HuggingFace's encode ends on;
+                 * record it because the config may name a different eos. */
+                auto id_of = [&](const json& e) -> int32_t {
+                    const json* st = get(e, "SpecialToken");
+                    if (!st) return -1;
+                    const json* idt = get(*st, "id");
+                    if (!idt || !idt->is_string()) return -1;
+                    const auto& token = idt->get_ref<const std::string&>();
+                    for (size_t i = 0; i < out.tokens.size(); ++i)
+                        if (out.tokens[i] == token) return (int32_t)i;
+                    return -1;
+                };
+                if (special(single->front()) && seq_in_middle) {
+                    out.add_bos = true;
+                    const int32_t id = use_post_processor_ids ? id_of(single->front()) : -1;
+                    if (id >= 0) out.bos = id;
+                }
+                if (special(single->back()) && seq_in_middle) {
+                    out.add_eos = true;
+                    const int32_t id = use_post_processor_ids ? id_of(single->back()) : -1;
+                    if (id >= 0) out.eos = id;
+                }
             }
         }
     }
@@ -778,7 +1002,8 @@ int interpret_tokenizer_json(const json& j, uint64_t id_limit, const char* origi
 
 }  /* namespace */
 
-int parse_tokenizer_json_buf(std::string_view text, const char* origin, VocabBuild& out) {
+int parse_tokenizer_json_buf(std::string_view text, const char* origin, VocabBuild& out,
+                             bool use_post_processor_ids) {
     /* A container-supplied file. It legitimately carries hundreds of thousands of FLAT values
      * (a vocabulary, the merges), so it reads under the container's generous bounds rather than
      * the wire's: a hostile one is refused during the read instead of becoming a tree whose
@@ -807,7 +1032,7 @@ int parse_tokenizer_json_buf(std::string_view text, const char* origin, VocabBui
      * the shapes that decide where things are written; this turns any other mismatch into a
      * format error instead of std::terminate. */
     try {
-        return interpret_tokenizer_json(j, id_limit, origin, out);
+        return interpret_tokenizer_json(j, id_limit, origin, out, use_post_processor_ids);
     } catch (const json::exception& e) {
         RAD_ERR("%s: a value has the wrong type: %s", origin, e.what());
         return RAD_E_FORMAT;
@@ -817,7 +1042,7 @@ int parse_tokenizer_json_buf(std::string_view text, const char* origin, VocabBui
     }
 }
 
-int parse_tokenizer_json(const char* path, VocabBuild& out) {
+int parse_tokenizer_json(const char* path, VocabBuild& out, bool use_post_processor_ids) {
     if (!path) return RAD_E_INVAL;
     std::string text;
     const int rst = read_text_file(path, text, kMaxContainerFile);
@@ -830,12 +1055,13 @@ int parse_tokenizer_json(const char* path, VocabBuild& out) {
         return RAD_E_FORMAT;
     }
 
-    RAD_TRY(parse_tokenizer_json_buf(text, path, out));
+    RAD_TRY(parse_tokenizer_json_buf(text, path, out, use_post_processor_ids));
 
     /* The sibling config carries the ids and the chat template. */
     const std::string p(path);
     const size_t slash = p.find_last_of('/');
-    read_config(slash == std::string::npos ? std::string() : p.substr(0, slash + 1), out);
+    read_config(slash == std::string::npos ? std::string() : p.substr(0, slash + 1),
+                out, use_post_processor_ids);
 
     RAD_INFO("tokenizer: %s -> %zu tokens, %zu merges, %zu chain steps",
              path, out.tokens.size(), out.merges.size(), out.steps.size());
@@ -860,7 +1086,7 @@ namespace {
  *
  * The list is not exhaustive. A GGUF whose `pre` is missing is refused, with the advice to
  * convert from tokenizer.json. */
-struct PreEntry { const char* name; const char* regex[4]; bool byte_encode; };
+struct PreEntry { const char* name; const char* regex[4]; bool byte_encode; bool ignore_merges = false; };
 
 /* The patterns several entries share. */
 constexpr const char* kGpt2 =
@@ -869,6 +1095,8 @@ constexpr const char* kLlama3 =
     "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 constexpr const char* kQwen2 =
     "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+constexpr const char* kQwen35 =
+    "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 constexpr const char* kGpt4o =
     "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))*((?=[\\p{L}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 constexpr const char* kLines = "[^\\n]+|[\\n]+";
@@ -905,7 +1133,8 @@ const PreEntry k_pre[] = {
     { "hunyuan", { kQwen2 }, true },
     { "solar-open", { kQwen2 }, true },
     { "grok-2", { kQwen2 }, true },
-    { "qwen35", { "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" }, true },
+    { "qwen35", { kQwen35 }, true },
+    { "qwen4", { kQwen35 }, true, true },
     { "gpt-4o", { kGpt4o }, true },
     { "llama4", { kGpt4o }, true },
     { "tekken", { "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))*((?=[\\p{L}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" }, true },
@@ -947,7 +1176,8 @@ int vocab_from_gguf(const GgufFile& g, VocabBuild& out) {
     } else {
         out.types.assign(out.tokens.size(), (uint8_t)RAD_TT_NORMAL);
     }
-    g.get_f32s("tokenizer.ggml.scores", &out.scores);
+    if (!g.get_f32s("tokenizer.ggml.scores", &out.scores) || out.scores.size() != out.tokens.size())
+        out.scores.clear();
 
     auto id = [&](const char* k, int32_t* dst) {
         int64_t v = 0;
@@ -979,6 +1209,7 @@ int vocab_from_gguf(const GgufFile& g, VocabBuild& out) {
                     "tokenizer.json instead, which needs no table.", pre.c_str());
             return RAD_E_UNSUPPORTED;
         }
+        out.ignore_merges = e->ignore_merges;
         for (const char* r : e->regex) {
             if (!r) break;
             VocabStep s;
@@ -1013,15 +1244,38 @@ int vocab_from_gguf(const GgufFile& g, VocabBuild& out) {
     } else if (model == "llama") {
         out.kind = RAD_TOK_BPE;
         /* SPM: whitespace escaped to U+2581, byte fallback for the rest, expressed as steps so
-         * the runtime has no per-model branch. */
-        out.steps.push_back(metaspace(RAD_PRE_METASPACE));
+         * the runtime has no per-model branch. llama.cpp puts U+2581 before the text (and after
+         * each special token) unless the file says add_space_prefix false (Gemma's). */
+        bool prefix = true;
+        if (int64_t v = 0; g.get_i64("tokenizer.ggml.add_space_prefix", &v)) prefix = v != 0;
+        VocabStep pre = metaspace(RAD_PRE_METASPACE), dec = metaspace(RAD_DEC_METASPACE);
+        if (!prefix) pre.iarg = dec.iarg = 0;
+        out.steps.push_back(pre);
         VocabStep bf;
         bf.kind = RAD_PRE_BYTE_FALLBACK;
         out.steps.push_back(bf);
-        out.steps.push_back(metaspace(RAD_DEC_METASPACE));
-        RAD_WARN("gguf: '%s' is a SentencePiece vocab, tokenised as BPE over its pieces rather "
-                 "than by the SPM bigram algorithm; convert from tokenizer.json for an exact match",
-                 model.c_str());
+        out.steps.push_back(dec);
+        /* The pieces' merges: the file's when it has them, else derived from the scores. */
+        std::vector<std::string> merges;
+        if (g.get_strs("tokenizer.ggml.merges", &merges) && !merges.empty()) {
+            MergeIds ids(out.tokens);
+            out.merges.reserve(merges.size());
+            for (const std::string& m : merges) ids.add_spaced(m, out);
+            if (ids.dropped)
+                RAD_WARN("gguf: %zu of %zu merges dropped (one side of the merge is not a token); "
+                         "token boundaries may differ from the reference tokeniser",
+                         ids.dropped, merges.size());
+        } else if (!out.scores.empty()) {
+            spm_merges_from_scores(out);
+            RAD_INFO("gguf: SentencePiece vocab: %zu merges derived from the pieces' scores, as "
+                     "transformers derives a tokenizer.json from a SentencePiece model, so BPE "
+                     "over them splits text as SentencePiece's highest-score-first merging does",
+                     out.merges.size());
+        } else {
+            RAD_WARN("gguf: '%s' is a SentencePiece vocab with neither merges nor scores, so text "
+                     "is cut into single characters (and bytes), not the model's pieces; convert "
+                     "with --tokenizer tokenizer.json for the model's split", model.c_str());
+        }
     } else if (model == "t5") {
         out.kind = RAD_TOK_UNIGRAM;
         out.steps.push_back(metaspace(RAD_PRE_METASPACE));
@@ -1110,6 +1364,13 @@ int vocab_serialize(const VocabBuild& in, StringSink& strings, uint64_t off,
         return at;
     };
 
+    if ((!in.scores.empty() && in.scores.size() != in.tokens.size()) ||
+        (!in.types.empty() && in.types.size() != in.tokens.size())) {
+        RAD_ERR("vocab_serialize: scores (%zu) or types (%zu) length differs from tokens (%zu)",
+                in.scores.size(), in.types.size(), in.tokens.size());
+        return RAD_E_INVAL;
+    }
+
     h.tok_text_off = place(8, tok_off.data(), tok_off.size() * sizeof(rad_stroff));
     if (!in.scores.empty())
         h.tok_score_off = place(4, in.scores.data(), in.scores.size() * sizeof(float));
@@ -1146,11 +1407,21 @@ int vocab_deserialize(const void* file_base, uint64_t file_bytes, const RadVocab
         strs = reinterpret_cast<const char*>(base + fh->str_off);
         str_bytes = fh->str_bytes;
     }
+    /* Guard against offset-aliasing OOM bombs where millions of entries share one large string. */
+    const size_t max_decoded = std::max<size_t>((size_t)str_bytes * 4, 256ull << 20);
+    size_t decoded_bytes = 0;
+    bool decoded_over = false;
     auto S = [&](rad_stroff o) -> std::string {
         if (o >= str_bytes) return {};
         const char* p = strs + o;
         const size_t max = (size_t)(str_bytes - o);
-        return std::string(p, strnlen(p, max));
+        const size_t len = strnlen(p, max);
+        if (len > max_decoded - decoded_bytes) {
+            decoded_over = true;
+            return {};
+        }
+        decoded_bytes += len;
+        return std::string(p, len);
     };
     auto in_file = [&](uint64_t o, uint64_t n) { return o <= file_bytes && n <= file_bytes - o; };
 
@@ -1168,7 +1439,10 @@ int vocab_deserialize(const void* file_base, uint64_t file_bytes, const RadVocab
         return RAD_E_FORMAT;
     const rad_stroff* toff = reinterpret_cast<const rad_stroff*>(base + h->tok_text_off);
     out.tokens.resize(h->n_tokens);
-    for (uint32_t i = 0; i < h->n_tokens; ++i) out.tokens[i] = S(toff[i]);
+    for (uint32_t i = 0; i < h->n_tokens; ++i) {
+        out.tokens[i] = S(toff[i]);
+        if (decoded_over) return RAD_E_FORMAT;
+    }
 
     if (h->tok_score_off) {
         if (!in_file(h->tok_score_off, (uint64_t)h->n_tokens * sizeof(float))) return RAD_E_FORMAT;
@@ -1197,6 +1471,7 @@ int vocab_deserialize(const void* file_base, uint64_t file_bytes, const RadVocab
             out.steps[i].flags = p[i].flags;
             out.steps[i].arg0  = S(p[i].arg0);
             out.steps[i].arg1  = S(p[i].arg1);
+            if (decoded_over) return RAD_E_FORMAT;
             out.steps[i].iarg  = p[i].iarg;
         }
     }

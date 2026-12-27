@@ -40,8 +40,8 @@ PrefillStager::~PrefillStager() {
     }
     for (RadEvent& g : gate_)
         if (g) rad_event_destroy(g);
-    if (moved_t_) rad_event_destroy(moved_t_);
     if (moved_c_) rad_event_destroy(moved_c_);
+    if (wb_) rad_event_destroy(wb_);
 }
 
 int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, char* region,
@@ -71,9 +71,14 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
 
     first_of_.assign(prog.ops.size(), -1);
     last_of_.assign(prog.ops.size(), -1);
+    span_of_.assign(prog.ops.size(), -1);
     for (size_t i = 0; i < layers_.size(); ++i) {
         if ((size_t)layers_[i].first_op < first_of_.size()) first_of_[(size_t)layers_[i].first_op] = (int32_t)i;
         if ((size_t)layers_[i].last_op < last_of_.size()) last_of_[(size_t)layers_[i].last_op] = (int32_t)i;
+        /* Spans do not interleave (checked above), so an op is in at most one. */
+        for (int32_t op = std::max<int32_t>(layers_[i].first_op, 0);
+             op <= layers_[i].last_op && (size_t)op < span_of_.size(); ++op)
+            span_of_[(size_t)op] = (int32_t)i;
     }
 
     mover_ = mover;
@@ -88,6 +93,7 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
     n_early_ = 0;
     ring_order_.clear();
     spare_.clear();
+    after_.clear();
     for (int i = kPlaces - 1; i >= 0; --i) {
         Place& p = place_[i];
         if (rad_event_create_local(&p.done) < 0 || rad_event_create_local(&p.free) < 0) {
@@ -103,10 +109,14 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
         }
         gate_li_[i] = -1;
     }
-    /* The move's two waits, only where the ring has a second place to move to (rebase). */
-    if (low_ != region_ &&
-        ((!moved_t_ && rad_event_create_local(&moved_t_) < 0) ||
-         (!moved_c_ && rad_event_create_local(&moved_c_) < 0))) {
+    /* For the ring's move, only where it has a second place to move to (rebase). System release:
+     * the DMA engine waits for it and then overwrites what the compute work behind it wrote. */
+    if (low_ != region_ && !moved_c_ && rad_event_create_as(&moved_c_, 0) < 0) {
+        layers_.clear();
+        return RAD_E_DEVICE;
+    }
+    /* System release too: a pass's first list goes behind it (before_op). */
+    if (!wb_ && rad_event_create_as(&wb_, 0) < 0) {
         layers_.clear();
         return RAD_E_DEVICE;
     }
@@ -121,7 +131,6 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
 bool PrefillStager::begin_pass(const RadBatch* b) {
     if (!b || b->draft_pass != 0) return false;
     armed_ = want_ != nullptr && enabled() && b->n_tok >= min_rows_;
-    staged_ = armed_;
     if (!armed_) {
         withdraw_early();
         return false;
@@ -133,6 +142,7 @@ bool PrefillStager::begin_pass(const RadBatch* b) {
     first_op_ = true;
     next_ = 0;
     first_li_ = -1;
+    last_li_ = -1;
     for (int32_t& g : gate_li_) g = -1;
     return true;
 }
@@ -146,6 +156,10 @@ void PrefillStager::withdraw_early() {
     n_early_ = 0;
 }
 
+/* Between steps only the early layers are published in the ring (end_pass retired the rest), and
+ * the next armed pass with the ring in the same place would adopt them as they are. */
+void PrefillStager::forget_ring() { withdraw_early(); }
+
 /* The host half of giving a place back: its units are published at their pool slots again, for
  * the next residency sync. The device half is `free`, which the copy that laps the place waits
  * on. */
@@ -155,12 +169,12 @@ void PrefillStager::retire(Place& p) {
     p.retired = true;
 }
 
-/* The oldest place leaves the ring; the mover's stream waits on its last reader, so later copies
- * into it are ordered behind that read. */
+/* The oldest place leaves the ring; the next copy goes behind its last reader, so it and later
+ * ones into the place are ordered behind that read. */
 int PrefillStager::recycle_front() {
     const int32_t i = ring_order_.front();
     Place& p = place_[i];
-    if (p.free_rec) RAD_TRY(rad_event_wait(mover_->transfer_stream(), p.free));
+    if (p.free_rec) after_.push_back(p.free);
     p.li = -1;
     p.free_rec = p.read = p.retired = false;
     ring_order_.pop_front();
@@ -172,15 +186,14 @@ int PrefillStager::recycle_front() {
  * pass left it. Nothing in it is published any more (begin_pass withdrew it), so it starts over,
  * empty, at its new place. Either place is the other level's buffers, hence two waits: the compute
  * stream does not reach the new step before the copies still going into the old place land, and
- * the first copy into the new place waits for the compute work already queued, which used it. */
+ * the first copy into the new place goes behind the compute work already queued, which used it. */
 int PrefillStager::rebase(RadStream s) {
     rebase_ = false;
-    const RadStream t = mover_->transfer_stream();
-    RAD_TRY(rad_event_record(moved_t_, t));
-    RAD_TRY(rad_event_wait(s, moved_t_));
+    RAD_TRY(mover_->wait_stage(s));
     RAD_TRY(rad_event_record(moved_c_, s));
-    RAD_TRY(rad_event_wait(t, moved_c_));
     while (!ring_order_.empty()) RAD_TRY(recycle_front());
+    after_.clear();   /* every reader of the old places is behind moved_c_ */
+    after_.push_back(moved_c_);
     head_ = 0;
     base_ = want_;
     return RAD_OK;
@@ -233,18 +246,21 @@ int PrefillStager::stage_layer(int32_t li, bool now, RadEvent gate, int* got) {
     if (i < 0) return RAD_OK;
     Place& p = place_[i];
     p.li = li;
-    if (gate) RAD_TRY(rad_event_wait(mover_->transfer_stream(), gate));
+    if (gate) after_.push_back(gate);
     /* A wrapping place continues at the region's start. */
     const int64_t off = p.beg % ring_, len = p.end - p.beg;
     Mover::StageSpan sp[2] = { { base_ + off, std::min(len, ring_ - off) },
                                { base_, len - std::min(len, ring_ - off) } };
-    RAD_TRY(mover_->stage_units(L.units, sp, sp[1].cap > 0 ? 2 : 1, nullptr, p.done, &p.staged));
+    RAD_TRY(mover_->stage_units(L.units, sp, sp[1].cap > 0 ? 2 : 1, &after_, p.done, &p.staged));
     if (p.staged.empty()) {
+        /* The gate paced this layer only; kept, it could be re-recorded before the next copy. */
+        if (gate) after_.pop_back();
         p.li = -1;
         spare_.push_back(i);
         *got = kNone;
         return RAD_OK;
     }
+    after_.clear();
     head_ = p.end;
     ring_order_.push_back(i);
     *got = kStaged;
@@ -278,7 +294,18 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
      * far as the pace and ring allow. Layers the previous pass staged early are adopted here. */
     if (first_op_) {
         first_op_ = false;
-        if (rebase_) RAD_TRY(rebase(s));
+        /* The engine copies past the L2, and the ring's bytes may sit dirty in it from whatever
+         * used them since the last armed pass (the slab, when a smaller step was lent the room):
+         * written back later, they would land on the copies. So the pass's lists go behind a
+         * system-scope release here, the first directly and the rest through the list before
+         * (Mover::stage_units). A rebase's moved_c_ is one. Layers staged early went behind the
+         * previous pass's, and nothing has written the ring since. */
+        if (rebase_) {
+            RAD_TRY(rebase(s));
+        } else {
+            RAD_TRY(rad_event_record(wb_, s));
+            if (std::find(after_.begin(), after_.end(), wb_) == after_.end()) after_.push_back(wb_);
+        }
         const auto it = std::lower_bound(layers_.begin(), layers_.end(), (int32_t)h,
                                          [](const Layer& L, int32_t op) { return L.first_op < op; });
         if (it != layers_.end()) {
@@ -295,8 +322,24 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
     }
 
     if ((size_t)h >= first_of_.size()) return RAD_OK;
-    const int32_t li = first_of_[(size_t)h];
-    if (li < 0) return RAD_OK;
+    int32_t li = first_of_[(size_t)h];
+    /* The layer's declared first op need not be issued: a block may declare two forms of one
+     * projection and issue one of them per pass (rad_block_moe_q.h declares the unfused routed
+     * gate_up, moe_gemm_q, ahead of the fused moe_gemm_q_gated and issues only the fused one where
+     * it serves). Then the first op issued inside the layer's span enters the layer instead;
+     * without this nothing waits on the layer's copies (published settled, Mover::stage_units),
+     * and its GEMMs read ring places the DMA engine may still be writing. */
+    if (li < 0) {
+        const int32_t sl = span_of_[(size_t)h];
+        if (sl < 0 || sl == last_li_) return RAD_OK;
+        li = sl;
+    }
+    /* A layer started again after a later one (a looped trunk runs a range of layers twice): the
+     * layers retired in between are published at their pool slots, but an op table takes that
+     * only at a resync, and without one the second run would read ring places a later copy may
+     * lap. */
+    if (li < last_li_) *resync = true;
+    last_li_ = li;
     /* The run's arrival at this layer paces the copies kLead layers on. */
     RAD_TRY(rad_event_record(gate_[li % kGates], s));
     gate_li_[li % kGates] = li;
@@ -445,9 +488,14 @@ int FileStager::init(const Program& prog, const Plan& plan, Mover* mover,
         return RAD_E_STATE;
     }
     first_of_.assign(prog.ops.size(), -1);
-    for (size_t i = 0; i < layers_.size(); ++i)
+    span_of_.assign(prog.ops.size(), -1);
+    for (size_t i = 0; i < layers_.size(); ++i) {
         if ((size_t)layers_[i].first_op < first_of_.size())
             first_of_[(size_t)layers_[i].first_op] = (int32_t)i;
+        for (int32_t op = std::max<int32_t>(layers_[i].first_op, 0);
+             op <= layers_[i].last_op && (size_t)op < span_of_.size(); ++op)
+            span_of_[(size_t)op] = (int32_t)i;
+    }
     mover_ = mover;
     if (wide) {
         std::vector<int32_t> more;
@@ -471,10 +519,12 @@ bool FileStager::begin_pass(const RadBatch* b) {
     if (!armed_) return false;
     holds_[0] = holds_[1] = -1;
     cur_ = -1;
+    cur_entry_ = RAD_NULL_HANDLE;
     first_op_ = true;
     pass_kind_ = b->draft_pass;
     last_issued_ = -1;
     whole_ = whole_rows_ > 0 && b->n_tok >= whole_rows_;
+    deposit_ = !(b->phase == RAD_PHASE_PREFILL && b->n_tok > 0);
     return true;
 }
 
@@ -526,7 +576,7 @@ int FileStager::start(int32_t li, RadStream s, bool* resync) {
     holds_[b] = li;
     *resync = true;
     RAD_TRY(mover_->stage_file_units(L.units, buf_[b], cap_, free_rec_[b] ? free_[b] : nullptr,
-                                     done_[b], &rd_[b], ecnt, n_expert, protect, 3));
+                                     done_[b], &rd_[b], ecnt, n_expert, protect, 3, deposit_));
     pending_[b] = rd_[b].copied;
     return RAD_OK;
 }
@@ -551,9 +601,13 @@ int FileStager::top_up(int32_t li, RadStream s, bool* resync) {
                                  cur_ >= 0 ? layers_[(size_t)cur_].layer : -1 };
     *resync = true;
     const int rc = mover_->stage_file_units(again_, buf_[b], cap_, nullptr, done_[b], &rd_[b],
-                                            ecnt, n_expert, protect, 3);
+                                            ecnt, n_expert, protect, 3, deposit_);
+    if (rc < 0) {
+        rd_[b].skipped.swap(again_);
+        again_.clear();
+        return rc;
+    }
     again_.clear();
-    RAD_TRY(rc);
     if (rd_[b].copied) pending_[b] = true;
     return wait(b, s);
 }
@@ -598,8 +652,13 @@ int FileStager::before_op(rad_op h, RadStream s, bool* resync) {
     }
 
     if ((size_t)h >= first_of_.size()) return RAD_OK;
-    const int32_t li = first_of_[(size_t)h];
-    if (li < 0) return RAD_OK;
+    int32_t li = first_of_[(size_t)h];
+    if (li < 0) {
+        const int32_t sl = span_of_[(size_t)h];
+        if (sl < 0) return RAD_OK;
+        if (sl == cur_) return h == cur_entry_ ? top_up(sl, s, resync) : RAD_OK;
+        li = sl;
+    }
     if (li == cur_) return top_up(li, s, resync);
 
     /* Entering layer `li`: the layer before is behind every op issued so far on this stream. */
@@ -610,6 +669,7 @@ int FileStager::before_op(rad_op h, RadStream s, bool* resync) {
     if (holds_[li & 1] != li) RAD_TRY(start(li, s, resync));
     RAD_TRY(wait(li & 1, s));
     cur_ = li;
+    cur_entry_ = h;
 
     const int32_t next = li + 1;
     if ((size_t)next < layers_.size() && will_issue(next) && !counted(next))
@@ -625,6 +685,192 @@ int FileStager::end_pass(RadStream s) {
     for (int b = 0; b < 2; ++b)
         if (holds_[b] >= 0) {
             const int r = finish(b, s);
+            if (r < 0 && rc >= 0) rc = r;
+        }
+    cur_ = -1;
+    return rc;
+}
+
+/* ================================================================== the layer stager */
+LayerStager::~LayerStager() {
+    for (int b = 0; b < 2; ++b) {
+        if (done_[b]) rad_event_destroy(done_[b]);
+        if (free_[b]) rad_event_destroy(free_[b]);
+    }
+}
+
+int LayerStager::init(const Program& prog, const Plan& plan, Mover* mover) {
+    layers_.clear();
+    first_of_.clear();
+    last_of_.clear();
+    if (!mover) return RAD_OK;
+
+    size_t c = 0;
+    layers_ = routed_layers(
+        plan,
+        [](const MoveUnit& mu) {
+            return mu.site == Site::DeviceStaged && mu.expert < 0 && mu.layer >= 0;
+        },
+        &c);
+    if (c > 0) {
+        RAD_ERR("layer stager: dense layers %d and %d are read by interleaved ops (%d..%d and "
+                "%d..%d)",
+                layers_[c - 1].layer, layers_[c].layer, layers_[c - 1].first_op,
+                layers_[c - 1].last_op, layers_[c].first_op, layers_[c].last_op);
+        layers_.clear();
+        return RAD_E_UNSUPPORTED;
+    }
+    if (layers_.empty()) return RAD_OK;
+
+    first_of_.assign(prog.ops.size(), -1);
+    last_of_.assign(prog.ops.size(), -1);
+    for (size_t i = 0; i < layers_.size(); ++i) {
+        if ((size_t)layers_[i].first_op < first_of_.size())
+            first_of_[(size_t)layers_[i].first_op] = (int32_t)i;
+        if ((size_t)layers_[i].last_op < last_of_.size())
+            last_of_[(size_t)layers_[i].last_op] = (int32_t)i;
+    }
+
+    for (const Layer& L : layers_) {
+        for (int32_t u : L.units) {
+            const int32_t klass = plan.units[(size_t)u].slab_class;
+            if (klass >= 0) {
+                const int rc = mover->reserve_layer_stage(klass);
+                if (rc < 0) {
+                    layers_.clear();
+                    return rc;
+                }
+            }
+        }
+    }
+
+    for (int b = 0; b < 2; ++b)
+        if ((!done_[b] && rad_event_create_local(&done_[b]) < 0) ||
+            (!free_[b] && rad_event_create_local(&free_[b]) < 0)) {
+            layers_.clear();
+            return RAD_E_DEVICE;
+        }
+    mover_ = mover;
+    pass_uses_.clear();
+    return RAD_OK;
+}
+
+bool LayerStager::begin_pass(const RadBatch* b) {
+    armed_ = enabled() && b != nullptr;
+    if (!armed_) return false;
+    holds_[0] = holds_[1] = -1;
+    pending_[0] = pending_[1] = false;
+    read_[0] = read_[1] = false;
+    staged_[0].clear();
+    staged_[1].clear();
+    cur_ = -1;
+    first_op_ = true;
+    hit_ = false;
+    pass_key_ = ((uint64_t)(uint32_t)b->gen << 32) | (uint32_t)b->draft_pass;
+    const auto it = pass_uses_.find(pass_key_);
+    may_use_ = it == pass_uses_.end() ? true : it->second;
+    return true;
+}
+
+int LayerStager::start(int32_t li, bool* resync) {
+    const int b = li & 1;
+    if (holds_[b] >= 0) return RAD_E_STATE;
+    const Layer& L = layers_[(size_t)li];
+    RadEvent after = free_rec_[b] ? free_[b] : nullptr;
+    for (int32_t u : L.units) {
+        const int rc = mover_->stage_layer_unit(u, b, after, done_[b]);
+        if (rc < 0) {
+            if (!staged_[b].empty()) {
+                for (int32_t done_u : staged_[b]) mover_->republish(done_u);
+                staged_[b].clear();
+                if (resync) *resync = true;
+            }
+            return rc;
+        }
+        after = nullptr;
+        staged_[b].push_back(u);
+    }
+    holds_[b] = li;
+    pending_[b] = !L.units.empty();
+    read_[b] = false;
+    if (resync) *resync = true;
+    return RAD_OK;
+}
+
+int LayerStager::release_slot(int b, RadStream s, bool* resync) {
+    if (holds_[b] < 0) return RAD_OK;
+    if (pending_[b]) {
+        RAD_TRY(rad_event_wait(s, done_[b]));
+        pending_[b] = false;
+    }
+    if (!read_[b]) {
+        RAD_TRY(rad_event_record(free_[b], s));
+        free_rec_[b] = true;
+    }
+    read_[b] = false;
+    for (int32_t u : staged_[b]) mover_->republish(u);
+    staged_[b].clear();
+    holds_[b] = -1;
+    if (resync) *resync = true;
+    return RAD_OK;
+}
+
+int LayerStager::before_op(rad_op h, RadStream s, bool* resync) {
+    *resync = false;
+    if (first_op_) {
+        first_op_ = false;
+        if (may_use_) {
+            const auto it = std::lower_bound(
+                layers_.begin(), layers_.end(), (int32_t)h,
+                [](const Layer& L, int32_t op) { return L.first_op < op; });
+            if (it != layers_.end())
+                RAD_TRY(start((int32_t)(it - layers_.begin()), resync));
+        }
+    }
+
+    if ((size_t)h >= first_of_.size()) return RAD_OK;
+    const int32_t li = first_of_[(size_t)h];
+    if (li < 0) return RAD_OK;
+    hit_ = true;
+    if (li == cur_) return RAD_OK;
+
+    for (int b = 0; b < 2; ++b)
+        if (holds_[b] >= 0 && holds_[b] != li)
+            RAD_TRY(release_slot(b, s, resync));
+
+    const int b = li & 1;
+    if (holds_[b] != li) RAD_TRY(start(li, resync));
+    if (pending_[b]) {
+        RAD_TRY(rad_event_wait(s, done_[b]));
+        pending_[b] = false;
+    }
+    cur_ = li;
+
+    const int32_t next = li + 1;
+    if ((size_t)next < layers_.size()) RAD_TRY(start(next, resync));
+    return RAD_OK;
+}
+
+int LayerStager::after_op(rad_op h, RadStream s) {
+    if ((size_t)h >= last_of_.size()) return RAD_OK;
+    const int32_t li = last_of_[(size_t)h];
+    if (li < 0) return RAD_OK;
+    const int b = li & 1;
+    if (holds_[b] != li) return RAD_OK;
+    RAD_TRY(rad_event_record(free_[b], s));
+    free_rec_[b] = true;
+    read_[b] = true;
+    return RAD_OK;
+}
+
+int LayerStager::end_pass(RadStream s) {
+    if (!armed_) return RAD_OK;
+    armed_ = false;
+    pass_uses_[pass_key_] = hit_;
+    int rc = RAD_OK;
+    for (int b = 0; b < 2; ++b)
+        if (holds_[b] >= 0) {
+            const int r = release_slot(b, s, nullptr);
             if (r < 0 && rc >= 0) rc = r;
         }
     cur_ = -1;

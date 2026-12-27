@@ -35,6 +35,17 @@ int64_t pread_some(int fd, void* dst, int64_t bytes, int64_t off) {
     return done;
 }
 
+/* One pread of an aligned extent, retried only for EINTR. A short transfer is returned as-is:
+ * the caller knows how many bytes it actually needs, and a second pread from an unaligned offset
+ * past EOF would be rejected by O_DIRECT. */
+static int64_t pread_block(int fd, void* dst, int64_t bytes, int64_t off) {
+    for (;;) {
+        const ssize_t r = ::pread(fd, dst, (size_t)bytes, (off_t)off);
+        if (r < 0 && errno == EINTR) continue;
+        return r < 0 ? (int64_t)RAD_E_IO : r;
+    }
+}
+
 /* Fill `bytes` exactly. A short pread inside the file is a torn read, not a smaller one: end of
  * file inside a range the caller said was there is an error. */
 int pread_exact(int fd, void* dst, int64_t bytes, int64_t off) {
@@ -42,6 +53,10 @@ int pread_exact(int fd, void* dst, int64_t bytes, int64_t off) {
     if (got < 0) return (int)got;
     if (got != bytes) return RAD_E_IO;
     dio_progress.fetch_add((uint64_t)bytes, std::memory_order_relaxed);
+    const int o = rad::engine_owner();
+    if (o > 0)
+        dio_progress_owner[(unsigned)o % kDioOwnerSlots].fetch_add((uint64_t)bytes,
+                                                                   std::memory_order_relaxed);
     return RAD_OK;
 }
 
@@ -68,15 +83,17 @@ int DirectFile::open(const char* path, int flags) {
     close();
 
     const bool want_write = (flags & RAD_DIO_WRITE) != 0;
+    const bool want_direct = (flags & RAD_DIO_BUFFERED) == 0;
     /* O_RDWR whenever writing: a partial-block write reads the block first (see write_at). */
-    int oflags = want_write ? O_RDWR : O_RDONLY;
-    if (flags & RAD_DIO_CREATE) oflags |= O_CREAT;
-    if (flags & RAD_DIO_TRUNC)  oflags |= O_TRUNC;
+    int oflags = (want_write ? O_RDWR : O_RDONLY) | O_CLOEXEC;
+    if (flags & RAD_DIO_CREATE)   oflags |= O_CREAT;
+    if (flags & RAD_DIO_TRUNC)    oflags |= O_TRUNC;
+    if (flags & RAD_DIO_NOFOLLOW) oflags |= O_NOFOLLOW;
 
-    fd_ = ::open(path, oflags | O_DIRECT, 0600);
-    direct_ = fd_ >= 0;
+    fd_ = ::open(path, want_direct ? (oflags | O_DIRECT) : oflags, 0600);
+    direct_ = want_direct && fd_ >= 0;
 
-    if (fd_ < 0 && (errno == EINVAL || errno == ENOTSUP || errno == EOPNOTSUPP)) {
+    if (want_direct && fd_ < 0 && (errno == EINVAL || errno == ENOTSUP || errno == EOPNOTSUPP)) {
         /* tmpfs and some network mounts refuse O_DIRECT outright. */
         if (flags & RAD_DIO_ALLOW_BUFFERED) {
             fd_ = ::open(path, oflags, 0600);
@@ -98,6 +115,41 @@ int DirectFile::open(const char* path, int flags) {
     return RAD_OK;
 }
 
+int DirectFile::open_named(const char* path, int flags) {
+    if (!path || !*path) return RAD_E_INVAL;
+    close();
+
+    const int base = O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC;
+    const bool want_direct = (flags & RAD_DIO_BUFFERED) == 0;
+    fd_ = ::open(path, want_direct ? (base | O_DIRECT) : base, 0600);
+    direct_ = want_direct && fd_ >= 0;
+
+    if (want_direct && fd_ < 0 &&
+        (errno == EINVAL || errno == ENOTSUP || errno == EOPNOTSUPP)) {
+        const int err = errno;
+        /* Some filesystems (e.g. tmpfs) create the inode before rejecting O_DIRECT. */
+        ::unlink(path);
+        if (flags & RAD_DIO_ALLOW_BUFFERED) {
+            fd_ = ::open(path, base, 0600);
+            if (fd_ >= 0)
+                RAD_WARN("directio: %s does not support O_DIRECT; opened buffered. Checkpoint I/O "
+                         "will go through the page cache.", path);
+        } else {
+            RAD_ERR("directio: cannot create %s with O_DIRECT: %s. The checkpoint directory must "
+                    "be on a filesystem that supports O_DIRECT.", path, std::strerror(err));
+            errno = err;
+            return RAD_E_IO;
+        }
+    }
+    if (fd_ < 0) {
+        const int err = errno;
+        if (err != EEXIST) RAD_ERR("directio: cannot create %s: %s", path, std::strerror(err));
+        errno = err;
+        return RAD_E_IO;
+    }
+    return RAD_OK;
+}
+
 void DirectFile::close() {
     if (fd_ >= 0) ::close(fd_);
     fd_ = -1;
@@ -112,6 +164,18 @@ int64_t DirectFile::size() const {
     struct stat st{};
     if (::fstat(fd_, &st) != 0) return -1;
     return (int64_t)st.st_size;
+}
+
+bool DirectFile::is_owned_regular(uint64_t* dev, uint64_t* ino) const {
+    if (fd_ < 0) return false;
+    struct stat st{};
+    if (::fstat(fd_, &st) != 0) return false;
+    if (!S_ISREG(st.st_mode)) return false;
+    if (st.st_uid != ::geteuid()) return false;
+    if ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0) return false;
+    if (dev) *dev = (uint64_t)st.st_dev;
+    if (ino) *ino = (uint64_t)st.st_ino;
+    return true;
 }
 
 int DirectFile::bounce_ready() {
@@ -132,6 +196,7 @@ int DirectFile::read_at(void* dst, int64_t off, int64_t bytes) {
     if (bytes == 0) return RAD_OK;
 
     const int64_t A = alignment();
+    if (off > INT64_MAX - A || bytes > INT64_MAX - off - A) return RAD_E_INVAL;
     const bool aligned = (off % A) == 0 && (bytes % A) == 0 &&
                          ((uintptr_t)dst % (uintptr_t)A) == 0;
 
@@ -152,7 +217,7 @@ int DirectFile::read_at(void* dst, int64_t off, int64_t bytes) {
         const int64_t e = std::min(off + bytes, base + span);
         if (e <= s) continue;
 
-        const int64_t got = pread_some(fd_, bounce_, span, base);
+        const int64_t got = pread_block(fd_, bounce_, span, base);
         if (got < 0) return (int)got;
         /* A short read is fine only if it still covers the requested slice. */
         if (got < e - base) return RAD_E_IO;
@@ -165,10 +230,11 @@ int DirectFile::read_covering(void* dst, int64_t off, int64_t bytes, int64_t nee
     if (fd_ < 0) return RAD_E_STATE;
     if (!dst || off < 0 || bytes < 0 || need < 0 || need > bytes) return RAD_E_INVAL;
     const int64_t A = alignment();
+    if (off > INT64_MAX - A || bytes > INT64_MAX - off - A) return RAD_E_INVAL;
     const bool aligned = (off % A) == 0 && (bytes % A) == 0 &&
                          ((uintptr_t)dst % (uintptr_t)A) == 0;
     if (!aligned) return read_at(dst, off, need);
-    const int64_t got = pread_some(fd_, dst, bytes, off);
+    const int64_t got = pread_block(fd_, dst, bytes, off);
     if (got < 0) return (int)got;
     return got >= need ? RAD_OK : RAD_E_IO;
 }
@@ -182,6 +248,7 @@ int DirectFile::write_at(const void* src, int64_t off, int64_t bytes) {
     if (bytes == 0) return RAD_OK;
 
     const int64_t A = alignment();
+    if (off > INT64_MAX - A || bytes > INT64_MAX - off - A) return RAD_E_INVAL;
     const bool aligned = (off % A) == 0 && (bytes % A) == 0 &&
                          ((uintptr_t)src % (uintptr_t)A) == 0;
     if (aligned) return pwrite_exact(fd_, src, bytes, off);
@@ -196,7 +263,7 @@ int DirectFile::write_at(const void* src, int64_t off, int64_t bytes) {
         const int64_t span = std::min(bounce_bytes_, hi - base);
         /* Read-modify-write the whole chunk, including fully covered interior blocks. The extra
          * reads are deliberate: this path is for correctness at boundaries, not throughput. */
-        const int64_t got = pread_some(fd_, bounce_, span, base);
+        const int64_t got = pread_block(fd_, bounce_, span, base);
         if (got < 0) return (int)got;
         if (got < span) std::memset(bounce_ + got, 0, (size_t)(span - got));
 

@@ -5,7 +5,8 @@
  * converted it, so the same delta arrives under several spellings:
  *
  *   LoRA     `<m>.lora_down.weight` / `<m>.lora_up.weight` (+ `<m>.alpha`): kohya, ComfyUI;
- *            `<m>.lora_A[.default].weight` / `<m>.lora_B[...]` (+ `.alpha`): PEFT, diffusers, ai-toolkit;
+ *            `<m>.lora_A[[.default].weight]` / `<m>.lora_B[...]` (+ `.alpha`): PEFT, diffusers,
+ *            ai-toolkit, MOSS-Image's edit adapters;
  *            `<m>.lora.down.weight` / `<m>.lora.up.weight`; `<m>.lora_linear_layer.down/up.weight`.
  *            delta = alpha / rank * up @ down; no alpha is a scale of 1. A convolution's down is
  *            [rank, cin, kh, kw] and its up [cout, rank, 1, 1], read as the flattened matrices.
@@ -33,7 +34,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <regex>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -92,6 +92,9 @@ struct Delta {
     std::function<void(const float* X, int64_t l, float* Y)> apply, apply_t;
 };
 
+/* The most rank a module's delta can have (Delta::rank_bound), from its tensors' shapes alone. */
+int64_t rank_bound(const FileModule& m);
+
 /* The delta of one module at strength `w`. RAD_E_SHAPE / RAD_E_DTYPE / RAD_E_FORMAT name the
  * tensor. */
 int module_delta(const FileModule& m, double w, Delta* out, std::string* err);
@@ -135,9 +138,8 @@ private:
     };
     struct Alias {
         size_t root;
-        std::string from, to;
+        std::string from, to, kohya;
         int64_t from_lo, from_hi, to_lo;
-        std::regex dotted, kohya;
     };
     bool lookup(const Root& r, const std::string& rel, bool kohya, std::vector<Target>* out,
                 std::string* why) const;
@@ -173,6 +175,7 @@ int compose_biases(const KeyMap& km, const std::vector<Strength>& ads,
 struct ComposeReport {
     int64_t modules = 0;             /* checkpoint modules the slot carries */
     int64_t exact = 0;               /* ... held exactly */
+    bool    scale_separable = false; /* true: pure LoRA, exact side-by-side (sum(r) <= max_rank) */
     double  worst_kept = 1.0;        /* lowest kept energy among the truncated */
     std::string worst_module;
     std::string over_rank; // First module whose structural rank bound exceeds the slot rank.
@@ -185,9 +188,14 @@ struct ComposeReport {
 struct Composite {
     int64_t rows = 0, K = 0, r = 0;
     std::vector<float> B, A;
+    std::vector<int16_t> rank_adapter;   /* [r]: adapter index when composed side-by-side */
     StTensor tA, tB;
     std::vector<StTensor> tPieces;   /* B's row ranges, one per piece of the module */
 };
+
+/* Fast pre-check (no tensor math): true when every placed module across `ads` is pure low-rank
+ * LoRA and the sum of ranks landing on every checkpoint module fits within `max_rank`. */
+bool can_separate_scales(const KeyMap& km, const std::vector<Strength>& ads, int max_rank);
 
 /* The sum of the adapters' deltas per checkpoint module, at most `max_rank` each. Unplaced
  * modules are reported, not refused, as UIs do. RAD_E_SHAPE when a module's shape disagrees with

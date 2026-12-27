@@ -9,6 +9,7 @@ using namespace sched_fake;
 #include "gen/gen.h"
 
 #include <cmath>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -86,6 +87,99 @@ TEST(the_schedule_is_diffusers_flow_match_euler) {
     CHECK(close_to(gen::schedule(d, {}, 5, 999), diffusers_sigmas(d, 5, 999), 2e-6));
     /* 0 steps is the model's default. */
     CHECK_EQ(gen::schedule(d, {}, 0, 64).size(), (size_t)d.default_steps + 1);
+}
+
+/* FLUX.2's mu comes from the token count and the step count together (diffusers'
+ * compute_empirical_mu); the values are that function's, and its pipeline's sigmas. */
+TEST(the_empirical_mu_schedule_is_diffusers_flux2) {
+    CHECK_NEAR(gen::empirical_mu(4096, 4), 2.2911798941, 1e-9);
+    CHECK_NEAR(gen::empirical_mu(4096, 50), 2.0233511571, 1e-9);
+    CHECK_NEAR(gen::empirical_mu(1024, 28), 1.8591765772, 1e-9);
+    CHECK_NEAR(gen::empirical_mu(4300, 10), 2.2740714253, 1e-9);
+    /* Past 4300 tokens the step count drops out. */
+    CHECK_NEAR(gen::empirical_mu(4301, 10), 1.1846969300, 1e-9);
+    CHECK_NEAR(gen::empirical_mu(8192, 4), 1.8433265000, 1e-9);
+    RadGeneratorDecl d = decl_base();
+    d.dyn_shift = 1; d.shift_exp = 1; d.shift_terminal = 0; d.sigma_lower = 0;
+    d.base_shift = 0.5; d.max_shift = 1.15; d.base_seq = 256; d.max_seq = 4096;
+    d.shift_empirical_mu = 1;
+    CHECK(close_to(gen::schedule(d, {}, 4, 4096),
+                   { 1.0, 0.96738399, 0.90814392, 0.76719996, 0.0 }, 2e-6));
+    const std::vector<float> s = gen::schedule(d, {}, 50, 4096);
+    REQUIRE_EQ(s.size(), (size_t)51);
+    CHECK_NEAR(s[1], 0.99730906, 2e-6);
+    CHECK_NEAR(s[3], 0.99163158, 2e-6);
+    CHECK_NEAR(s[49], 0.13371896, 2e-6);
+}
+
+/* With a t stride the k-th reference sits at t = stride (1 + k) and l = 0, and every text row,
+ * padding included, carries its own index on l: FLUX.2's position ids. */
+TEST(references_on_the_t_axis_are_flux2_position_ids) {
+    gen::Branch b;
+    b.tokens.assign(5, 7);
+    gen::Layout lay;
+    std::string why;
+    REQUIRE_EQ(gen::build_joint_layout(
+                   b, { .pad_multiple = 8, .hw_scale = 1.0, .text_l = true, .ref_t_stride = 10.0 },
+                   { { 2, 3 }, { 1, 2 } }, &lay, &why),
+               (int)RAD_OK);
+    REQUIRE_EQ(lay.rows, (int64_t)16);
+    CHECK_EQ(lay.n_pad, (int32_t)3);
+    auto at = [&](int plane, int64_t row) { return lay.rope_f[(size_t)(plane * lay.rows + row)]; };
+    for (int64_t i = 0; i < 8; ++i) {
+        CHECK_EQ(at(0, i), 0.0f);
+        CHECK_EQ(at(3, i), (float)i);
+    }
+    for (int64_t i = 0; i < 6; ++i) {
+        CHECK_EQ(at(0, 8 + i), 10.0f);
+        CHECK_EQ(at(1, 8 + i), (float)(i / 3));
+        CHECK_EQ(at(2, 8 + i), (float)(i % 3));
+        CHECK_EQ(at(3, 8 + i), 0.0f);
+    }
+    for (int64_t i = 0; i < 2; ++i) {
+        CHECK_EQ(at(0, 14 + i), 20.0f);
+        CHECK_EQ(at(2, 14 + i), (float)i);
+        CHECK_EQ(at(3, 14 + i), 0.0f);
+    }
+}
+
+/* A declared lower bound replaces 1/n as the end of the unshifted linspace. MOSSImageScheduler's
+ * table is linspace(1, shift / (train_steps + shift - 1), n) through the static shift, so its last
+ * sigma before the closing 0 is the same at every step count (25/1024 at shift 5 over 1000
+ * training steps), where the default's is shift / (n + shift - 1): 5/12 at 8 steps, which leaves
+ * 42% of the noise in the picture. 0 is the default, and one step is sigma 1 either way. */
+TEST(a_declared_lower_bound_ends_the_schedule_at_every_step_count) {
+    RadGeneratorDecl d = decl_base();
+    d.dyn_shift = 0; d.shift_terminal = 0; d.shift = 5.0;
+    d.sigma_lower = 5.0 / 1004.0;
+    for (int n : { 2, 8, 20, 50 }) {
+        std::vector<double> want;
+        for (int i = 0; i < n; ++i) {
+            const double v = 1.0 + (d.sigma_lower - 1.0) * i / (n - 1);
+            want.push_back(d.shift * v / (1.0 + (d.shift - 1.0) * v));
+        }
+        want.push_back(0.0);
+        const std::vector<float> s = gen::schedule(d, {}, n, 1024);
+        REQUIRE_EQ(s.size(), (size_t)n + 1);
+        CHECK(close_to(s, want, 2e-6));
+        CHECK_EQ(s[0], 1.0f);
+        CHECK_NEAR(s[(size_t)n - 1], 25.0 / 1024.0, 2e-6);
+        CHECK_EQ(s.back(), 0.0f);
+        for (size_t i = 1; i < s.size(); ++i) CHECK(s[i] < s[i - 1]);
+    }
+    const std::vector<float> one = gen::schedule(d, {}, 1, 1024);
+    REQUIRE_EQ(one.size(), (size_t)2);
+    CHECK_EQ(one[0], 1.0f);
+    /* The bound is applied before the shift, whichever shift that is. */
+    d.dyn_shift = 1; d.shift_exp = 1;
+    d.base_shift = 0.5; d.max_shift = 0.9; d.base_seq = 256; d.max_seq = 8192;
+    const double m = (0.9 - 0.5) / (8192 - 256), e = std::exp(1024 * m + 0.5 - 256 * m);
+    CHECK_NEAR(gen::schedule(d, {}, 8, 1024)[7], e / (e + (1004.0 / 5.0 - 1.0)), 2e-6);
+    /* Unset, the bound is diffusers' 1/n. */
+    d.dyn_shift = 0; d.sigma_lower = 0;
+    const std::vector<float> stock = gen::schedule(d, {}, 8, 1024);
+    CHECK(close_to(stock, diffusers_sigmas(d, 8, 1024), 2e-6));
+    CHECK_NEAR(stock[7], 5.0 / 12.0, 2e-6);
 }
 
 /* A schedule off a table of timesteps is ComfyUI's `simple` scheduler over its discrete flow
@@ -257,6 +351,20 @@ TEST(a_discrete_step_carries_its_sampler_and_each_entrys_geometry) {
     r2->pos.tokens.assign(77, 5);
     r2->ticket = std::make_shared<gen::Ticket>();
     CHECK_EQ(drv2.submit(std::move(r2), &why), (int)RAD_E_INVAL);
+    /* So is `beta`, a flow-matching schedule a discrete table has no case for: taking it would
+     * fall through to schedule_discrete's `normal` and render a normal-schedule image the caller
+     * did not ask for. */
+    d.samplers = (1u << RAD_GEN_SAMPLER_COUNT) - 1;
+    gen::Driver drv3;
+    REQUIRE_EQ(drv3.init(prog, nullptr, { gen::Driver::RankIO{} }), (int)RAD_OK);
+    auto r3 = std::make_unique<gen::Request>();
+    r3->width = 64;
+    r3->height = 32;
+    r3->sampler = RAD_GEN_SAMPLER_EULER;
+    r3->scheduler = RAD_GEN_SCHED_BETA;
+    r3->pos.tokens.assign(77, 5);
+    r3->ticket = std::make_shared<gen::Ticket>();
+    CHECK_EQ(drv3.submit(std::move(r3), &why), (int)RAD_E_INVAL);
 }
 
 /* ================================================================== the sequence */
@@ -351,6 +459,7 @@ struct GenFixture {
         prog.ctx.max_tok = max_tok;
         prog.ctx.max_seqs = 8;
         prog.kv_groups.emplace_back();
+        prog.kv_groups[0].block_size = 16;
         KVGroupInfo g;
         g.name = "cond";
         g.decl.kind = RAD_KV_FULL;
@@ -418,6 +527,25 @@ TEST(the_generator_refuses_a_request_that_can_never_run_by_field) {
     refused(std::move(inp), "the mask's picture is not at the size being made");
     CHECK_OK(f.drv.submit(f.req(512, 512), &why));
     CHECK_EQ(f.drv.queued(), (int64_t)1);
+}
+
+/* The reference pictures a request brings are what its context holds, as Qwen-Image 2.1 sizes them
+ * (1024 x 1024 at most, 4569 rows each with slack): unguided, one branch takes both --max-model-len
+ * sequences of the cache, so 8192 holds 3 and 20480 holds 8 of the 10 declared; guided, each of
+ * two branches holds one. The joint layout keeps no cache and its declared count stands. */
+TEST(an_image_models_reference_count_is_what_its_context_holds) {
+    RadGeneratorDecl d = decl_base();
+    d.max_refs = 10;
+    d.ref_area = 1024 * 1024;
+    d.default_cfg = 1.0;
+    CHECK_EQ(gen::refs_within(d, 8192), (int64_t)3);
+    CHECK_EQ(gen::refs_within(d, 20480), (int64_t)8);
+    CHECK_EQ(gen::refs_within(d, 65536), (int64_t)10);
+    d.default_cfg = 4.0;
+    CHECK_EQ(gen::refs_within(d, 8192), (int64_t)1);
+    CHECK_EQ(gen::refs_within(d, 20480), (int64_t)4);
+    d.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+    CHECK_EQ(gen::refs_within(d, 8192), (int64_t)10);
 }
 
 /* A request's passes in order: its conditioning, then denoise steps over both images at once, a
@@ -496,6 +624,118 @@ TEST(the_generator_admits_in_order_and_shutdown_answers_every_ticket) {
     }
     CHECK_EQ(f.drv.submit(f.req(64, 64), &why), (int)RAD_E_UNSUPPORTED);
     CHECK(f.drv.next(1) == nullptr);
+}
+
+/* A request whose conditioning the KV cache cannot hold with nothing else running is refused as
+ * a request this deployment cannot serve (RAD_E_INVAL, which the server answers with a 400): here
+ * each guidance branch (4 rows and 1, one 16-token block each) fits the empty 1-block cache, but
+ * not both at once. */
+TEST(the_generator_refuses_a_request_the_idle_kv_cache_cannot_hold) {
+    GenFixture f;
+    f.build(/*max_tok=*/2048, /*kv_blocks=*/1);
+    CHECK_OK(f.start());
+    std::string why;
+    auto r = f.req(64, 64);
+    r->has_neg = true;
+    r->neg.tokens = { 1 };
+    auto t = r->ticket;
+    CHECK_OK(f.drv.submit(std::move(r), &why));
+    CHECK(f.drv.next(0) == nullptr);
+    CHECK(t->finished());
+    CHECK_EQ(t->status(), (int)RAD_E_INVAL);
+    CHECK(has(t->why(), "the KV cache cannot hold this prompt"));
+}
+
+/* A higher `priority` goes ahead of the requests waiting before it, as in the chat scheduler's
+ * waiting queue, but never ahead of one already admitted: C, at priority 1, takes the lane B (two
+ * images, priority 0) waits behind A for. */
+TEST(the_generator_admits_a_higher_priority_ahead_of_the_waiting_ones) {
+    GenFixture f;
+    f.build();
+    CHECK_OK(f.start());
+    std::string why;
+    CHECK_OK(f.drv.submit(f.req(64, 64, 3), &why));
+    CHECK(f.drv.next(0) != nullptr);                  /* A holds 3 of 4 lanes */
+    auto b = f.req(64, 64, 2), c = f.req(64, 64, 1);
+    c->priority = 1;
+    CHECK_OK(f.drv.submit(std::move(b), &why));
+    CHECK_OK(f.drv.submit(std::move(c), &why));
+    CHECK_OK(f.drv.done());
+    CHECK(f.drv.next(1) != nullptr);
+    CHECK_EQ(f.drv.running(), (int64_t)2);            /* A and C */
+    CHECK_EQ(f.drv.queued(), (int64_t)1);             /* B */
+}
+
+/* `max_text_tokens` cuts the prompt after the dropped prefix, as a tokenizer's truncation does,
+ * and `pad_positions` gives each padding token its own index in place of position 1. */
+TEST(a_long_prompt_is_cut_and_its_padding_sits_at_its_own_positions) {
+    for (int own : { 0, 1 }) {
+        Program prog;
+        prog.generator = decl_base();
+        RadGeneratorDecl& d = prog.generator;
+        d.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+        d.cond_rows = 64;
+        d.pad_multiple = 8;
+        d.pad_token = 99;
+        d.rope_hw_scale = 1.0;
+        d.rope_text_l = 1;
+        d.max_text_tokens = 4;
+        d.pad_positions = own;
+        prog.ctx.max_tok = 2048;
+        prog.ctx.max_seqs = 8;
+        prog.kv_groups.emplace_back();
+        gen::Driver drv;
+        REQUIRE_EQ(drv.init(prog, nullptr, { gen::Driver::RankIO{} }), (int)RAD_OK);
+        auto r = std::make_unique<gen::Request>();
+        r->width = 64;
+        r->height = 32;
+        r->n = 1;
+        r->pos.tokens = { 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+        r->pos.n_drop = 1;
+        r->ticket = std::make_shared<gen::Ticket>();
+        std::string why;
+        REQUIRE_EQ(drv.submit(std::move(r), &why), (int)RAD_OK);
+        const RadBatch* b = drv.next(0);
+        REQUIRE(b != nullptr);
+        REQUIRE_EQ(b->gen, (int32_t)RAD_GEN_PASS_COND);
+        CHECK_EQ(b->gen_b->valid_cu[1], (int32_t)5);      /* the dropped token and four more */
+        REQUIRE_EQ(b->n_tok, (int64_t)9);                 /* and four padding */
+        CHECK_EQ(b->token_ids[4], (int32_t)5);
+        CHECK_EQ(b->token_ids[5], (int32_t)99);
+        CHECK_EQ(b->positions[4], (int32_t)4);
+        for (int i = 5; i < 9; ++i) CHECK_EQ(b->positions[i], (int32_t)(own ? i : 1));
+        CHECK_OK(drv.done());
+    }
+}
+
+/* `text_rows` refuses a prompt longer than it after the dropped prefix, though `cond_rows` has room
+ * for it beside pictures the request does not carry. */
+TEST(a_prompt_past_text_rows_is_refused_not_cut) {
+    Program prog;
+    prog.generator = decl_base();
+    RadGeneratorDecl& d = prog.generator;
+    d.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+    d.cond_rows = 64;
+    d.text_rows = 4;
+    d.rope_hw_scale = 1.0;
+    prog.ctx.max_tok = 2048;
+    prog.ctx.max_seqs = 8;
+    prog.kv_groups.emplace_back();
+    gen::Driver drv;
+    REQUIRE_EQ(drv.init(prog, nullptr, { gen::Driver::RankIO{} }), (int)RAD_OK);
+    for (int n : { 5, 6 }) {
+        auto r = std::make_unique<gen::Request>();
+        r->width = 64;
+        r->height = 32;
+        r->n = 1;
+        for (int i = 0; i < n; ++i) r->pos.tokens.push_back(i + 1);
+        r->pos.n_drop = 1;
+        r->ticket = std::make_shared<gen::Ticket>();
+        std::string why;
+        const int st = drv.submit(std::move(r), &why);
+        CHECK_EQ(st == RAD_OK, n == 5);
+        if (n == 6) CHECK(why.find("at most 4") != std::string::npos);
+    }
 }
 
 /* The joint layout (RAD_GEN_LAYOUT_JOINT_STEP): no KV group; the conditioning's prompt padded to
@@ -713,6 +953,63 @@ TEST(conditioning_options_ride_in_the_cond_passes_the_generator_declared) {
 }
 
 
+/* A request with strength below 1 runs its steps over the end of a schedule of steps / strength
+ * (ComfyUI's denoise) and its first step starts from its picture (RAD_GEN_F_INIT); a fixed
+ * schedule runs its last strength part; a model without RAD_GEN_COND_INIT refuses it. */
+TEST(strength_starts_the_image_from_its_picture_partway_down_the_schedule) {
+    Program prog;
+    prog.generator = decl_base();
+    RadGeneratorDecl& d = prog.generator;
+    d.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+    d.cond_rows = 16;
+    d.pad_multiple = 16;
+    d.pad_token = 99;
+    d.cond_opts = RAD_GEN_COND_INPAINT;
+    prog.ctx.max_tok = 2048;
+    prog.ctx.max_seqs = 8;
+    prog.kv_groups.emplace_back();
+    auto mk = [](double strength) {
+        auto r = std::make_unique<gen::Request>();
+        r->width = 64;
+        r->height = 64;
+        r->steps = 4;
+        r->strength = strength;
+        r->pos.tokens = { 1, 2, 3 };
+        r->inpaint = true;
+        r->inp_src.w = 64;
+        r->inp_src.h = 64;
+        r->inp_src.bf16.assign((size_t)64 * 64 * 4, 0);
+        r->inp_mask.assign(16, 1.0f);
+        r->cond_opts = RAD_GEN_COND_INPAINT | RAD_GEN_COND_INIT;
+        r->ticket = std::make_shared<gen::Ticket>();
+        return r;
+    };
+    std::string why;
+    {
+        gen::Driver drv;
+        REQUIRE_EQ(drv.init(prog, nullptr, { gen::Driver::RankIO{} }), (int)RAD_OK);
+        CHECK_EQ(drv.submit(mk(0.5), &why), (int)RAD_E_INVAL);
+    }
+    d.cond_opts = RAD_GEN_COND_INPAINT | RAD_GEN_COND_INIT;
+    gen::Driver drv;
+    REQUIRE_EQ(drv.init(prog, nullptr, { gen::Driver::RankIO{} }), (int)RAD_OK);
+    CHECK_EQ(drv.submit(mk(0.0), &why), (int)RAD_E_INVAL);
+    REQUIRE_EQ(drv.submit(mk(0.5), &why), (int)RAD_OK);
+    REQUIRE(drv.next(0) != nullptr);
+    CHECK_OK(drv.done());
+    const float want[] = { 0.5f, 0.375f, 0.25f, 0.125f, 0.0f };
+    for (int step = 0; step < 4; ++step) {
+        const RadBatch* b = drv.next(1 + step);
+        REQUIRE(b != nullptr);
+        REQUIRE_EQ(b->gen, (int32_t)RAD_GEN_PASS_DENOISE);
+        CHECK_EQ(b->gen_b->sigma[0], want[step]);
+        CHECK_EQ(b->gen_b->sigma_next[0], want[step + 1]);
+        CHECK_EQ(b->gen_b->flags[0] & (RAD_GEN_F_FIRST | RAD_GEN_F_INIT),
+                 step ? 0 : (int32_t)(RAD_GEN_F_FIRST | RAD_GEN_F_INIT));
+        CHECK_OK(drv.done());
+    }
+}
+
 TEST(guidance_requires_enough_simultaneous_entries_at_submission) {
     for (const int entries : {1, 2}) {
         GenFixture f;
@@ -904,6 +1201,407 @@ TEST(registered_outfill_uses_comfyui_flux_schedule_and_zero_reference_timestep) 
     run(0, 64, eight);
     run(0, 96, eight);
     run(7, 64, seven);
+}
+
+TEST(qwen_edit_plus_relaxes_ref_bound_stages_enc_segs_and_avoids_double_shift) {
+    Program prog;
+    prog.generator = decl_base();
+    auto& d = prog.generator;
+    d.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+    d.slot_rows = 1;
+    d.max_tokens = 4096;          /* up to 1024x1024 output */
+    d.max_refs = 2;
+    d.ref_area = 1024 * 1024;
+    d.vit_ref_area = 384 * 384;
+    d.cond_rows = 8192;
+    d.rope_hw_scale = 1.0;
+    d.default_steps = 40;
+    d.shift = 1.0;
+    d.dyn_shift = 1;
+    d.shift_exp = 1;
+    d.base_shift = 0.5;
+    d.max_shift = 0.9;
+    d.base_seq = 256;
+    d.max_seq = 8192;
+    d.shift_terminal = 0.02;
+    d.cfg_original = 0;
+    d.default_cfg = 4.0;
+    d.pixel_channels = 3;
+    prog.gen_str.tmpl_text = "P{prompt}";
+    prog.gen_str.tmpl_edit = "PE{images}{prompt}";
+    prog.gen_str.tmpl_image = "Picture {n}: {image}";
+    prog.gen_str.tmpl_image_sep = "";
+    prog.gen_str.drop_prefix = "P";
+    prog.gen_str.drop_prefix_edit = "PE";
+    prog.gen_str.default_negative = " ";
+    prog.ctx.max_tok = 16384;
+    prog.ctx.max_seqs = 2;
+    prog.ctx.max_enc_patches = 32;
+    prog.encoder.modalities = RAD_MM_IMAGE;
+    prog.encoder.patch_dim = 1;
+
+    gen::Driver drv;
+    REQUIRE_EQ(drv.init(prog, nullptr, { gen::Driver::RankIO{} }), RAD_OK);
+
+    auto picture = [](int h, int w, uint16_t fill) {
+        auto item = std::make_shared<mm::Item>();
+        item->n_seg = item->grid_t = 1;
+        item->rows_h = h;
+        item->rows_w = w;
+        item->grid_h = h * 2;
+        item->grid_w = w * 2;
+        item->seg_rows = h * w;
+        item->n_patch = item->grid_h * item->grid_w;
+        item->patch_dim = 1;
+        item->pixels.assign(item->n_patch, fill);
+        item->expand.assign(item->seg_rows, 5);
+        item->seg_at = { 0 };
+        return item;
+    };
+
+    auto req = std::make_unique<gen::Request>();
+    req->width = 512;
+    req->height = 512;
+    req->steps = 4;
+    req->pos.tokens = { 1, 2, 5, 5, 5, 5, 5, 5, 3 };
+    req->pos.n_drop = 2;
+    req->pos.media = std::make_shared<mm::PromptMedia>();
+    req->pos.media->items = { { picture(2, 3, 21), 2 } };
+    req->pos.media->layout();
+    gen::Pixels ref;
+    ref.w = 1024;
+    ref.h = 1024;                 /* larger than 512x512 output; allowed when vit_ref_area > 0 */
+    ref.ch = 3;
+    ref.bf16.assign((size_t)(ref.w * ref.h * 3), 0);
+    req->refs.push_back(std::move(ref));
+    req->ticket = std::make_shared<gen::Ticket>();
+    std::string why;
+    const int sub_st = drv.submit(std::move(req), &why);
+    if (sub_st != RAD_OK) std::fprintf(stderr, "submit failed: %s\n", why.c_str());
+    REQUIRE_EQ(sub_st, RAD_OK);
+
+    const RadBatch* cond = drv.next(0);
+    REQUIRE(cond && cond->gen == RAD_GEN_PASS_COND);
+    REQUIRE(cond->enc_n_seg == 1);
+    REQUIRE(cond->enc_seg_h != nullptr);
+    REQUIRE(cond->enc_seg_w != nullptr);
+    CHECK_EQ(cond->enc_seg_h[0], 4);
+    CHECK_EQ(cond->enc_seg_w[0], 6);
+    CHECK_OK(drv.done());
+
+    const RadBatch* den = drv.next(1);
+    REQUIRE(den && den->gen == RAD_GEN_PASS_DENOISE);
+    CHECK(den->enc_seg_h == nullptr);
+    CHECK(den->enc_seg_w == nullptr);
+    CHECK_EQ(den->enc_max_seg, (int64_t)0);
+
+    /* Verify single-shifted schedule matches diffusers FlowMatchEulerDiscreteScheduler. */
+    const std::vector<double> want = diffusers_sigmas(d, 4, 1024);
+    CHECK_NEAR(den->gen_b->sigma[0], want[0], 1e-6);
+    CHECK_NEAR(den->gen_b->sigma_next[0], want[1], 1e-6);
+    CHECK_OK(drv.done());
+
+    /* Verify 1-step schedule with shift_terminal > 0 stays finite (no 0/0 NaN). */
+    const std::vector<float> s1 = gen::schedule(d, {}, 1, 64);
+    REQUIRE_EQ(s1.size(), (size_t)2);
+    CHECK(std::isfinite(s1[0]) && s1[0] == 1.0f);
+    CHECK(s1[1] == 0.0f);
+}
+
+/* When vit_ref_area > 0 (e.g. qwen-image-edit-plus, store_rows = txt_cap + max_refs * ref_cap),
+ * Driver::submit() must refuse prompts exceeding the text slice and single references exceeding
+ * ref_tokens_max(d) instead of letting step_cond() call rad_step_fail() and kill gen_loop(). */
+TEST(qwen_edit_plus_rejects_oversized_text_and_reference_tokens) {
+    Program prog;
+    prog.generator = decl_base();
+    auto& d = prog.generator;
+    d.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+    d.slot_rows = 1;
+    d.max_tokens = 4096;
+    d.max_refs = 3;
+    d.ref_area = 1024 * 1024;
+    d.vit_ref_area = 384 * 384;
+    const int64_t ref_cap = (d.ref_area + 255) / 256 * 11 / 10 + 64;  /* 4569 */
+    const int64_t txt_cap = 1792;
+    d.cond_rows = txt_cap + d.max_refs * ref_cap;                     /* 15499 */
+    d.pixel_channels = 3;
+    prog.gen_str.tmpl_image = "Picture {n}: {image}";
+    prog.ctx.max_tok = 16384;
+    prog.ctx.max_seqs = 2;
+
+    gen::Driver drv;
+    REQUIRE_EQ(drv.init(prog, nullptr, { gen::Driver::RankIO{} }), RAD_OK);
+
+    /* 1. Prompt text > txt_cap (1793 > 1792) even though total < cond_rows (15499). */
+    {
+        auto req = std::make_unique<gen::Request>();
+        req->width = 512;
+        req->height = 512;
+        req->steps = 4;
+        req->pos.n_drop = 4;
+        req->pos.tokens.assign((size_t)(req->pos.n_drop + txt_cap + 1), 7);
+        req->ticket = std::make_shared<gen::Ticket>();
+        std::string why;
+        CHECK_EQ(drv.submit(std::move(req), &why), RAD_E_INVAL);
+    }
+
+    /* 2. Single extreme-aspect reference (12960x96 -> 4860 > 4569 ref tokens). */
+    {
+        auto req = std::make_unique<gen::Request>();
+        req->width = 512;
+        req->height = 512;
+        req->steps = 4;
+        req->pos.tokens = { 1, 2, 3, 4 };
+        req->pos.n_drop = 1;
+        gen::Pixels ref;
+        ref.w = 12960;
+        ref.h = 96;
+        ref.ch = 3;
+        ref.bf16.assign((size_t)(ref.w * ref.h * 3), 0);
+        req->refs.push_back(std::move(ref));
+        req->ticket = std::make_shared<gen::Ticket>();
+        std::string why;
+        CHECK_EQ(drv.submit(std::move(req), &why), RAD_E_INVAL);
+    }
+
+    /* 3. Prompt at exact txt_cap (1792) with a valid 1024x1024 ref (4096 <= 4569) succeeds. */
+    {
+        auto req = std::make_unique<gen::Request>();
+        req->width = 512;
+        req->height = 512;
+        req->steps = 4;
+        req->pos.n_drop = 4;
+        req->pos.tokens.assign((size_t)(req->pos.n_drop + txt_cap), 7);
+        gen::Pixels ref;
+        ref.w = 1024;
+        ref.h = 1024;
+        ref.ch = 3;
+        ref.bf16.assign((size_t)(ref.w * ref.h * 3), 0);
+        req->refs.push_back(std::move(ref));
+        req->ticket = std::make_shared<gen::Ticket>();
+        std::string why;
+        CHECK_EQ(drv.submit(std::move(req), &why), RAD_OK);
+    }
+}
+
+/* When a flex KV cache temporarily has no fleet room (e.g. while a restore or sibling load is
+ * finishing), Driver::admit_locked() must wait for fleet flex growth instead of failing the
+ * prompt on an idle engine. Once room opens, the waiting request admits and runs. Without fleet
+ * growth pending, an idle shortage still fails immediately with RAD_E_FULL. */
+TEST(generator_waits_for_fleet_flex_kv_instead_of_refusing_prompt) {
+    GenFixture f;
+    f.build(/*max_tok=*/2048, /*kv_blocks=*/4);
+    REQUIRE_EQ(f.start(), RAD_OK);
+
+    /* Occupy 3 of 4 blocks, leaving 1 block (16 tokens) free. */
+    REQUIRE_EQ(f.kv.add_sequence(999), RAD_OK);
+    REQUIRE_EQ(f.kv.ensure(999, 48), RAD_OK);
+
+    f.kv.waiting_for_fleet = true;
+    auto r1 = f.req(64, 64);
+    r1->pos.tokens.assign(35, 7);   /* 3 blocks > 1 free block, <= 4 total blocks */
+    auto t1 = r1->ticket;
+    std::string why;
+    REQUIRE_EQ(f.drv.submit(std::move(r1), &why), RAD_OK);
+
+    /* Fleet room not yet available: driver waits rather than failing the ticket. */
+    CHECK(f.drv.next(0) == nullptr);
+    CHECK(!t1->finished());
+
+    /* Fleet flex room opens: next tick admits and starts conditioning. */
+    f.kv.free_sequence(999);
+    f.kv.waiting_for_fleet = false;
+    const RadBatch* b = f.drv.next(1);
+    REQUIRE(b != nullptr);
+    CHECK_EQ(b->gen, (int)RAD_GEN_PASS_COND);
+    CHECK_OK(f.drv.done());
+    t1->cancel.store(true, std::memory_order_release);
+    CHECK(f.drv.next(2) == nullptr);
+
+    /* Non-flex shortage with nothing running still fails immediately with RAD_E_INVAL. */
+    REQUIRE_EQ(f.kv.add_sequence(1000), RAD_OK);
+    REQUIRE_EQ(f.kv.ensure(1000, 48), RAD_OK);
+    auto r2 = f.req(64, 64);
+    r2->pos.tokens.assign(35, 7);
+    auto t2 = r2->ticket;
+    REQUIRE_EQ(f.drv.submit(std::move(r2), &why), RAD_OK);
+    CHECK(f.drv.next(3) == nullptr);
+    CHECK(t2->finished());
+    CHECK_EQ(t2->status(), (int)RAD_E_INVAL);
+    f.kv.free_sequence(1000);
+}
+
+/* Audit 53 (2cd21c5b): Driver::submit() must validate Pixels dimensions and bf16 buffer lengths
+ * even when grounded_joint_ is false (preventing heap OOB memcpy during staging). */
+TEST(submit_rejects_invalid_pixels_and_short_bf16_when_not_grounded_joint) {
+    GenFixture f;
+    f.build();
+    REQUIRE_EQ(f.start(), RAD_OK);
+    std::string why;
+
+    /* Invalid ref with w <= 0 */
+    {
+        auto r = f.req(64, 64);
+        gen::Pixels bad;
+        bad.w = 0; bad.h = 64; bad.ch = 3;
+        r->refs.push_back(std::move(bad));
+        CHECK(f.drv.submit(std::move(r), &why) != RAD_OK);
+    }
+    /* Ref with truncated bf16 buffer (< w * h * ch) */
+    {
+        auto r = f.req(64, 64);
+        gen::Pixels short_buf;
+        short_buf.w = 32; short_buf.h = 32; short_buf.ch = 3;
+        short_buf.bf16.assign(16, 0);
+        r->refs.push_back(std::move(short_buf));
+        CHECK(f.drv.submit(std::move(r), &why) != RAD_OK);
+    }
+    /* Non-finite ref_log_bias or guidance_scale must also be refused */
+    {
+        auto r = f.req(64, 64);
+        r->ref_log_bias = std::numeric_limits<float>::infinity();
+        CHECK(f.drv.submit(std::move(r), &why) != RAD_OK);
+    }
+}
+
+
+/* ================================================================== Ideogram 4.6 */
+namespace {
+
+/* The standard normal's quantile by bisection on 0.5 erfc(-x / sqrt 2): slow, independent of
+ * gen::ndtri, exact to double rounding. */
+double ndtri_bisect(double p) {
+    if (p <= 0.0) return -std::numeric_limits<double>::infinity();
+    if (p >= 1.0) return std::numeric_limits<double>::infinity();
+    double lo = -40.0, hi = 40.0;
+    for (int i = 0; i < 200; ++i) {
+        const double mid = 0.5 * (lo + hi);
+        (0.5 * std::erfc(-mid / std::sqrt(2.0)) < p ? lo : hi) = mid;
+    }
+    return 0.5 * (lo + hi);
+}
+
+/* Ideogram46Pipeline's _logit_normal_sigmas at _resolution_aware_mu, then the closing 0. */
+std::vector<double> ideogram_sigmas(int n, int64_t px) {
+    const double mu = 1.25 + 0.25 * std::log((double)px / (512.0 * 512.0));
+    const double t_min = 1.0 / (1.0 + std::exp(0.5 * 18.0));
+    const double t_max = 1.0 / (1.0 + std::exp(0.5 * -15.0));
+    std::vector<double> s;
+    for (int k = 0; k < n; ++k) {
+        const double y = mu + 2.25 * ndtri_bisect((double)(n - k) / (double)n);
+        double t = 1.0 - 1.0 / (1.0 + std::exp(-y));
+        t = std::min(std::max(t, t_min), t_max);
+        s.push_back((double)(float)(1.0 - t));
+    }
+    s.push_back(0.0);
+    return s;
+}
+
+RadGeneratorDecl ideogram_decl() {
+    RadGeneratorDecl d = decl_base();
+    d.default_steps = 12;
+    d.ln_mu = 1.25;
+    d.ln_std = 2.25;
+    d.ln_alpha = 0.25;
+    d.ln_base_px = 512 * 512;
+    d.ln_logsnr_min = -15.0;
+    d.ln_logsnr_max = 18.0;
+    return d;
+}
+
+}  /* namespace */
+
+/* The quantile the logit-normal schedule reads, against bisection, tails included. */
+TEST(ndtri_is_the_standard_normal_quantile) {
+    for (double p : { 1e-12, 1e-6, 0.001, 0.02425, 0.1, 0.25, 0.5, 0.6, 0.9, 0.97575, 0.999 })
+        CHECK_NEAR(gen::ndtri(p), ndtri_bisect(p), 1e-9 * std::max(1.0, std::fabs(ndtri_bisect(p))));
+    /* Near 1 the quantile is its mirror's (the bisection's 0.5 erfc rounds there). */
+    CHECK_NEAR(gen::ndtri(1.0 - 1e-9), -gen::ndtri(1e-9), 1e-6);
+    CHECK(std::isinf(gen::ndtri(1.0)) && gen::ndtri(1.0) > 0);
+    CHECK(std::isinf(gen::ndtri(0.0)) && gen::ndtri(0.0) < 0);
+}
+
+/* The logit-normal schedule: the pipeline's sigmas, f32, at the image's area (its mean moves with
+ * log(pixels / 512^2)), first clamped at log-SNR 18, closing 0, no shift applied after. */
+TEST(the_logit_normal_schedule_is_ideograms) {
+    const RadGeneratorDecl d = ideogram_decl();
+    for (int n : { 1, 4, 12, 30 })
+        for (int64_t tokens : { (int64_t)1024, (int64_t)4096, (int64_t)16384 }) {
+            const std::vector<float> s = gen::schedule(d, {}, n, tokens);
+            CHECK(close_to(s, ideogram_sigmas(n, tokens * 256), 1e-7));
+            CHECK_EQ(s.back(), 0.0f);
+            CHECK_NEAR(s[0], 1.0 - 1.0 / (1.0 + std::exp(9.0)), 1e-7);
+            for (size_t i = 1; i < s.size(); ++i) CHECK(s[i] <= s[i - 1]);
+        }
+    /* A larger image keeps more noise mid-schedule. */
+    CHECK(gen::schedule(d, {}, 12, 16384)[6] > gen::schedule(d, {}, 12, 1024)[6]);
+    CHECK_EQ(gen::schedule(d, {}, 0, 4096).size(), (size_t)13);
+}
+
+/* Qwen-VL positions on the joint layout: text row i at (i, i, i), a reference picture's grid from
+ * the end of the text (its tokens 32 px, so a 64 x 64 picture is 2 x 2), the image at 65536 +
+ * (0, r, c). */
+TEST(the_joint_layout_places_qwen_positions) {
+    Program prog;
+    prog.generator = decl_base();
+    RadGeneratorDecl& d = prog.generator;
+    d.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+    d.cond_rows = 64;
+    d.size_multiple = 16;
+    d.ref_area = 64 * 64;
+    d.ref_latent_scale = 32;
+    d.rope_scheme = RAD_GEN_ROPE_QWEN;
+    d.rope_img_offset = 65536;
+    prog.ctx.max_tok = 2048;
+    prog.ctx.max_seqs = 8;
+    prog.kv_groups.emplace_back();
+    gen::Driver drv;
+    REQUIRE_EQ(drv.init(prog, nullptr, { gen::Driver::RankIO{} }), (int)RAD_OK);
+    auto r = std::make_unique<gen::Request>();
+    r->width = 64;
+    r->height = 32;
+    r->n = 1;
+    r->pos.tokens = { 1, 2, 3, 4, 5 };
+    r->pos.n_drop = 1;
+    gen::Pixels px;
+    px.w = 64;
+    px.h = 64;
+    px.ch = 4;
+    px.bf16.assign(64 * 64 * 4, 0);
+    r->refs.push_back(px);
+    r->ticket = std::make_shared<gen::Ticket>();
+    std::string why;
+    REQUIRE_EQ(drv.submit(std::move(r), &why), (int)RAD_OK);
+
+    const RadBatch* b = drv.next(0);
+    REQUIRE(b != nullptr);
+    REQUIRE_EQ(b->gen, (int32_t)RAD_GEN_PASS_COND);
+    const RadGenBatch* G = b->gen_b;
+    REQUIRE_EQ(G->rows, (int64_t)8);                  /* 4 text rows, 2 x 2 picture tokens */
+    CHECK_EQ(G->px_cu[1], (int32_t)16);               /* the encoder still sees 16 px tokens */
+    for (int i = 0; i < 4; ++i)
+        for (int p = 0; p < 3; ++p) CHECK_EQ(G->rope_f[p * 8 + i], (float)i);
+    for (int k = 0; k < 4; ++k) {
+        CHECK_EQ(G->rope_f[0 * 8 + 4 + k], 4.0f);
+        CHECK_EQ(G->rope_f[1 * 8 + 4 + k], 4.0f + (float)(k / 2));
+        CHECK_EQ(G->rope_f[2 * 8 + 4 + k], 4.0f + (float)(k % 2));
+        CHECK_EQ(G->rope_f[3 * 8 + 4 + k], 0.0f);
+    }
+    CHECK_OK(drv.done());
+
+    b = drv.next(1);
+    REQUIRE(b != nullptr);
+    REQUIRE_EQ(b->gen, (int32_t)RAD_GEN_PASS_DENOISE);
+    G = b->gen_b;
+    REQUIRE_EQ(b->n_tok, (int64_t)16);                /* 8 conditioning rows, a 2 x 4 image */
+    CHECK_EQ(G->n_img, (int64_t)8);
+    for (int k = 0; k < 8; ++k) {
+        CHECK_EQ(G->rope_f[0 * 16 + 8 + k], 65536.0f);
+        CHECK_EQ(G->rope_f[1 * 16 + 8 + k], 65536.0f + (float)(k / 4));
+        CHECK_EQ(G->rope_f[2 * 16 + 8 + k], 65536.0f + (float)(k % 4));
+    }
+    CHECK_EQ(G->rope_f[1 * 16 + 4 + 3], 5.0f);        /* the picture's (1, 1) token */
+    CHECK_OK(drv.done());
 }
 
 RAD_TEST_MAIN()

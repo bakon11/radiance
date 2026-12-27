@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_mla.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 /* Absorbed MLA keeps a single 512-wide latent per token. Decode splits the
  * selected history across waves, then merges FP32 softmax statistics. It never
  * materializes per-head K/V in the growing cache. */
@@ -1140,6 +1138,13 @@ extern "C" int halo_rad_mla_attn_rows_fp8kv(const RadArgs* a, RadStream stream) 
     return rows_body<uint8_t>(a, stream);
 }
 extern "C" int halo_rad_mla_project(const RadArgs* a, RadStream stream) {
+    // `w_stride`/`w_offset` (libr4d's asymmetric K|V rows): only the symmetric defaults are here,
+    // 2 * head_dim and 0 to absorb, head_dim to expand.
+    const long long d = halo_geti_or(a, "head_dim", 0);
+    const char* mode = halo_gets(a, "mode");
+    const long long off = mode && std::strcmp(mode, "expand") == 0 ? d : 0;
+    if (halo_geti_or(a, "w_stride", 2 * d) != 2 * d || halo_geti_or(a, "w_offset", off) != off)
+        return HALO_NO(RAD_E_UNSUPPORTED);
     return project_body(a, stream);
 }
 extern "C" int halo_rad_mla_attn_paged(const RadArgs* a, RadStream stream) {

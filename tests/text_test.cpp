@@ -17,7 +17,7 @@
  * there, on the real one too.
  *
  * The tokenizer.json cases compare decoders, pre-tokenisers and a Gemma-shaped encoder with
- * HuggingFace `tokenizers`, whose answers tests/mk_tokenizer_goldens.py baked in below.
+ * HuggingFace `tokenizers`, whose answers tests/gen/mk_tokenizer_goldens.py baked in below.
  */
 #include "rad_test.h"
 
@@ -1001,7 +1001,8 @@ TEST(parse_tokenizer_json_refuses_unknown_components) {
 
 /* A step the tokenizer does not run is refused at load, not passed over on every encode. */
 TEST(a_vocab_with_an_unknown_step_does_not_load) {
-    for (uint32_t kind : { 10u, 41u, 70u, 200u }) {
+    /* 41 is RAD_PRE_DIGIT_GROUPS3 since the digit-groups3 step; 42 is the first kind past it. */
+    for (uint32_t kind : { 10u, 42u, 70u, 200u }) {
         VocabBuild vb;
         vb.kind = RAD_TOK_BPE;
         vb.tokens = { "a" };
@@ -2157,6 +2158,73 @@ std::vector<std::string> gguf_split(const VocabBuild& vb, const std::string& tex
 
 }  /* namespace */
 
+/* A SentencePiece GGUF (Mistral's, Llama 2's: tokenizer.ggml.model "llama") carries scores and no
+ * merges. The merges are derived from the scores as transformers derives a tokenizer.json (every
+ * split of a piece into two pieces, ranked by the piece's score), so BPE joins the adjacent pair
+ * whose union scores highest, SentencePiece's rule: "abc" is a|bc before ▁a, not ab|c. A character
+ * with no piece falls back to its bytes. add_space_prefix false (Gemma's) drops the leading U+2581. */
+TEST(a_sentencepiece_gguf_merges_by_its_scores) {
+    const std::string sp = "\xe2\x96\x81";
+    auto spm = [&](bool prefix_key, bool prefix) {
+        TokGguf t;
+        t.str("tokenizer.ggml.model", "llama");
+        t.strs("tokenizer.ggml.tokens", { "<unk>", "<s>", "</s>", sp, "a", "b", "c", "ab", "bc",
+                                          sp + "a", "abc", "<0x7A>" });
+        t.f32s("tokenizer.ggml.scores", { 0, 0, 0, -1, -2, -3, -4, -5, -0.5f, -6, -7, 0 });
+        t.i32s("tokenizer.ggml.token_type", { 2, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 6 });
+        t.u32("tokenizer.ggml.bos_token_id", 1);
+        t.u32("tokenizer.ggml.eos_token_id", 2);
+        t.u32("tokenizer.ggml.unknown_token_id", 0);
+        if (prefix_key)
+            t.kvs.push_back([prefix](GgufBytes& f) {
+                f.str("tokenizer.ggml.add_space_prefix"); f.pod<uint32_t>(GGUF_BOOL);
+                f.pod<uint8_t>(prefix ? 1 : 0);
+            });
+        return t;
+    };
+    VocabBuild vb;
+    (void)stderr_of([&] { CHECK_OK(spm(false, true).build(&vb)); });
+    /* By score, highest first; a piece's own splits by the ids of their halves. */
+    const std::vector<std::pair<uint32_t, uint32_t>> want = { { 5, 6 }, { 4, 5 }, { 3, 4 },
+                                                              { 4, 8 }, { 7, 6 } };
+    CHECK(vb.merges == want);
+    REQUIRE_EQ(vb.steps.size(), (size_t)3);
+    CHECK_EQ(vb.steps[0].iarg, (int64_t)2);
+    auto v = std::make_shared<Vocab>();
+    REQUIRE_OK(v->load(std::move(vb)));
+    Tokenizer t;
+    REQUIRE_OK(t.init(v));
+    std::vector<int32_t> ids;
+    CHECK_OK(t.encode("abc", ids, false, true));
+    CHECK(ids == std::vector<int32_t>({ 9, 8 }));        /* ▁a bc */
+    ids.clear();
+    CHECK_OK(t.encode("zab", ids, false, true));
+    CHECK(ids == std::vector<int32_t>({ 3, 11, 7 }));    /* ▁ <0x7A> ab */
+    ids.clear();
+    CHECK_OK(t.encode("bc ab", ids, false, true));
+    CHECK(ids == std::vector<int32_t>({ 3, 8, 3, 7 }));  /* ▁ bc ▁ ab */
+
+    /* add_space_prefix false: no U+2581 in front, in or out. */
+    VocabBuild nb;
+    (void)stderr_of([&] { CHECK_OK(spm(true, false).build(&nb)); });
+    REQUIRE_EQ(nb.steps.size(), (size_t)3);
+    CHECK_EQ(nb.steps[0].kind, (uint32_t)RAD_PRE_METASPACE);
+    CHECK_EQ(nb.steps[0].iarg, (int64_t)0);
+    CHECK_EQ(nb.steps[2].kind, (uint32_t)RAD_DEC_METASPACE);
+    CHECK_EQ(nb.steps[2].iarg, (int64_t)0);
+    auto nv = std::make_shared<Vocab>();
+    REQUIRE_OK(nv->load(std::move(nb)));
+    Tokenizer nt;
+    REQUIRE_OK(nt.init(nv));
+    ids.clear();
+    CHECK_OK(nt.encode("abc", ids, false, true));
+    CHECK(ids == std::vector<int32_t>({ 10 }));          /* abc: bc first, then a+bc */
+    /* add_space_prefix true says what the default does. */
+    VocabBuild pb;
+    (void)stderr_of([&] { CHECK_OK(spm(true, true).build(&pb)); });
+    CHECK_EQ(pb.steps[0].iarg, (int64_t)2);
+}
+
 /* GGUF carries no chain, only `tokenizer.ggml.pre`, so the chain is rebuilt from a table of names:
  * byte-level BPE with the named pattern, SentencePiece-shaped BPE, unigram and WordPiece, with the
  * header's ids and merges. A name not in the table is refused rather than given a default split.
@@ -2212,6 +2280,22 @@ TEST(gguf_vocabularies_are_rebuilt_from_the_pre_name) {
         }
     }
     {
+        /* qwen4 splits as qwen35 and also takes whole pre-tokens from the vocab unmerged. */
+        TokGguf t4 = tok_gguf("gpt2", "qwen4"), t35 = tok_gguf("gpt2", "qwen35");
+        VocabBuild v4, v35;
+        CHECK_OK(t4.build(&v4));
+        CHECK_OK(t35.build(&v35));
+        REQUIRE_EQ(v4.steps.size(), (size_t)3);
+        CHECK_EQ(v4.steps[0].kind, (uint32_t)RAD_PRE_SPLIT);
+        CHECK(v4.steps[0].arg0 == v35.steps[0].arg0);
+        CHECK_EQ(v4.steps[1].kind, (uint32_t)RAD_PRE_BYTELEVEL);
+        CHECK_EQ(v4.steps[2].kind, (uint32_t)RAD_DEC_BYTELEVEL);
+        CHECK(v4.ignore_merges);
+        REQUIRE_EQ(v35.steps.size(), (size_t)3);
+        CHECK(v35.steps[0].arg0.find("\\p{L}\\p{M}") != std::string::npos);   /* the qwen35 split */
+        CHECK(!v35.ignore_merges);
+    }
+    {
         TokGguf t = tok_gguf("gpt2", "no-such-pre");
         VocabBuild vb;
         const std::string err = stderr_of([&] { CHECK_EQ(t.build(&vb), RAD_E_UNSUPPORTED); });
@@ -2257,7 +2341,7 @@ TEST(gguf_vocabularies_are_rebuilt_from_the_pre_name) {
 /* ================================================================== normalisation, independently */
 
 /* The four normal forms against CPython's unicodedata, an implementation independent of the ICU
- * the tables were generated from (tests/mk_norm_vectors.py): a third of the codepoints with a
+ * the tables were generated from (tests/gen/mk_norm_vectors.py): a third of the codepoints with a
  * decomposition, every pair that composes, Hangul, and marks in shuffled canonical classes after
  * a base. A regenerated table that is wrong but self-consistent passes the inverse checks above
  * and fails here. The tokeniser's NFC shortcut must give the same text. */
@@ -2318,6 +2402,148 @@ TEST(read_chat_template_path_strips_newlines_and_refuses_empty) {
 
     CHECK_EQ(read_chat_template_path(radtest::tmp_path("absent.jinja").c_str(), vb), (int)RAD_E_IO);
     std::remove(p.c_str());
+}
+
+TEST(vocab_normalize_loads_precompiled_map_and_refuses_malformed) {
+    /* Valid minimal PrecompiledMap: little-endian tbytes=4 + 1 zero uint32 trie unit. */
+    VocabStep ok_step;
+    ok_step.kind = RAD_NORM_PRECOMPILED;
+    ok_step.arg0 = "BAAAAAAAAAA=";
+    std::string s = "abc";
+    CHECK_OK(vocab_normalize({ ok_step }, &s));
+    CHECK_EQ(s, std::string("abc"));
+
+    /* Malformed base64 / truncated / trie-size-past-buffer must fail cleanly. */
+    for (const char* bad_blob : { "!!!", "AA==", "CAAAAAAA" }) {
+        VocabStep bad;
+        bad.kind = RAD_NORM_PRECOMPILED;
+        bad.arg0 = bad_blob;
+        std::string t = "abc";
+        CHECK_EQ(vocab_normalize({ bad }, &t), RAD_E_FORMAT);
+    }
+
+    /* Bad regex in RAD_NORM_REPLACE returns RAD_E_UNSUPPORTED. */
+    VocabStep bad_re;
+    bad_re.kind = RAD_NORM_REPLACE;
+    bad_re.flags = 1;
+    bad_re.arg0 = "(unterminated";
+    std::string t = "abc";
+    CHECK_EQ(vocab_normalize({ bad_re }, &t), RAD_E_UNSUPPORTED);
+
+    /* parse_tokenizer_json_buf with Precompiled normalizer + normalized added token exercises
+     * the vocab_normalize() path during tokenizer.json parsing. */
+    const char* js = R"JSON({
+      "normalizer": { "type": "Precompiled", "precompiled_charsmap": "BAAAAAAAAAA=" },
+      "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false },
+      "added_tokens": [ { "id": 1, "content": "x", "special": true, "normalized": true } ],
+      "model": { "type": "BPE", "vocab": { "a": 0, "x": 1 }, "merges": [] }
+    })JSON";
+    VocabBuild vb;
+    CHECK_OK(parse_tokenizer_json_buf(js, "precomp.json", vb));
+}
+
+TEST(vocab_serialize_refuses_mismatched_arrays_and_gguf_drops_mismatched_scores) {
+    {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_BPE;
+        vb.tokens = { "a", "b", "c" };
+        vb.scores = { -1.0f, -2.0f };
+        TestStrings st;
+        std::vector<uint8_t> sec;
+        CHECK_EQ(vocab_serialize(vb, st, 0, sec), RAD_E_INVAL);
+    }
+    {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_BPE;
+        vb.tokens = { "a", "b", "c" };
+        vb.types = { RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL };
+        TestStrings st;
+        std::vector<uint8_t> sec;
+        CHECK_EQ(vocab_serialize(vb, st, 0, sec), RAD_E_INVAL);
+    }
+    {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_BPE;
+        vb.tokens = { "a", "b", "c" };
+        TestStrings st;
+        std::vector<uint8_t> sec;
+        CHECK_OK(vocab_serialize(vb, st, 0, sec));
+    }
+    {
+        TokGguf t = tok_gguf("gpt2", "qwen2");
+        t.f32s("tokenizer.ggml.scores", { -1.0f, -2.0f, -3.0f }); /* 3 != 5 tokens */
+        VocabBuild vb;
+        CHECK_OK(t.build(&vb));
+        CHECK(vb.scores.empty());
+        TestStrings st;
+        std::vector<uint8_t> sec;
+        CHECK_OK(vocab_serialize(vb, st, 0, sec));
+    }
+}
+
+TEST(vocab_deserialize_refuses_truncated_and_out_of_bounds_headers) {
+    VocabBuild in;
+    in.kind = RAD_TOK_BPE;
+    in.tokens = { "a", "b", "ab" };
+    in.types = { RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL };
+    in.scores = { -1.0f, -2.0f, -0.5f };
+    in.merges = { { 0, 1 } };
+
+    TestStrings st;
+    std::vector<uint8_t> sec;
+    const uint64_t sec_off = sizeof(RadFileHeader);
+    REQUIRE_EQ(vocab_serialize(in, st, sec_off, sec), RAD_OK);
+
+    auto make_file = [&]() {
+        const uint64_t str_off = sec_off + sec.size();
+        std::vector<uint8_t> f(str_off + st.blob.size(), 0);
+        RadFileHeader fh{};
+        fh.str_off = str_off;
+        fh.str_bytes = st.blob.size();
+        std::memcpy(f.data(), &fh, sizeof fh);
+        std::memcpy(f.data() + sec_off, sec.data(), sec.size());
+        std::memcpy(f.data() + str_off, st.blob.data(), st.blob.size());
+        return f;
+    };
+
+    VocabBuild out;
+    auto base = make_file();
+    const auto* hdr = reinterpret_cast<const RadVocabHeader*>(base.data() + sec_off);
+    CHECK_EQ(vocab_deserialize(nullptr, base.size(), hdr, out), RAD_E_INVAL);
+    CHECK_EQ(vocab_deserialize(base.data(), base.size(), nullptr, out), RAD_E_INVAL);
+    CHECK_EQ(vocab_deserialize(base.data(), sizeof(RadFileHeader) - 1, hdr, out), RAD_E_FORMAT);
+
+    /* String table extends past file_bytes. */
+    {
+        auto f = make_file();
+        auto* fh = reinterpret_cast<RadFileHeader*>(f.data());
+        fh->str_bytes += 16;
+        CHECK_EQ(vocab_deserialize(f.data(), f.size(),
+                                   reinterpret_cast<const RadVocabHeader*>(f.data() + sec_off), out),
+                 RAD_E_FORMAT);
+    }
+    /* Required token text offset missing or past EOF. */
+    {
+        auto f = make_file();
+        RadVocabHeader h = *reinterpret_cast<const RadVocabHeader*>(f.data() + sec_off);
+        h.tok_text_off = 0;
+        CHECK_EQ(vocab_deserialize(f.data(), f.size(), &h, out), RAD_E_FORMAT);
+        h.tok_text_off = f.size() - 4;
+        CHECK_EQ(vocab_deserialize(f.data(), f.size(), &h, out), RAD_E_FORMAT);
+    }
+    /* Score / type / merge tables past EOF. */
+    {
+        auto f = make_file();
+        RadVocabHeader h = *reinterpret_cast<const RadVocabHeader*>(f.data() + sec_off);
+        h.tok_score_off = f.size() - 2;
+        CHECK_EQ(vocab_deserialize(f.data(), f.size(), &h, out), RAD_E_FORMAT);
+        h = *reinterpret_cast<const RadVocabHeader*>(f.data() + sec_off);
+        h.tok_type_off = f.size() - 1;
+        CHECK_EQ(vocab_deserialize(f.data(), f.size(), &h, out), RAD_E_FORMAT);
+        h = *reinterpret_cast<const RadVocabHeader*>(f.data() + sec_off);
+        h.merge_off = f.size() - 2;
+        CHECK_EQ(vocab_deserialize(f.data(), f.size(), &h, out), RAD_E_FORMAT);
+    }
 }
 
 RAD_TEST_MAIN()

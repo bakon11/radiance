@@ -31,6 +31,12 @@
 #include <deque>
 #include <vector>
 #include <unordered_map>
+#include <cstdlib>
+#include <cstdint>
+
+#if defined(RAD_WITH_METAL) && RAD_WITH_METAL
+#include "rad_metal.h"
+#endif
 
 /* RadCtx is opaque in the ABI (rad_runtime.h only forward-declares it). Completing it as an empty
  * base makes the C handle to C++ object conversion a well-defined static_cast. */
@@ -38,8 +44,30 @@ struct RadCtx { };
 
 namespace rad {
 
+/* The decode launch probe (slice 110): RADIANCE_LAUNCH_PROBE=1 logs every pass and advance with
+ * its Metal launch count and host wall (engine.cpp rank loop, engine_draft.cpp advance_all); the
+ * per-op profile always carries the launch count of the op (ctx.cpp). Off by default: nothing is
+ * read or printed on the serving path. */
+inline bool launch_probe_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADIANCE_LAUNCH_PROBE");
+        return v && *v && *v != '0';
+    }();
+    return on;
+}
+inline uint64_t probe_launches() {
+#if defined(RAD_WITH_METAL) && RAD_WITH_METAL
+    return rad_metal_launches();
+#else
+    return 0;
+#endif
+}
+
+struct IKVManager;
+
 class Registry;
 struct XpState;
+struct CtState;
 struct XpLayer;
 
 typedef void (*ArchStepFn)(RadCtx*, const RadBatch*);
@@ -125,6 +153,8 @@ struct RouteSlot {
     /* Whether the drain has taken this bank. A bank recycled while this is false is an exact
      * count of one lost histogram. */
     bool       credited[kRouteBanks] = {};
+    /* Non-zero when every report into this bank came from a pure prefill pass. */
+    uint8_t    prefill[kRouteBanks]  = {};
     int        reported   = -1;      /* the last step this layer reported at all */
 };
 
@@ -182,9 +212,25 @@ struct KVPoolBinding {
     KVViewState ring;
     KVViewState stage;
     bool        has_stage = false;
+    /* True once a staged pass actually wrote or staged into this group's pool at depth 1 (set in
+     * kvstage_run). Guards the Stage->Ring reset so a pass that switched views without touching
+     * this group (e.g. a block drafter) never wipes the ring maps unnecessarily. */
+    bool        stage_dirty = false;
+    uint64_t    handoff_pass_id = 0;
     /* The ranges of a layer's mirror row a staged pass copies (kvstream/stage.h, "Volume"), set
-     * each step. Empty copies the whole row. */
+     * each step. Empty copies the whole row. `copy_runs` narrows `stage_runs` to pre-existing
+     * history blocks (excluding current-chunk unwritten blocks) when `has_copy_runs` is true.
+     * `handoff_runs` snapshots `stage_runs` on the last pass that actually staged this group, for
+     * the Stage->Ring hand-off fill. */
     std::vector<KVStageRun> stage_runs;
+    std::vector<KVStageRun> copy_runs;
+    bool                    has_copy_runs = false;
+    std::vector<KVStageRun> handoff_runs;
+    /* True when the staged pass that populated `handoff_runs` produced a token (`b->n_out > 0`),
+     * so its blocks are about to be decoded next and deserve a Stage->Ring bulk refill. Mid-prompt
+     * prefill chunks (`b->n_out == 0`) skip the refill on Stage->Ring hand-off (wiping maps only)
+     * so interleaved decode steps for other sequences do not pay to preload the wrong blocks. */
+    bool                    handoff_valid = false;
 };
 
 /* The KV stage's driver (kvstream/stage.cpp), declared here for Ctx::tape_kv_stage. */
@@ -257,6 +303,16 @@ public:
     int             slot()       const { return slot_; }
     /* Whether repeated passes are recorded and played back (prepare() says when they are not). */
     bool            records_passes() const { return tape_on_; }
+    /* Programmatic op-oracle / op-repeat control (used by --autodiagnose). Must be called while
+     * no step is in flight; disables tape playback while active and restores it on stop. */
+    struct OracleStats {
+        int64_t checked        = 0;
+        int64_t differed       = 0;
+        int64_t skipped_nohost = 0;
+        int64_t unchecked      = 0;
+    };
+    void        oracle_configure(const char* spec, bool repeat, int64_t budget, double tol = 2e-2);
+    OracleStats oracle_stop();
     /* Whether the pass being issued is being recorded. */
     bool            recording()  const { return rec_ != nullptr; }
     /* A KV stage call while recording: a host step that re-runs at every play, because its DMA
@@ -278,6 +334,8 @@ public:
     /* The lane subsequent issues launch on, and its stream. Lane 0 is `stream_`. See lane1_ for
      * the constraints on a second lane. */
     RadStream       cur_stream() const { return lane_ ? lane1_ : stream_; }
+    /* Where the second lane's stream is kept: null until an architecture first asks for it. */
+    RadStream const* lane1_slot() const { return &lane1_; }
     int             lane()       const { return lane_; }
     int             set_lane(int lane);
     /* Builds the second stream and its events on first use; free when no lane is asked for. */
@@ -298,6 +356,9 @@ public:
     KVPoolBinding* kv_binding(rad_kvgroup g) {
         return g < kv_.size() ? &kv_[(size_t)g] : nullptr;
     }
+    /* Rank 0's KV manager interface for covered-mode hand-off verdicts (kvstream/stage.cpp). */
+    void        set_kv_iface(IKVManager* kv) { kv_iface_ = kv; }
+    IKVManager* kv_iface() const             { return kv_iface_; }
 
     /* ---------------------------------------------------------- a checkpoint inside the step
      * (RadBatch::ckpt_cut, rad_ckpt_snap). The engine arms the rank before it releases such a
@@ -359,7 +420,24 @@ public:
      * device ranges and unit strides. Where there is nothing to do it stays off and the three
      * calls are no-ops. */
     void xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n);
+    void xp_update_pools(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n);
     void xp_close();
+    bool xp_on() const { return xp_ != nullptr; }
+    /* The CPU tail (cputail.h): host-pool experts computed on the CPU at decode. ct_open at
+     * bringup under RADIANCE_CPU_TAIL=1, after placement has made its pinned pools. ct_post
+     * returns 1 when it issued its kernel, and the block must then issue ct_merge. */
+    void ct_open(const uint64_t* lo, const uint64_t* hi, int n);
+    void ct_close();
+    bool ct_on() const { return ct_ != nullptr; }
+    int  ct_post(const RadCpuTail* d);
+    int  ct_merge(rad_buf edn, int64_t n_embd);
+    /* Once a step is issued (run_step): keeps the workers polling. */
+    void ct_kick();
+    /* From the step loop's idle branch: nothing is issued or in flight, the workers may sleep. */
+    void ct_idle();
+    /* After each step's collect: logs a WARN per merge that ran past the watchdog (the card
+     * recomputed its experts) and an ERR when the tail switched itself off. */
+    void ct_poll();
     int  xp_predict(const RadPrefetchNext* next, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd);
     int  xp_mark();
     int  xp_step(int layer);
@@ -379,6 +457,8 @@ public:
     int               last_histogram_step(int layer, int bank) const;
     /* Reports into that bank: 1 normally, n_spec for a draft head. See RouteSlot::reports. */
     int               last_histogram_reports(int layer, int bank) const;
+    /* True when every report into that bank came from a pure prefill pass. */
+    bool              last_histogram_prefill(int layer, int bank) const;
     /* Histograms the ring lost: banks recycled for a later step while still uncredited, i.e. the
      * ring is shallower than the host's run-ahead. Another pass of the same step reporting into
      * its bank is not a loss (it counts in `reports`). */
@@ -537,12 +617,12 @@ private:
         rad_weight first = 0;
         int64_t    n     = 0;
         void**     host  = nullptr;
-        void*      dev   = nullptr;
+        void*      dev   = nullptr;   /* pointer array for the device: stored_ptr views */
         bool       carved = false;    /* host and dev lie in wtab_host_ and wtab_dev_ */
         /* Entries' dtype, rank, shape and stride are checked against entry 0 once, at the first
          * issue; they are declaration facts and cannot change. */
         bool       checked = false;
-        std::vector<void*>   cur;     /* what the device array holds, entry for entry */
+        std::vector<void*>   cur;     /* host pointer of each entry's current weight */
         std::vector<int32_t> pend;    /* entries a residency change named since the last issue */
         bool                 full = false;   /* every entry: the templates were rebound */
     };
@@ -581,8 +661,30 @@ private:
      *
      * Not while recording: there a refresh is host work the tape names (kTapeTable) and replays
      * per table, and a gathered dispatch would land on the tape as a packet. */
-    WtabPatch wtab_acc_;
+    /* Host-side batch alongside a WtabPatch so `WeightTable::cur` is committed only once the GPU
+     * patch dispatch succeeds, and rolled back to `WeightTable::pend` if dispatch fails. Stores
+     * stable `wtabs_` indices (not pointers) because `wtabs_` can grow during an op's operands. */
+    struct WtabBatch {
+        WtabPatch patch;
+        size_t    slot[kWtabPatch] = {};
+        int64_t   ent[kWtabPatch] = {};
+        void*     hval[kWtabPatch] = {};   /* host pointer for each patch.val (device view) */
+        void commit(std::vector<WeightTable>& wtabs) {
+            for (uint32_t i = 0; i < patch.n; ++i) {
+                wtabs[slot[i]].cur[(size_t)ent[i]] = hval[i];
+                wtabs[slot[i]].host[(size_t)ent[i]] = hval[i];
+            }
+            patch.n = 0;
+        }
+        void rollback(std::vector<WeightTable>& wtabs) {
+            for (uint32_t i = 0; i < patch.n; ++i)
+                if (!wtabs[slot[i]].full) wtabs[slot[i]].pend.push_back((int32_t)ent[i]);
+            patch.n = 0;
+        }
+    };
+    WtabBatch wtab_acc_;
     bool      wtab_gather_ = false;
+    int  wtab_dispatch(WtabBatch& b);
     int  wtab_flush();
     /* ------------------------------------------------------------------ recorded passes
      *
@@ -607,7 +709,8 @@ private:
      * differing dispatch. */
     enum TapeKind : uint8_t { kTapePlay = 0, kTapeTable = 1, kTapeHost = 2, kTapeRoute = 3,
                               kTapeXp = 4, kTapeXpMark = 5, kTapeXpStep = 6,
-                              kTapeKvStage = 7, kTapeKvStageAfter = 8 };
+                              kTapeKvStage = 7, kTapeKvStageAfter = 8,
+                              kTapeCtTable = 9 };   /* the CPU tail's early refresh (cputail.cpp) */
     /* A prefetch call (Ctx::xp_predict), run again where the pass made it. */
     struct TapeXp {
         RadPrefetchNext next{};
@@ -644,6 +747,7 @@ private:
         LinkTraffic traffic;      /* what the recording added to the kernel library's count */
         bool     touch_pending[2] = {};
         bool     scratch_open[2] = {};
+        bool     lane1_used = false;
         int64_t  plays = 0;
         uint64_t used = 0;
         int32_t  dispatches = 0, unordered = 0;   /* its kernels, and those haz_mark left unordered */
@@ -672,7 +776,9 @@ private:
     bool tape_dump_ = false;  /* --debug-tape-dump (CtxDesc::tape_dump) */
     bool haz_dump_ = false;   /* haz_mark lists this recording's dispatches (tape_dump_) */
 
-    static constexpr size_t  kTapes      = 48;     /* recorded passes kept, least recently used out */
+    static constexpr size_t  kTapes      = 256;    /* recorded passes kept, least recently used out;
+                                                    * decode batches vary by active shape and
+                                                    * draft width, so 48 evicted hot tapes */
     static constexpr int64_t kAuditPlays = 1024;
 
     std::vector<PassTape> tapes_;
@@ -748,6 +854,7 @@ private:
      * compares. `oracle_` is null otherwise, so the hot path pays one not-taken branch. */
     struct OracleState;
     OracleState* oracle_ = nullptr;
+    bool  oracle_tape_saved_ = false;
     void  oracle_open();
     void  oracle_close();
     bool  oracle_arm(rad_op h) const;
@@ -791,6 +898,16 @@ private:
     /* The expert prefetch's state (xp_state.h), null while it is off. */
     std::unique_ptr<XpState> xp_;
     void xp_free(XpState& x);
+    /* The CPU tail's state (cputail_state.h), null while it is off. */
+    std::unique_ptr<CtState> ct_;
+    /* Set by ct_post when a layer's GEMM tables do not exist yet (their first issue is later in this
+     * pass): the pass goes on the card whole, but the next issue of the same key will hand experts to
+     * the CPU, so run_pass keeps no recording made under it (the audit would see other stretches). */
+    bool ct_unready_ = false;
+    void ct_free(CtState& x);
+    bool ct_bind(int layer, const RadCpuTail& d, int64_t* n_ok);
+    int  ct_refresh_slot(int32_t slot);
+    int  ct_refresh_live(WeightTable& t);
     void xp_serve(XpState& x);
     void xp_judge(XpState& x);
     bool xp_bind(XpLayer& L, int layer);
@@ -846,6 +963,7 @@ private:
     /* An op was issued on lane 1 since lane 1 was last joined into lane 0; lane 0 joins it before
      * an op outside the second lane's window (Ctx::issue_body). */
     bool      lane1_pending_ = false;
+    bool      lane1_used_    = false;   /* any op issued on lane 1 since the last lane_join(1, 0) */
     /* The last device op on each lane that touched host-domain memory. A host op runs at issue on
      * this thread and must be ordered behind every earlier device op that touched the host arena;
      * on each lane those complete no later than the last one. So a device op with a host-domain
@@ -956,6 +1074,9 @@ private:
     bool                  prof_overflowed_ = false;
     std::vector<double>   prof_ms_;
     std::vector<int64_t>  prof_calls_;
+    /* Metal dispatches launched by the op (slice 110): a row whose kernel runs as a chain of
+     * dispatches (rmsnorm_rope_roundtrip: norm + rope + quant) shows calls < launches. */
+    std::vector<int64_t>  prof_launches_;
     /* Rows timed on the host clock rather than by a device event pair. A host row includes page
      * faults and link reads, a device row is kernel time, so the table labels each. */
     std::vector<uint8_t>  prof_host_;
@@ -966,6 +1087,16 @@ private:
      * waits (staged copies, the other lane, a host op) and late host issue land here, accounting
      * for wall time the ops' own times do not cover. */
     std::vector<double>   prof_wait_ms_;
+
+    /* RADIANCE_DEBUG_ISSUE: per-Ctx host issue/launch cost accumulators (issue.cpp). Kept on Ctx
+     * rather than file-scope globals so concurrent rank-0 contexts never race. */
+    struct IssOp { double lau = 0.0, own = 0.0; long n = 0; };
+    std::unordered_map<uint32_t, IssOp> dbg_iss_by_op_;
+    double dbg_iss_own_ = 0.0, dbg_iss_lau_ = 0.0;
+    double dbg_iss_own_p_ = 0.0, dbg_iss_lau_p_ = 0.0;
+    long   dbg_iss_n_ = 0;
+    double dbg_wtab_us_ = 0.0, dbg_wtab_us_p_ = 0.0;
+    long   dbg_wtab_e_ = 0, dbg_wtab_e_p_ = 0;
 
     int         step_status_ = RAD_OK;
     std::string step_fail_;
@@ -982,6 +1113,7 @@ private:
     std::atomic<int64_t> pc_played_{0}, pc_recorded_{0}, pc_audited_{0};
     std::atomic<int64_t> pc_unkeyed_{0}, pc_refused_{0}, pc_first_{0};
     std::atomic<int64_t> pc_dispatched_{0}, pc_unordered_{0};
+    IKVManager*          kv_iface_ = nullptr;
 };
 
 }  /* namespace rad */

@@ -18,8 +18,26 @@ extern "C" {
  * the number. Every kind of plugin reports it, and a plugin that does not report exactly this
  * version is refused at load with both versions printed. Each also exports the layout's fingerprint
  * (rad_abi_layout.h), so two layouts given one number are refused as well. A new optional export
- * (e.g. rad_plugin_reference) is not a change of shape: a plugin without it gets the default. */
-#define RAD_ABI_VERSION 44u
+ * (e.g. rad_plugin_reference, rad_plugin_option_count) is not a change of shape: a plugin without it
+ * gets the default. */
+#define RAD_ABI_VERSION 53u
+/* Extra encoder feature planes carried with each request. */
+#define RAD_ENCODER_MAX_AUX 4
+/* Maximum rank (directions per layer) a control vector package may carry. */
+#define RAD_CONTROL_VECTOR_MAX_RANK 64
+/* Maximum independent per-token soft-ramp gates (CAST) carried by a single package. */
+#define RAD_CONTROL_VECTOR_MAX_TOKEN_GATES 8
+/* Rolling-window PID history ring length (64 max_spec + 1 committed slot). */
+#define RAD_CONTROL_VECTOR_PID_HIST 65
+
+/* Steering injection modes for `hc_cast_add` and `hc_token_gate_add`. */
+enum {
+    RAD_STEER_ADDITIVE          = 0,
+    RAD_STEER_NORM_PRESERVING   = 1,
+    RAD_STEER_CLAMPED_NORM_PROJ = 2, /* absolute target_proj t* */
+    RAD_STEER_CLAMPED_NORM_COS  = 3, /* relative target_cos c*: t* = c* * ||h_s||_2 */
+    RAD_STEER_GEODESIC_COS      = 4  /* exact geodesic cosine rotation in span(h_s, v_s) */
+};
 
 /* ================================================================== plugin identity */
 /* One value per plugin, not flags (QUANT is 3). RAD_PLUGIN_QUANT is a quantiser plugin:
@@ -42,6 +60,61 @@ typedef struct RadPluginInfo {
 uint32_t             rad_plugin_abi_version(void);
 uint64_t             rad_plugin_abi_layout(void);
 const RadPluginInfo* rad_plugin_info(void);
+
+/* ================================================================== plugin options */
+/* A plugin declares the settings an operator may give it in radiance.yaml (`plugin-options:`, at
+ * the top level or inside a `models:` entry, keyed by the plugin's RadPluginInfo::name). Every
+ * kind of plugin may declare them; a plugin that exports neither function below declares none and
+ * a file that configures it is refused.
+ *
+ * The core validates the file against these declarations at `--check` and at startup, and resolves
+ * each option: the model's own value, else the server-wide one, else `deflt`. A plugin that wants
+ * an automatic default declares an enum with `auto` as a value and decides what it means itself.
+ *
+ * Delivery is per model, because one process holds one copy of every plugin and may serve several
+ * models with different values:
+ *   - an architecture plugin reads its own options from RadModelMeta::options, in every hook that
+ *     takes the meta (rad_arch_probe, rad_arch_declare, rad_arch_chat_format, ...);
+ *   - a kernel plugin reads its own options in `init`, as parameters named
+ *     RAD_OPTION_PARAM_PREFIX + key beside the frozen geometry (`option.int8-verify`), once per
+ *     resolved instance, as `tp_group` arrives. Every instance of one engine sees the same values;
+ *   - every declared option is delivered, resolved to its default when the file does not name it,
+ *     so a plugin need not repeat its defaults in code; read them with rad_param_geti / gets /
+ *     getf (rad_plugin.h). A tool that runs no model (rad-kbench, rad-tune) delivers the defaults.
+ *
+ * A value is delivered typed: bool and int as RAD_P_INT (bool 0 or 1), float as RAD_P_F64, enum
+ * and string as RAD_P_STR. */
+enum {
+    RAD_OPT_BOOL   = 1,    /* true | false */
+    RAD_OPT_INT    = 2,    /* a whole number */
+    RAD_OPT_FLOAT  = 3,    /* a number */
+    RAD_OPT_ENUM   = 4,    /* one of `values` */
+    RAD_OPT_STRING = 5     /* any text */
+};
+
+typedef struct RadOptionSpec {
+    /* The YAML key: lower case letters, digits and '-', starting with a letter or digit, unique
+     * within the plugin. */
+    const char* key;
+    int         type;       /* one of RAD_OPT_* */
+    /* The value when nothing sets it, written as it would be in the file ("auto", "true", "8",
+     * "0.5"). It must be a valid value of this option: the loader refuses a plugin whose is not. */
+    const char* deflt;
+    /* RAD_OPT_ENUM: the allowed values, at least one; deflt is one of them. Null / 0 for every
+     * other type. */
+    const char* const* values;
+    int         n_values;
+    const char* help;       /* one line, printed by rad-info --plugins */
+} RadOptionSpec;
+
+/* Optional. The plugin's options, in the order rad-info prints them. Symbol names:
+ * `rad_plugin_option_count` and `rad_plugin_option_at`; a plugin exporting one exports both. The
+ * tables are read at load and copied. */
+typedef int                  (*RadPluginOptionCountFn)(void);
+typedef const RadOptionSpec* (*RadPluginOptionAtFn)(int i);
+
+/* The parameter-name prefix of a kernel plugin's options in `init`. */
+#define RAD_OPTION_PARAM_PREFIX "option."
 
 /* ================================================================== execution domain */
 /* A CPU kernel is an ordinary kernel with domain RAD_DOMAIN_HOST, resolved through the same
@@ -217,7 +290,40 @@ enum {
      * bitmask plane (0 when it has none: `mask_row` is then -1). A tool that does not know the
      * value draws normals. */
     RAD_FILL_SAMPLE_PARAMS = 6,
+    /* A paged cache whose rows carry their own scales: the int8 cache, [.., 2 * head_dim + 4]
+     * bytes a row (abi/rad_types.h, rad_kv_row_elems). The codes are drawn as the dtype's codes
+     * are, then the last four bytes of each row (the trailing extent) are rewritten as two
+     * finite, positive f16 scales, K's and V's (rad_fill_kv_scales). Drawn as plain codes, a
+     * row's scales are arbitrary bit patterns -- infinities, NaNs, subnormals -- and the
+     * attention compares those, not the kernel. Additive, as IDX_PREFIX: a tool that does not
+     * know the domain draws plain codes, so it should not trust its answer. */
+    RAD_FILL_KV_SCALES   = 7,
 };
+
+/* RAD_FILL_KV_SCALES' second step, over `rows` rows of `row_bytes` bytes at `data`: each row's last
+ * four bytes become two f16 scales in [2^-7, 2^-3), little-endian, from `seed`. That is the range
+ * the engine's quantiser writes for activations of unit size (amax / 127 over a head of normals),
+ * and every value is a normal f16, so a reader that flushes subnormals reads the same scale. */
+static inline void rad_fill_kv_scales(uint8_t* data, int64_t rows, int64_t row_bytes,
+                                      uint64_t seed) {
+    if (!data || rows <= 0 || row_bytes < 4) return;
+    uint64_t x = seed ^ 0x6b765f7363616c65ull;
+    for (int64_t r = 0; r < rows; ++r) {
+        uint8_t* s = data + r * row_bytes + (row_bytes - 4);
+        for (int h = 0; h < 2; ++h) {
+            x += 0x9E3779B97F4A7C15ull;               /* splitmix64 */
+            uint64_t z = x;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+            z ^= z >> 31;
+            /* Biased exponent 8..11 (2^-7 .. 2^-4) and any mantissa: [2^-7, 2^-3). */
+            const uint16_t bits = (uint16_t)(((8u + (uint32_t)(z & 3u)) << 10) |
+                                             (uint32_t)((z >> 2) & 0x3FFu));
+            s[2 * h]     = (uint8_t)(bits & 0xFFu);
+            s[2 * h + 1] = (uint8_t)(bits >> 8);
+        }
+    }
+}
 
 enum {
     /* An optional operand this geometry does not pass. One entry per schema operand is still
@@ -489,6 +595,17 @@ typedef struct RadKernelInfo {
 
 /* This row's launch grid can depend on live seqused during prefill. */
 #define RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT (1ull << 0)
+/* An `hc_project` row that reads its switch as a direction offset: a row with `on` != 0 projects
+ * along the n elements at `v + (on - 1)`, `v` being contiguous f32, so one launch serves rows that
+ * each name a direction of a table (control-vector slots). `on` == 1 is the plain switch. The core
+ * refuses --control-vector-slots over a row without this flag, which would project every such row
+ * along `v` itself. */
+#define RAD_KERNEL_CAP_CVEC_ROW_OFFSET (1ull << 1)
+/* An `hc_project` row that also serves additive steering when `on` < 0: a row with `on` < 0 adds
+ * `scale * d` to each stream, where `d` is the n elements at `v + (-on - 1)` (`on` == -1 is `v`
+ * itself). Positive `on` keeps the projection contract above. The core refuses additive vectors
+ * over a row without this flag, which would index `v` at a negative offset. */
+#define RAD_KERNEL_CAP_CVEC_ADD (1ull << 2)
 
 /* ================================================================== kernel plugin exports */
 /* Every kernel plugin exports the whole set. The first plugin in hierarchy order to declare an op
@@ -544,7 +661,9 @@ typedef int  (*RadKernelConcurrentFn)(int i);
  * do, adds exactly once. The record is RAD_CHAIN_REC_BYTES at byte RAD_CHAIN_KARG_OFF of the
  * kernel's argument segment: { magic, target, ctr, check }, with check = magic ^ target ^ ctr ^
  * RAD_CHAIN_CHECK. A record whose magic or check does not match means: run without waiting and do
- * not add. Without the symbol, or with 0, the engine never asks.
+ * not add. Without the symbol, or with 0, the engine never asks. The answer is read once at plugin
+ * load; it may depend on the environment (an opt-in switch), and changing the environment later
+ * does not re-answer.
  *
  * 2 instead of 1 adds a second promise: the chained form's own acquire covers everything it reads
  * behind the wait, scalar loads included. A compiler's agent-scope fence invalidates the vector
@@ -612,6 +731,17 @@ typedef int  (*RadPluginReferenceFn)(void);
  * exports neither leaves every row classified by `rad_plugin_reference`. Symbol name:
  * `rad_kernel_reference`. */
 typedef int  (*RadKernelReferenceFn)(int i);
+
+/* Optional: nonzero says this kernel library is the hardware-neutral GPU library (`libgeneric`),
+ * ranked after chip-specific GPU libraries and before reference libraries when unnamed. Symbol
+ * name: `rad_plugin_generic`. */
+typedef int  (*RadPluginGenericFn)(void);
+
+/* Optional: nonzero says this chip-specific GPU kernel library imports hardware-neutral kernels
+ * from `libgeneric`. When --kernels names such a library without naming `libgeneric`, the loader
+ * keeps `libgeneric` loaded and ranks it right after the last importing library. Symbol name:
+ * `rad_plugin_uses_generic`. */
+typedef int  (*RadPluginUsesGenericFn)(void);
 
 #ifdef __cplusplus
 }   /* extern "C" */

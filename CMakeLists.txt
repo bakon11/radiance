@@ -1,12 +1,14 @@
 cmake_minimum_required(VERSION 3.21)
 # VERSION is the server release that /version reports. The plugin ABI version is separate and is
 # read from abi/rad_abi.h below.
-project(radiance VERSION 2.3.0 LANGUAGES C CXX)
+project(radiance VERSION 2.13.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+include(CheckPIESupported)
+check_pie_supported(OUTPUT_VARIABLE RAD_PIE_OUT LANGUAGES C CXX)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE RelWithDebInfo)
@@ -20,12 +22,29 @@ set(RAD_WITH_FFMPEG "AUTO" CACHE STRING
     "ON | OFF | AUTO -- decode image, video and audio parts with libavformat/libavcodec/libswscale/libswresample")
 set_property(CACHE RAD_WITH_FFMPEG PROPERTY STRINGS ON OFF AUTO)
 option(RAD_BUILD_TESTS "Build the test suite"                            ON)
-option(RAD_ENABLE_KV_ROLLBACK_TEST_HOOK "Compile the test-only device KV rollback observer" OFF)
 option(RAD_ASAN        "Build host code with AddressSanitizer and UBSan"  OFF)
 option(RAD_TSAN        "Build host code with ThreadSanitizer"             OFF)
 # LLVM 24's VOPD pairing is not repeatable unless patched (docker/llvm-vopd-pairing.patch); when
 # OFF, pairing is disabled on LLVM 24. See rad_hip_repeatable in cmake/RadAddPlugin.cmake.
 option(RAD_HIP_VOPD_REPEATABLE "The HIP compiler's VOPD pairing is repeatable (the image's LLVM 24 is)" OFF)
+# Default is to embed the path of the build-time ROCm directory as an RPATH in all executables,
+# so it can be found at runtime even if it's in a non-standard location (e.g., /opt/rocm). This
+# is unnecessary when using a system ROCm installation, and some packaging systems (Fedora)
+# reject it.
+option(RAD_HIP_RPATH   "Embed the ROCm runtime path in all executables"   ON)
+
+# Metal backend (Apple only): off by default so a plain Apple build and select_backend() remain
+# the host-only path they were; the Mac gate turns it on with -DRAD_WITH_METAL=ON.
+if(APPLE)
+  option(RAD_WITH_METAL "Build the Metal device backend (Apple)" OFF)
+  if(RAD_WITH_METAL)
+    set(CMAKE_OBJCXX_STANDARD 20)
+    set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+    enable_language(OBJCXX)
+  endif()
+else()
+  set(RAD_WITH_METAL OFF)
+endif()
 
 # ---------------------------------------------------------------- HIP detection
 # RAD_GPU_TARGETS lists the offload architectures device kernels are compiled for. Which cards the
@@ -96,9 +115,13 @@ if(RAD_ASAN AND RAD_TSAN)
   message(FATAL_ERROR "RAD_ASAN and RAD_TSAN cannot be combined; use a build directory for each.")
 endif()
 if(RAD_ASAN)
+  # -fdata-sections gives each global its own aligned section, avoiding a Clang 22 ASan+UBSan
+  # codegen bug that emits a global's label before .p2align in shared .rodata and aborts in
+  # __asan_register_globals.
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address,undefined>
                       $<$<COMPILE_LANGUAGE:CXX>:-fno-omit-frame-pointer>
-                      $<$<COMPILE_LANGUAGE:CXX>:-fno-sanitize-recover=all>)
+                      $<$<COMPILE_LANGUAGE:CXX>:-fno-sanitize-recover=all>
+                      $<$<COMPILE_LANGUAGE:CXX>:-fdata-sections>)
   add_link_options(-fsanitize=address,undefined)
 endif()
 if(RAD_TSAN)
@@ -108,6 +131,57 @@ if(RAD_TSAN)
 endif()
 
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+
+# Host-only compiler and linker hardening (never passed to HIP device translation units).
+include(CheckCCompilerFlag)
+include(CheckCXXCompilerFlag)
+include(CheckCXXSourceCompiles)
+foreach(_flag IN ITEMS
+    -fstack-protector-strong
+    -fstack-clash-protection
+    -ftrivial-auto-var-init=zero
+    -Wformat
+    -Wformat-security)
+  string(MAKE_C_IDENTIFIER "RAD_FLAG${_flag}" _var)
+  check_c_compiler_flag("${_flag}" "${_var}_C")
+  if(${_var}_C)
+    add_compile_options($<$<COMPILE_LANGUAGE:C>:${_flag}>)
+  endif()
+  check_cxx_compiler_flag("${_flag}" "${_var}_CXX")
+  if(${_var}_CXX)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:${_flag}>)
+  endif()
+endforeach()
+if(NOT RAD_ASAN)
+  set(CMAKE_REQUIRED_FLAGS "-O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -Werror")
+  check_cxx_source_compiles("#include <string.h>\nint main(void){char b[4];memcpy(b,\"hi\",3);return b[0];}" RAD_FORTIFY3)
+  set(CMAKE_REQUIRED_FLAGS "")
+  if(RAD_FORTIFY3)
+    add_compile_options(
+      $<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<NOT:$<CONFIG:Debug>>>:-U_FORTIFY_SOURCE>
+      $<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<NOT:$<CONFIG:Debug>>>:-D_FORTIFY_SOURCE=3>)
+  else()
+    add_compile_options(
+      $<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<NOT:$<CONFIG:Debug>>>:-U_FORTIFY_SOURCE>
+      $<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<NOT:$<CONFIG:Debug>>>:-D_FORTIFY_SOURCE=2>)
+  endif()
+endif()
+
+# A GNU build-id on every binary: rad-kbench names its reference cache by the build-ids of a kernel
+# library and what it links, and caches nothing for a library that has none. GCC and most distros'
+# clang pass --build-id by default; a clang configured without ENABLE_LINKER_BUILD_ID does not.
+include(CheckLinkerFlag)
+check_linker_flag(CXX "-Wl,--build-id=sha1" RAD_LINKER_BUILD_ID)
+if(RAD_LINKER_BUILD_ID)
+  add_link_options(-Wl,--build-id=sha1)
+endif()
+foreach(_lflag IN ITEMS -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack)
+  string(MAKE_C_IDENTIFIER "RAD_LFLAG${_lflag}" _lvar)
+  check_linker_flag(CXX "${_lflag}" "${_lvar}")
+  if(${_lvar})
+    add_link_options(${_lflag})
+  endif()
+endforeach()
 
 # Before the ABI: its INSTALL_INTERFACE path uses CMAKE_INSTALL_INCLUDEDIR, which would otherwise
 # expand to nothing and silently export the wrong include directory.
@@ -185,29 +259,23 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/data/kernels_moe.rkb)
   install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/kernels_moe.rkb
           DESTINATION ${CMAKE_INSTALL_DATADIR}/radiance)
 endif()
-# The published refusal-direction vector for qwen4exp, copied into the built home's vectors/ so a
-# Flash-Next container offers the switch with nothing for an operator to install: core/cvec.cpp looks
-# for <home>/vectors/<arch>-control-vector.gguf after the sidecar paths. The file is Cudecnik's,
-# unchanged (huggingface.co/Cudecnik/Qwen3.8-Flash-Next-refusal-projection; the gguf is sha256
-# ef0724c5b79297e4..., the json d4a3dd842506a6fb..., and that is what the measurements in
-# docs/GUIDE.md 4.10 were made with). Refresh with:
-#
-#   huggingface-cli download Cudecnik/Qwen3.8-Flash-Next-refusal-projection \
-#     Qwen3.8-Flash-Next-refusal-projection.{gguf,json}
-#
-# The directions are derived from Qwen3.8-Flash-Next's weights and stay under the Qwen Community
-# License 1.0 (data/vectors/LICENSE.qwen-community-1.0.txt, NOTICE); radiance's Apache-2.0 grant
-# covers the code that reads them, never the file. It ships loaded only when the deployment asks
-# (--control-vector), and the request default is off, because what it removes is a safety behaviour.
-file(MAKE_DIRECTORY ${RAD_PLUGIN_OUT}/vectors)
-foreach(rrad_vector qwen4exp-control-vector.gguf qwen4exp-control-vector.json)
-  configure_file(${CMAKE_CURRENT_SOURCE_DIR}/data/vectors/${rrad_vector}
-                 ${RAD_PLUGIN_OUT}/vectors/${rrad_vector} COPYONLY)
-  install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/vectors/${rrad_vector}
-          DESTINATION ${CMAKE_INSTALL_DATADIR}/radiance/vectors)
+
+# Every served model's recording, one fixture per container and KV-cache width (data/fixtures/<model>_kv<dtype>.rkb; a
+# model whose two widths record the same cases keeps one file, <model>.rkb). Together with kernels.rkb and kernels_moe.rkb
+# they reach the rows every container selects; see data/fixtures/README.md for how each was recorded. Copied into the
+# build's $RADIANCE_HOME/fixtures and installed beside the others.
+file(GLOB RAD_MODEL_FIXTURES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data/fixtures/*.rkb)
+foreach(fx IN LISTS RAD_MODEL_FIXTURES)
+  get_filename_component(leaf ${fx} NAME)
+  configure_file(${fx} ${RAD_PLUGIN_OUT}/fixtures/${leaf} COPYONLY)
 endforeach()
-install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/vectors/LICENSE.qwen-community-1.0.txt
-        DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME qwen-community.LICENSE)
+if(RAD_MODEL_FIXTURES)
+  install(FILES ${RAD_MODEL_FIXTURES} DESTINATION ${CMAKE_INSTALL_DATADIR}/radiance/fixtures)
+endif()
+# Published control vectors are hosted at StillDeadcode/radiance-vectors on Hugging Face and
+# fetched on demand into the persistent download cache via scripts/hfget.sh (core/hf_model.cpp).
+# Keep an empty vectors/ directory in the build home so operators can also drop local overrides.
+file(MAKE_DIRECTORY ${RAD_PLUGIN_OUT}/vectors)
 
 # The downloader behind a model source naming a repo, `model: <owner/name>` (core/hf_model.cpp).
 # The engine looks in <bin>/../libexec/radiance/, so the build tree mirrors that layout.
@@ -287,6 +355,26 @@ if(NOT RAD_WITH_FFMPEG STREQUAL "OFF")
   endif()
 endif()
 
+# ---------------------------------------------------------------- PDF documents
+# A PDF in a chat message (core/server/documents.h) is read by tools/rad-pdf, a process of its own
+# built on pdfium; the engine itself links none of it. -DRAD_PDFIUM_DIR names a pdfium build with
+# include/fpdfview.h and lib/libpdfium.so, such as github.com/bblanchon/pdfium-binaries' plain
+# (no V8, no XFA) build. Without it rad-pdf is not built and PDF parts are refused.
+set(RAD_PDFIUM_DIR "" CACHE PATH "a pdfium build (include/, lib/libpdfium.so) for rad-pdf")
+set(RAD_PDFIUM_FOUND OFF)
+if(RAD_PDFIUM_DIR)
+  find_path(RAD_PDFIUM_INCLUDE fpdfview.h PATHS ${RAD_PDFIUM_DIR}/include NO_DEFAULT_PATH)
+  find_library(RAD_PDFIUM_LIB pdfium PATHS ${RAD_PDFIUM_DIR}/lib NO_DEFAULT_PATH)
+  if(RAD_PDFIUM_INCLUDE AND RAD_PDFIUM_LIB)
+    set(RAD_PDFIUM_FOUND ON)
+    message(STATUS "radiance: PDF documents via pdfium in ${RAD_PDFIUM_DIR}")
+  else()
+    message(FATAL_ERROR "RAD_PDFIUM_DIR=${RAD_PDFIUM_DIR} holds no include/fpdfview.h and lib/libpdfium.so")
+  endif()
+else()
+  message(STATUS "radiance: no RAD_PDFIUM_DIR -- PDF document parts will be refused")
+endif()
+
 add_subdirectory(vendor)
 add_subdirectory(core)
 # Kernel plugins, one root directory each. Each holds its kernels, row table and layouts and links
@@ -295,7 +383,10 @@ add_subdirectory(libref)
 # libquant: the built-in quantisers, the third plugin kind (spec §4.5). Host C++, built everywhere:
 # rad-convert drives it and the oracle decodes through it.
 add_subdirectory(libquant)
-if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libr4d/CMakeLists.txt)
+if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libgeneric/CMakeLists.txt)
+  add_subdirectory(libgeneric)
+endif()
+if((RAD_HIP_FOUND OR (APPLE AND RAD_WITH_METAL)) AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libr4d/CMakeLists.txt)
   add_subdirectory(libr4d)
 endif()
 # libr3d: the RDNA3 kernel library, same shape as libr4d and same guard -- device code needs a HIP
@@ -314,34 +405,36 @@ endif()
 if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libhalo/CMakeLists.txt)
   add_subdirectory(libhalo)
 endif()
+# libr2d: the RDNA2 (gfx103x, `gfx10-3-generic`) kernel library, built only when RAD_GPU_TARGETS
+# names an RDNA2 target. RDNA2 has no matrix cores, so its rows are wave32 VALU kernels; every
+# hardware-neutral op is libgeneric's, which the loader ranks right behind this library.
+if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libr2d/CMakeLists.txt)
+  add_subdirectory(libr2d)
+endif()
+# libv20: Vega 20 / MI60 (gfx906, wave64) kernel library, built only when RAD_GPU_TARGETS names gfx906.
+if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libv20/CMakeLists.txt)
+  add_subdirectory(libv20)
+endif()
+# libcdna: the AMD CDNA (gfx908, Instinct MI100) Wave64 kernel library.
+if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libcdna/CMakeLists.txt)
+  add_subdirectory(libcdna)
+endif()
 # libavx: the production host kernels (x86 SIMD, dispatched by CPU feature), built on every x86-64.
 # Not optional: host-placed ops need a kernel other than the oracle (rad_gate_reference_kernels
 # refuses libref), and a table too large for the card, such as the n-gram embedding's gather, runs
 # on the host every step. Also builds standalone without ROCm (`cmake -S libavx -B build-avx`).
+# On a host that is not x86-64 (the Mac) no libavx exists, so the host driver row table is the
+# reference library: tools/rad_kbench.cpp keeps libref under test (--no-ref) when no non-reference
+# host row library is loaded.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   add_subdirectory(libavx)
 endif()
-# exl3: radiance-exl3, EXL3 trellis experts (exllamav3's format) -- the gfx1201 kernel library
-# exl3r4d (built when RAD_GPU_TARGETS names gfx1201), the host reference exl3ref and the `exl3`
-# quantiser. See exl3/README.md.
-add_subdirectory(exl3)
 add_subdirectory(arch)
 # spechub: the linear-MTP coupling kernels (--draft-coupling). Built by default; without the flag
 # no op resolves to its rows.
 add_subdirectory(plugin/spechub)
 # glm: GLM-5.3-Flash's own fused kernels, ops only glm5next issues where a library declares them.
 add_subdirectory(plugin/glm)
-# EXL3-V3: exl3i, the gfx1201 kernel library for the trellis linears and token tables (left out
-# without a gfx1201 target; its host tests build either way), exl3quant, the `exl3i` quantiser that
-# imports EXL3-V3 levels, and the architectures qwen35_exl3 and gemma4_exl3. plugin/exl3import is
-# their shared decode and headers, not a plugin. Their tests compile against RADIANCE_INCLUDE_DIR,
-# the include root find_package(radiance) names; in the tree that root is abi/ and the rad_include/
-# that holds arch/common/ as arch/ (arch/CMakeLists.txt).
-set(RADIANCE_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/abi ${CMAKE_BINARY_DIR}/rad_include)
-add_subdirectory(plugin/exl3i)
-add_subdirectory(plugin/exl3quant)
-add_subdirectory(plugin/qwen35_exl3)
-add_subdirectory(plugin/gemma4_exl3)
 add_subdirectory(tools)
 if(RAD_BUILD_TESTS)
   enable_testing()
@@ -410,7 +503,7 @@ install(FILES vendor/yyjson/LICENSE
         DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME yyjson.LICENSE)
 install(FILES vendor/cpp-httplib/LICENSE
         DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME cpp-httplib.LICENSE)
-install(FILES core/server/LICENSE.lfm
+install(FILES core/server/adapters/LICENSE.lfm
         DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME liquidai-d1.LICENSE)
 install(FILES dashboard/THIRD-PARTY-LICENSES.txt
         DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME dashboard.LICENSES)

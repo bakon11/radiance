@@ -31,16 +31,21 @@ The table lists a selection; `r4d_rows.cpp` and `r4d.h` hold the full set.
 | `attn_decode_h256_gqa6_i8` / `..._bf16kv` | the same geometry, split-KV, `q_len * gqa` ≤ 64 |
 | `attn_decode_h256_gqa6_scratch_bytes` / `attn_decode_h128_gqa4_scratch_bytes` | bytes of split-KV scratch a launch needs; ask before allocating, since the split count is chosen from the geometry |
 | `attn_vit_h72_bf16` | dense non-causal vision-encoder attention, head_dim 72 native, varlen over images |
+| `attn_window_small_h64_gqa7_bf16kv` | `attn_paged` over a causal window of at most 93 keys (head_dim 64, gqa 7, bf16 cache): one block a (2 query positions, kv head), the window's keys staged in LDS once, dot and value sums in key order, no split or scratch (chainable) |
+| `attn_dense_rope_h64_bf16` | `attn_dense_rope`: the rotary of `ds41_rope_rows` on q and k, then bidirectional `attn_dense` within segments of at most 8 rows, one block a (segment, head), in one (chainable) launch |
 | `gdn_conv_prep_w4_h128_bf16` / `..._f32wgt` | the GDN prefill preamble in one kernel: causal conv (width 4, silu, with its state cache), q/k/v split, qk l2norm, gating and the per-chunk gate cumsum |
 | `gdn_kkt_solve_k128_c64_bf16` | `A = (I + strict_lower(diag(beta) K K^T e^dg))^-1` per chunk of 64: the gram and its triangular inverse, without the fp32 gram reaching memory |
 | `gdn_chunk_scan_k128_v128_c64_bf16` | gated-delta-net chunked scan: WY recompute, state recurrence and output in one kernel; head_k 128, head_v 128, chunk 64 |
 | `gdn_conv_update_w4_h128_bf16` / `..._f32wgt` | the same convolution for a decode step: a rolling speculative window over the conv state cache, writing q/k/v directly |
 | `gdn_recurrent_update_k128_v128_bf16_fp32state` | the decode-time recurrent delta-rule update against the paged fp32 state cache, gating and qk l2norm included |
 | `gdn_gated_rmsnorm_h128_bf16` | gated RMS norm over a 128-channel row, `out = rms(x) . w . act(z)` |
+| `gdp_update_k128_bf16` | NemoChonk's gated DeltaProduct a token at a time (decode, verify, sequential prefill): one 128-lane workgroup a (32-row state slice, head, sequence), four lanes a state row, f32 throughout; head_k 128, head_v a multiple of 32 to 128, 1-4 Householder steps |
+| `gdp_chunk_k128_c64_bf16` | the same over prefill rows in the chunked WY form, blocks of 64 steps: exact-operand Gram and state products on WMMA (raw bf16 q/k, f32 as a bf16 hi + lo pair), forward substitution and output sums in f32; 2-4 Householder steps |
 | `ar_oneshot_2rank_exact` | one-shot push all-reduce over P2P, exactly 2 ranks, exact bf16/fp16/fp32 |
 | `ar_oneshot_2rank_wht6` | the same handshake with a Walsh-Hadamard-rotated 6-bit wire payload (lossy) |
 | `gemm_bf16_nt_m16` | the M ≤ 16 band (the MoE router gate), forwarded to `gemm_bf16_nt_m64`; no kernel of its own |
 | `gemm_bf16_nt_m64` | skinny bf16 GEMM, `C[M,N] = A[M,K] @ W[N,K]^T`, one 16x16x16 WMMA per row tile per 16 of K, split-K; any M, with `gemm_bf16_nt_tiled` taking M > 64 where N ≥ 128 |
+| `gemm_bf16_nt_bias_m64` | `gemm_nt_bias` at M ≤ 64 on the same body: `C = res + act(A @ W^T + bias)`, the bias (bf16 or f32), GELU or tanh GELU and residual in the store with `gemm_bf16_nt_bias_tiled`'s three RNE roundings; the tiled row keeps M > 64 |
 | `gemm_w4a16_nt_m64` | the same GEMM with a 4-bit weight: f16 scale and integer zero per 128 K, pre-permuted offline into WMMA fragment order so the weight path is one `global_load_b128` per lane per four k steps; f16 activations, bf16 out |
 | `gemm_w4a8_nt_m64` | the 4-bit weight against an int8 activation through `v_wmma_i32_16x16x16_iu8`, twice the matrix rate of the f16 form. Symmetric scale per 128 K; the skinny decode kernel, M ≤ 64, tunable over `wv`, `sk`, `mb`, `npw`, `nt` |
 | `gemm_w4a8_asym_nt_m64` | the same with an asymmetric grid: unsigned B fragment, per-group zero from the scale dword's high half, minus the activation's per-group row sums |
@@ -58,6 +63,8 @@ The table lists a selection; `r4d_rows.cpp` and `r4d.h` hold the full set.
 | `gemm_mxfp4a8_decode_shortk` | the decode kernel at 33..64 rows of a wide, short weight (N ≥ 8192, K ≤ 2560), above `gemm_mxfp4a8_gemv_wide`, which loses there |
 | `gemm_mxfp4a8_tiled` | the prefill sibling: the activation re-tiled into fragment order in the op's scratch and read straight into registers, the weight unpacked once per K slab for a 256-row block |
 | `attn_decode_h128_gqa4_i8` / `..._bf16kv` | head_dim 128, 4 queries per KV head, sliding window: a block-diffusion drafter's geometry, and LFM3's. The decode band (up to 16 query rows); past it `attn_window_h128_gqa4_i8kv` / `..._bf16kv` serve this geometry |
+| `mqa_attn_sparse_h256_bf16` / `..._fp8ds` | NemoChonk's sparse MQA (`mqa_attn_sparse`): up to 64 query heads, one K/V head of 256, over a per-row slot list; 16 heads a workgroup on bf16 WMMA over 16-key LDS tiles, the slot list split across workgroups at ≤ 16 rows (scratch), the 528-byte FP8 row's scales folded into the scores and probabilities |
+| `dsa_quant_pow2_e4m3` / `kv_store_fp8ds` | NemoChonk's power-of-two E4M3 quantisers (indexer q/k rows; the 528-byte core K/V row), libref's bytes |
 | `rowtopk_bf16` / `rowtopk_bf16_chunks` | exact per-row top-K over a bf16 matrix, two-stage |
 | `dflash_conv_t2_g16_bf16` | the drafter's causal conv, two taps, 16 groups |
 | `dflash_select_bf16` | the drafter's candidate selector: edge scores and the greedy path walk |

@@ -50,7 +50,7 @@ struct Budgets {
     int64_t host_pool = 0;       /* bytes; the pinned host tier. 0 = no host tier */
     bool    ssd = false;         /* --weights-disk-tier was given */
 
-    static Budgets from(const Config& c);
+    static Budgets from(const Config& c, int rank = 0);
 };
 
 /* ------------------------------------------------------------------ the movement unit */
@@ -79,9 +79,14 @@ struct MoveUnit {
     Site    site = Site::Device;
     int32_t slab_slot = -1;
     bool    movable = false;     /* may the heat engine relocate it after load */
+    bool    copy = false;        /* copyless-residents: the pinned pool funded this unit's host
+                                  * copy, so its demotion is a drop. Unfunded units keep full
+                                  * residency but demote the classic way (D2H, donor first). */
     bool    pinned = false;      /* a decode-hot resident --expert-pin-top kept: heat never demotes it */
     bool    host_forced = false; /* a placement flag put it in the pinned pool: the embedding's,
                                   * the encoder tower's or the draft head's experts' */
+    bool    shared_tower = false; /* replicated read-only encoder tower unit pinned once on rank 0
+                                   * and shared across all TP ranks in device-mapped host memory */
 
     /* Placed before any strategy runs, so every assignment pass skips it and no VRAM total counts
      * it: the mapped tier, --embedding-placement ram and --vision-tower-placement ram. */
@@ -126,6 +131,9 @@ int access_strength(int access);
  */
 struct SlabClass {
     std::string name;            /* "expert", "layer", "model" plus the byte size */
+    int         kind = 0;        /* 2 expert, 1 layer, 0 model (build_classes) */
+    bool        pooled = false;  /* served from the kind's two-frontier arena on 2-width
+                                  * RAM-tiered MoE models */
     int64_t     stride = 0;      /* bytes per slot, aligned */
     int64_t     n_units = 0;     /* units of this class in the model */
     int64_t     n_slots = 0;     /* resident slots the planner bought in VRAM */
@@ -152,6 +160,7 @@ struct SlabClass {
  * the copy out under 2 ms) for 128 MiB pinned, charged to --host-pool-mib. */
 #define RAD_PLACE_FILE_WINDOWS 4
 #define RAD_PLACE_FILE_WINDOW_BYTES ((int64_t)32 << 20)
+#define RAD_PLACE_FILE_ZERO_BYTES ((int64_t)8 << 20)
 
 /* Heat engine move budget: swaps per step per slab class. HeatParams::moves_per_step defaults to
  * it and the free slots below are sized from it, since a swap without a free slot does not happen.
@@ -265,10 +274,10 @@ public:
      * experts print as one line (spec §16). */
     std::vector<std::string> notes;
     struct Unfit {
-        std::string what;    /* the weight class key */
+        std::string what;    /* the unit label: widest weight class, " +N more in the unit" if it groups several */
         std::string why;
         int64_t     count = 0;
-        int64_t     bytes = 0;
+        int64_t     bytes = 0;  /* unit bytes, not the label class's */
     };
     std::vector<Unfit> unfit;
     bool fits() const { return notes.empty() && unfit.empty(); }
@@ -296,6 +305,9 @@ struct PlannerInput {
     /* No card is visible and the device backend is host memory (device_is_host()), so a host
      * kernel can read the weights pool as well as the mapping. See mapped_unit(). */
     bool                  host_backend = false;
+    /* Unified memory (device_unified()): host kernels may read device-arena buffers, so a
+     * host-only band need not be a hole. Distinct from host_backend: device rows still exist. */
+    bool                  host_on_device = false;
     /* The file tier relayouts a weight on every read when its kernel has a relayout
      * (weight_file_relaid), so such a unit may go there too, not only one stored as it is read.
      * The engine's mover does; a caller whose mover has no relayout leaves it false. */
@@ -330,9 +342,9 @@ private:
     /* Whether every weight of the unit has a host kernel. */
     bool host_kernel(const MoveUnit& mu) const;
     void build_units(const Program& prog, Plan* p);
-    void pin_mapped(const Program& prog, Plan* p);
+    int  pin_mapped(const Program& prog, Plan* p);
     int  pin_embedding(const Program& prog, const Config& cfg, Plan* p) const;
-    int  pin_towers(const Config& cfg, Plan* p) const;
+    int  pin_towers(const Program& prog, const Config& cfg, Plan* p) const;
     int  pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) const;
     void pin_hot(const Config& cfg, Plan* p) const;
     void build_classes(Plan* p);
@@ -341,10 +353,11 @@ private:
     int  assign_all_vram(Plan* p);
     int  assign_layer_offload(Plan* p);
     int  assign_expert_tiered(Plan* p);
-    void enforce_op_site_agreement(const Program& prog, Plan* p);
+    int  enforce_op_site_agreement(const Program& prog, Plan* p);
     void schedule_prefetch(Plan* p);
     void finish(const Program& prog, Plan* p);
-    /* Folds one stranded unit into the list aggregated by (class, reason). */
+    /* Folds one stranded unit into the list aggregated by (unit label, reason). The label names
+     * the unit's widest weight class plus its other classes, since the bytes are the unit's. */
     void note_unfit(Plan* p, const MoveUnit& mu, const char* why) const;
 };
 
@@ -368,13 +381,17 @@ int64_t weight_bytes(const WeightInfo& w);
 struct WeightFootprint {
     int64_t statics = 0;   /* non-expert and device-readable -- the floor under any budget */
     int64_t experts = 0;   /* the elastic plane: what streams from host when it does not fit */
+    /* Expert bytes the file tier cannot serve (non-file-direct units): even with
+     * --weights-disk-tier on, these must live in VRAM or the pinned host pool. */
+    int64_t experts_no_file       = 0;
     int64_t expert_layer_max = 0;   /* the most expert bytes any one routed layer holds */
     int64_t expert_unit_max  = 0;   /* the largest expert unit's slot */
     /* A draft head's routed experts (layers at meta.n_layers and above, when the program has a
      * drafter): the part of `experts` a host-pinned --draft-expert-placement takes out of the host
      * pool's room for the trunk, and the largest such unit. */
-    int64_t draft_experts    = 0;
-    int64_t draft_unit_max   = 0;
+    int64_t draft_experts         = 0;
+    int64_t draft_experts_no_file = 0;
+    int64_t draft_unit_max        = 0;
     /* Upper bound on an expert-tiered plan's spare slab: per expert slab class, the shadow slots,
      * staging ring and tail pad (Planner::assign_expert_tiered). Same weight budget as residents. */
     int64_t expert_spare     = 0;
@@ -404,7 +421,8 @@ struct WeightFootprint {
  * reads it. `host_backend` and `container` mean what they do in PlannerInput; every caller passes
  * them so the budget and the planner count alike. */
 void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement embedding,
-                      TablePlacement ngram, bool host_backend, bool container);
+                      TablePlacement ngram, bool host_backend, bool container,
+                      bool file_relayout = true, bool host_on_device = false);
 
 /* The bytes --vision-tower-placement ram moves off one rank's card. With the embedding in RAM,
  * pin_embedding pins the towers' lookup tables first and pin_towers skips them, so they count
@@ -419,17 +437,27 @@ inline int64_t tower_pin_bytes(const WeightFootprint& wf, TablePlacement embeddi
  * layer can stream from the container. Shared by Planner::plan and the budget. */
 int64_t file_stage_reserve(int64_t widest, bool routed);
 
+/* VRAM the file stager's two routed-layer buffers need at worst (every expert of the largest
+ * routed layer on the file tier), matching Plan::file_stage_vram. Caps `expert_floor` when
+ * --weights-disk-tier is on, since experts past VRAM and the host pool stream from the container
+ * instead of needing resident VRAM. */
+int64_t file_stage_vram(const WeightFootprint& wf);
+
 /* Expert bytes the card must hold when `host_room` bytes of the pinned pool are free for experts:
  * what the pool cannot take, the spare slab slots, and one unit of first-fit slack on each side
  * (the resident fill and the pool fill can each leave up to one unit's room unspent). Capped at
  * all experts plus spares. A weight budget of statics plus this places every expert in VRAM or
  * the host pool. */
 int64_t expert_vram_floor(const WeightFootprint& wf, int64_t host_room);
+/* Same floor under --weights-disk-tier: file-direct experts need at most file_stage_vram(wf), but
+ * non-file-direct experts (`experts_no_file`) must still fit in VRAM + host_room. */
+int64_t expert_vram_floor_disk(const WeightFootprint& wf, int64_t host_room);
 
 /* The same floor once --draft-expert-placement host has taken the drafter's experts out of the
  * plane the strategy places: the trunk's floor against the whole host room. The drafter's units
  * share the trunk's slab classes, so no spare is added. With no drafter it is expert_vram_floor. */
 int64_t expert_vram_floor_draft_hosted(const WeightFootprint& wf, int64_t host_room);
+int64_t expert_vram_floor_draft_hosted_disk(const WeightFootprint& wf, int64_t host_room);
 
 /* Checks that the plan and this rank's weights pool used the same split: Plan::vram_budget must
  * equal the pool Pools::configure allocated, or the slab and the pool disagree silently. Returns
@@ -438,8 +466,9 @@ int plan_check_weights_pool(const Plan& p, int64_t pool_bytes);
 
 /* The tables the placement flags move, identified by their readers rather than by name: a
  * model-level weight read by at least one op, and only by one token gather, is a token embedding;
- * only by `embed_lookup_q`, an n-gram table. The token gathers are `embed_lookup` (a plain table)
- * and the two gathers of a quantised table that plugin/exl3i serves, `embed_tq` and `embed_exl3i`.
+ * only by `embed_lookup_q`, an n-gram table. The token gathers are `embed_lookup` (a plain table),
+ * the two gathers of a quantised table that plugin/exl3i serves, `embed_tq` and `embed_exl3i`, and
+ * `embed_lookup_ggml` (a GGML-coded table, DeepSeek V4.1's, vocab-sharded with one lookup a rank).
  * Each plane of a quantised table is a model-level weight of its own, so each is a table here, and
  * none is sharded: a rank holds all of it. A gather reads a step's rows (embed_exl3i the 16-row
  * group of each), so a tier below the card is usable; a weight a GEMM also reads (an output head
@@ -449,7 +478,8 @@ int plan_check_weights_pool(const Plan& p, int64_t pool_bytes);
 bool read_only_by(const Program& prog, rad_weight w, const char* op);
 inline bool is_embedding_table(const Program& prog, rad_weight w) {
     return read_only_by(prog, w, "embed_lookup") || read_only_by(prog, w, "embed_tq") ||
-           read_only_by(prog, w, "embed_exl3i");
+           read_only_by(prog, w, "embed_exl3i") ||
+           read_only_by(prog, w, "embed_lookup_ggml");
 }
 inline bool is_ngram_table(const Program& prog, rad_weight w) {
     return read_only_by(prog, w, "embed_lookup_q") || read_only_by(prog, w, "embed_lookup_planes");

@@ -52,9 +52,14 @@ struct context {
     std::time_t current_time; // for functions that need current time
 
     bool is_get_stats = false; // whether to collect stats
+    int call_depth = 0;        // macro call nesting depth
+    std::shared_ptr<int64_t> exec_steps; // shared statement step budget across scopes/macros
+    static constexpr int64_t kMaxExecSteps = 4000000;
 
     // src is optional, used for error reporting
-    context(std::string src = "") : src(std::make_shared<std::string>(std::move(src))) {
+    context(std::string src = "")
+        : src(std::make_shared<std::string>(std::move(src))),
+          exec_steps(std::make_shared<int64_t>(0)) {
         env = mk_val<value_object>();
         env->has_builtins = false; // context object has no builtins
         env->insert("true",  mk_val<value_bool>(true));
@@ -72,8 +77,23 @@ struct context {
         env->copy_entries_from(*parent.env);
         current_time = parent.current_time;
         is_get_stats = parent.is_get_stats;
+        call_depth = parent.call_depth;
         src = parent.src;
+        exec_steps = parent.exec_steps;
     }
+
+    context(const context & caller, const value_object & base_env) : context() {
+        if (base_env) {
+            env->copy_entries_from(*base_env);
+        }
+        current_time = caller.current_time;
+        is_get_stats = caller.is_get_stats;
+        call_depth = caller.call_depth + 1;
+        src = caller.src;
+        exec_steps = caller.exec_steps;
+    }
+
+    value_object shared_env() const { return env; }
 
     value get_val(const std::string & name) {
         if (value * v = env->find_string_key(name)) {
@@ -547,6 +567,14 @@ struct spread_expression : public expression {
     std::string type() const override { return "SpreadExpression"; }
 };
 
+struct kwargs_spread_expression : public expression {
+    statement_ptr argument;
+    explicit kwargs_spread_expression(statement_ptr && argument) : argument(std::move(argument)) {
+        chk_type<expression>(this->argument);
+    }
+    std::string type() const override { return "KwargsSpreadExpression"; }
+};
+
 struct call_statement : public statement {
     statement_ptr call;
     statements caller_args;
@@ -717,7 +745,9 @@ struct runtime {
                 if (p[r].is_input == p[w].is_input) {
                     p[w].val += p[r].val;
                 } else {
-                    p[++w] = std::move(p[r]);
+                    if (++w != r) {
+                        p[w] = std::move(p[r]);
+                    }
                 }
             }
             p.resize(w + 1);

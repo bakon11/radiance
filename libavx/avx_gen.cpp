@@ -42,7 +42,7 @@ namespace {
 
 /* An entry's flags (docs/OPS.md, flow_euler): RadGenBatch's RAD_GEN_F_* values, restated as
  * libref restates them, since a kernel library compiles against rad_abi.h only. */
-enum { kFirst = 1, kInpaint = 2, kPreview = 4 };
+enum { kFirst = 1, kInpaint = 2, kPreview = 4, kInit = 32 };
 
 /* Entry `i` of a cu_seqlens operand, and the entry owning row `r` (libref's linear scan). */
 inline int64_t cu_at(const RadTensor* cu, int64_t i) { return ldi(cu, offlin(cu, i)); }
@@ -258,46 +258,37 @@ AVX_KERNEL(gate_add) {
     return RAD_OK;
 }
 
-/* ------------------------------------------------------------------ ln_mod_quant_fp8 */
-/* gate_add (with `gated` 1), ln_mod and quant_act_fp8 in one pass over each row: the residual
- * rounded to x's dtype and stored, the norm to bf16, the codes as quant_act_fp8 writes them over
- * that bf16 row (avx_had.h: fp8_emit), and the bf16 row into `z` when bound. */
-/* ------------------------------------------------------------------ rms_mod / rms_mod_quant_fp8 */
-/* Both forms: with `gated` the branch added through the gate row (no tanh) and the residual stored
- * in x's dtype; then n1 = rd(x rsqrt(mean(x^2) + eps)), n2 = rd(n1 w), m = rd(n2 rd(1 + scale)),
- * z = rd(m + shift), rd the norm chain's dtype (z's for rms_mod, bf16 for the quantised form,
- * libref's rule); `norm` none takes n2 = x. The sum of squares is the vector reduction, held to
- * the tolerance table; every rounding is a pass through the stored dtype, so the rest is
- * libref's arithmetic. The per-entry rows (1 + scale rounded, the shift and the gate) and the
- * gain are built once a launch. */
-static int rms_mod_run(const RadArgs* a, bool quant) {
-    if (a->n_t < (quant ? 9 : 7)) return RAD_E_INVAL;
+/* ------------------------------------------------------------------ rms_mod */
+/* Adaptive RMS/Layer/none norm with optional gated residual and shift/scale modulation.
+ * Every rounding matches libref's arithmetic; the per-entry modulation rows and gain are built
+ * once per launch. */
+static int rms_mod_run(const RadArgs* a, bool had_i8g) {
+    if (a->n_t < (had_i8g ? 8 : 7)) return RAD_E_INVAL;
     const RadTensor *Yv = rad_arg_in(a, 0), *G = rad_arg_in(a, 1), *S = &a->t[2];
-    const RadTensor* W = rad_arg_in(a, 3);
-    const RadTensor *cu = &a->t[4], *X = &a->t[5];
-    const RadTensor *Q = quant ? &a->t[6] : nullptr, *SC = quant ? &a->t[7] : nullptr;
-    const RadTensor* Z = quant ? rad_arg_in(a, 8) : &a->t[6];
-    const int64_t n = p_int(a, "n", 0), grp = quant ? p_int(a, "group", 0) : 1;
+    const RadTensor *W = rad_arg_in(a, 3), *cu = &a->t[4], *X = &a->t[5];
+    const RadTensor *Q = had_i8g ? &a->t[6] : nullptr, *SC = had_i8g ? &a->t[7] : nullptr;
+    const RadTensor* Z = had_i8g ? rad_arg_in(a, 8) : &a->t[6];
+    const RadTensor* cm = rad_arg_in(a, had_i8g ? 9 : 7);
+    const int64_t n = p_int(a, "n", 0), grp = had_i8g ? p_int(a, "group", 0) : 1;
     const bool gated = p_int(a, "gated", 0) != 0;
     const float eps = p_f32(a, "eps", 1e-6f);
     const float wadd = p_f32(a, "wadd", 0.0f);
     const bool once = p_int(a, "norm_once", 0) != 0;
     const char* nk = p_str(a, "norm", "rms");
     const bool layer = std::strcmp(nk, "layer") == 0, none = std::strcmp(nk, "none") == 0;
-    /* The optional trailing column map (slot 9 quantising, slot 7 plain): a sequence reads the
-     * modulation table at its mapped row, so `s` and `g` may hold fewer rows than there are
-     * sequences; the map's bound is the issuer's. */
-    const RadTensor* cm = rad_arg_in(a, quant ? 9 : 7);
     if ((!layer && !none && std::strcmp(nk, "rms") != 0) || (none && W)) return RAD_E_INVAL;
-    if (n <= 0 || grp <= 0 || n % grp || (gated && (!Yv || !G))) return RAD_E_SHAPE;
-    const int64_t rows = rows_of(quant ? Q : Z, n), n_seq = numel(cu) - 1, ngrp = n / grp;
+    if (n <= 0 || grp <= 0 || n % grp || (had_i8g && !pow2(grp)) || (gated && (!Yv || !G)))
+        return RAD_E_SHAPE;
+    if (had_i8g && Q->dtype != RAD_I8) return RAD_E_DTYPE;
+    if (had_i8g && grp > AVX_HAD_MAX) return RAD_E_UNSUPPORTED;
+    const int64_t rows = rows_of(had_i8g ? Q : Z, n), n_seq = numel(cu) - 1, ngrp = n / grp;
     if (cm && (cm->dtype != RAD_I32 || numel(cm) < n_seq)) return RAD_E_SHAPE;
     if (rows <= 0 || n_seq <= 0 || rows_of(X, n) < rows || (W && numel(W) < n) ||
         (!cm && numel(S) < n_seq * 2 * n))
         return RAD_E_SHAPE;
     if (gated && (rows_of(Yv, n) < rows || (!cm && numel(G) < n_seq * n))) return RAD_E_SHAPE;
-    if (quant && (numel(SC) < rows * ngrp || (Z && rows_of(Z, n) < rows))) return RAD_E_SHAPE;
-    const uint32_t dt = quant ? (uint32_t)RAD_BF16 : Z->dtype;
+    if (had_i8g && (numel(SC) < rows * ngrp || (Z && rows_of(Z, n) < rows))) return RAD_E_SHAPE;
+    const uint32_t dt = had_i8g ? (Z ? Z->dtype : X->dtype) : Z->dtype;
     /* The tables from one scratch_raw call, [gain | shift | gate] a sequence and the weight row:
      * a second call may reallocate the first. */
     const int64_t tw = gated ? 3 * n : 2 * n;
@@ -357,17 +348,21 @@ static int rms_mod_run(const RadArgs* a, bool quant) {
         mul_rows(o, ent, n);
         narrow_row(dt, o, n, tmp);
         add_rows(o, ent + n, n);
-        if (!quant) {
+        if (!had_i8g) {
             out_row(Z, rowoff(Z, r, n), n, o);
             continue;
         }
         narrow_row(dt, o, n, tmp);
-        fp8_emit(o, codes, n, grp, Q, SC, Z, r);
+        if (Z) out_row(Z, rowoff(Z, r, n), n, o);
+        const int64_t rw = grp > 128 ? 128 : grp;
+        fwht_row(o, n, rw);
+        fp8_emit(o, codes, n, grp, Q, SC, nullptr, r);
     }
     return RAD_OK;
 }
 
 AVX_KERNEL(rms_mod) { return rms_mod_run(a, false); }
+AVX_KERNEL(rms_mod_had_quant_i8g) { return rms_mod_run(a, true); }
 /* ------------------------------------------------------------------ timestep_embed */
 /* y[m] = [cos(t' f_0) .. cos(t' f_{h-1}) | sin(t' f_0) .. sin(t' f_{h-1})] with libref's libm
  * calls: a pass embeds one row per entry, so this is a few thousand transcendentals. With
@@ -508,11 +503,13 @@ AVX_KERNEL(lane_store) {
 
 /* ------------------------------------------------------------------ randn_lanes */
 /* An image's first step: its lane's rows [0, cu[e+1] - cu[e]) become the seed's normal stream,
- * element (k, c) the stream's k * n + c, bit for bit libref's. */
+ * element (k, c) the stream's k * n + c, bit for bit libref's; with kInit and `inp_lat`, the lane's
+ * rows noised to the entry's sigma, (1 - sigma) src + sigma z. */
 AVX_KERNEL(randn_lanes) {
     if (!rad_args_have(a, 5)) return RAD_E_INVAL;
     const RadTensor *fl = &a->t[0], *seed = &a->t[1], *lane = &a->t[2], *cu = &a->t[3];
     const RadTensor* dst = &a->t[4];
+    const RadTensor *sg = rad_arg_in(a, 5), *inp = rad_arg_in(a, 6);
     const int64_t n = p_int(a, "n", 0), stride = p_int(a, "stride", 0);
     if (n <= 0 || stride <= 0) return RAD_E_SHAPE;
     const int64_t n_seq = numel(cu) - 1, dst_rows = rows_of(dst, n);
@@ -520,18 +517,28 @@ AVX_KERNEL(randn_lanes) {
         return RAD_E_SHAPE;
     if (cu_at(cu, n_seq) <= cu_at(cu, 0)) return RAD_E_SHAPE;
     for (int64_t e = 0; e < n_seq; ++e) {
-        if (!(ldi(fl, offlin(fl, e)) & kFirst)) continue;
+        const int64_t f = ldi(fl, offlin(fl, e));
+        if (!(f & kFirst)) continue;
         const int64_t L = ldi(lane, offlin(lane, e)), len = cu_at(cu, e + 1) - cu_at(cu, e);
         if (L < 0 || len > stride || (L + 1) * stride > dst_rows) return RAD_E_SHAPE;
+        if ((f & kInit) && inp && (!sg || numel(sg) < n_seq || rows_of(inp, n) < dst_rows))
+            return RAD_E_SHAPE;
     }
     for (int64_t e = 0; e < n_seq; ++e) {
-        if (!(ldi(fl, offlin(fl, e)) & kFirst)) continue;
+        const int64_t f = ldi(fl, offlin(fl, e));
+        if (!(f & kFirst)) continue;
         const int64_t L = ldi(lane, offlin(lane, e)), len = cu_at(cu, e + 1) - cu_at(cu, e);
         const uint64_t sd = seed_of(seed, e);
+        const bool init = (f & kInit) && inp;
+        const float s = init ? ldt(sg, offlin(sg, e)) : 0.0f, one_s = 1.0f - s;
         AVX_PARALLEL_FOR_IF(len * n * 8 >= AVX_PAR_MIN)
         for (int64_t k = 0; k < len; ++k) {
-            float* row = scratch_f32((size_t)n + 16);
+            float* row = scratch_f32(2 * (size_t)n + 32);
             philox_normals(sd, (uint64_t)(k * n), n, row);
+            if (init) {
+                const float* src = in_row(inp, rowoff(inp, L * stride + k, n), n, row + n + 16);
+                for (int64_t c = 0; c < n; ++c) row[c] = keep(one_s * src[c]) + keep(s * row[c]);
+            }
             out_row(dst, rowoff(dst, L * stride + k, n), n, row);
         }
     }
@@ -556,6 +563,8 @@ AVX_KERNEL(flow_euler) {
     const RadTensor *cu = &a->t[8], *inp = rad_arg_in(a, 9), *mask = rad_arg_in(a, 10);
     const RadTensor *st = &a->t[11], *pv = rad_arg_in(a, 12);
     const int64_t n = p_int(a, "n", 0), stride = p_int(a, "stride", 0);
+    const int64_t renorm = p_int(a, "renorm", 0);
+    if (renorm != 0 && renorm != 1) return RAD_E_INVAL;
     if (n <= 0 || stride <= 0) return RAD_E_SHAPE;
     const int64_t n_seq = numel(cu) - 1, st_rows = rows_of(st, n), v_rows = rows_of(V, n);
     if (n_seq <= 0 || cu_at(cu, n_seq) <= cu_at(cu, 0)) return RAD_E_SHAPE;
@@ -595,6 +604,10 @@ AVX_KERNEL(flow_euler) {
             std::memcpy(vv, vin, (size_t)n * sizeof(float));
             if (pr >= 0) {
                 const float* vn = in_row(V, rowoff(V, p0 + k, n), n, u);
+                float nc2 = 0.0f;
+                if (renorm) {
+                    for (int64_t c = 0; c < n; ++c) nc2 += vv[c] * vv[c];
+                }
                 int64_t c = 0;
                 for (; c + VF_N <= n; c += VF_N)
                     vf_storeu(vv + c, vf_sub(vf_loadu(vv + c), vf_loadu(vn + c)));
@@ -607,6 +620,16 @@ AVX_KERNEL(flow_euler) {
                 narrow_row(dt, vv, n, tmp);
                 add_rows(vv, vn, n);
                 narrow_row(dt, vv, n, tmp);
+                if (renorm) {
+                    float nm2 = 0.0f;
+                    for (c = 0; c < n; ++c) nm2 += vv[c] * vv[c];
+                    const float scale = std::sqrt(nc2) / std::fmax(std::sqrt(nm2), 1e-12f);
+                    const vf vsc = vf_set1(scale);
+                    for (c = 0; c + VF_N <= n; c += VF_N)
+                        vf_storeu(vv + c, vf_mul(vsc, vf_loadu(vv + c)));
+                    for (; c < n; ++c) vv[c] *= scale;
+                    narrow_row(dt, vv, n, tmp);
+                }
             }
             const int64_t sb = rowoff(st, L * stride + k, n);
             const float* x = in_row(st, sb, n, xs);
@@ -852,6 +875,172 @@ AVX_KERNEL(kd_step) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ flow_sampler */
+/* libref's ref_flow_sampler bit for bit: the same clean-estimate guidance, the same er_sde
+ * stages and history, `kd_keep` holding every product to its own rounding before the add or
+ * subtract it feeds (this plugin is built with -ffp-contract=fast). The er_sde constants are
+ * computed once per entry, sequentially, so every element sees the same f64 sums. */
+namespace {
+
+inline float erx_noise_scaler(float x) { return x * (std::exp(std::pow(x, 0.3f)) + 10.0f); }
+
+struct ErxConst {
+    float l0, l1, dt, lss, a_t, r_alpha, r, ns_t, s, s_u, lm1, lm2;
+    int stage;
+};
+
+ErxConst erx_const(float s, float sn, float sp, float spp, int64_t step) {
+    ErxConst k{};
+    k.l0 = s / (1.0f - s);
+    k.l1 = sn / (1.0f - sn);
+    k.dt = k.l1 - k.l0;
+    k.lss = -k.dt / 200.0f;
+    k.a_t = sn / k.l1;
+    k.r_alpha = k.a_t / (s / k.l0);
+    k.ns_t = erx_noise_scaler(k.l1);
+    k.r = k.ns_t / erx_noise_scaler(k.l0);
+    double acc_s = 0.0, acc_su = 0.0;
+    for (int64_t j = 0; j < 200; ++j) {
+        const float lp = k.l1 + kd_keep((float)j * k.lss);
+        const float nsp = erx_noise_scaler(lp);
+        acc_s += 1.0f / nsp;
+        acc_su += (lp - k.l0) / nsp;
+    }
+    k.s = (float)(acc_s * (double)k.lss);
+    k.s_u = (float)(acc_su * (double)k.lss);
+    k.stage = step < 2 ? (int)(step + 1) : 3;
+    k.lm1 = sp > 0.0f ? sp / (1.0f - sp) : 0.0f;
+    k.lm2 = spp > 0.0f ? spp / (1.0f - spp) : 0.0f;
+    return k;
+}
+
+}  /* namespace */
+
+AVX_KERNEL(flow_sampler) {
+    if (!rad_args_have(a, 15)) return RAD_E_INVAL;
+    const RadTensor *v = &a->t[0], *sg = &a->t[1], *sgn = &a->t[2], *sgp = &a->t[3];
+    const RadTensor *spp = &a->t[4], *cfg = &a->t[5], *pair = &a->t[6], *lane = &a->t[7];
+    const RadTensor *fl = &a->t[8], *seed = &a->t[9], *smp = &a->t[10], *stp = &a->t[11];
+    const RadTensor *cu = &a->t[12];
+    const RadTensor *st = &a->t[13], *hs = &a->t[14];
+    const RadTensor *pv = rad_arg_in(a, 15);
+    const int64_t n = p_int(a, "n", 0), stride = p_int(a, "stride", 0);
+    if (n <= 0 || stride <= 0) return RAD_E_SHAPE;
+    const uint32_t dt = st->dtype;
+    if (dt != RAD_BF16 && dt != RAD_F32) return RAD_E_DTYPE;
+    if (v->dtype != dt || hs->dtype != RAD_F32 || (pv && pv->dtype != dt)) return RAD_E_DTYPE;
+    const int64_t n_seq = numel(cu) - 1, st_rows = rows_of(st, n);
+    if (n_seq <= 0 || cu_at(cu, n_seq) <= cu_at(cu, 0)) return RAD_E_SHAPE;
+    for (const RadTensor* t : { sg, sgn, sgp, spp, cfg, pair, lane, fl, smp, stp })
+        if (numel(t) < n_seq) return RAD_E_SHAPE;
+    if (numel(seed) < 2 * n_seq || rows_of(hs, n) < 2 * st_rows ||
+        (pv && rows_of(pv, n) < st_rows))
+        return RAD_E_SHAPE;
+    for (int64_t e = 0; e < n_seq; ++e) {
+        const int64_t pr = ldi(pair, offlin(pair, e));
+        if (pr == -2) continue;
+        const int64_t L = ldi(lane, offlin(lane, e));
+        const int64_t b0 = cu_at(cu, e), len = cu_at(cu, e + 1) - b0;
+        const int64_t p0 = pr >= 0 ? cu_at(cu, pr) : 0;
+        if (L < 0 || len > stride || (L + 1) * stride > st_rows) return RAD_E_SHAPE;
+        if (pr >= n_seq || (pr >= 0 && (cu_at(cu, pr + 1) - p0 != len))) return RAD_E_SHAPE;
+        const int64_t f = ldi(fl, offlin(fl, e)), sm = ldi(smp, offlin(smp, e));
+        if (f & kInpaint) return RAD_E_UNSUPPORTED;
+        if (sm != 0 && sm != 1 && sm != 3) return RAD_E_UNSUPPORTED;
+        if ((f & kPreview) && !pv) return RAD_E_INVAL;
+    }
+    for (int64_t e = 0; e < n_seq; ++e) {
+        const int64_t pr = ldi(pair, offlin(pair, e));
+        if (pr == -2) continue;
+        const int64_t L = ldi(lane, offlin(lane, e));
+        const int64_t b0 = cu_at(cu, e), len = cu_at(cu, e + 1) - b0;
+        const int64_t p0 = pr >= 0 ? cu_at(cu, pr) : 0;
+        const float s = ldt(sg, offlin(sg, e)), sn = ldt(sgn, offlin(sgn, e));
+        const float w = ldt(cfg, offlin(cfg, e));
+        const int64_t f = ldi(fl, offlin(fl, e)), sm = ldi(smp, offlin(smp, e));
+        const int64_t stp_i = ldi(stp, offlin(stp, e));
+        const uint64_t sd = seed_of(seed, e);
+        const uint64_t stream = (uint64_t)(uint32_t)(1 + stp_i);
+        const ErxConst K = sm == 3
+                               ? erx_const(s, sn, ldt(sgp, offlin(sgp, e)),
+                                           ldt(spp, offlin(spp, e)), stp_i)
+                               : ErxConst{};
+        const float dts = narrow1(dt, sn - s);
+        AVX_PARALLEL_FOR_IF(len * n * 8 >= AVX_PAR_MIN)
+        for (int64_t k = 0; k < len; ++k) {
+            const int64_t vb = rowoff(v, b0 + k, n), vs = laststride(v);
+            const int64_t nb = pr >= 0 ? rowoff(v, p0 + k, n) : 0;
+            const int64_t sb = rowoff(st, L * stride + k, n), ss = laststride(st);
+            const int64_t hb = rowoff(hs, L * stride + k, n), hss = laststride(hs);
+            const int64_t hb2 = rowoff(hs, st_rows + L * stride + k, n);
+            for (int64_t c = 0; c < n; ++c) {
+                const float x = ldt(st, sb + c * ss);
+                if (sm == 0) {
+                    float vv = ldt(v, vb + c * vs);
+                    if (pr >= 0) {
+                        const float vn = ldt(v, nb + c * vs);
+                        vv = narrow1(dt, vn + narrow1(dt, w * narrow1(dt, vv - vn)));
+                    }
+                    if (f & kPreview)
+                        stt(pv, rowoff(pv, L * stride + k, n) + c * laststride(pv),
+                            x - kd_keep(s * vv));
+                    stt(st, sb + c * ss, narrow1(dt, x + narrow1(dt, dts * vv)));
+                    continue;
+                }
+                float D = x - kd_keep(s * ldt(v, vb + c * vs));
+                if (pr >= 0) {
+                    const float Du = x - kd_keep(s * ldt(v, nb + c * vs));
+                    D = Du + kd_keep(w * (D - Du));
+                }
+                if (f & kPreview)
+                    stt(pv, rowoff(pv, L * stride + k, n) + c * laststride(pv), D);
+                float xn;
+                float Dd = 0.0f;
+                bool dd_valid = false;
+                if (sn == 0.0f) {
+                    xn = D;
+                } else if (sm == 1) {
+                    const float dr = 1.0f + (sn / s - 1.0f);
+                    const float sdown = kd_keep(sn * dr);
+                    const float a_ip1 = 1.0f - sn;
+                    const float a_down = 1.0f - sdown;
+                    const float rc = std::sqrt(sn * sn -
+                                               (sdown * sdown) * (a_ip1 * a_ip1) /
+                                               (a_down * a_down));
+                    const float ratio = sdown / s;
+                    const float x1 = kd_keep(ratio * x) + kd_keep((1.0f - ratio) * D);
+                    const float nz = rad_philox_normal_s(sd, stream, (uint64_t)(k * n + c));
+                    xn = kd_keep((a_ip1 / a_down) * x1) + kd_keep(nz * rc);
+                } else {
+                    float xk = kd_keep(kd_keep(K.r_alpha * K.r) * x) +
+                               kd_keep(kd_keep(K.a_t * (1.0f - K.r)) * D);
+                    if (K.stage >= 2) {
+                        Dd = (D - ldt(hs, hb + c * hss)) / (K.l0 - K.lm1);
+                        dd_valid = true;
+                        xk = xk + kd_keep(kd_keep(K.a_t * (K.dt + kd_keep(K.s * K.ns_t))) * Dd);
+                        if (K.stage >= 3) {
+                            const float Du =
+                                (Dd - ldt(hs, hb2 + c * hss)) / ((K.l0 - K.lm2) / 2.0f);
+                            xk = xk + kd_keep(kd_keep(K.a_t *
+                                                      ((K.dt * K.dt) / 2.0f +
+                                                       kd_keep(K.s_u * K.ns_t))) *
+                                               Du);
+                        }
+                    }
+                    const float nz = rad_philox_normal_s(sd, stream, (uint64_t)(k * n + c));
+                    const float q = kd_keep(K.l1 * K.l1) - kd_keep((K.l0 * K.l0) * (K.r * K.r));
+                    const float sq = q > 0.0f ? std::sqrt(q) : 0.0f;
+                    xn = xk + kd_keep(kd_keep(K.a_t * nz) * sq);
+                }
+                stt(st, sb + c * ss, xn);
+                stt(hs, hb + c * hss, D);
+                if (dd_valid) stt(hs, hb2 + c * hss, Dd);
+            }
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ flow_x0_step */
 /* x' = f32(f32(r x) + f32(f32(1 - r) d)) with d = f32(x + f32((1 - t) v)) and
  * r = sigma_next / sigma: libref's f32 steps bit for bit, `keep` holding each product to its own
@@ -1006,18 +1195,19 @@ AVX_KERNEL(im2col_nhwc) {
     if (!rad_args_have(a, 2)) return RAD_E_INVAL;
     const RadTensor *X = &a->t[0], *Y = &a->t[1];
     const int64_t cin = p_int(a, "cin", 0), k = p_int(a, "k", 0);
-    const int64_t stride = p_int(a, "stride", 1), up = p_int(a, "up", 1);
+    const int64_t stride = p_int(a, "stride", 1), up = p_int(a, "up", 1), dil = p_int(a, "dil", 1);
     const char* pad = p_str(a, "pad", "same");
     const bool down = pad && !std::strcmp(pad, "down");
     const bool causal = pad && !std::strcmp(pad, "causal");
-    if (cin <= 0 || k <= 0 || stride <= 0 || up <= 0) return RAD_E_SHAPE;
+    if (cin <= 0 || k <= 0 || stride <= 0 || up <= 0 || dil <= 0) return RAD_E_SHAPE;
     if (X->rank != 2 || X->shape[1] % cin) return RAD_E_SHAPE;
     const int64_t Hin = X->shape[0], Win = X->shape[1] / cin, kk = cin * k * k;
     if (Hin <= 0 || Win <= 0) return RAD_E_SHAPE;
-    const int64_t Hv = Hin * up, Wv = Win * up;
-    const int64_t pt = down ? 0 : causal ? k - 1 : k / 2, pb = down ? 1 : causal ? 0 : k / 2;
-    const int64_t pl = down ? 0 : k / 2, pr = down ? 1 : k / 2;
-    const int64_t Ho = (Hv + pt + pb - k) / stride + 1, Wo = (Wv + pl + pr - k) / stride + 1;
+    const int64_t Hv = Hin * up, Wv = Win * up, ke = dil * (k - 1) + 1;
+    const int64_t pt = down ? 0 : causal ? ke - 1 : dil * (k / 2);
+    const int64_t pb = down ? 1 : causal ? 0 : dil * (k / 2);
+    const int64_t pl = down ? 0 : dil * (k / 2), pr = down ? 1 : dil * (k / 2);
+    const int64_t Ho = (Hv + pt + pb - ke) / stride + 1, Wo = (Wv + pl + pr - ke) / stride + 1;
     if (Ho <= 0 || Wo <= 0 || rows_of(Y, kk) != Ho * Wo) return RAD_E_SHAPE;
     const int64_t xr = X->stride[0], xs = laststride(X), ys = laststride(Y);
     const bool bits = X->dtype == RAD_BF16 && Y->dtype == RAD_BF16;
@@ -1026,9 +1216,9 @@ AVX_KERNEL(im2col_nhwc) {
         for (int64_t ox = 0; ox < Wo; ++ox) {
             const int64_t yb = rowoff(Y, oy * Wo + ox, kk);
             for (int64_t i = 0; i < k; ++i) {
-                const int64_t iy = oy * stride + i - pt;
+                const int64_t iy = oy * stride + i * dil - pt;
                 for (int64_t j = 0; j < k; ++j) {
-                    const int64_t ix = ox * stride + j - pl;
+                    const int64_t ix = ox * stride + j * dil - pl;
                     const bool in = iy >= 0 && iy < Hv && ix >= 0 && ix < Wv;
                     const int64_t xb = in ? (iy / up) * xr + (ix / up) * cin * xs : 0;
                     const int64_t yt = yb + (i * k + j) * ys;
@@ -1042,6 +1232,37 @@ AVX_KERNEL(im2col_nhwc) {
                         }
                     }
                 }
+            }
+        }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ max_pool_nhwc */
+/* torch's MaxPool2d(k, stride, ceil_mode=True) with no padding (libref's definition): y [Ho * Wo,
+ * cin] the largest value of each k x k window of x [Hin, Win * cin], a window clipped where it
+ * overhangs the bottom or right edge. A copy, so exact in any dtype. Parallel over output rows. */
+AVX_KERNEL(max_pool_nhwc) {
+    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *X = &a->t[0], *Y = &a->t[1];
+    const int64_t cin = p_int(a, "cin", 0), k = p_int(a, "k", 0), st = p_int(a, "stride", 0);
+    if (cin <= 0 || k <= 0 || st <= 0) return RAD_E_SHAPE;
+    if (X->rank != 2 || X->shape[1] % cin) return RAD_E_SHAPE;
+    const int64_t Hin = X->shape[0], Win = X->shape[1] / cin;
+    if (Hin < k || Win < k) return RAD_E_SHAPE;
+    const int64_t Ho = (Hin - k + st - 1) / st + 1, Wo = (Win - k + st - 1) / st + 1;
+    if (rows_of(Y, cin) != Ho * Wo) return RAD_E_SHAPE;
+    const int64_t xr = X->stride[0], xs = laststride(X), ys = laststride(Y);
+    AVX_PARALLEL_FOR_IF(Ho * Wo * cin * k * k >= AVX_PAR_MIN)
+    for (int64_t oy = 0; oy < Ho; ++oy)
+        for (int64_t ox = 0; ox < Wo; ++ox) {
+            const int64_t yb = rowoff(Y, oy * Wo + ox, cin);
+            const int64_t y1 = std::min(oy * st + k, Hin), x1 = std::min(ox * st + k, Win);
+            for (int64_t c = 0; c < cin; ++c) {
+                float m = -INFINITY;
+                for (int64_t iy = oy * st; iy < y1; ++iy)
+                    for (int64_t ix = ox * st; ix < x1; ++ix)
+                        m = std::max(m, ldt(X, iy * xr + (ix * cin + c) * xs));
+                stt(Y, yb + c * ys, m);
             }
         }
     return RAD_OK;
@@ -1599,6 +1820,350 @@ AVX_KERNEL(chan_stats) {
             o[c] = norm ? narrow1(dt, narrow1(dt, xv[c] - mu[(size_t)c]) / sd[(size_t)c])
                         : narrow1(dt, narrow1(dt, xv[c] * sd[(size_t)c]) + mu[(size_t)c]);
         out_row(Y, rowoff(Y, r, n), n, o);
+    }
+    return RAD_OK;
+}
+
+/* ================================================================== the upscalers' ops
+ * arch/esrgan, arch/realplksr and arch/dat: libref's scalar definitions (libref/ref_gen.cpp), the
+ * same loops and roundings; image-sized but cheap beside the GEMMs that surround them. */
+/* ------------------------------------------------------------------ add_scaled */
+/* y = rd(a + alpha b), the product and sum in f32: a residual added at a scale (ESRGAN's dense
+ * blocks add theirs at 0.2). y may be a or b. */
+AVX_KERNEL(add_scaled) {
+    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *A = &a->t[0], *B = &a->t[1], *Y = &a->t[2];
+    const int64_t n = p_int(a, "n", 0);
+    const float alpha = p_f32(a, "alpha", 1.0f);
+    if (n <= 0) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(Y, n);
+    if (rows <= 0 || rows_of(A, n) < rows || rows_of(B, n) < rows) return RAD_E_SHAPE;
+    AVX_PARALLEL_FOR_IF(AVX_PAR_MIN <= rows * n)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t ab = rowoff(A, r, n), as = laststride(A);
+        const int64_t bb = rowoff(B, r, n), bs = laststride(B);
+        const int64_t yb = rowoff(Y, r, n), ys = laststride(Y);
+        for (int64_t c = 0; c < n; ++c)
+            stt(Y, yb + c * ys, ldt(A, ab + c * as) + alpha * ldt(B, bb + c * bs));
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ pixel_unshuffle */
+/* torch's pixel_unshuffle on an image with its channels innermost: x [H, W * C] (rows at their
+ * own pitch), y [H / r, (W / r) * C r r], pixel (oy, ox) channel c r r + i r + j holding
+ * x[oy r + i, ox r + j, c]. A copy. H and W must be multiples of r. */
+AVX_KERNEL(pixel_unshuffle) {
+    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *y = &a->t[1];
+    const int64_t C = p_int(a, "C", 0), r = p_int(a, "r", 0);
+    if (C <= 0 || r <= 0 || x->rank != 2 || x->shape[1] % C) return RAD_E_SHAPE;
+    const int64_t H = x->shape[0], W = x->shape[1] / C;
+    if (H <= 0 || W <= 0 || H % r || W % r) return RAD_E_SHAPE;
+    const int64_t Ho = H / r, Wo = W / r, Co = C * r * r;
+    if (rows_of(y, Wo * Co) != Ho) return RAD_E_SHAPE;
+    const int64_t xr = x->stride[0], xs = laststride(x), ys = laststride(y);
+    AVX_PARALLEL_FOR_IF(AVX_PAR_MIN <= H * W * C)
+    for (int64_t oy = 0; oy < Ho; ++oy) {
+        const int64_t yb = rowoff(y, oy, Wo * Co);
+        for (int64_t ox = 0; ox < Wo; ++ox)
+            for (int64_t c = 0; c < C; ++c)
+                for (int64_t i = 0; i < r; ++i)
+                    for (int64_t j = 0; j < r; ++j)
+                        stt(y, yb + (ox * Co + (c * r + i) * r + j) * ys,
+                            ldt(x, (oy * r + i) * xr + ((ox * r + j) * C + c) * xs));
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ pixel_shuffle */
+/* torch's pixel_shuffle with channels innermost, with an optional low-resolution residual added at
+ * every sub-pixel (a nearest-neighbour upsample of `res`, which is RealPLKSR's repeat_interleave
+ * of the input before its shuffle): x [H, W * C r r], res [H, W * C] or none, y [H r, W r * C],
+ *
+ *   y[oy r + i, ox r + j, c] = rd(x[oy, ox, c r r + i r + j] + res[oy, ox, c])
+ *
+ * the sum in f32. */
+AVX_KERNEL(pixel_shuffle) {
+    if (a->n_t < 3 || !a->t[0].data || !a->t[2].data) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *res = rad_arg_in(a, 1), *y = &a->t[2];
+    const int64_t C = p_int(a, "C", 0), r = p_int(a, "r", 0);
+    if (C <= 0 || r <= 0 || x->rank != 2 || x->shape[1] % (C * r * r)) return RAD_E_SHAPE;
+    const int64_t H = x->shape[0], W = x->shape[1] / (C * r * r), Ci = C * r * r;
+    if (H <= 0 || W <= 0 || rows_of(y, W * r * C) != H * r) return RAD_E_SHAPE;
+    if (res && (res->rank != 2 || res->shape[0] < H || res->shape[1] < W * C)) return RAD_E_SHAPE;
+    const int64_t xr = x->stride[0], xs = laststride(x), ys = laststride(y);
+    const int64_t rr = res ? res->stride[0] : 0, rs = res ? laststride(res) : 0;
+    AVX_PARALLEL_FOR_IF(AVX_PAR_MIN <= H * W * Ci)
+    for (int64_t oy = 0; oy < H; ++oy)
+        for (int64_t i = 0; i < r; ++i) {
+            const int64_t yb = rowoff(y, oy * r + i, W * r * C);
+            for (int64_t ox = 0; ox < W; ++ox)
+                for (int64_t j = 0; j < r; ++j)
+                    for (int64_t c = 0; c < C; ++c) {
+                        float v = ldt(x, oy * xr + (ox * Ci + c * r * r + i * r + j) * xs);
+                        if (res) v += ldt(res, oy * rr + (ox * C + c) * rs);
+                        stt(y, yb + ((ox * r + j) * C + c) * ys, v);
+                    }
+        }
+    return RAD_OK;
+}
+/* ------------------------------------------------------------------ conv2d_dw */
+/* A depthwise k x k convolution over an image held as rows: x [M, n] (row r is pixel (r / width,
+ * r % width), rows at their own pitch, so a column slice of a wider plane serves), w [n, k k],
+ * b [n] or none, zero padding to the same size. `act` none or gelu (exact), then an optional gate:
+ *
+ *   y[r, c] = rd(g[r, c] * act(b[c] + sum w[c, ky k + kx] x[pixel + (ky - k/2, kx - k/2), c]))
+ *
+ * in f32 with one rounding (DAT's BatchNorm-folded dwconv + GELU, and its spatial gate). */
+AVX_KERNEL(conv2d_dw) {
+    if (a->n_t < 5 || !a->t[0].data || !a->t[1].data || !a->t[4].data) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *w = &a->t[1], *b = rad_arg_in(a, 2), *g = rad_arg_in(a, 3), *y = &a->t[4];
+    const int64_t n = p_int(a, "n", 0), width = p_int(a, "width", 0), k = p_int(a, "k", 3);
+    static const char* kActs[] = { "none", "gelu" };
+    const int act = p_enum(a, "act", kActs, 2, 0);
+    if (n <= 0 || width <= 0 || k <= 0 || k % 2 == 0 || act < 0) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(y, n);
+    if (rows <= 0 || rows % width || rows_of(x, n) < rows || numel(w) < n * k * k ||
+        (b && numel(b) < n) || (g && rows_of(g, n) < rows))
+        return RAD_E_SHAPE;
+    const int64_t H = rows / width, pad = k / 2;
+    const int64_t xs = laststride(x), ys = laststride(y), gs = g ? laststride(g) : 0;
+    AVX_PARALLEL_FOR_IF(AVX_PAR_MIN <= rows * n * k * k)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t py = r / width, px = r % width;
+        const int64_t yb = rowoff(y, r, n), gb = g ? rowoff(g, r, n) : 0;
+        for (int64_t c = 0; c < n; ++c) {
+            float acc = b ? ldt(b, offlin(b, c)) : 0.0f;
+            for (int64_t ky = 0; ky < k; ++ky) {
+                const int64_t sy = py + ky - pad;
+                if (sy < 0 || sy >= H) continue;
+                for (int64_t kx = 0; kx < k; ++kx) {
+                    const int64_t sx = px + kx - pad;
+                    if (sx < 0 || sx >= width) continue;
+                    acc += ldt(x, rowoff(x, sy * width + sx, n) + c * xs) *
+                           ldt(w, offlin(w, c * k * k + ky * k + kx));
+                }
+            }
+            if (act == 1) acc = 0.5f * acc * (1.0f + sc_erf(acc * 0.70710678118654752f));
+            if (g) acc *= ldt(g, gb + c * gs);
+            stt(y, yb + c * ys, acc);
+        }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ wavelet_blur */
+/* One level of StableSR's wavelet decomposition (SeedVR2's colour fix): frames of H x W pixels
+ * held as rows, x [M, n] at its own pitch with geom = (T, H, W, d), each frame blurred alone by
+ * the 3 x 3 kernel K = [1 2 1]^T [1 2 1] / 16 at dilation d, its edges replicated:
+ *
+ *   y[t, i, j, c] = rd(sum K[a][b] x[t, clamp(i + (a - 1) d, 0, H - 1), clamp(j + (b - 1) d, 0, W - 1), c])
+ *
+ * in f32, row by row, one rounding. */
+AVX_KERNEL(wavelet_blur) {
+    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *g = &a->t[1], *y = &a->t[2];
+    const int64_t n = p_int(a, "n", 0);
+    if (n <= 0 || numel(g) < 4) return RAD_E_SHAPE;
+    const int64_t T = ldi(g, 0), H = ldi(g, 1), W = ldi(g, 2), d = ldi(g, 3);
+    const int64_t rows = rows_of(y, n);
+    if (T <= 0 || H <= 0 || W <= 0 || d <= 0 || rows != T * H * W || rows_of(x, n) < rows)
+        return RAD_E_SHAPE;
+    static const float kTap[3] = { 0.25f, 0.5f, 0.25f };
+    const int64_t xs = laststride(x), ys = laststride(y);
+    AVX_PARALLEL_FOR_IF(AVX_PAR_MIN <= rows * n * 9)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t frame = r / (H * W) * (H * W), i = r / W % H, j = r % W;
+        const int64_t yb = rowoff(y, r, n);
+        for (int64_t c = 0; c < n; ++c) {
+            float acc = 0.0f;
+            for (int64_t ka = 0; ka < 3; ++ka) {
+                const int64_t si = std::clamp(i + (ka - 1) * d, int64_t(0), H - 1);
+                for (int64_t kb = 0; kb < 3; ++kb) {
+                    const int64_t sj = std::clamp(j + (kb - 1) * d, int64_t(0), W - 1);
+                    acc += kTap[ka] * kTap[kb] * ldt(x, rowoff(x, frame + si * W + sj, n) + c * xs);
+                }
+            }
+            stt(y, yb + c * ys, acc);
+        }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ attn_swin */
+/* Window self-attention over an image held as rows (DAT's spatial attention, Swin's shifted
+ * windows): q, k, v, out [M, n_head head_dim] at their own pitch, pixel (r / width, r % width).
+ * The image is rolled by (-shift_h, -shift_w) and cut into win_h x win_w windows; window token
+ * i = (yi, xi) attends to every token j of its window with
+ *
+ *   s_ij = scale q_i . k_j + bias[(yi - yj + win_h - 1)(2 win_w - 1) + xi - xj + win_w - 1, head]
+ *          + (-100 when the image is shifted and i, j lie in different regions)
+ *
+ * where a row y' of the rolled image is region 0 below H - win_h, 1 below H - shift_h, 2 after
+ * (columns the same, region = 3 row + column): the masks Swin and DAT build. The result goes back
+ * to the token's own pixel. softmax and sums in f32 (double here), one rounding. H and width must
+ * be multiples of the window. */
+AVX_KERNEL(attn_swin) {
+    if (!rad_args_have(a, 5)) return RAD_E_INVAL;
+    const RadTensor *q = &a->t[0], *k = &a->t[1], *v = &a->t[2], *bias = &a->t[3], *o = &a->t[4];
+    const int64_t hd = p_int(a, "head_dim", 0), nh = p_int(a, "n_head", 0);
+    const int64_t width = p_int(a, "width", 0);
+    const int64_t wh = p_int(a, "win_h", 0), ww = p_int(a, "win_w", 0);
+    const int64_t sh = p_int(a, "shift_h", 0), sw = p_int(a, "shift_w", 0);
+    const double scale = p_f32(a, "scale", 1.0f);
+    const int64_t C = hd * nh;
+    if (hd <= 0 || nh <= 0 || width <= 0 || wh <= 0 || ww <= 0 || sh < 0 || sw < 0 || sh >= wh ||
+        sw >= ww)
+        return RAD_E_SHAPE;
+    const int64_t rows = rows_of(o, C);
+    if (rows <= 0 || rows % width) return RAD_E_SHAPE;
+    const int64_t H = rows / width;
+    if (H % wh || width % ww || rows_of(q, C) < rows || rows_of(k, C) < rows ||
+        rows_of(v, C) < rows || numel(bias) < (2 * wh - 1) * (2 * ww - 1) * nh)
+        return RAD_E_SHAPE;
+    const bool shifted = sh > 0 || sw > 0;
+    const int64_t N = wh * ww, nwy = H / wh, nwx = width / ww;
+    const int64_t qs = laststride(q), ks = laststride(k), vs = laststride(v), os = laststride(o);
+    auto region = [&](int64_t yr, int64_t xr) -> int {
+        const int ry = yr < H - wh ? 0 : yr < H - sh ? 1 : 2;
+        const int rx = xr < width - ww ? 0 : xr < width - sw ? 1 : 2;
+        return ry * 3 + rx;
+    };
+    AVX_PARALLEL_FOR_IF(AVX_PAR_MIN <= nwy * nwx * nh * N * N * hd)
+    for (int64_t wi = 0; wi < nwy * nwx; ++wi) {
+        const int64_t wy = wi / nwx, wx = wi % nwx;
+        std::vector<int64_t> row(N);
+        std::vector<int> reg(N);
+        for (int64_t t = 0; t < N; ++t) {
+            const int64_t yr = wy * wh + t / ww, xr = wx * ww + t % ww;
+            row[t] = ((yr + sh) % H) * width + (xr + sw) % width;
+            reg[t] = region(yr, xr);
+        }
+        std::vector<double> s(N), acc(hd);
+        for (int64_t h = 0; h < nh; ++h)
+            for (int64_t i = 0; i < N; ++i) {
+                const int64_t qb = rowoff(q, row[i], C) + h * hd * qs;
+                double mx = -1e300;
+                for (int64_t j = 0; j < N; ++j) {
+                    const int64_t kb = rowoff(k, row[j], C) + h * hd * ks;
+                    double d = 0.0;
+                    for (int64_t e = 0; e < hd; ++e)
+                        d += (double)ldt(q, qb + e * qs) * (double)ldt(k, kb + e * ks);
+                    const int64_t dy = i / ww - j / ww + wh - 1, dx = i % ww - j % ww + ww - 1;
+                    d = d * scale + ldt(bias, offlin(bias, (dy * (2 * ww - 1) + dx) * nh + h));
+                    if (shifted && reg[i] != reg[j]) d += -100.0;
+                    s[j] = d;
+                    mx = std::max(mx, d);
+                }
+                double sum = 0.0;
+                for (int64_t j = 0; j < N; ++j) { s[j] = std::exp(s[j] - mx); sum += s[j]; }
+                std::fill(acc.begin(), acc.end(), 0.0);
+                for (int64_t j = 0; j < N; ++j) {
+                    const int64_t vb = rowoff(v, row[j], C) + h * hd * vs;
+                    for (int64_t e = 0; e < hd; ++e) acc[e] += s[j] * (double)ldt(v, vb + e * vs);
+                }
+                const int64_t ob = rowoff(o, row[i], C) + h * hd * os;
+                for (int64_t e = 0; e < hd; ++e) stt(o, ob + e * os, (float)(acc[e] / sum));
+            }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ attn_xca_map, attn_xca_apply */
+/* Cross-covariance (channel) attention, XCiT's and DAT's: each head's channels attend to each
+ * other over all M rows. attn_xca_map makes the map: q, k [M, n_head head_dim] at their own pitch,
+ * temp [n_head], A f32 [n_head head_dim, head_dim],
+ *
+ *   A[h, i, :] = softmax_j(temp[h] (sum_r q[r, h d + i] k[r, h d + j]) / (|q_i| |k_j|))
+ *
+ * with |x_c| = max(sqrt(sum_r x[r, c]^2), 1e-12) (F.normalize over the rows). attn_xca_apply
+ * applies it: out[r, h d + i] = rd(sum_j A[h, i, j] v[r, h d + j]). */
+AVX_KERNEL(attn_xca_map) {
+    if (!rad_args_have(a, 4)) return RAD_E_INVAL;
+    const RadTensor *q = &a->t[0], *k = &a->t[1], *temp = &a->t[2], *A = &a->t[3];
+    const int64_t hd = p_int(a, "head_dim", 0), nh = p_int(a, "n_head", 0), C = hd * nh;
+    if (hd <= 0 || nh <= 0) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(q, C);
+    if (rows <= 0 || rows_of(k, C) < rows || numel(temp) < nh || numel(A) < C * hd)
+        return RAD_E_SHAPE;
+    const int64_t qs = laststride(q), ks = laststride(k);
+    AVX_PARALLEL_FOR_IF(AVX_PAR_MIN <= C * hd * rows)
+    for (int64_t h = 0; h < nh; ++h) {
+        std::vector<double> nq(hd, 0.0), nk(hd, 0.0), G((size_t)(hd * hd), 0.0);
+        for (int64_t r = 0; r < rows; ++r) {
+            const int64_t qb = rowoff(q, r, C) + h * hd * qs, kb = rowoff(k, r, C) + h * hd * ks;
+            for (int64_t i = 0; i < hd; ++i) {
+                const double qi = ldt(q, qb + i * qs);
+                nq[i] += qi * qi;
+                for (int64_t j = 0; j < hd; ++j) G[i * hd + j] += qi * (double)ldt(k, kb + j * ks);
+            }
+            for (int64_t j = 0; j < hd; ++j) {
+                const double kj = ldt(k, kb + j * ks);
+                nk[j] += kj * kj;
+            }
+        }
+        const double t = ldt(temp, offlin(temp, h));
+        for (int64_t i = 0; i < hd; ++i) {
+            const double qn = std::max(std::sqrt(nq[i]), 1e-12);
+            std::vector<double> s(hd);
+            double mx = -1e300;
+            for (int64_t j = 0; j < hd; ++j) {
+                s[j] = t * G[i * hd + j] / (qn * std::max(std::sqrt(nk[j]), 1e-12));
+                mx = std::max(mx, s[j]);
+            }
+            double sum = 0.0;
+            for (int64_t j = 0; j < hd; ++j) { s[j] = std::exp(s[j] - mx); sum += s[j]; }
+            for (int64_t j = 0; j < hd; ++j)
+                stt(A, offlin(A, (h * hd + i) * hd + j), (float)(s[j] / sum));
+        }
+    }
+    return RAD_OK;
+}
+
+AVX_KERNEL(attn_xca_apply) {
+    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *A = &a->t[0], *v = &a->t[1], *o = &a->t[2];
+    const int64_t hd = p_int(a, "head_dim", 0), nh = p_int(a, "n_head", 0), C = hd * nh;
+    if (hd <= 0 || nh <= 0) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(o, C);
+    if (rows <= 0 || rows_of(v, C) < rows || numel(A) < C * hd) return RAD_E_SHAPE;
+    const int64_t vs = laststride(v), os = laststride(o);
+    AVX_PARALLEL_FOR_IF(AVX_PAR_MIN <= rows * C * hd)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t vb = rowoff(v, r, C), ob = rowoff(o, r, C);
+        for (int64_t c = 0; c < C; ++c) {
+            const int64_t h = c / hd;
+            float acc = 0.0f;
+            for (int64_t j = 0; j < hd; ++j)
+                acc += ldt(A, offlin(A, c * hd + j)) * ldt(v, vb + (h * hd + j) * vs);
+            stt(o, ob + c * os, acc);
+        }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ gate_mix */
+/* y[r, c] = rd(a[r, c] gc[c] + b[r, c] gr[r]): two planes, one gated per column by the row gc
+ * [1, n], the other per row by the column gr [M, 1] (its first column at its own pitch); DAT's
+ * adaptive interaction of its attention and convolution branches. f32 inside, one rounding. */
+AVX_KERNEL(gate_mix) {
+    if (!rad_args_have(a, 5)) return RAD_E_INVAL;
+    const RadTensor *A = &a->t[0], *gc = &a->t[1], *B = &a->t[2], *gr = &a->t[3], *y = &a->t[4];
+    const int64_t n = p_int(a, "n", 0);
+    if (n <= 0) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(y, n);
+    if (rows <= 0 || rows_of(A, n) < rows || rows_of(B, n) < rows || numel(gc) < n ||
+        gr->rank < 1 || gr->shape[0] < rows)
+        return RAD_E_SHAPE;
+    const int64_t as = laststride(A), bs = laststride(B), ys = laststride(y);
+    const int64_t gcs = laststride(gc), grs = gr->stride[0];
+    AVX_PARALLEL_FOR_IF(AVX_PAR_MIN <= rows * n)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t ab = rowoff(A, r, n), bb = rowoff(B, r, n), yb = rowoff(y, r, n);
+        const float g = ldt(gr, r * grs);
+        for (int64_t c = 0; c < n; ++c)
+            stt(y, yb + c * ys, ldt(A, ab + c * as) * ldt(gc, c * gcs) + ldt(B, bb + c * bs) * g);
     }
     return RAD_OK;
 }

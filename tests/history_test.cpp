@@ -215,14 +215,43 @@ TEST(expert_hits_and_moves_need_a_tiered_model) {
     CHECK_EQ(of(r, "expIn"), 2.0);
 }
 
+/* KV given up a second, from /stats `kv_dropped`: one band per tier lost from, `dead` apart from
+ * whichever tier lost it, moves to the host apart from losses; a counter that went back is no
+ * negative rate. Snapshots by why. Without the objects, no figures. */
+TEST(kv_drops_are_rates_by_where_they_went_and_dead_is_its_own_band) {
+    json a = stats(7, 100, 2.2e9, 10), b = stats(7, 150, 3.3e9, 10);
+    CHECK(!has(History::model_row(b, &a, 1.0), "dropVram"));
+    auto drops = [](double vp, double vd, double th, double hp, double hd, double run, double hit) {
+        return json{ { "vram", { { "pressure", vp }, { "reserve", 0 }, { "dead", vd } } },
+                     { "vram_to_host", { { "pressure", th }, { "ttl", th } } },
+                     { "host", { { "pressure", hp }, { "dead", hd } } },
+                     { "running", { { "preempt", run } } },
+                     { "hit", { { "no_snapshot", hit } } } };
+    };
+    a["kv_dropped"] = drops(100, 10, 50, 0, 0, 0, 1000);
+    b["kv_dropped"] = drops(300, 50, 150, 40, 20, 64, 900);   /* `hit` went back */
+    a["snapshots_dropped"] = { { "retention", 1 }, { "store_full", 0 }, { "ttl", 0 }, { "release", 0 }, { "dead", 0 } };
+    b["snapshots_dropped"] = { { "retention", 3 }, { "store_full", 0 }, { "ttl", 0 }, { "release", 0 }, { "dead", 4 } };
+    const History::Row r = History::model_row(b, &a, 2.0);
+    CHECK_EQ(of(r, "dropVram"), 100.0);
+    CHECK_EQ(of(r, "dropDead"), 30.0);      /* (40 from VRAM + 20 from the host) / 2 s */
+    CHECK_EQ(of(r, "dropHost"), 20.0);
+    CHECK_EQ(of(r, "dropToHost"), 100.0);   /* every why of the move */
+    CHECK_EQ(of(r, "dropRun"), 32.0);
+    CHECK_EQ(of(r, "dropHit"), 0.0);
+    CHECK_EQ(of(r, "snapRet"), 1.0);
+    CHECK_EQ(of(r, "snapDead"), 2.0);
+    CHECK_EQ(of(r, "snapFull"), 0.0);
+}
+
 TEST(the_fleet_row_holds_telemetry_states_and_bytes_per_card) {
     const json f = json::parse(R"({"models": [
         {"id": "a", "state": "resident", "cards": [0, 1], "vram_bytes_per_card": 1000},
         {"id": "b", "state": "parked", "cards": [1], "vram_bytes_per_card": 0},
         {"id": "c", "state": "cold"}],
       "cards": [{"card": 0, "busy": 0.5, "power_w": 200, "temp_c": 60, "free_bytes": 7, "mem_busy": 0.25,
-                 "sclk_mhz": 2653, "mclk_mhz": 1258, "temp_mem_c": 68, "fan_pct": 93},
-                {"card": 1, "free_bytes": 9}]})");
+                 "sclk_mhz": 2653, "mclk_mhz": 1258, "temp_mem_c": 68, "fan_pct": 93, "process_bytes": 1200},
+                {"card": 1, "free_bytes": 9}, {"card": 2, "process_bytes": 0}]})");
     const History::Row r = History::fleet_row(f);
     CHECK_EQ(of(r, "s:a"), 3.0);
     CHECK_EQ(of(r, "s:b"), 1.0);
@@ -235,6 +264,9 @@ TEST(the_fleet_row_holds_telemetry_states_and_bytes_per_card) {
     CHECK_EQ(of(r, "mclk0"), 1258.0);
     CHECK_EQ(of(r, "tmem0"), 68.0);
     CHECK_EQ(of(r, "fan0"), 93.0);
+    CHECK_EQ(of(r, "process0"), 1200.0);
+    CHECK(!has(r, "process1"));
+    CHECK_EQ(of(r, "process2"), 0.0);
     CHECK(!has(r, "busy1"));                         /* not sampled is a gap, not a zero */
     for (const char* k : { "memb1", "sclk1", "mclk1", "tmem1", "fan1" }) CHECK(!has(r, k));
     CHECK_EQ(of(r, "c0:a"), 1000.0);
@@ -316,6 +348,29 @@ TEST(a_request_is_recorded_once_when_it_finishes) {
     CHECK_EQ((int)h.model_since("m", 11.5)["requests"].size(), 0);
 }
 
+/* When a finished request stays visible with state "done" carrying its final counters and then
+ * ages out on a later sample, History records the final counters once (issue #793). */
+TEST(done_request_records_final_counters_once_and_ignores_subsequent_aging) {
+    History h;
+    json s = stats(7, 100, 2.2e9, 10);
+    s["requests"] = json::parse(
+        R"([{"id": "r1", "state": "decode", "prompt": 6865, "cached": 0, "output": 78, "ctx": 6943, "ttft_s": 5.56, "prefill_s": 5.56, "tps": 81.92}])");
+    h.model_sample("m", s, 10.0);
+    s["requests"] = json::parse(
+        R"([{"id": "r1", "state": "done", "prompt": 6865, "cached": 0, "output": 128, "ctx": 6993, "ttft_s": 5.56, "prefill_s": 5.56, "tps": 68.4}])");
+    h.model_sample("m", s, 11.0);
+    h.model_sample("m", s, 12.0);   /* still in recent_done_ window */
+    s["requests"] = json::array();
+    h.model_sample("m", s, 16.0);   /* aged out */
+
+    const json out = h.model_since("m", 0);
+    REQUIRE_EQ((int)out["requests"].size(), 1);
+    const json& r = out["requests"][0];
+    CHECK_EQ(r["out"].get<double>(), 128.0);
+    CHECK_EQ(r["ctx"].get<double>(), 6993.0);
+    CHECK_NEAR(r["tps"].get<double>(), 68.4, 1e-3);
+}
+
 /* A page asks for what came after the last sample time it was given. Times are sent to the
  * millisecond, so a sample taken between two milliseconds must not be later than its own sent
  * time: asked with it, the history answers with nothing of that sample, and with no request that
@@ -376,6 +431,54 @@ TEST(a_body_carries_the_latest_sample_s_object_as_live) {
     CHECK(b["live"].is_null());
     CHECK_EQ((int)b["t"].size(), 1);
     CHECK(json::parse(h.model_body("unknown", 0))["live"].is_null());
+}
+
+TEST(the_ring_wraps_cleanly_past_kRows_at_five_hz) {
+    History h;
+    const int total = History::kRows + 50;
+    for (int i = 0; i < total; ++i)
+        h.model_sample("m", stats(7, 100 + i, 2.2e9 + 2e7 * i, 10), 1000.0 + 0.2 * i);
+    const json all = h.model_since("m", 0);
+    CHECK_EQ((int)all["t"].size(), History::kRows);
+    CHECK_NEAR(all["t"][0].get<double>(), 1000.0 + 0.2 * 50, 1e-6);
+    CHECK_NEAR(all["t"][History::kRows - 1].get<double>(), 1000.0 + 0.2 * (total - 1), 1e-6);
+    const json tail = h.model_since("m", all["t"][History::kRows - 3].get<double>());
+    CHECK_EQ((int)tail["t"].size(), 2);
+}
+
+TEST(closed_models_and_absent_fleet_columns_expire_after_kKeepS) {
+    History h;
+    const json active = json::parse(R"({"models": [
+        {"id": "a", "state": "resident", "cards": [0], "vram_bytes_per_card": 100},
+        {"id": "b", "state": "resident", "cards": [0], "vram_bytes_per_card": 200}],
+      "cards": [{"card": 0, "free_bytes": 7}]})");
+    const json only_b = json::parse(R"({"models": [
+        {"id": "b", "state": "resident", "cards": [0], "vram_bytes_per_card": 200}],
+      "cards": [{"card": 0, "free_bytes": 7}]})");
+
+    h.fleet_sample(active, 1000.0);
+    h.model_sample("a", stats(7, 100, 2.2e9, 10), 1000.0, R"({"decode_tps":120.5})");
+    h.model_sample("b", stats(7, 100, 2.2e9, 10), 1000.0, R"({"decode_tps":120.5})");
+    h.model_closed("a");
+
+    /* Still within the kept hour: closed model and its fleet columns remain. */
+    h.fleet_sample(only_b, 1000.0 + History::kKeepS);
+    CHECK_EQ((int)h.model_since("a", 0)["t"].size(), 1);
+    CHECK_EQ((int)h.model_since("b", 0)["t"].size(), 1);
+
+    /* Past kKeepS: closed model `a` is evicted while open `b` stays; `a`'s absent fleet columns
+     * drop out and resume cleanly if `a` returns later. */
+    h.fleet_sample(only_b, 1001.0 + History::kKeepS);
+    CHECK_EQ((int)h.model_since("a", 0)["t"].size(), 0);
+    CHECK_EQ((int)h.model_since("b", 0)["t"].size(), 1);
+    CHECK(!h.fleet_since(0)["c"].contains("s:a"));
+    CHECK(!h.fleet_since(0)["c"].contains("c0:a"));
+
+    h.fleet_sample(active, 1002.0 + History::kKeepS);
+    const json f = h.fleet_since(0);
+    REQUIRE(f["c"].contains("s:a"));
+    CHECK_EQ(f["c"]["s:a"].back().get<double>(), 3.0);
+    CHECK(f["c"]["s:a"][0].is_null());
 }
 
 RAD_TEST_MAIN()

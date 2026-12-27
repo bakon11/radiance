@@ -36,10 +36,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fcntl.h>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -122,6 +124,8 @@ struct Page {
     int     owner = 0, device = 0;
     char*   shadow = nullptr;   /* where host copies of chunks on the card are mapped; null: none */
     std::string file;
+    uint64_t    file_dev = 0;
+    uint64_t    file_ino = 0;
     std::vector<Chunk> ch;
     std::vector<Src> src;
     bool    src_sorted = true;
@@ -153,9 +157,21 @@ void for_owned_chunks(int owner, F&& f) {
         for (size_t i = 0; i < pg.ch.size(); ++i) f(base, pg, i);
     }
 }
+
+/* The page containing `lo`, under g_mu; null if `lo` lies outside every allocation. */
+Page* find_page(const char* lo, char** base_out = nullptr, int64_t* off_out = nullptr) {
+    auto it = g_pages.upper_bound(const_cast<char*>(lo));
+    if (it == g_pages.begin()) return nullptr;
+    --it;
+    const int64_t off = lo - it->first;
+    if (off < 0 || off >= it->second.span) return nullptr;
+    if (base_out) *base_out = it->first;
+    if (off_out) *off_out = off;
+    return &it->second;
+}
 /* Containers named by dev_page_file, opened for reading on first use. */
 std::vector<std::string>                  g_files;
-std::vector<std::unique_ptr<DirectFile>>  g_dio;
+std::vector<std::shared_ptr<DirectFile>>  g_dio;
 
 const DeviceBackend* be() { return active_backend(); }
 
@@ -216,15 +232,41 @@ int gate_wait(const std::function<int()>& gate, int ms) {
     return g;
 }
 
-std::string new_file(const std::string& dir) {
-    return dir + "/radiance-park-" + std::to_string((long long)getpid()) + "-" +
-           std::to_string((unsigned long long)g_file_seq.fetch_add(1)) + ".bin";
+bool create_page_file(const std::string& dir, Page& pg) {
+    if (!pg.file.empty()) return true;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        const std::string path = dir + "/radiance-park-" + std::to_string((long long)getpid()) + "-" +
+                                 std::to_string((unsigned long long)rad_mono_ns()) + "-" +
+                                 std::to_string((unsigned long long)g_file_seq.fetch_add(1)) + ".bin";
+        const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            if (errno == EEXIST) continue;
+            return false;
+        }
+        struct stat st{};
+        const bool ok = ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                        st.st_uid == ::geteuid() && (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
+        ::close(fd);
+        if (!ok) {
+            ::unlink(path.c_str());
+            return false;
+        }
+        pg.file = path;
+        pg.file_dev = (uint64_t)st.st_dev;
+        pg.file_ino = (uint64_t)st.st_ino;
+        return true;
+    }
+    return false;
 }
 
-int file_io(const std::string& path, bool write, void* buf, int64_t off, int64_t n) {
+int file_io(const std::string& path, uint64_t want_dev, uint64_t want_ino,
+            bool write, void* buf, int64_t off, int64_t n) {
+    if (path.empty()) return RAD_E_IO;
     DirectFile f;
-    const int fl = write ? (RAD_DIO_WRITE | RAD_DIO_CREATE) : RAD_DIO_READ;
+    const int fl = (write ? RAD_DIO_WRITE : RAD_DIO_READ) | RAD_DIO_NOFOLLOW;
     if (const int rc = f.open(path.c_str(), fl); rc < 0) return rc;
+    uint64_t dev = 0, ino = 0;
+    if (!f.is_owned_regular(&dev, &ino) || dev != want_dev || ino != want_ino) return RAD_E_IO;
     const int64_t a = align_up(n, DirectFile::alignment());
     return write ? f.write_at(buf, off, a) : f.read_at(buf, off, a);
 }
@@ -236,7 +278,10 @@ int map_dev(Page& pg, char* at, size_t i) {
     const int rc = d->vmem_commit(at, pg.len(i));
     if (rc < 0) return rc;
     if (d->vmem_protect)
-        if (const int prc = d->vmem_protect(at, pg.len(i)); prc < 0) return prc;
+        if (const int prc = d->vmem_protect(at, pg.len(i)); prc < 0) {
+            (void)d->vmem_decommit(at, pg.len(i));
+            return prc;
+        }
     return rc;
 }
 
@@ -254,8 +299,14 @@ int clear_issue(const std::vector<Clear>& v, Streams& st) {
 }
 int clear_all(const std::vector<Clear>& v, Streams& st) {
     if (v.empty()) return RAD_OK;
-    if (const int rc = clear_issue(v, st); rc < 0) return rc;
-    return st.sync_all();
+    const int rc = clear_issue(v, st);
+    /* Always drain already-enqueued memsets even on partial clear_issue() failure so callers never
+     * unmap/decommit memory targeted by an in-flight GPU write. */
+    const int sc = st.sync_all();
+    if (sc < 0)
+        fatal("parking: clear streams did not drain (%s); refusing to unmap active targets",
+              rad_strerror(sc));
+    return rc;
 }
 int map_chunk(Page& pg, char* base, size_t i) { return map_dev(pg, base + pg.off(i), i); }
 
@@ -279,12 +330,13 @@ void release_all(const std::vector<Gone>& g) {
     }
 }
 
-int container_fd(int fid);
+std::shared_ptr<DirectFile> container_file(int fid);
 
 /* One aligned read covering every piece (all of one container, within kScratch), copied out. */
 int fill_expected_part(const std::vector<Piece>& g, uint8_t* out, uint8_t* scr) {
     constexpr int64_t A = DirectFile::alignment();
-    const int fd = container_fd(g.front().fid);
+    const std::shared_ptr<DirectFile> df = container_file(g.front().fid);
+    const int fd = df ? df->fd() : -1;
     if (fd < 0) return RAD_E_IO;
     const int64_t lo = g.front().f0 / A * A;
     int64_t hi = 0;
@@ -350,19 +402,24 @@ void scratch_give(void* p, int64_t n) {
     else std::free(p);
 }
 
-int container_fd(int fid) {
+std::shared_ptr<DirectFile> container_file(int fid) {
     std::lock_guard<std::mutex> lk(g_mu);
-    if (fid < 0 || (size_t)fid >= g_files.size()) return -1;
+    if (fid < 0 || (size_t)fid >= g_files.size()) return nullptr;
     if (g_dio.size() < g_files.size()) g_dio.resize(g_files.size());
     auto& f = g_dio[(size_t)fid];
-    if (!f) {
-        f = std::make_unique<DirectFile>();
-        if (f->open(g_files[(size_t)fid].c_str(), RAD_DIO_READ | RAD_DIO_ALLOW_BUFFERED) < 0) {
+    if (f) {
+        struct stat fst{}, pst{};
+        if (::fstat(f->fd(), &fst) != 0 || ::stat(g_files[(size_t)fid].c_str(), &pst) != 0 ||
+            fst.st_dev != pst.st_dev || fst.st_ino != pst.st_ino)
             f.reset();
-            return -1;
-        }
     }
-    return f->fd();
+    if (!f) {
+        auto nf = std::make_shared<DirectFile>();
+        if (nf->open(g_files[(size_t)fid].c_str(), RAD_DIO_READ | RAD_DIO_ALLOW_BUFFERED) < 0)
+            return nullptr;
+        f = std::move(nf);
+    }
+    return f;
 }
 
 /* Fills out[0, n) with what the pieces say the chunk holds: their container bytes, zero elsewhere.
@@ -477,35 +534,29 @@ int dev_page_file(const char* path) {
 
 void dev_page_source(const void* dst, int fid, int64_t foff, int64_t wb, int64_t ny, int64_t sp) {
     if (!dst || fid < 0 || wb <= 0 || ny <= 0) return;
-    const char* lo = static_cast<const char*>(dst);
     std::lock_guard<std::mutex> lk(g_mu);
-    auto it = g_pages.upper_bound(const_cast<char*>(lo));
-    if (it == g_pages.begin()) return;
-    --it;
-    Page& pg = it->second;
-    const int64_t off = lo - it->first;
-    if (off >= pg.span || pg.refill) return;
+    int64_t off = 0;
+    Page* pg = find_page(static_cast<const char*>(dst), nullptr, &off);
+    if (!pg || pg->refill) return;
     Src x{ off, fid, foff, wb, ny, ny > 1 ? sp : 0 };
-    if (x.end() > pg.span) return;
-    if (!pg.src.empty() && pg.src.back().off > off) pg.src_sorted = false;
-    pg.src.push_back(x);
-    for (size_t i = (size_t)(off / kChunk); i < pg.ch.size() && pg.off(i) < x.end(); ++i) pg.ch[i].src = true;
+    if (x.end() > pg->span) return;
+    if (!pg->src.empty() && pg->src.back().off > off) pg->src_sorted = false;
+    pg->src.push_back(x);
+    for (size_t i = (size_t)(off / kChunk); i < pg->ch.size() && pg->off(i) < x.end(); ++i)
+        pg->ch[i].src = true;
 }
 
 void dev_page_discard(int owner, const std::vector<std::pair<const void*, int64_t>>& ranges) {
     std::lock_guard<std::mutex> lk(g_mu);
-    for (auto& [base, pg] : g_pages) {
-        if (pg.owner != owner) continue;
-        for (size_t i = 0; i < pg.ch.size(); ++i) {
-            const char* lo = base + pg.off(i);
-            const char* hi = lo + pg.len(i);
-            for (const auto& [r, n] : ranges)
-                if (lo >= static_cast<const char*>(r) && hi <= static_cast<const char*>(r) + n) {
-                    pg.ch[i].discard = true;
-                    break;
-                }
-        }
-    }
+    for_owned_chunks(owner, [&](char* base, Page& pg, size_t i) {
+        const char* lo = base + pg.off(i);
+        const char* hi = lo + pg.len(i);
+        for (const auto& [r, n] : ranges)
+            if (lo >= static_cast<const char*>(r) && hi <= static_cast<const char*>(r) + n) {
+                pg.ch[i].discard = true;
+                break;
+            }
+    });
 }
 
 int dev_page_out(int owner, const PageOut& req, PageResult* out) {
@@ -514,21 +565,18 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
     std::vector<Pick> picks;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        for (auto& [base, pg] : g_pages) {
-            if (pg.owner != owner) continue;
-            for (size_t i = 0; i < pg.ch.size(); ++i) {
-                if (pg.ch[i].out) continue;
-                /* Cheapest first: nothing to keep, then a chunk its owner refills (one whose host
-                 * copy, filled from the container, is still exact leaves by the swap), then a copy
-                 * that already exists, then a copy exact but for a few blocks, then a copy. */
-                const Chunk& c = pg.ch[i];
-                const int cls = c.discard ? 0
-                              : (pg.refill && c.sealed) ? (c.hloc == kAtShadow && !c.any_dirty() ? 1 : 4)
-                              : (c.sealed && pg.has_copy(i)) ? 1
-                              : pg.patchable(i) ? 2 : 3;
-                picks.push_back({ base, &pg, i, cls, cls == 2 ? pg.ch[i].dirty_bytes() : 0 });
-            }
-        }
+        for_owned_chunks(owner, [&](char* base, Page& pg, size_t i) {
+            const Chunk& c = pg.ch[i];
+            if (c.out) return;
+            /* Cheapest first: nothing to keep, then a chunk its owner refills (one whose host
+             * copy, filled from the container, is still exact leaves by the swap), then a copy
+             * that already exists, then a copy exact but for a few blocks, then a copy. */
+            const int cls = c.discard ? 0
+                          : (pg.refill && c.sealed) ? (c.hloc == kAtShadow && !c.any_dirty() ? 1 : 4)
+                          : (c.sealed && pg.has_copy(i)) ? 1
+                          : pg.patchable(i) ? 2 : 3;
+            picks.push_back({ base, &pg, i, cls, cls == 2 ? c.dirty_bytes() : 0 });
+        });
     }
     /* Within a class, the fewest dirty blocks first, then from the top of the largest
      * allocations down. */
@@ -542,6 +590,7 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
     const bool all = req.want.empty();
     std::map<int, int64_t> left = req.want;
     int64_t host_left = req.host_budget;
+    int64_t refill_left = std::min(req.refill_budget, req.host_budget);
     Streams st;
     const DeviceBackend* d = be();
 
@@ -558,6 +607,9 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
         bool host = false;    /* leaves through the shadow: buf is its host copy */
         bool fresh = false;   /* ...a copy made now, committed by flush */
         bool committed = false;   /* flush mapped its host memory at the shadow */
+        /* A chunk its owner refills, copied within req.refill_budget; when its host memory
+         * cannot be had it leaves with an unmap (`unmap`), as it would without the budget. */
+        bool refill = false, unmap = false;
         std::vector<std::pair<int64_t, int64_t>> runs;
     };
     std::vector<Job> batch;
@@ -591,6 +643,12 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
             if (host_commit((char*)j.buf, n) >= 0) { remapped = j.committed = true; continue; }
             j.host = j.fresh = false;
             res.host -= n;
+            if (j.refill) {
+                /* The container is its copy: no disk tier needed, nothing to undo. */
+                j.unmap = true;
+                res.file += n;
+                continue;
+            }
             j.buf = req.dir.empty() ? nullptr : stage_take();
             if (!j.buf) return undo(RAD_E_NOMEM);
             j.staged = j.to_disk = true;
@@ -600,6 +658,7 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
             if (const int rc = dev_settle_maps(); rc < 0) return undo(rc);
         /* Copies are issued once the batch's buffers all exist: none is allocated while one runs. */
         for (Job& j : batch) {
+            if (j.unmap) continue;                          /* the owner refills it */
             if (j.host && !j.fresh && !j.patch) continue;   /* a kept copy, exact: nothing to copy */
             RadStream s = st.on(j.p.pg->device);
             if (!s) return undo(RAD_E_DEVICE);
@@ -624,8 +683,16 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
                 Job& j = *disk[k];
                 const int64_t n = j.p.pg->len(j.p.i);
                 if (j.patch) {
+                    std::string path;
+                    uint64_t fdev = 0, fino = 0;
+                    {
+                        std::lock_guard<std::mutex> lk(g_mu);
+                        path = j.p.pg->file;
+                        fdev = j.p.pg->file_dev;
+                        fino = j.p.pg->file_ino;
+                    }
                     for (const auto& [o, m] : j.runs)
-                        if (file_io(j.p.pg->file, true, (char*)j.buf + o, j.p.pg->off(j.p.i) + o, m) < 0)
+                        if (file_io(path, fdev, fino, true, (char*)j.buf + o, j.p.pg->off(j.p.i) + o, m) < 0)
                             err.store(RAD_E_IO);
                     continue;
                 }
@@ -638,11 +705,19 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
                         continue;
                     }
                 }
-                if (j.p.pg->file.empty()) {
+                std::string path;
+                uint64_t fdev = 0, fino = 0;
+                {
                     std::lock_guard<std::mutex> lk(g_mu);
-                    if (j.p.pg->file.empty()) j.p.pg->file = new_file(req.dir);
+                    if (!create_page_file(req.dir, *j.p.pg)) {
+                        err.store(RAD_E_IO);
+                        continue;
+                    }
+                    path = j.p.pg->file;
+                    fdev = j.p.pg->file_dev;
+                    fino = j.p.pg->file_ino;
                 }
-                if (file_io(j.p.pg->file, true, j.buf, j.p.pg->off(j.p.i), n) < 0)
+                if (file_io(path, fdev, fino, true, j.buf, j.p.pg->off(j.p.i), n) < 0)
                     err.store(RAD_E_IO);
             }
             scratch_give(want, kChunk);
@@ -656,7 +731,24 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
             return undo(err.load());
         }
         bool swapped = false;
-        for (Job& j : batch) {
+        auto cleanup_remaining = [&](size_t from) {
+            for (size_t k = from; k < batch.size(); ++k) {
+                Job& rj = batch[k];
+                if (rj.committed) {
+                    rad_dev_set(rj.p.pg->device);
+                    host_release((char*)rj.buf, rj.p.pg->len(rj.p.i));
+                    rj.committed = false;
+                }
+                if (rj.staged && rj.buf) {
+                    stage_give(rj.buf);
+                    rj.staged = false;
+                }
+            }
+            batch.clear();
+            if (swapped) (void)dev_settle_maps();
+        };
+        for (size_t idx = 0; idx < batch.size(); ++idx) {
+            Job& j = batch[idx];
             char* addr = j.p.base + j.p.pg->off(j.p.i);
             const int64_t n = j.p.pg->len(j.p.i);
             rad_dev_set(j.p.pg->device);
@@ -664,30 +756,48 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
                 /* The host copy moves to the chunk's address; the device memory, now at the
                  * shadow, is let go. */
                 char* sh = j.p.pg->shadow + j.p.pg->off(j.p.i);
-                if (const int rc = d->vmem_swap(addr, sh, n); rc < 0) return rc;
-                if (const int rc = d->vmem_decommit(sh, n); rc < 0) return rc;
+                if (const int rc = d->vmem_swap(addr, sh, n); rc < 0) {
+                    cleanup_remaining(idx);
+                    return rc;
+                }
                 swapped = true;
+                j.committed = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    Chunk& c = j.p.pg->ch[j.p.i];
+                    c.out = true;
+                    c.hloc = kAtBase;
+                    c.clear_dirty();
+                }
+                if (const int rc = d->vmem_decommit(sh, n); rc < 0) {
+                    cleanup_remaining(idx + 1);
+                    return rc;
+                }
+                continue;
             } else if (const int rc = d->vmem_decommit(addr, n); rc < 0) {
+                cleanup_remaining(idx);
                 return rc;
             }
             std::lock_guard<std::mutex> lk(g_mu);
             Chunk& c = j.p.pg->ch[j.p.i];
             c.out = true;
-            if (j.host) {
-                c.hloc = kAtBase;
-                c.clear_dirty();
+            if (j.unmap) {
+                c.refill = true;
+                c.hloc = kNoHost;
             } else if (j.patch) {
                 c.clear_dirty();
-                if (j.staged) stage_give(j.buf);
+                if (j.staged) { stage_give(j.buf); j.staged = false; }
             } else if (j.backed) {
                 c.backed = true;
                 res.disk -= n;
                 res.file += n;
                 stage_give(j.buf);
+                j.staged = false;
             } else {
                 c.on_disk = true;
                 if (!j.pieces.empty()) c.nofile = true;   /* checked and differs: not the container's */
                 stage_give(j.buf);
+                j.staged = false;
             }
         }
         batch.clear();
@@ -716,7 +826,31 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
             std::lock_guard<std::mutex> lk(g_mu);
             hloc = c.hloc;
         }
-        if (p.cls == 0 || p.cls == 4 || (p.cls == 1 && hloc != kAtShadow)) {
+        /* A chunk its owner refills, within the refill budget: copied to host memory like any
+         * other (or, its kept copy stale in a few blocks, patched), so its restore is a copy over
+         * the link rather than a read of the container and a layout. */
+        int64_t dirt = n;
+        if (p.cls == 4 && hloc == kAtShadow) {
+            std::lock_guard<std::mutex> lk(g_mu);
+            dirt = std::min(c.dirty_bytes(), n);
+        }
+        if (p.cls == 4 && sh && dirt <= refill_left && dirt <= host_left) {
+            Job j{ p, sh, false, {} };
+            j.host = true;
+            if (hloc == kAtShadow) {
+                std::lock_guard<std::mutex> lk(g_mu);
+                j.runs = dirty_runs(c, n);
+                c.on_disk = false;
+                j.patch = true;
+                res.reused += n - dirt;
+            } else {
+                j.fresh = j.refill = true;
+            }
+            refill_left -= dirt;
+            host_left -= dirt;
+            res.host += dirt;
+            if (const int rc = enqueue(std::move(j)); rc < 0) return rc;
+        } else if (p.cls == 0 || p.cls == 4 || (p.cls == 1 && hloc != kAtShadow)) {
             /* Nothing to copy: unmap at once. A chunk with nothing to keep, or one its owner
              * refills, lets its host copy go. */
             rad_dev_set(dev);
@@ -856,7 +990,8 @@ int read_back(const std::vector<InPick>& disk, Streams& st) {
             const InPick& p = disk[at];
             int rc;
             if (from[at].empty()) {
-                rc = file_io(p.pg->file, false, slots[k].buf, p.pg->off(p.i), p.pg->len(p.i));
+                rc = file_io(p.pg->file, p.pg->file_dev, p.pg->file_ino, false,
+                             slots[k].buf, p.pg->off(p.i), p.pg->len(p.i));
             } else {
                 if (!scr) scr = (uint8_t*)scratch_take(kScratch);
                 rc = scr ? fill_expected(from[at], (uint8_t*)slots[k].buf, p.pg->len(p.i), scr) : RAD_E_NOMEM;
@@ -1014,16 +1149,35 @@ int page_in_begin(int owner, bool live, int64_t* left, std::vector<PageSpan>* re
     std::vector<Pick> disk;
     /* Host copies and disk reads write whole chunks; the owner's refill writes its tensors only. */
     std::vector<Clear> clear;
+    struct Mapped { Page* pg; size_t i; char* at; };
+    std::vector<Mapped> mapped;
+    mapped.reserve(picks.size());
+    const size_t refill0 = refill ? refill->size() : 0;
+    auto undo = [&](int rc) -> int {
+        if (pend->clear_st.sync_all() < 0 || st.sync_all() < 0)
+            fatal("parking: page-in rollback streams did not drain; refusing to unmap active targets");
+        const DeviceBackend* d = be();
+        for (const Mapped& m : mapped) {
+            rad_dev_set(m.pg->device);
+            (void)d->vmem_decommit(m.at, m.pg->len(m.i));
+        }
+        if (!mapped.empty()) (void)dev_settle_maps();
+        if (refill) refill->resize(refill0);
+        return rc;
+    };
     for (const Pick& p : picks) {
         const Chunk& c = p.pg->ch[p.i];
         rad_dev_set(p.pg->device);
         if (c.hloc == kAtBase) {
-            if (const int rc = map_dev(*p.pg, p.pg->shadow + p.pg->off(p.i), p.i); rc < 0) return rc;
+            char* at = p.pg->shadow + p.pg->off(p.i);
+            if (const int rc = map_dev(*p.pg, at, p.i); rc < 0) return undo(rc);
+            mapped.push_back({ p.pg, p.i, at });
             host.push_back(p);
             continue;
         }
         const int mrc = map_chunk(*p.pg, p.base, p.i);
-        if (mrc < 0) return mrc;
+        if (mrc < 0) return undo(mrc);
+        mapped.push_back({ p.pg, p.i, p.base + p.pg->off(p.i) });
         if (c.refill) {
             char* at = p.base + p.pg->off(p.i);
             if (mrc == 1) clear.push_back({ at, p.pg->len(p.i), p.pg->device });
@@ -1037,16 +1191,16 @@ int page_in_begin(int owner, bool live, int64_t* left, std::vector<PageSpan>* re
         if ((c.on_disk || c.backed) && !c.dropped) disk.push_back(p);
     }
     if (!picks.empty())
-        if (const int rc = dev_settle_maps(); rc < 0) return rc;
+        if (const int rc = dev_settle_maps(); rc < 0) return undo(rc);
     /* Only refill chunks are cleared, and the refill writes nothing before its first read lands, so
      * the clears run beside that read (~20-40 ms of a large restore's) instead of ahead of it. */
-    if (const int rc = clear_issue(clear, pend->clear_st); rc < 0) return rc;
+    if (const int rc = clear_issue(clear, pend->clear_st); rc < 0) return undo(rc);
     for (const Pick& p : host) {
         RadStream s = st.on(p.pg->device);
-        if (!s) return RAD_E_DEVICE;
+        if (!s) return undo(RAD_E_DEVICE);
         if (const int rc = rad_memcpy_async(p.pg->shadow + p.pg->off(p.i), p.base + p.pg->off(p.i),
                                             p.pg->len(p.i), s); rc < 0)
-            return rc;
+            return undo(rc);
     }
     /* Round-robin over the cards, so each card's link has a chunk in flight while the drive
      * reads the next. */
@@ -1062,7 +1216,7 @@ int page_in_begin(int owner, bool live, int64_t* left, std::vector<PageSpan>* re
         }
     }
     /* With anything on disk, read_back waits for the stream, the host copies with it. */
-    if (const int rc = read_back(disk, st); rc < 0) return rc;
+    if (const int rc = read_back(disk, st); rc < 0) return undo(rc);
     std::vector<Gone> gone;
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -1091,22 +1245,45 @@ int page_in_end(int owner, bool elastic) {
     }
     Streams& st = pend->st;
     const DeviceBackend* d = be();
-    if (const int rc = pend->clear_st.sync_all(); rc < 0) return rc;
-    if (const int rc = st.sync_all(); rc < 0) return rc;
-    for (const InPick& p : pend->host) {
+    const int clear_rc = pend->clear_st.sync_all();
+    const int st_rc = st.sync_all();
+    if (st_rc < 0)
+        fatal("parking: page-in copy streams did not drain; refusing to unmap destinations");
+    auto unmap_rest = [&](size_t from) {
+        for (size_t k = from; k < pend->host.size(); ++k) {
+            const InPick& p = pend->host[k];
+            rad_dev_set(p.pg->device);
+            (void)d->vmem_decommit(p.pg->shadow + p.pg->off(p.i), p.pg->len(p.i));
+        }
+    };
+    if (clear_rc < 0) {
+        unmap_rest(0);
+        return clear_rc;
+    }
+    size_t swapped = 0;
+    int rc = RAD_OK;
+    for (; swapped < pend->host.size(); ++swapped) {
+        const InPick& p = pend->host[swapped];
         rad_dev_set(p.pg->device);
-        if (const int rc = d->vmem_swap(p.base + p.pg->off(p.i), p.pg->shadow + p.pg->off(p.i),
-                                        p.pg->len(p.i)); rc < 0)
-            return rc;
+        if ((rc = d->vmem_swap(p.base + p.pg->off(p.i), p.pg->shadow + p.pg->off(p.i),
+                               p.pg->len(p.i))) < 0)
+            break;
     }
-    if (!pend->host.empty())
-        if (const int rc = dev_settle_maps(); rc < 0) return rc;
-    std::vector<Gone> gone;
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        for (const InPick& p : pend->host) chunk_back(*p.pg, p.i, p.pg->ch[p.i], gone);
+    if (swapped > 0) {
+        const int settle_rc = dev_settle_maps();
+        if (rc == RAD_OK && settle_rc < 0) rc = settle_rc;
+        std::vector<Gone> gone;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            for (size_t k = 0; k < swapped; ++k) {
+                const InPick& p = pend->host[k];
+                chunk_back(*p.pg, p.i, p.pg->ch[p.i], gone);
+            }
+        }
+        release_all(gone);
     }
-    release_all(gone);
+    if (swapped < pend->host.size()) unmap_rest(swapped);
+    if (rc < 0) return rc;
     return elastic ? page_in_elastic(owner, st) : RAD_OK;
 }
 
@@ -1152,42 +1329,58 @@ int dev_page_in_elastic(int owner) {
     return dev_settle_maps();
 }
 
-int64_t dev_page_promote(int owner, int64_t max_bytes, const std::function<int(const std::function<int()>&)>& quiet) {
+int64_t dev_page_promote(int owner, int64_t max_bytes,
+                         const std::function<int(const std::function<int()>&)>& quiet,
+                         const std::function<int(const std::function<int()>&)>& pause,
+                         const std::function<int(const std::function<int()>&)>& copy_guard) {
     struct Pick { char* base; Page* pg; size_t i; uint32_t gen; };
     std::vector<Pick> picks;
     int64_t want = 0;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        for (auto& [base, pg] : g_pages) {
-            if (pg.owner != owner) continue;
-            for (size_t i = 0; i < pg.ch.size() && want < max_bytes; ++i)
-                if (pg.ch[i].out && pg.ch[i].hloc == kAtBase) {
-                    picks.push_back({ base, &pg, i, 0 });
-                    want += pg.len(i);
-                }
-        }
+        for_owned_chunks(owner, [&](char* base, Page& pg, size_t i) {
+            if (want < max_bytes && pg.ch[i].out && pg.ch[i].hloc == kAtBase) {
+                picks.push_back({ base, &pg, i, 0 });
+                want += pg.len(i);
+            }
+        });
     }
     if (picks.empty()) return 0;
     const DeviceBackend* d = be();
+    auto with_pause = [&](const std::function<int()>& fn) -> int {
+        return pause ? pause(fn) : fn();
+    };
+    auto with_copy = [&](const std::function<int()>& fn) -> int {
+        return copy_guard ? copy_guard(fn) : fn();
+    };
     /* Device memory at the shadows, filled over the link while the engine runs on; the copy is
      * exact unless the engine wrote the chunk meanwhile (its generation moved), and then it is
      * made again inside the quiet window. */
     size_t mapped = 0;
     int rc = RAD_OK;
-    for (; mapped < picks.size(); ++mapped) {
-        const Pick& p = picks[mapped];
-        rad_dev_set(p.pg->device);
-        if ((rc = map_dev(*p.pg, p.pg->shadow + p.pg->off(p.i), p.i)) < 0) break;
-    }
     auto unmap_rest = [&](size_t from) {
-        for (size_t k = from; k < mapped; ++k) {
-            rad_dev_set(picks[k].pg->device);
-            (void)d->vmem_decommit(picks[k].pg->shadow + picks[k].pg->off(picks[k].i), picks[k].pg->len(picks[k].i));
-        }
+        if (from >= mapped) return;
+        (void)with_pause([&]() -> int {
+            for (size_t k = from; k < mapped; ++k) {
+                rad_dev_set(picks[k].pg->device);
+                (void)d->vmem_decommit(picks[k].pg->shadow + picks[k].pg->off(picks[k].i), picks[k].pg->len(picks[k].i));
+            }
+            return RAD_OK;
+        });
     };
+    rc = with_pause([&]() -> int {
+        int mrc = RAD_OK;
+        for (; mapped < picks.size(); ++mapped) {
+            const Pick& p = picks[mapped];
+            rad_dev_set(p.pg->device);
+            if ((mrc = map_dev(*p.pg, p.pg->shadow + p.pg->off(p.i), p.i)) < 0) break;
+        }
+        if (mapped == 0) return mrc;
+        picks.resize(mapped);
+        return dev_settle_maps();
+    });
     if (mapped == 0) return rc;   /* the first map failed */
-    picks.resize(mapped);
-    if ((rc = dev_settle_maps()) < 0) { unmap_rest(0); return rc; }
+    if (rc < 0) { unmap_rest(0); return rc; }
     {
         std::lock_guard<std::mutex> lk(g_mu);
         for (Pick& p : picks) p.gen = p.pg->ch[p.i].gen;
@@ -1198,14 +1391,25 @@ int64_t dev_page_promote(int owner, int64_t max_bytes, const std::function<int(c
         if (!s) return RAD_E_DEVICE;
         return rad_memcpy_async(p.pg->shadow + p.pg->off(p.i), p.base + p.pg->off(p.i), p.pg->len(p.i), s);
     };
-    for (const Pick& p : picks)
-        if ((rc = copy(p)) < 0) break;
-    if (rc >= 0) rc = st.sync_all();
+    rc = with_copy([&]() -> int {
+        int crc = RAD_OK;
+        bool any_copy = false;
+        for (const Pick& p : picks) {
+            if ((crc = copy(p)) < 0) break;
+            any_copy = true;
+        }
+        if (any_copy) {
+            if (st.sync_all() < 0)
+                fatal("parking: promote copy streams did not drain; refusing to unmap destinations");
+        }
+        return crc;
+    });
     if (rc < 0) { unmap_rest(0); return rc; }
     int64_t moved = 0;
     size_t swapped = 0;
     const int qrc = quiet([&]() -> int {
         bool again = false;
+        int cr = RAD_OK;
         for (const Pick& p : picks) {
             bool stale;
             {
@@ -1213,29 +1417,44 @@ int64_t dev_page_promote(int owner, int64_t max_bytes, const std::function<int(c
                 stale = p.pg->ch[p.i].gen != p.gen;
             }
             if (stale) {
-                if (const int r = copy(p); r < 0) return r;
+                if (const int r = copy(p); r < 0) { cr = r; break; }
                 again = true;
             }
         }
-        if (again)
-            if (const int r = st.sync_all(); r < 0) return r;
+        if (again) {
+            if (st.sync_all() < 0)
+                fatal("parking: promote recopy streams did not drain; refusing to unmap destinations");
+        }
+        if (cr < 0) return cr;
         for (; swapped < picks.size(); ++swapped) {
             const Pick& p = picks[swapped];
             rad_dev_set(p.pg->device);
-            if (const int r = d->vmem_swap(p.base + p.pg->off(p.i), p.pg->shadow + p.pg->off(p.i), p.pg->len(p.i)); r < 0)
+            if (const int r = d->vmem_swap(p.base + p.pg->off(p.i), p.pg->shadow + p.pg->off(p.i), p.pg->len(p.i)); r < 0) {
+                if (swapped > 0) (void)dev_settle_maps();
+                std::lock_guard<std::mutex> lk(g_mu);
+                for (size_t k = 0; k < swapped; ++k) {
+                    Chunk& c = picks[k].pg->ch[picks[k].i];
+                    c.out = false;
+                    c.hloc = kAtShadow;
+                    moved += picks[k].pg->len(picks[k].i);
+                }
                 return r;
+            }
         }
-        return dev_settle_maps();
+        const int sr = dev_settle_maps();
+        /* Update chunk metadata INSIDE quiet() before the step loop resumes, so any subsequent
+         * dev_page_invalidate() sees c.out == false && c.hloc == kAtShadow instead of kAtBase. */
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            for (size_t k = 0; k < swapped; ++k) {
+                Chunk& c = picks[k].pg->ch[picks[k].i];
+                c.out = false;
+                c.hloc = kAtShadow;
+                moved += picks[k].pg->len(picks[k].i);
+            }
+        }
+        return sr;
     });
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        for (size_t k = 0; k < swapped; ++k) {
-            Chunk& c = picks[k].pg->ch[picks[k].i];
-            c.out = false;
-            c.hloc = kAtShadow;
-            moved += picks[k].pg->len(picks[k].i);
-        }
-    }
     unmap_rest(swapped);
     return qrc < 0 ? qrc : moved;
 }
@@ -1243,10 +1462,10 @@ int64_t dev_page_promote(int owner, int64_t max_bytes, const std::function<int(c
 int64_t dev_page_live_bytes(int owner, int device) {
     int64_t n = 0;
     std::lock_guard<std::mutex> lk(g_mu);
-    for (auto& [base, pg] : g_pages)
-        if (pg.owner == owner && (device < 0 || pg.device == device))
-            for (size_t i = 0; i < pg.ch.size(); ++i)
-                if (pg.ch[i].out && pg.ch[i].hloc == kAtBase) n += pg.len(i);
+    for_owned_chunks(owner, [&](char*, Page& pg, size_t i) {
+        if ((device < 0 || pg.device == device) && pg.ch[i].out && pg.ch[i].hloc == kAtBase)
+            n += pg.len(i);
+    });
     return n;
 }
 
@@ -1283,17 +1502,14 @@ std::map<int, int64_t> dev_page_out_bytes(int owner, bool live) {
 
 void dev_page_invalidate(const void* p, int64_t bytes) {
     if (!p || bytes <= 0) return;
-    const char* lo = static_cast<const char*>(p);
     std::vector<Gone> gone;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        auto it = g_pages.upper_bound(const_cast<char*>(lo));
-        if (it == g_pages.begin()) return;
-        --it;
-        char* base = it->first;
-        Page& pg = it->second;
-        if (lo >= base + pg.span) return;
-        const int64_t a = lo - base, b = std::min<int64_t>(a + bytes, pg.span);
+        int64_t a = 0;
+        Page* pgp = find_page(static_cast<const char*>(p), nullptr, &a);
+        if (!pgp) return;
+        Page& pg = *pgp;
+        const int64_t b = std::min<int64_t>(a + bytes, pg.span);
         for (size_t i = (size_t)(a / kChunk); i < pg.ch.size() && pg.off(i) < b; ++i) {
             Chunk& c = pg.ch[i];
             ++c.gen;
@@ -1395,6 +1611,32 @@ int64_t dev_page_drop_copies(int owner) {
     return n;
 }
 
+int64_t dev_page_trim_scratch() {
+    std::vector<void*> stage;
+    {
+        std::lock_guard<std::mutex> lk(g_stage_mu);
+        stage.swap(g_stage_free);
+    }
+    int64_t freed = 0;
+    for (void* p : stage) {
+        rad_dev_free(p, RAD_MEM_HOST_PINNED);
+        freed += kChunk;
+    }
+    std::map<int64_t, std::vector<void*>> scr;
+    {
+        std::lock_guard<std::mutex> lk(g_scr_mu);
+        scr.swap(g_scr_free);
+    }
+    for (auto& [n, v] : scr)
+        for (void* p : v) std::free(p);
+    std::vector<std::shared_ptr<DirectFile>> dio;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        dio.swap(g_dio);
+    }
+    return freed;
+}
+
 int64_t dev_page_spill(int owner, const std::string& dir, const std::function<int()>& gate) {
     struct Pick { Page* pg; size_t i; char* at; };
     std::vector<Pick> picks;
@@ -1407,17 +1649,20 @@ int64_t dev_page_spill(int owner, const std::string& dir, const std::function<in
             for (size_t i = 0; i < pg.ch.size(); ++i) {
                 const Chunk& c = pg.ch[i];
                 if (!c.hloc || c.on_disk || c.backed) continue;
-                if (pg.file.empty()) pg.file = new_file(dir);
+                if (!create_page_file(dir, pg)) return RAD_E_IO;
                 picks.push_back({ &pg, i, (c.hloc == kAtBase ? base : pg.shadow) + pg.off(i) });
             }
         }
     }
     int64_t n = 0;
-    void* buf = picks.empty() ? nullptr : stage_take();
+    /* Spill only does CPU memcpy + O_DIRECT pwrite, never GPU DMA. Use pageable aligned scratch
+     * instead of GPU-pinned stage_take() so background spills never call hsa_amd_memory_lock on
+     * active GPUs or consume pinned host budget. */
+    void* buf = picks.empty() ? nullptr : scratch_take(kChunk);
     if (!picks.empty() && !buf) return RAD_E_NOMEM;
     for (const Pick& p : picks) {
-        if (gate_wait(gate, 20) < 0) { stage_give(buf); return RAD_E_STATE; }
-        /* The host reads its copy through the mapping; O_DIRECT writes from a staging buffer. */
+        if (gate_wait(gate, 20) < 0) { scratch_give(buf, kChunk); return RAD_E_STATE; }
+        /* The host reads its copy through the mapping; O_DIRECT writes from an aligned scratch buffer. */
         const int64_t len = p.pg->len(p.i);
         uint8_t hloc;
         {
@@ -1426,15 +1671,16 @@ int64_t dev_page_spill(int owner, const std::string& dir, const std::function<in
             if (!hloc) continue;
         }
         std::memcpy(buf, p.at, (size_t)len);
-        if (const int rc = file_io(p.pg->file, true, buf, p.pg->off(p.i), len); rc < 0) {
-            stage_give(buf);
+        if (const int rc = file_io(p.pg->file, p.pg->file_dev, p.pg->file_ino, true,
+                                   buf, p.pg->off(p.i), len); rc < 0) {
+            scratch_give(buf, kChunk);
             return rc;
         }
         std::lock_guard<std::mutex> lk(g_mu);
         if (p.pg->ch[p.i].hloc == hloc) p.pg->ch[p.i].on_disk = true;
         n += len;
     }
-    stage_give(buf);
+    scratch_give(buf, kChunk);
     for (VMem* v : vmems_of(owner)) {
         const int64_t before = v->host_bytes();
         if (const int rc = v->spill(dir, gate); rc < 0) return rc;
@@ -1491,41 +1737,33 @@ std::string dev_page_where(uintptr_t a) {
 int64_t dev_page_fillable(int owner) {
     int64_t n = 0;
     std::lock_guard<std::mutex> lk(g_mu);
-    for (auto& [base, pg] : g_pages) {
-        if (pg.owner != owner || !pg.shadow) continue;
-        for (size_t i = 0; i < pg.ch.size(); ++i) {
-            const Chunk& c = pg.ch[i];
-            if (c.out && !c.hloc && !c.dropped && (c.on_disk || c.backed || c.refill)) n += pg.len(i);
-        }
-    }
+    for_owned_chunks(owner, [&](char*, Page& pg, size_t i) {
+        const Chunk& c = pg.ch[i];
+        if (pg.shadow && c.out && !c.hloc && !c.dropped && (c.on_disk || c.backed || c.refill))
+            n += pg.len(i);
+    });
     return n;
 }
 
 std::vector<PageSpan> dev_page_refill_chunks(int owner) {
     std::vector<PageSpan> out;
     std::lock_guard<std::mutex> lk(g_mu);
-    for (auto& [base, pg] : g_pages) {
-        if (pg.owner != owner || !pg.shadow) continue;
-        for (size_t i = 0; i < pg.ch.size(); ++i) {
-            const Chunk& c = pg.ch[i];
-            if (c.out && c.refill && !c.hloc) out.push_back({ base + pg.off(i), pg.len(i), pg.device });
-        }
-    }
+    for_owned_chunks(owner, [&](char* base, Page& pg, size_t i) {
+        const Chunk& c = pg.ch[i];
+        if (pg.shadow && c.out && c.refill && !c.hloc)
+            out.push_back({ base + pg.off(i), pg.len(i), pg.device });
+    });
     return out;
 }
 
 namespace {
 /* The chunk whose first byte is `p`, under g_mu; null when `p` starts none. */
 Chunk* chunk_at(char* p, Page** pg_out, char** base_out) {
-    auto it = g_pages.upper_bound(p);
-    if (it == g_pages.begin()) return nullptr;
-    --it;
-    Page& pg = it->second;
-    const int64_t off = p - it->first;
-    if (off < 0 || off >= pg.span || off % kChunk) return nullptr;
-    *pg_out = &pg;
-    *base_out = it->first;
-    return &pg.ch[(size_t)(off / kChunk)];
+    int64_t off = 0;
+    Page* pg = find_page(p, base_out, &off);
+    if (!pg || off % kChunk) return nullptr;
+    *pg_out = pg;
+    return &pg->ch[(size_t)(off / kChunk)];
 }
 }  // namespace
 
@@ -1583,7 +1821,16 @@ void dev_page_fill_end(int owner, const std::vector<PageSpan>& chunks, bool fill
         }
     }
     release_all(gone);
-    if (!filled) (void)dev_settle_maps();
+    if (filled) {
+        const int cur = dev_current();
+        for (const PageSpan& c : chunks) {
+            (void)rad_dev_set(c.device);
+            rad_dev_host_wrote();
+        }
+        (void)rad_dev_set(cur);
+    } else {
+        (void)dev_settle_maps();
+    }
 }
 
 int64_t dev_page_fill_host(int owner, int64_t max_bytes) {
@@ -1591,15 +1838,14 @@ int64_t dev_page_fill_host(int owner, int64_t max_bytes) {
     int64_t n = 0;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        for (auto& [base, pg] : g_pages) {
-            if (pg.owner != owner || !pg.shadow) continue;
-            for (size_t i = 0; i < pg.ch.size() && n < max_bytes; ++i) {
-                const Chunk& c = pg.ch[i];
-                if (!c.out || c.hloc || c.dropped || !(c.on_disk || c.backed)) continue;
+        for_owned_chunks(owner, [&](char* base, Page& pg, size_t i) {
+            const Chunk& c = pg.ch[i];
+            if (n < max_bytes && pg.shadow && c.out && !c.hloc && !c.dropped &&
+                (c.on_disk || c.backed)) {
                 picks.push_back({ base, &pg, i });
                 n += pg.len(i);
             }
-        }
+        });
     }
     if (picks.empty()) return 0;
     /* Host memory at each chunk's own address, as a park to host memory leaves it, then the
@@ -1627,6 +1873,14 @@ int64_t dev_page_fill_host(int owner, int64_t max_bytes) {
         undo();
         (void)dev_settle_maps();
         return rc;
+    }
+    {
+        const int cur = dev_current();
+        for (const InPick& p : picks) {
+            (void)rad_dev_set(p.pg->device);
+            rad_dev_host_wrote();
+        }
+        (void)rad_dev_set(cur);
     }
     std::lock_guard<std::mutex> lk(g_mu);
     for (const InPick& p : picks) p.pg->ch[p.i].hloc = kAtBase;

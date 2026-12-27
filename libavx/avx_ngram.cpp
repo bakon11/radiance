@@ -44,8 +44,10 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -87,11 +89,12 @@ struct Gather {
      * and the slot word it was read under. */
     std::vector<const uint8_t*> src;
     std::vector<uint16_t*>      dst;
-    std::vector<long long>      dm;
+    std::vector<int64_t>        dm;
     std::vector<uint64_t>       dw;
-    /* Sources and destinations for rows decoded from a read's bounce buffer. */
+    /* Sources, destinations and call indices for rows decoded from a read's bounce buffer. */
     std::vector<const uint8_t*> bsrc;
     std::vector<uint16_t*>      bdst;
+    std::vector<int64_t>        bdm;
     uint8_t*              bounce = nullptr;
     size_t                bounce_bytes = 0;
     size_t                bounce_align = 0;
@@ -121,19 +124,23 @@ inline Gather& gather_state() {
 
 #if defined(__linux__)
 
-/* The file behind a table: its mapping's address range, the file offset of the range's first byte,
- * an O_DIRECT fd, and the granule reads must align to. `fd` is -1 for memory with no file. */
-struct TableFile {
-    const uint8_t* lo    = nullptr;
-    const uint8_t* hi    = nullptr;
-    int            fd    = -1;
-    long long      off   = 0;
-    long long      align = 0;
+/* Key identifying an underlying file on disk so reloads at new mmap addresses share one O_DIRECT
+ * fd and one RowCache instead of leaking both. */
+struct FileKey {
+    dev_t dev = 0;
+    ino_t ino = 0;
+    bool operator<(const FileKey& o) const {
+        return dev != o.dev ? dev < o.dev : ino < o.ino;
+    }
 };
 
-/* Granule of a direct read of `t`'s file (`t.fd`): the alignment the file offset, length and buffer
- * address must all keep. Returns 0, with `*why`, if the file cannot be read that way. [p, p + n) is
- * the table inside the mapping; `ino` is the mapped file's inode.
+struct RowCache;
+struct OpenFile;
+void ahead_drop_file(const OpenFile* f);
+
+/* Granule of a direct read of `fd`: the alignment the file offset, length and buffer address must
+ * all keep. Returns 0, with `*why`, if the file cannot be read that way. [p, p + n) is the table
+ * inside the mapping starting at `map_lo` (file offset `map_off`); `ino` is the mapped inode.
  *
  * STATX_DIOALIGN is used when reported. btrfs (and tmpfs since Linux 6.6) does direct reads but
  * reports nothing; then the granule is stx_blksize. No block filesystem needs more (blocks are
@@ -143,11 +150,11 @@ struct TableFile {
  * One test read then proves the granule: a span at an offset and into a buffer aligned to the
  * granule and no more, which must return the bytes the mapping holds. This catches a refused
  * granule and a file that is not the one mapped. */
-long long direct_granule(const TableFile& t, const uint8_t* p, long long n, unsigned long long ino,
-                         const char* path, const char** why) {
+long long direct_granule(int fd, const uint8_t* map_lo, long long map_off, const uint8_t* p,
+                         long long n, unsigned long long ino, const char* path, const char** why) {
     struct statx sx;
     std::memset(&sx, 0, sizeof sx);
-    if (::statx(t.fd, "", AT_EMPTY_PATH, STATX_INO | STATX_DIOALIGN, &sx) != 0) {
+    if (::statx(fd, "", AT_EMPTY_PATH, STATX_INO | STATX_DIOALIGN, &sx) != 0) {
         *why = std::strerror(errno);
         return 0;
     }
@@ -171,7 +178,7 @@ long long direct_granule(const TableFile& t, const uint8_t* p, long long n, unsi
     }
 
     /* An odd multiple of the granule, so neither offset nor buffer is over-aligned. */
-    const long long tab_lo = t.off + (long long)(p - t.lo);
+    const long long tab_lo = map_off + (long long)(p - map_lo);
     long long o = (tab_lo + a - 1) & ~(a - 1);
     if ((o / a) % 2 == 0) o += a;
     if (o + a > tab_lo + n) {
@@ -183,9 +190,9 @@ long long direct_granule(const TableFile& t, const uint8_t* p, long long n, unsi
         *why = "no memory for a read";
         return 0;
     }
-    const ssize_t got = ::pread(t.fd, buf + a, (size_t)a, (off_t)o);
+    const ssize_t got = ::pread(fd, buf + a, (size_t)a, (off_t)o);
     const int e = errno;
-    const bool same = got == a && std::memcmp(buf + a, t.lo + (o - t.off), (size_t)a) == 0;
+    const bool same = got == a && std::memcmp(buf + a, map_lo + (o - map_off), (size_t)a) == 0;
     std::free(buf);
     if (!same) {
         *why = got < 0  ? std::strerror(e)
@@ -198,74 +205,6 @@ long long direct_granule(const TableFile& t, const uint8_t* p, long long n, unsi
                      "n-gram table is read in spans of its block size, %lld bytes; a direct read "
                      "of one returned the file's bytes\n", path, a);
     return a;
-}
-
-/* The file behind [p, p + n): the mapping holding `p`, extended over following mappings of the same
- * file (madvise on a sub-range splits a mapping). Looked up once per table and kept for the life of
- * the process; rank threads share the entry and fd (reads use explicit offsets). */
-const TableFile* table_file(const uint8_t* p, long long n, int* err) {
-    static std::mutex mu;
-    static std::vector<std::unique_ptr<TableFile>> known;
-    std::lock_guard<std::mutex> lk(mu);
-    for (const auto& t : known)
-        if (p >= t->lo && p + n <= t->hi) return t.get();
-
-    auto t = std::make_unique<TableFile>();
-    t->lo = p;
-    t->hi = p + n;
-    std::FILE* f = std::fopen("/proc/self/maps", "re");
-    if (!f) { *err = RAD_E_IO; return nullptr; }
-    char line[4352];
-    bool found = false;
-    uintptr_t end = 0;
-    unsigned long long ino = 0, next_off = 0;
-    std::string path;
-    while (std::fgets(line, sizeof line, f)) {
-        unsigned long long lo = 0, hi = 0, off = 0, inode = 0;
-        char perms[8];
-        unsigned dmaj = 0, dmin = 0;
-        int at = 0;
-        if (std::sscanf(line, "%llx-%llx %7s %llx %x:%x %llu %n", &lo, &hi, perms, &off, &dmaj,
-                        &dmin, &inode, &at) < 7)
-            continue;
-        std::string name(line + at);
-        while (!name.empty() && (name.back() == '\n' || name.back() == ' ')) name.pop_back();
-        if (!found) {
-            if ((uintptr_t)p < lo || (uintptr_t)p >= hi) continue;
-            if (inode == 0 || name.empty() || name[0] != '/') break;     /* not file-backed */
-            found = true;
-            t->lo = (const uint8_t*)(uintptr_t)lo;
-            t->off = (long long)off;
-            end = (uintptr_t)hi;
-            ino = inode;
-            next_off = off + (hi - lo);
-            path = name;
-        } else if ((uintptr_t)lo == end && inode == ino && name == path && off == next_off) {
-            end = (uintptr_t)hi;
-            next_off = off + (hi - lo);
-        } else {
-            break;
-        }
-        if ((uintptr_t)(p + n) <= end) break;
-    }
-    std::fclose(f);
-    if (found) {
-        if ((uintptr_t)(p + n) > end) { *err = RAD_E_IO; return nullptr; }
-        t->hi = (const uint8_t*)end;
-        t->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
-        const char* why = t->fd < 0 ? std::strerror(errno) : nullptr;
-        if (t->fd >= 0) t->align = direct_granule(*t, p, n, ino, path.c_str(), &why);
-        if (t->align == 0) {
-            std::fprintf(stderr, "libavx: %s cannot be read with direct I/O (%s); the n-gram table "
-                         "is read that way. A local filesystem with direct I/O -- ext4, XFS, "
-                         "btrfs -- can hold the container\n", path.c_str(), why);
-            if (t->fd >= 0) ::close(t->fd);
-            *err = RAD_E_UNSUPPORTED;
-            return nullptr;
-        }
-    }
-    known.push_back(std::move(t));
-    return known.back().get();
 }
 
 /* ============================== the row cache ==============================
@@ -288,7 +227,6 @@ struct RowCache {
     static constexpr uint64_t kRows = 1ull << 19;
     enum : uint64_t { EMPTY = 0, LOADING = 1, READY = 2 };
 
-    const TableFile*       tf       = nullptr;
     long long              n        = 0;
     uint64_t               set_mask = 0;
     std::atomic<uint64_t>* word     = nullptr;
@@ -296,6 +234,28 @@ struct RowCache {
     std::atomic<uint8_t>*  hand     = nullptr;
     uint8_t*               data     = nullptr;
     std::atomic<uint32_t>  published{0};    /* bumped (and waited on) as each batch lands */
+    std::atomic<uint32_t>  waiters{0};      /* threads currently blocked in wait_published() */
+
+    ~RowCache() {
+        if (word) ::munmap(word, kRows * sizeof(std::atomic<uint64_t>));
+        if (ref)  ::munmap(ref,  kRows * sizeof(std::atomic<uint8_t>));
+        if (hand) ::munmap(hand, (kRows / kWays) * sizeof(std::atomic<uint8_t>));
+        if (data) ::munmap(data, kRows * (size_t)n);
+    }
+
+    /* Dekker-ordered publish/wait so notify_all() (futex wake syscall) is skipped when nobody
+     * is waiting. */
+    void notify_published() {
+        published.fetch_add(1, std::memory_order_seq_cst);
+        if (waiters.load(std::memory_order_seq_cst) > 0) published.notify_all();
+    }
+
+    void wait_published(uint32_t e) {
+        waiters.fetch_add(1, std::memory_order_seq_cst);
+        if (published.load(std::memory_order_seq_cst) == e)
+            published.wait(e, std::memory_order_acquire);
+        waiters.fetch_sub(1, std::memory_order_relaxed);
+    }
 
     static uint64_t ready(uint64_t key) { return key << 10 | READY; }
 
@@ -380,24 +340,239 @@ T* anon_array(size_t count) {
     return p == MAP_FAILED ? nullptr : static_cast<T*>(p);
 }
 
-/* The cache for `n`-byte rows of `tf`, created on first use and kept for the process lifetime. */
-RowCache* row_cache(const TableFile* tf, long long n) {
+/* One underlying open file (keyed by dev/ino) shared across ranks and concurrent engines using the
+ * same container. Holds its single O_DIRECT descriptor and per-row-width RowCache(s); closed and
+ * unmapped synchronously when the last instance using it finishes. */
+struct OpenFile {
+    FileKey                               key{};
+    int                                   fd = -1;
+    long long                             align = 0;
+    std::atomic<bool>                     cancelled{false};
+    int                                   inst_refs = 0;
+    bool                                  pinned_legacy = false;
+    std::mutex                            caches_mu;
+    std::vector<std::shared_ptr<RowCache>> caches;
+
+    ~OpenFile() {
+        caches.clear();
+        if (fd >= 0) ::close(fd);
+    }
+
+    std::shared_ptr<RowCache> cache_for(long long n) {
+        std::lock_guard<std::mutex> lk(caches_mu);
+        for (const auto& c : caches)
+            if (c->n == n) return c;
+        auto c = std::make_shared<RowCache>();
+        c->n        = n;
+        c->set_mask = RowCache::kRows / RowCache::kWays - 1;
+        c->word     = anon_array<std::atomic<uint64_t>>(RowCache::kRows);
+        c->ref      = anon_array<std::atomic<uint8_t>>(RowCache::kRows);
+        c->hand     = anon_array<std::atomic<uint8_t>>(RowCache::kRows / RowCache::kWays);
+        c->data     = anon_array<uint8_t>(RowCache::kRows * (size_t)n);
+        if (!c->word || !c->ref || !c->hand || !c->data) return nullptr;
+        caches.push_back(c);
+        return c;
+    }
+};
+
+std::mutex                                  g_files_mu;
+std::map<FileKey, std::weak_ptr<OpenFile>>  g_open_files;
+
+void release_open_file(std::shared_ptr<OpenFile>& f) {
+    if (!f) return;
+    bool drop = false;
+    {
+        std::lock_guard<std::mutex> lk(g_files_mu);
+        if (f->inst_refs > 0) --f->inst_refs;
+        if (f->inst_refs <= 0 && !f->pinned_legacy) {
+            auto it = g_open_files.find(f->key);
+            if (it != g_open_files.end() && it->second.lock().get() == f.get())
+                g_open_files.erase(it);
+            f->cancelled.store(true, std::memory_order_release);
+            drop = true;
+        }
+    }
+    if (drop) ahead_drop_file(f.get());
+    f.reset();
+}
+
+/* One mapped address range [lo, hi) bound to its underlying OpenFile (null for non-file memory).
+ * Scoped to an NgramInst when launched with an instance so unmapped VAs never alias later mmaps. */
+struct TableFile {
+    const uint8_t*             lo    = nullptr;
+    const uint8_t*             hi    = nullptr;
+    long long                  off   = 0;
+    std::shared_ptr<OpenFile>  file;
+    /* Lock-free fast cache for this mapping's single row width (owned by `file->caches`). */
+    mutable std::atomic<long long> cached_rb{0};
+    mutable std::atomic<RowCache*> cached_rc{nullptr};
+
+    int       fd() const    { return file ? file->fd : -1; }
+    long long align() const { return file ? file->align : 0; }
+
+    RowCache* row_cache_fast(long long n) const {
+        if (!file) return nullptr;
+        if (cached_rb.load(std::memory_order_relaxed) == n)
+            if (RowCache* c = cached_rc.load(std::memory_order_acquire)) return c;
+        std::shared_ptr<RowCache> sp = file->cache_for(n);
+        if (!sp) return nullptr;
+        RowCache* raw = sp.get();
+        cached_rb.store(n, std::memory_order_relaxed);
+        cached_rc.store(raw, std::memory_order_release);
+        return raw;
+    }
+};
+
+struct NgramInst {
+    std::mutex                             mu;
+    std::atomic<const TableFile*>          fast{nullptr};
+    std::vector<std::unique_ptr<TableFile>> bindings;
+
+    ~NgramInst() {
+        for (auto& b : bindings)
+            if (b && b->file) release_open_file(b->file);
+    }
+};
+
+std::unique_ptr<TableFile> resolve_table_file(const uint8_t* p, long long n, bool for_inst,
+                                              int* err) {
+    auto t = std::make_unique<TableFile>();
+    t->lo = p;
+    t->hi = p + n;
+    std::FILE* f = std::fopen("/proc/self/maps", "re");
+    if (!f) { *err = RAD_E_IO; return nullptr; }
+    char line[4352];
+    bool found = false;
+    uintptr_t end = 0;
+    unsigned long long ino = 0, next_off = 0;
+    std::string path;
+    while (std::fgets(line, sizeof line, f)) {
+        unsigned long long lo = 0, hi = 0, off = 0, inode = 0;
+        char perms[8];
+        unsigned dmaj = 0, dmin = 0;
+        int at = 0;
+        if (std::sscanf(line, "%llx-%llx %7s %llx %x:%x %llu %n", &lo, &hi, perms, &off, &dmaj,
+                        &dmin, &inode, &at) < 7)
+            continue;
+        std::string name(line + at);
+        while (!name.empty() && (name.back() == '\n' || name.back() == ' ')) name.pop_back();
+        if (!found) {
+            if ((uintptr_t)p < lo || (uintptr_t)p >= hi) continue;
+            if (inode == 0 || name.empty() || name[0] != '/') break;     /* not file-backed */
+            found = true;
+            t->lo = (const uint8_t*)(uintptr_t)lo;
+            t->off = (long long)off;
+            end = (uintptr_t)hi;
+            ino = inode;
+            next_off = off + (hi - lo);
+            path = name;
+        } else if ((uintptr_t)lo == end && inode == ino && name == path && off == next_off) {
+            end = (uintptr_t)hi;
+            next_off = off + (hi - lo);
+        } else {
+            break;
+        }
+        if ((uintptr_t)(p + n) <= end) break;
+    }
+    std::fclose(f);
+    if (!found) return t;
+    if ((uintptr_t)(p + n) > end) { *err = RAD_E_IO; return nullptr; }
+    t->hi = (const uint8_t*)end;
+
+    /* Check if this exact (dev, ino) is already open before opening a new O_DIRECT descriptor. */
+    struct stat pst{};
+    if (::stat(path.c_str(), &pst) == 0 && (unsigned long long)pst.st_ino == ino) {
+        const FileKey key{ pst.st_dev, pst.st_ino };
+        std::lock_guard<std::mutex> lk(g_files_mu);
+        if (auto it = g_open_files.find(key); it != g_open_files.end()) {
+            if (auto ex = it->second.lock(); ex && !ex->cancelled.load(std::memory_order_acquire)) {
+                if (for_inst) ++ex->inst_refs;
+                else ex->pinned_legacy = true;
+                t->file = std::move(ex);
+                return t;
+            }
+        }
+    }
+
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+    const char* why = fd < 0 ? std::strerror(errno) : nullptr;
+    long long align = 0;
+    if (fd >= 0) align = direct_granule(fd, t->lo, t->off, p, n, ino, path.c_str(), &why);
+    if (align == 0) {
+        std::fprintf(stderr, "libavx: %s cannot be read with direct I/O (%s); the n-gram table "
+                     "is read that way. A local filesystem with direct I/O -- ext4, XFS, "
+                     "btrfs -- can hold the container\n", path.c_str(), why);
+        if (fd >= 0) ::close(fd);
+        *err = RAD_E_UNSUPPORTED;
+        return nullptr;
+    }
+    struct stat fst{};
+    const bool have_key = ::fstat(fd, &fst) == 0;
+    const FileKey key{ have_key ? fst.st_dev : 0, have_key ? fst.st_ino : (ino_t)ino };
+    std::lock_guard<std::mutex> lk(g_files_mu);
+    if (have_key) {
+        if (auto it = g_open_files.find(key); it != g_open_files.end()) {
+            if (auto ex = it->second.lock(); ex && !ex->cancelled.load(std::memory_order_acquire)) {
+                ::close(fd);
+                if (for_inst) ++ex->inst_refs;
+                else ex->pinned_legacy = true;
+                t->file = std::move(ex);
+                return t;
+            }
+        }
+    }
+    auto of = std::make_shared<OpenFile>();
+    of->key = key;
+    of->fd = fd;
+    of->align = align;
+    of->inst_refs = for_inst ? 1 : 0;
+    of->pinned_legacy = !for_inst;
+    if (have_key) g_open_files[key] = of;
+    t->file = std::move(of);
+    return t;
+}
+
+/* The file behind [p, p + n): scoped to `instance` when provided (released on avx_fini_ngram), or
+ * kept in the process-wide legacy table for direct callers without init/fini. */
+const TableFile* table_file(const uint8_t* p, long long n, void* instance, int* err) {
+    if (instance) {
+        auto* inst = static_cast<NgramInst*>(instance);
+        if (const TableFile* f = inst->fast.load(std::memory_order_acquire);
+            f && p >= f->lo && p + n <= f->hi)
+            return f;
+        std::lock_guard<std::mutex> lk(inst->mu);
+        for (const auto& b : inst->bindings)
+            if (p >= b->lo && p + n <= b->hi) {
+                inst->fast.store(b.get(), std::memory_order_release);
+                return b.get();
+            }
+        auto t = resolve_table_file(p, n, /*for_inst=*/true, err);
+        if (!t) return nullptr;
+        const TableFile* res = t.get();
+        inst->bindings.push_back(std::move(t));
+        inst->fast.store(res, std::memory_order_release);
+        return res;
+    }
+
+    static thread_local std::vector<const TableFile*> tl_known;
+    for (const TableFile* t : tl_known)
+        if (p >= t->lo && p + n <= t->hi) return t;
+
     static std::mutex mu;
-    static std::vector<std::unique_ptr<RowCache>> caches;
+    static std::vector<std::unique_ptr<TableFile>> known;
     std::lock_guard<std::mutex> lk(mu);
-    for (const auto& c : caches)
-        if (c->tf == tf && c->n == n) return c.get();
-    auto c = std::make_unique<RowCache>();
-    c->tf       = tf;
-    c->n        = n;
-    c->set_mask = RowCache::kRows / RowCache::kWays - 1;
-    c->word     = anon_array<std::atomic<uint64_t>>(RowCache::kRows);
-    c->ref      = anon_array<std::atomic<uint8_t>>(RowCache::kRows);
-    c->hand     = anon_array<std::atomic<uint8_t>>(RowCache::kRows / RowCache::kWays);
-    c->data     = anon_array<uint8_t>(RowCache::kRows * (size_t)n);
-    if (!c->word || !c->ref || !c->hand || !c->data) return nullptr;
-    caches.push_back(std::move(c));
-    return caches.back().get();
+    for (const auto& t : known) {
+        if (p >= t->lo && p + n <= t->hi) {
+            tl_known.push_back(t.get());
+            return t.get();
+        }
+    }
+    auto t = resolve_table_file(p, n, /*for_inst=*/false, err);
+    if (!t) return nullptr;
+    known.push_back(std::move(t));
+    const TableFile* res = known.back().get();
+    tl_known.push_back(res);
+    return res;
 }
 
 /* This thread's owner tag for LOADING words, 1..255, or 0 while 255 live threads hold one (such a
@@ -503,14 +678,15 @@ struct ReadRing {
      * one span per `stride` bytes, submitting and waiting in one call. Short reads fail. */
     int read_spans(const TableFile& tf, const SpanRead* r, unsigned count, long long n,
                    long long stride, uint8_t* bounce) {
-        const long long A = tf.align;
+        const long long A = tf.align();
+        const int tfd = tf.fd();
         if (ring_sync_mode()) {
             for (unsigned i = 0; i < count; ++i) {
                 const long long a   = (long long)r[i].key & ~(A - 1);
                 const long long len = (((long long)r[i].key + n + A - 1) & ~(A - 1)) - a;
                 uint8_t* dst = bounce + (size_t)i * stride;
                 for (long long off = 0; off < len;) {
-                    const ssize_t got = ::pread(tf.fd, dst + off, (size_t)(len - off),
+                    const ssize_t got = ::pread(tfd, dst + off, (size_t)(len - off),
                                                 (off_t)(a + off));
                     if (got <= 0) return RAD_E_IO;
                     off += got;
@@ -526,7 +702,7 @@ struct ReadRing {
             io_uring_sqe* s = &sqes[idx];
             std::memset(s, 0, sizeof *s);
             s->opcode    = IORING_OP_READ;
-            s->fd        = tf.fd;
+            s->fd        = tfd;
             s->off       = (uint64_t)a;
             s->addr      = (uint64_t)(uintptr_t)(bounce + (size_t)i * stride);
             s->len       = (unsigned)(e - a);
@@ -615,8 +791,8 @@ std::atomic<uint64_t> g_rows_read{0};
  * read, every unpublished claim is released (word back to EMPTY) so no thread waits on it. */
 int read_and_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
                      const SpanRead* reads, size_t total, long long n, long long ne,
-                     avx::RowDecode decode, const uint16_t* lut, uint16_t* out, long long x_ld) {
-    const long long A      = tf.align;
+                     avx::RowDecode decode, const avx::DecodeTab* lut, uint16_t* out, long long x_ld) {
+    const long long A      = tf.align();
     const long long stride = ((n + A - 1) / A + 1) * A;
     for (size_t b = 0; b < total;) {
         const unsigned cnt = (unsigned)(total - b < rr.entries ? total - b : rr.entries);
@@ -626,28 +802,29 @@ int read_and_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
             for (size_t i = b; i < total; ++i)
                 if (reads[i].slot >= 0)
                     rc.word[reads[i].slot].store(RowCache::EMPTY, std::memory_order_release);
-            rc.published.fetch_add(1, std::memory_order_release);
-            rc.published.notify_all();
+            rc.notify_published();
             return rs;
         }
         g_rows_read.fetch_add(cnt, std::memory_order_relaxed);
         g.bsrc.clear();
         g.bdst.clear();
+        g.bdm.clear();
         for (unsigned i = 0; i < cnt; ++i) {
             const SpanRead& r = reads[b + i];
             const uint8_t* row = bounce + (size_t)i * stride + (r.key & (uint64_t)(A - 1));
             if (r.slot < 0) {
                 g.bsrc.push_back(row);
                 g.bdst.push_back(out + r.m * x_ld);
+                g.bdm.push_back(r.m);
                 continue;
             }
             std::memcpy(rc.data + (size_t)r.slot * (size_t)n, row, (size_t)n);
             rc.ref[r.slot].store(1, std::memory_order_relaxed);
             rc.word[r.slot].store(RowCache::ready(r.key), std::memory_order_release);
         }
-        rc.published.fetch_add(1, std::memory_order_release);
-        rc.published.notify_all();
-        if (!g.bsrc.empty()) decode(g.bsrc.data(), g.bdst.data(), (int64_t)g.bsrc.size(), ne, lut);
+        rc.notify_published();
+        if (!g.bsrc.empty())
+            decode(g.bsrc.data(), g.bdst.data(), g.bdm.data(), (int64_t)g.bsrc.size(), ne, lut);
         b += cnt;
     }
     return RAD_OK;
@@ -681,7 +858,7 @@ struct UrgentReads {
 };
 
 int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowGather& q,
-                    avx::RowDecode decode, const uint16_t* lut) {
+                    avx::RowDecode decode, const avx::DecodeTab* lut) {
     Gather& g = gather_state();
     const uint64_t me = owner_tag();
     if (!me) return RAD_E_UNSUPPORTED;
@@ -700,15 +877,19 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::
     g.again.clear();
     g.waits.clear();
     g.later.clear();
-    const uint64_t reader = g_reader_tag.load(std::memory_order_acquire);
     auto hit = [&](long long m, int64_t s, uint64_t key) {
         g.src.push_back(rc.data + (size_t)s * (size_t)n);
         g.dst.push_back(q.out + m * x_ld);
         g.dm.push_back(m);
         g.dw.push_back(RowCache::ready(key));
     };
+    /* Reload g_reader_tag dynamically: AheadReader::run() may publish its tag after this call
+     * began, and a cached 0 would treat the reader thread's LOADING slots as wait targets. */
     auto theirs_waits = [&](int64_t s) {
-        return s >= 0 && ((rc.word[s].load(std::memory_order_acquire) >> 2) & 255) != reader;
+        if (s < 0) return false;
+        const uint64_t reader = g_reader_tag.load(std::memory_order_acquire);
+        const uint64_t owner  = (rc.word[s].load(std::memory_order_acquire) >> 2) & 255;
+        return reader == 0 || owner != reader;
     };
     /* Finds or claims row m: READY decodes from the cache, a row another rank thread is reading is
      * waited for below instead of read a second time (both ranks gather the same rows, so reading
@@ -751,32 +932,38 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::
             g.later.push_back(m);
         }
     }
-    const UrgentReads urgent;
-    /* This rank's share, then what is left of the others' (see above): each batch is read and
-     * published before the next is claimed. */
-    for (int pass = 0; pass < 2; ++pass) {
-        if (pass == 1) {
-            g.reads.clear();
-            for (long long m : g.later) claim(m);
-        }
-        if (g.reads.empty()) continue;
-        const int rs = read_and_publish(tf, rc, rr, g, g.reads.data(), g.reads.size(), n, ne,
-                                        decode, lut, q.out, x_ld);
-        if (rs != RAD_OK) return rs;
-        /* The claimed rows were published into the cache, not decoded: decode them from it. */
-        for (const SpanRead& r : g.reads) {
-            if (r.slot < 0) continue;
-            g.src.push_back(rc.data + (size_t)r.slot * (size_t)n);
-            g.dst.push_back(q.out + r.m * x_ld);
-            g.dm.push_back(r.m);
-            g.dw.push_back(RowCache::ready(r.key));
+    /* Scope UrgentReads strictly around this thread's own disk reads -- never across
+     * rc.wait_published() below -- so gather_ondemand() can never hold g_urgent_reads > 0 while
+     * waiting on a slot owned by AheadReader::run() / stream_publish(). */
+    {
+        const UrgentReads urgent;
+        /* This rank's share, then what is left of the others' (see above): each batch is read and
+         * published before the next is claimed. */
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass == 1) {
+                g.reads.clear();
+                for (long long m : g.later) claim(m);
+            }
+            if (g.reads.empty()) continue;
+            const int rs = read_and_publish(tf, rc, rr, g, g.reads.data(), g.reads.size(), n, ne,
+                                            decode, lut, q.out, x_ld);
+            if (rs != RAD_OK) return rs;
+            /* The claimed rows were published into the cache, not decoded: decode them from it. */
+            for (const SpanRead& r : g.reads) {
+                if (r.slot < 0) continue;
+                g.src.push_back(rc.data + (size_t)r.slot * (size_t)n);
+                g.dst.push_back(q.out + r.m * x_ld);
+                g.dm.push_back(r.m);
+                g.dw.push_back(RowCache::ready(r.key));
+            }
         }
     }
     /* Wait for the other ranks' reads, as gather_rows does. This thread's own reads are done, so
      * no cycle: every rank reads its claims before it waits. A row that turns READY decodes from
-     * the cache; one released or taken over is read directly below. */
+     * the cache; one released, owned by the reader thread, or taken over is read directly below. */
     while (!g.waits.empty()) {
         const uint32_t e = rc.published.load(std::memory_order_acquire);
+        const uint64_t reader = g_reader_tag.load(std::memory_order_acquire);
         size_t keep = 0;
         for (long long m : g.waits) {
             const uint64_t key = key_of(m);
@@ -788,16 +975,21 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::
                 g.dw.push_back(x);
                 continue;
             }
-            if ((x & 3) == RowCache::LOADING && (x >> 10) == key) { g.waits[keep++] = m; continue; }
+            const uint64_t owner = (x >> 2) & 255;
+            if ((x & 3) == RowCache::LOADING && (x >> 10) == key &&
+                (reader == 0 || owner != reader)) {
+                g.waits[keep++] = m;
+                continue;
+            }
             g.again.push_back(m);
         }
         g.waits.resize(keep);
-        if (keep) rc.published.wait(e, std::memory_order_acquire);
+        if (keep) rc.wait_published(e);
     }
     if (!g.src.empty()) {
         /* The seqlock, as gather_rows reads it: a row whose word changed during the decode was
          * taken over, and is read again directly. */
-        decode(g.src.data(), g.dst.data(), (int64_t)g.src.size(), ne, lut);
+        decode(g.src.data(), g.dst.data(), g.dm.data(), (int64_t)g.src.size(), ne, lut);
         std::atomic_thread_fence(std::memory_order_acquire);
         for (size_t i = 0; i < g.dm.size(); ++i)
             if (rc.word[g.slot[g.dm[i]]].load(std::memory_order_relaxed) != g.dw[i])
@@ -806,6 +998,7 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::
     if (g.again.empty()) return RAD_OK;
     g.reads.clear();
     for (long long m : g.again) g.reads.push_back({m, key_of(m), -1});
+    const UrgentReads urgent_again;
     return read_and_publish(tf, rc, rr, g, g.reads.data(), g.reads.size(), n, ne, decode, lut,
                             q.out, x_ld);
 }
@@ -815,7 +1008,7 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::
  * decode from the cache. A row whose slot is taken over during the decode is read again
  * directly. */
 int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowGather& q,
-                long long first, avx::RowDecode decode, const uint16_t* lut) {
+                long long first, avx::RowDecode decode, const avx::DecodeTab* lut) {
     /* A decode step's rows are read on demand; a prefill chunk's tens of thousands, whose future is
      * known, go through the claims and the read-ahead queue. */
     if (q.M <= kOnDemandMaxRows) return gather_ondemand(tf, rc, rr, q, decode, lut);
@@ -872,7 +1065,7 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
             g.kind[m] = Gather::DONE;
         }
         g.waits.resize(keep);
-        if (keep) rc.published.wait(e, std::memory_order_acquire);
+        if (keep) rc.wait_published(e);
     }
 
     /* Decode all READY rows in one batch: each word is read before the bytes and again after the
@@ -894,7 +1087,8 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
         g.dm.push_back(m);
         g.dw.push_back(w1);
     }
-    if (!g.src.empty()) decode(g.src.data(), g.dst.data(), (int64_t)g.src.size(), ne, lut);
+    if (!g.src.empty())
+        decode(g.src.data(), g.dst.data(), g.dm.data(), (int64_t)g.src.size(), ne, lut);
     std::atomic_thread_fence(std::memory_order_acquire);
     for (size_t i = 0; i < g.dm.size(); ++i)
         if (rc.word[g.slot[g.dm[i]]].load(std::memory_order_relaxed) != g.dw[i])
@@ -949,7 +1143,7 @@ constexpr size_t kReaderBatch = 128;
  * 46k). While a decode-sized gather is reading, no new read starts; the ones in flight drain
  * first, so at most `depth` reads are ever ahead of a decode step's (as with the stock
  * batches). On a failed read every unpublished claim is released. */
-int stream_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
+int stream_publish(const OpenFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
                    const SpanRead* reads, size_t total, long long n, size_t depth) {
     const long long A      = tf.align;
     const long long stride = ((n + A - 1) / A + 1) * A;
@@ -963,8 +1157,10 @@ int stream_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
     freebuf.clear();
     if (status == RAD_OK && ring_sync_mode()) {
         for (size_t i = 0; i < total; ++i) {
+            if (tf.cancelled.load(std::memory_order_acquire)) { status = RAD_E_STATE; break; }
             for (int u; (u = g_urgent_reads.load(std::memory_order_acquire)) > 0;)
                 g_urgent_reads.wait(u, std::memory_order_acquire);
+            if (tf.cancelled.load(std::memory_order_acquire)) { status = RAD_E_STATE; break; }
             const SpanRead& r = reads[i];
             const long long a   = (long long)r.key & ~(A - 1);
             const long long len = (((long long)r.key + n + A - 1) & ~(A - 1)) - a;
@@ -982,15 +1178,13 @@ int stream_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
             rc.word[r.slot].store(RowCache::ready(r.key), std::memory_order_release);
             landed[i] = 1;
             g_rows_read.fetch_add(1, std::memory_order_relaxed);
-            rc.published.fetch_add(1, std::memory_order_release);
-            rc.published.notify_all();
+            rc.notify_published();
         }
         if (status != RAD_OK) {
             for (size_t i = 0; i < total; ++i)
                 if (!landed[i])
                     rc.word[reads[i].slot].store(RowCache::EMPTY, std::memory_order_release);
-            rc.published.fetch_add(1, std::memory_order_release);
-            rc.published.notify_all();
+            rc.notify_published();
         }
         return status;
     }
@@ -998,9 +1192,11 @@ int stream_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
     size_t next = 0, inflight = 0;
     unsigned pending = 0;                       /* queued in the SQ, not yet submitted */
     while (status == RAD_OK && (next < total || inflight)) {
+        if (tf.cancelled.load(std::memory_order_acquire)) { status = RAD_E_STATE; break; }
         if (inflight == 0 && pending == 0)
             for (int u; (u = g_urgent_reads.load(std::memory_order_acquire)) > 0;)
                 g_urgent_reads.wait(u, std::memory_order_acquire);
+        if (tf.cancelled.load(std::memory_order_acquire)) { status = RAD_E_STATE; break; }
         const bool may_start = g_urgent_reads.load(std::memory_order_acquire) == 0;
         unsigned tail = __atomic_load_n(rr.sq_tail, __ATOMIC_RELAXED);
         unsigned add = 0;
@@ -1056,8 +1252,7 @@ int stream_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
         __atomic_store_n(rr.cq_head, h, __ATOMIC_RELEASE);
         if (got) {
             g_rows_read.fetch_add(got, std::memory_order_relaxed);
-            rc.published.fetch_add(1, std::memory_order_release);
-            rc.published.notify_all();
+            rc.notify_published();
         }
     }
     /* After an error, drain what is still in flight so the ring is clean for the next job. */
@@ -1075,8 +1270,7 @@ int stream_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
         for (size_t i = 0; i < total; ++i)
             if (!landed[i])
                 rc.word[reads[i].slot].store(RowCache::EMPTY, std::memory_order_release);
-        rc.published.fetch_add(1, std::memory_order_release);
-        rc.published.notify_all();
+        rc.notify_published();
     }
     return status;
 }
@@ -1087,18 +1281,19 @@ constexpr int kShiftTries = 64;
 /* One table's following ids as last handed over: the table's cache and offset in the file, and
  * the list, clamped to kAheadRows. */
 struct AheadStream {
+    const OpenFile*      file = nullptr;
     const RowCache*      rc   = nullptr;
     long long            base = 0;
     std::vector<int32_t> ids;
 };
 
 struct AheadJob {
-    const TableFile*      tf = nullptr;
-    RowCache*             rc = nullptr;
-    long long             n  = 0;
-    std::vector<uint64_t> keys;
-    bool                  retry = false;            /* the keys a full set refused once already */
-    const AheadStream*    stream = nullptr;
+    std::shared_ptr<OpenFile> file;
+    std::shared_ptr<RowCache> rc;
+    long long                 n  = 0;
+    std::vector<uint64_t>     keys;
+    bool                      retry = false;            /* the keys a full set refused once already */
+    const AheadStream*        stream = nullptr;
 };
 
 struct AheadReader {
@@ -1109,12 +1304,14 @@ struct AheadReader {
     std::deque<AheadJob>    q;        /* the read-ahead queue: future chunks, in order */
     std::vector<std::unique_ptr<AheadStream>> streams;
     bool                    running = false;
+    const OpenFile*         running_file = nullptr;
 
     /* Called with `mu` held. */
-    AheadStream* stream(const RowCache* rc, long long base) {
+    AheadStream* stream(const OpenFile* file, const RowCache* rc, long long base) {
         for (const auto& st : streams)
-            if (st->rc == rc && st->base == base) return st.get();
+            if (st->file == file && st->rc == rc && st->base == base) return st.get();
         streams.push_back(std::make_unique<AheadStream>());
+        streams.back()->file = file;
         streams.back()->rc = rc;
         streams.back()->base = base;
         return streams.back().get();
@@ -1127,6 +1324,28 @@ struct AheadReader {
                 it = it->stream == st ? d->erase(it) : it + 1;
     }
 
+    /* Drops all queued jobs and streams for `f` and waits for any in-flight job on `f` to finish
+     * so the caller can close `f`'s fd and unmap its caches immediately. */
+    void drop_file(const OpenFile* f) {
+        std::vector<AheadJob> dropped;
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            for (std::deque<AheadJob>* d : { &urgent, &q })
+                for (auto it = d->begin(); it != d->end();) {
+                    if (it->file.get() == f) {
+                        dropped.push_back(std::move(*it));
+                        it = d->erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            idle.wait(lk, [&] { return running_file != f; });
+            for (auto it = streams.begin(); it != streams.end();)
+                it = (*it)->file == f ? streams.erase(it) : it + 1;
+        }
+        dropped.clear();
+    }
+
     void run() {
         Gather&        g  = gather_state();
         ReadRing*      rr = read_ring(nullptr);
@@ -1137,13 +1356,18 @@ struct AheadReader {
             {
                 std::unique_lock<std::mutex> lk(mu);
                 running = false;
-                if (urgent.empty() && q.empty()) idle.notify_all();
+                running_file = nullptr;
+                idle.notify_all();
                 cv.wait(lk, [&] { return !urgent.empty() || !q.empty(); });
                 if (!urgent.empty()) { j = std::move(urgent.front()); urgent.pop_front(); }
                 else                 { j = std::move(q.front());      q.pop_front(); }
                 running = true;
+                running_file = j.file.get();
             }
-            if (!rr || !me) continue;
+            if (!rr || !me || !j.file || j.file->cancelled.load(std::memory_order_acquire)) {
+                j = AheadJob{};
+                continue;
+            }
             g.reads.clear();
             std::vector<uint64_t> retry;   /* sets full of LOADING rows: claim once more */
             for (size_t i = 0; i < j.keys.size(); ++i) {
@@ -1158,21 +1382,29 @@ struct AheadReader {
             }
             /* Every read has a slot, so nothing is decoded and there is no output; a failed read
              * releases every claim not yet published. */
-            stream_publish(*j.tf, *j.rc, *rr, g, g.reads.data(), g.reads.size(), j.n, kReaderBatch);
-            if (!retry.empty()) {
+            stream_publish(*j.file, *j.rc, *rr, g, g.reads.data(), g.reads.size(), j.n, kReaderBatch);
+            if (!retry.empty() && !j.file->cancelled.load(std::memory_order_acquire)) {
                 std::lock_guard<std::mutex> lk(mu);
-                AheadJob r;
-                r.tf = j.tf; r.rc = j.rc; r.n = j.n; r.keys = std::move(retry); r.retry = true;
-                r.stream = j.stream;
-                urgent.push_front(std::move(r));
-                cv.notify_one();
+                if (!j.file->cancelled.load(std::memory_order_acquire)) {
+                    AheadJob r;
+                    r.file = j.file; r.rc = j.rc; r.n = j.n; r.keys = std::move(retry); r.retry = true;
+                    r.stream = j.stream;
+                    urgent.push_front(std::move(r));
+                    cv.notify_one();
+                }
             }
+            /* Release shared_ptr<OpenFile> and shared_ptr<RowCache> before clearing running_file. */
+            j = AheadJob{};
         }
     }
 };
 
 /* The reader, started by the first call that hands it rows; null before. */
 std::atomic<AheadReader*> g_reader{nullptr};
+
+void ahead_drop_file(const OpenFile* f) {
+    if (AheadReader* r = g_reader.load(std::memory_order_acquire)) r->drop_file(f);
+}
 
 AheadReader* ahead_reader() {
     static AheadReader* const r = [] {
@@ -1186,20 +1418,23 @@ AheadReader* ahead_reader() {
 
 /* Hands the ids of `q.ahead` (gathered by later calls) that the previous list did not hold to the
  * reader, as kJobRows-key jobs in list order, so the nearest chunk's rows come first. */
-void read_ahead(const TableFile& tf, RowCache& rc, const avx::RowGather& q) {
+void read_ahead(const TableFile& tf, const std::shared_ptr<RowCache>& rc, const avx::RowGather& q) {
+    if (!tf.file || !rc) return;
     const long long base = tf.off + (long long)(q.tab - tf.lo);
     const long long na   = q.n_ahead < kAheadRows ? q.n_ahead : kAheadRows;
     const int32_t*  w    = q.ahead;
     /* Keys before the lock; a padding id has none. */
     constexpr uint64_t kPad = ~0ull;
-    std::vector<uint64_t> keys((size_t)na);
+    static thread_local std::vector<uint64_t> keys;
+    keys.resize((size_t)na);
     for (long long m = 0; m < na; ++m) {
         const long long id = (long long)w[m] - q.voff;
         keys[(size_t)m] = id < 0 || id >= q.n_vocab ? kPad : (uint64_t)(base + id * q.row_bytes);
     }
     AheadReader* r = ahead_reader();
     std::lock_guard<std::mutex> lk(r->mu);
-    AheadStream* st = r->stream(&rc, base);
+    if (tf.file->cancelled.load(std::memory_order_acquire)) return;
+    AheadStream* st = r->stream(tf.file.get(), rc.get(), base);
     const std::vector<int32_t>& p = st->ids;
     const long long np = (long long)p.size();
     if (np == na && std::equal(w, w + na, p.data())) return;   /* the other rank's, or a repeat */
@@ -1219,8 +1454,8 @@ void read_ahead(const TableFile& tf, RowCache& rc, const avx::RowGather& q) {
     }
     st->ids.assign(w, w + na);
     AheadJob j;
-    j.tf = &tf;
-    j.rc = &rc;
+    j.file = tf.file;
+    j.rc = rc;
     j.n  = q.row_bytes;
     j.stream = st;
     j.keys.reserve(kJobRows);
@@ -1237,8 +1472,8 @@ void read_ahead(const TableFile& tf, RowCache& rc, const avx::RowGather& q) {
 }
 
 #else   /* not Linux: no file reads; a table is read as memory */
-struct TableFile { int fd = -1; };
-inline const TableFile* table_file(const uint8_t*, long long, int*) {
+struct TableFile { int fd() const { return -1; } };
+inline const TableFile* table_file(const uint8_t*, long long, void*, int*) {
     static TableFile m;
     return &m;
 }
@@ -1271,17 +1506,20 @@ int avx::row_gather(const RowGather& q, RowDecode decode) {
 
     /* bf16 value of every E4M3 code at this call's scale, built with the ABI's converters (so it
      * matches libref); the decode is a table lookup. */
-    uint16_t lut[256];
-    for (int b = 0; b < 256; ++b)
-        lut[b] = rad_f32_to_bf16(rad_fp8e4m3_to_f32((uint8_t)b) * q.scale);
+    DecodeTab tab;
+    tab.per_row = q.row_scale;
+    if (!tab.per_row) {
+        for (int b = 0; b < 256; ++b)
+            tab.lut[b] = rad_f32_to_bf16(rad_fp8e4m3_to_f32((uint8_t)b) * q.scale);
+    }
 
     /* File-backed tables go through the shared cache; others are read from memory. The caller
      * has already refused ids past the table, which matters once they become file offsets. */
     int ferr = RAD_OK;
-    const TableFile* tfile = table_file(q.tab, q.n_vocab * q.row_bytes, &ferr);
+    const TableFile* tfile = table_file(q.tab, q.n_vocab * q.row_bytes, q.instance, &ferr);
     if (!tfile) return ferr;
 #if defined(__linux__)
-    if (tfile->fd >= 0) {
+    if (tfile->fd() >= 0) {
         int why = 0;
         ReadRing* rr = read_ring(&why);
         if (!rr) {
@@ -1291,14 +1529,15 @@ int avx::row_gather(const RowGather& q, RowDecode decode) {
             });
             return RAD_E_UNSUPPORTED;
         }
-        RowCache* rc = row_cache(tfile, q.row_bytes);
+        RowCache* rc = tfile->row_cache_fast(q.row_bytes);
         if (!rc) return RAD_E_NOMEM;
         const long long ws    = q.world_size > 1 ? q.world_size : 1;
         const long long first = q.rank > 0 && q.rank < ws ? q.M * q.rank / ws : 0;
-        const int rs = gather_rows(*tfile, *rc, *rr, q, first, decode, lut);
+        const int rs = gather_rows(*tfile, *rc, *rr, q, first, decode, &tab);
         if (rs != RAD_OK) return rs;
         /* Queue the rows a later call will gather, after this call's own rows. */
-        if (q.ahead && q.n_ahead > 0) read_ahead(*tfile, *rc, q);
+        if (q.ahead && q.n_ahead > 0)
+            read_ahead(*tfile, tfile->file->cache_for(q.row_bytes), q);
         return RAD_OK;
     }
 #endif
@@ -1306,6 +1545,7 @@ int avx::row_gather(const RowGather& q, RowDecode decode) {
     Gather& g = gather_state();
     g.src.clear();
     g.dst.clear();
+    g.dm.clear();
     for (long long m = 0; m < q.M; ++m) {
         const long long id = (long long)q.ids[m] - q.voff;
         uint16_t* dst = q.out + m * q.x_ld;
@@ -1315,8 +1555,10 @@ int avx::row_gather(const RowGather& q, RowDecode decode) {
         }
         g.src.push_back(q.tab + id * q.row_bytes);
         g.dst.push_back(dst);
+        g.dm.push_back(m);
     }
-    if (!g.src.empty()) decode(g.src.data(), g.dst.data(), (int64_t)g.src.size(), q.n_embd, lut);
+    if (!g.src.empty())
+        decode(g.src.data(), g.dst.data(), g.dm.data(), (int64_t)g.src.size(), q.n_embd, &tab);
     return RAD_OK;
 }
 
@@ -1355,14 +1597,17 @@ extern "C" int avx_layout_ngram(const RadParam* p, int n_p, int operand, const R
         return RAD_E_UNSUPPORTED;
     }
     const RadEncPlane* sc = rad_enc_plane(enc, "scale");
+    /* One scale for the table (`block` 0 x 0), or one a row (`block` 1 x *, Engram's tables). */
+    const bool per_row = sc && sc->block[0] == 1 && sc->block[1] == 0;
     if (!rad_enc_is(enc, "affine") || enc->n_planes != 2 || enc->transform[0] ||
-        enc->plane[0].dtype != RAD_F8E4M3 || !sc || sc->dtype != RAD_BF16 || sc->block[0] != 0 ||
-        sc->block[1] != 0)
+        enc->plane[0].dtype != RAD_F8E4M3 || !sc ||
+        !(sc->dtype == RAD_BF16 || (per_row && sc->dtype == RAD_F32)) ||
+        (!per_row && (sc->block[0] != 0 || sc->block[1] != 0)))
         return RAD_E_DTYPE;
     if (n != 1 || !pl || !sel) return RAD_E_SHAPE;
     const char* want = operand == EQ_WTE ? "codes" : "scale";
     if (std::strncmp(enc->plane[sel[0]].role, want, RAD_ENC_STR) != 0) return RAD_E_SHAPE;
-    const long long r = operand == EQ_WTE ? rows : 1, c = operand == EQ_WTE ? dim : 1;
+    const long long r = operand == EQ_WTE || per_row ? rows : 1, c = operand == EQ_WTE ? dim : 1;
     if (pl[0].rank != 2 || pl[0].shape[0] != r || pl[0].shape[1] != c) return RAD_E_SHAPE;
     return RAD_E_UNSUPPORTED;
 }
@@ -1388,9 +1633,21 @@ extern "C" int avx_init_ngram(const RadParam* p, int n_p, int rank, int world_si
                          "serves, the n-gram reads are slower.\n", ring_refusal(e).c_str());
         });
     }
+    if (out) {
+        *out = new (std::nothrow) NgramInst();
+        if (!*out) return RAD_E_NOMEM;
+    }
 #else
     (void)p;
     (void)n_p;
 #endif
     return RAD_OK;
+}
+
+extern "C" void avx_fini_ngram(void* inst) {
+#if defined(__linux__)
+    delete static_cast<NgramInst*>(inst);
+#else
+    (void)inst;
+#endif
 }

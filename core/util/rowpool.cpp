@@ -1,10 +1,12 @@
 /* rowpool.cpp -- see rowpool.h. */
 #include "util/rowpool.h"
+#include "rad_internal.h"
 
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #include <mutex>
 #include <pthread.h>
 #include <system_error>
@@ -20,6 +22,7 @@ struct Loop {
     std::atomic<int64_t> next{0};
     int max_help = 0;
     int help = 0;               /* workers inside the loop; under Pool::mu */
+    std::exception_ptr err;     /* first exception from caller or worker; under Pool::mu */
 };
 
 class Pool {
@@ -40,14 +43,32 @@ public:
             L.max_help = std::min(width - 1, started_);
             if (L.max_help > 0) q_.push_back(&L);
         }
+        struct JoinGuard {
+            Pool* self;
+            Loop* L;
+            ~JoinGuard() {
+                if (L->max_help == 0) return;
+                std::unique_lock<std::mutex> lk(self->mu_);
+                auto it = std::find(self->q_.begin(), self->q_.end(), L);
+                if (it != self->q_.end()) self->q_.erase(it);
+                self->done_cv_.wait(lk, [&] { return L->help == 0; });
+            }
+        } guard{ this, &L };
         for (int k = 0; k < L.max_help; ++k) work_cv_.notify_one();
-        for (int64_t i; (i = L.next.fetch_add(1, std::memory_order_relaxed)) < rows;) row(i);
-        if (L.max_help == 0) return;
-        /* Every row is taken. Once the loop is off the queue no worker can join it, and each that
-         * did leaves after finishing the rows it took. */
-        std::unique_lock<std::mutex> lk(mu_);
-        q_.erase(std::find(q_.begin(), q_.end(), &L));
-        done_cv_.wait(lk, [&] { return L.help == 0; });
+        try {
+            for (int64_t i; (i = L.next.fetch_add(1, std::memory_order_relaxed)) < rows;) row(i);
+        } catch (...) {
+            L.next.store(rows, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!L.err) L.err = std::current_exception();
+        }
+        if (L.max_help > 0) {
+            std::unique_lock<std::mutex> lk(mu_);
+            auto it = std::find(q_.begin(), q_.end(), &L);
+            if (it != q_.end()) q_.erase(it);
+            done_cv_.wait(lk, [&] { return L.help == 0; });
+        }
+        if (L.err) std::rethrow_exception(L.err);
     }
 
 private:
@@ -72,16 +93,23 @@ private:
     }
 
     void work() {
-        pthread_setname_np(pthread_self(), "rad-rows");
+        rad_thread_name("rad-rows");
         std::unique_lock<std::mutex> lk(mu_);
         for (;;) {
             Loop* L = nullptr;
             work_cv_.wait(lk, [&] { return (L = pick()) != nullptr; });
             ++L->help;
             lk.unlock();
-            for (int64_t i; (i = L->next.fetch_add(1, std::memory_order_relaxed)) < L->rows;)
-                (*L->row)(i);
+            std::exception_ptr ex;
+            try {
+                for (int64_t i; (i = L->next.fetch_add(1, std::memory_order_relaxed)) < L->rows;)
+                    (*L->row)(i);
+            } catch (...) {
+                L->next.store(L->rows, std::memory_order_relaxed);
+                ex = std::current_exception();
+            }
             lk.lock();
+            if (ex && !L->err) L->err = ex;
             if (--L->help == 0) done_cv_.notify_all();
         }
     }

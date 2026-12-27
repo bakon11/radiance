@@ -21,9 +21,22 @@ set(SPECHUB_COMMON
     ${CMAKE_CURRENT_SOURCE_DIR}/ref_spechub.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/exports.cpp)
 
-if(NOT RAD_HIP_FOUND)
-  message(STATUS "spechub: this radiance has no device build -- only the host reference is built")
+if(RAD_HIP_FOUND)
+  rad_plugin_gpu_targets(SPECHUB_GPU_TARGETS "^gfx1[12]|^gfx908")
+endif()
+if(NOT RAD_HIP_FOUND AND APPLE AND RAD_WITH_METAL)
+  # The Metal rows: the same arithmetic as the host reference over the card's buffers, because
+  # MSL has no double and the laws are FP64 (spechub_metal.cpp).
+  rad_add_plugin(spechub kernels SOURCES ${SPECHUB_COMMON}
+                 ${CMAKE_CURRENT_SOURCE_DIR}/spechub_metal.cpp)
+  target_compile_definitions(spechub PRIVATE
+    RAD_SPECHUB_WITH_DEVICE=1
+    RAD_SPECHUB_METAL=1
+    RAD_SPECHUB_BUILD_TARGET="metal")
+elseif(NOT RAD_HIP_FOUND OR NOT SPECHUB_GPU_TARGETS)
+  message(STATUS "spechub: no device build for gfx11/gfx12 here -- only the host reference is built")
   rad_add_plugin(spechub kernels SOURCES ${SPECHUB_COMMON})
+  target_compile_definitions(spechub PRIVATE RAD_SPECHUB_BUILD_TARGET="host")
 else()
   # The owning project must enable HIP itself; enable_language() is project scope. The top-level tree
   # does it with -DRAD_WITH_HIP=ON, and a standalone build must do the same after project().
@@ -32,9 +45,13 @@ else()
     message(FATAL_ERROR "spechub: HIP_SOURCES need `enable_language(HIP)` in this project (set "
                         "-DRAD_WITH_HIP=ON, or enable it after project()).")
   endif()
+  string(JOIN "," SPECHUB_BUILD_TARGET ${SPECHUB_GPU_TARGETS})
   rad_add_plugin(spechub kernels SOURCES ${SPECHUB_COMMON}
-                  HIP_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/spechub.hip)
-  target_compile_definitions(spechub PRIVATE RAD_SPECHUB_WITH_DEVICE=1)
+                  HIP_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/spechub.hip
+                  GPU_TARGETS ${SPECHUB_GPU_TARGETS})
+  target_compile_definitions(spechub PRIVATE
+    RAD_SPECHUB_WITH_DEVICE=1
+    RAD_SPECHUB_BUILD_TARGET="${SPECHUB_BUILD_TARGET}")
 endif()
 
 # -ffp-contract=off for correctness: an FMA fused into the ordered FP64 mass sums would move the

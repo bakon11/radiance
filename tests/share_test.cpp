@@ -136,6 +136,39 @@ TEST(a_col_shard_takes_a_byte_range_of_every_row) {
     CHECK(why.find("whole bytes") != std::string::npos);
 }
 
+TEST(rotated_w4a8_column_shards_keep_codes_scales_and_zeros_together) {
+    RadEncoding e;
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "affine");
+    rad_enc_copy_str(e.transform, "fwht128");
+    rad_enc_add_plane(&e, "codes", RAD_U4, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_F16, 1, 128);
+    rad_enc_add_plane(&e, "zero", RAD_U8, 1, 128);
+
+    // A 512-column projection splits into two 256-column ranks. Each rank must load
+    // its two scale and zero groups along with the corresponding packed nibbles.
+    const WeightInfo w = decl(e, { 0, 1, 2 }, 8, 512, RAD_SHARD_COL, 2);
+    const int64_t bytes_per_rank[] = { 128, 4, 2 };
+    for (int rank = 0; rank < 2; ++rank) {
+        PlaneShare s[RAD_ENC_MAX_PLANES];
+        REQUIRE_EQ(share(w, 8, 512, 2, rank, s), RAD_OK);
+        for (int plane = 0; plane < 3; ++plane) {
+            REQUIRE_EQ(s[plane].rects.size(), (size_t)1);
+            CHECK_EQ(s[plane].rects[0].rows, (int64_t)8);
+            CHECK_EQ(s[plane].rects[0].byte0, rank * bytes_per_rank[plane]);
+            CHECK_EQ(s[plane].rects[0].bytes, bytes_per_rank[plane]);
+            CHECK_EQ(s[plane].row_bytes, 2 * bytes_per_rank[plane]);
+        }
+    }
+
+    // Both ranks would receive 192 columns, which cuts the middle rotation group.
+    const WeightInfo misaligned = decl(e, { 0, 1, 2 }, 8, 384, RAD_SHARD_COL, 2);
+    for (int rank = 0; rank < 2; ++rank) {
+        PlaneShare s[RAD_ENC_MAX_PLANES];
+        CHECK_EQ(share(misaligned, 8, 384, 2, rank, s), RAD_E_SHAPE);
+    }
+}
+
 /* A cut that splits a scale block belongs to neither rank, and is refused. */
 TEST(a_shard_that_splits_a_block_is_refused) {
     const RadEncoding e = fp8_block();
@@ -349,3 +382,86 @@ TEST(glm_kda_tp4_takes_each_head_shard_from_all_three_convolution_parts) {
 }
 
 RAD_TEST_MAIN()
+
+/* rad_weight_row_order: a whole weight's rows in another order, one rectangle a run of
+ * consecutive rows, laid end to end as declared (a relabelled router and its per-expert vectors). */
+TEST(a_row_order_reads_the_rows_in_that_order) {
+    const RadEncoding e = rad_enc_plain(RAD_BF16);
+    WeightInfo w = decl(e, { 0 }, 6, 8, RAD_SHARD_NONE, 3);
+    w.row_order = { 4, 5, 0, 3, 1, 2 };
+    PlaneShare s[RAD_ENC_MAX_PLANES];
+    REQUIRE_EQ(share(w, 6, 8, 3, 2, s), RAD_OK);
+    REQUIRE_EQ(s[0].rects.size(), (size_t)4);
+    const int64_t r0[4] = { 4, 0, 3, 1 }, n[4] = { 2, 1, 1, 2 };
+    for (int i = 0; i < 4; ++i) {
+        CHECK_EQ(s[0].rects[(size_t)i].row0, r0[i]);
+        CHECK_EQ(s[0].rects[(size_t)i].rows, n[i]);
+        CHECK_EQ(s[0].rects[(size_t)i].bytes, (int64_t)(8 * 2));
+    }
+    CHECK_EQ(s[0].dense_bytes(), (int64_t)(6 * 8 * 2));
+
+    /* A vector: element runs, end to end. */
+    const RadEncoding f = rad_enc_plain(RAD_F32);
+    WeightInfo v;
+    v.enc = f;
+    v.enc_known = true;
+    v.decl.shard = RAD_SHARD_NONE;
+    v.decl.rank = 1;
+    v.decl.shape[0] = 4;
+    v.n_sel = 1;
+    v.sel[0] = 0;
+    v.sel_rows[0] = 1;
+    v.sel_cols[0] = 4;
+    v.row_order = { 3, 0, 1, 2 };
+    const int64_t shape[1] = { 4 };
+    REQUIRE_EQ(weight_share(v, f, 1, shape, 1, 0, s, nullptr), RAD_OK);
+    REQUIRE_EQ(s[0].rects.size(), (size_t)2);
+    CHECK_EQ(s[0].rects[0].byte0, (int64_t)(3 * 4));
+    CHECK_EQ(s[0].rects[0].bytes, (int64_t)4);
+    CHECK_EQ(s[0].rects[1].byte0, (int64_t)0);
+    CHECK_EQ(s[0].rects[1].bytes, (int64_t)(3 * 4));
+    CHECK_EQ(s[0].rows * s[0].cols, (int64_t)4);
+
+    /* A multi-plane block-quantized matrix (i8 codes + bf16 group-128 scales) maps row runs on
+     * every plane. */
+    const RadEncoding i8g = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    WeightInfo q = decl(i8g, { 0, 1 }, 6, 256, RAD_SHARD_NONE, 1);
+    q.row_order = { 4, 5, 0, 3, 1, 2 };
+    const int64_t qshape[2] = { 6, 256 };
+    REQUIRE_EQ(weight_share(q, i8g, 2, qshape, 3, 0, s, nullptr), RAD_OK);
+    for (int k = 0; k < 2; ++k) {
+        REQUIRE_EQ(s[k].rects.size(), (size_t)4);
+        for (int i = 0; i < 4; ++i) {
+            CHECK_EQ(s[k].rects[(size_t)i].row0, r0[i]);
+            CHECK_EQ(s[k].rects[(size_t)i].rows, n[i]);
+            CHECK_EQ(s[k].rects[(size_t)i].bytes, k == 0 ? (int64_t)256 : (int64_t)(2 * 2));
+        }
+    }
+
+    /* An order naming more rows than the entry holds is refused. */
+    w.row_order = { 0, 1, 2, 3, 4, 5, 0 };
+    std::string why;
+    CHECK_EQ(share(w, 6, 8, 3, 0, s, &why), RAD_E_SHAPE);
+    CHECK(why.find("row order") != std::string::npos);
+}
+
+/* A selection: a view declared with fewer rows than the entry reads the rows its order names,
+ * in that order (a drafter's head over a shortlist of the vocabulary). */
+TEST(a_row_selection_reads_only_the_rows_it_names) {
+    const RadEncoding e = rad_enc_plain(RAD_BF16);
+    WeightInfo w = decl(e, { 0 }, 3, 8, RAD_SHARD_NONE, 1);
+    w.row_order = { 1, 2, 4 };
+    PlaneShare s[RAD_ENC_MAX_PLANES];
+    REQUIRE_EQ(share(w, 6, 8, 1, 0, s), RAD_OK);
+    REQUIRE_EQ(s[0].rects.size(), (size_t)2);
+    CHECK_EQ(s[0].rects[0].row0, (int64_t)1);
+    CHECK_EQ(s[0].rects[0].rows, (int64_t)2);
+    CHECK_EQ(s[0].rects[1].row0, (int64_t)4);
+    CHECK_EQ(s[0].rects[1].rows, (int64_t)1);
+    CHECK_EQ(s[0].dense_bytes(), (int64_t)(3 * 8 * 2));
+
+    /* A row past the entry's is refused. */
+    w.row_order = { 1, 2, 6 };
+    std::string why;
+    CHECK_EQ(share(w, 6, 8, 1, 0, s, &why), RAD_E_SHAPE);
+}

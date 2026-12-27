@@ -52,6 +52,11 @@ typedef struct RadKVStream {
     int64_t  slots;
     /* The whole mirror's bytes, every layer. */
     int64_t  host_bytes;
+    /* Covered-mode decode (docs/KV-STREAMING.md §3.10): 1 when this step's selection can name
+     * only blocks whose bytes sit at their identity slot -- every table id below `slots`, with
+     * the ring's identity intact since the last hand-off that restamped it -- so the resolve
+     * may be skipped and `sel`'s block ids are already the slots the attention reads. */
+    int64_t  covered;
 } RadKVStream;
 
 typedef struct RadKVGroupBatch {
@@ -383,6 +388,24 @@ typedef struct RadBatch {
      * `bias_vl` on those rows and by `bias` elsewhere. Null on a step with no image span, and the
      * gate then runs its unmasked select. Trailing, so ABI 43's checkpoint fields stay put. */
     const int32_t* vl_mask;
+    /* ---- appended in ABI 46 (auxiliary encoder features) ----
+     * Same rows/order/width as mm_embd, but real data on EVERY rank: a decoder
+     * adds these after a completed residual reduction, not before embedding AR.
+     * Count is zero without such an encoder; pointers are null without media rows. */
+    int32_t        n_mm_aux;
+    const void*    mm_aux[RAD_ENCODER_MAX_AUX];
+    /* ---- appended in ABI 49 (the image filter) */
+    /* An image filter's pass (rad_declare_image_filter; `gen` is RAD_GEN_PASS_FILTER): its
+     * payload. Null on every other step. */
+    const struct RadFilterBatch* filt_b;
+
+    /* ---- appended in ABI 51 (a language model that cross-attends over the item) ----
+     * The per-sequence bounds of mm_embd's rows, [n_seq + 1] device, for an encoder that declared
+     * `cross` (RadEncoderDecl::cross): sequence s's clip rows are [mm_cu[s], mm_cu[s + 1]), staged
+     * whole on every step the sequence runs, so a cross-attention reaches all of them at every
+     * position and a sequence with no item has an empty range. On such a step mm_rows is null --
+     * the rows replace no token -- and n_mm_rows is the total. Null otherwise. */
+    const int32_t* mm_cu;
 } RadBatch;
 
 /* What a generator pass carries beside the step batch's own fields, which keep their meanings:
@@ -523,7 +546,7 @@ typedef struct RadGenBatch {
     /* COND: the request's RAD_GEN_COND_* options, 0 for none and on every other pass. Only
      * options the plugin declares (RadGeneratorDecl::cond_opts) are set. */
     int32_t        cond_opts;
-    /* ---- appended Krea 2 reference attention (release assigns the ABI version) */
+    /* ---- appended for Krea 2 reference attention */
     /* DENOISE: one natural-log bias a sequence on target queries to reference keys.
      * Finite biases are in [-16, 16]; zero leaves dense attention unchanged.
      * The driver uses negative infinity internally to isolate outfill reference queries. */
@@ -531,12 +554,28 @@ typedef struct RadGenBatch {
     /* DENOISE: three timesteps a sequence, one per text/reference/target span.
      * Registered outfill leaves the source reference at timestep zero. */
     const float*   mode_sigma;
+    /* ---- appended for the flow sampler's er_sde (Anima)
+     * DENOISE: the schedule's sigma two steps back (`sigma_prev` is one step back; 0 on an
+     * image's first two steps), for er_sde's third-order correction (`sigma_prev` serves the
+     * second). Appended last, so no field above moves; a plugin compiled against a header without
+     * it is still refused at load, by the layout fingerprint rather than the version
+     * (rad_abi_layout.h) -- the append is safe because the mismatch is detected, not because
+     * nothing changed. */
+    const float*   sigma_prev2;
 } RadGenBatch;
 
 /* A request's conditioning options on a COND pass (RadGenBatch::cond_opts). */
 enum {
     RAD_GEN_COND_REBALANCE = 1,  /* the conditioning at the plugin's fixed rebalance gains (the
                                   * request field `rebalance`; Krea 2: its text taps) */
+    RAD_GEN_COND_INPAINT = 2,    /* a masked edit: the COND pass encodes the picture being
+                                  * repainted, and DENOISE carries RAD_GEN_F_INPAINT. A plugin
+                                  * declares it in RadGeneratorDecl::cond_opts to take masks.
+                                  * Additive; RAD_ABI_VERSION does not move. */
+    /* a picture starts the image (the request field `strength`): with RAD_GEN_COND_INPAINT's
+     * picture encoded, the first DENOISE carries RAD_GEN_F_INIT. A plugin declares it in
+     * RadGeneratorDecl::cond_opts when its randn_lanes takes that latent. Additive. */
+    RAD_GEN_COND_INIT = 4,
     /* which of the plugin's rebalance presets, beside RAD_GEN_COND_REBALANCE: 0 its default
      * gains, Krea 2: 1 balanced, 2 detail, 3 subtle (arch/krea2). A plugin declares these bits in
      * RadGeneratorDecl::cond_opts when it has presets. */
@@ -549,7 +588,9 @@ enum {
     RAD_GEN_F_FIRST   = 1,   /* the image's first step: its latent is the noise its seed draws */
     RAD_GEN_F_INPAINT = 2,   /* repaint: after the step, the kept region goes back to the picture,
                               * noised to sigma_next with the image's own noise */
-    RAD_GEN_F_PREVIEW = 4    /* write the step's clean-latent estimate to the lane's preview */
+    RAD_GEN_F_PREVIEW = 4,   /* write the step's clean-latent estimate to the lane's preview */
+    RAD_GEN_F_INIT    = 32   /* with FIRST: the latent is the repainted picture's, noised to
+                              * sigma with the image's own noise, not the noise alone */
 };
 
 /* What an audio generator's pass carries beside the step batch's own fields (rad_builder.h,
@@ -625,7 +666,7 @@ typedef struct RadAudioGenBatch {
     int32_t         voc_window;
     int32_t         voc_latents;   /* the window's latents */
     int32_t         voc_left;      /* latents at its start not played */
-    int32_t         voc_right;     /* latents at its end not played */
+    int32_t         voc_right;     /* latents at its end not played (a chunk's lookahead) */
 
     /* VOCODE with RadAudioGenDecl::voc_chunk: the lane's first frame the pass reads, counted
      * from the first kept frame. 64 bits so that it starts past the struct's ABI 18 end. */
@@ -642,7 +683,8 @@ typedef struct RadAudioGenBatch {
     const int32_t*  prev_used;
 
     /* PROMPT of a request with references (RadAudioGenDecl::tmpl_ref; n_ref 0 without): its
-     * clips' samples end to end (`ref_samples` f32 on the device), the clips' bounds in samples
+     * clips' samples end to end (`ref_samples` f32 on the device, then -- ABI 50 -- ref_hop zeros,
+     * so a reader may run up to a hop past the last clip's end), the clips' bounds in samples
      * ([n_ref + 1], each a whole number of RadAudioGenDecl::ref_hop), and for every row of the
      * pass the frame of the clips it is or -1 for a token row ([n_tok]), frames counted over the
      * clips in order, frame f the samples [f ref_hop, (f + 1) ref_hop). A frame's row stages
@@ -657,6 +699,8 @@ typedef struct RadAudioGenBatch {
     /* ABI 40: PROMPT branch boundaries on the host, [n_seq + 1], including unequal
      * reference-direction branches. Same rows as RadBatch::cu_seqlens on device. */
     const int32_t*  prompt_cu_h;
+    /* ABI 50: each clip's own samples, its padding not counted ([n_ref], host). */
+    const int32_t*  ref_len_h;
 } RadAudioGenBatch;
 
 /* A window entry's flags on a WINDOW pass. FIRST is RAD_GEN_F_FIRST's bit and the others are clear
@@ -783,7 +827,39 @@ typedef struct RadVideoGenBatch {
      * cell each reads; `seg_cu` then holds the segment boundaries. A request without references
      * stages `seg_cu`'s four and no cells. */
     const int32_t*  mod_cu;
+
 } RadVideoGenBatch;
+
+/* A rolling-window video pass's continuation state (rad_video_long), beside its RadVideoGenBatch:
+ * what rad_video_gen_cont answers. All zero on a single-window request's passes. */
+typedef struct RadVideoGenCont {
+    /* VCOND: nonzero to recompute only the per-step modulation tables, reusing the lane's prompt
+     * rows from window 0. */
+    int32_t         cond_tables_only;
+    /* VSTEP: nonzero when this window is a continuation (window > 0), so keyframe 0 in ref_tab
+     * reads from the lane's continuation buffers rather than the VAE encoder slots. */
+    int32_t         cont_has_cond;
+    /* VSTEP (step == 0 of window k+1): copy window k's clean tail latents out of b_vstate /
+     * b_astate into the lane's continuation buffers before drawing fresh noise. */
+    int32_t         cont_src_v;
+    int32_t         cont_copy_v;
+    int32_t         cont_src_a;
+    int32_t         cont_copy_a;
+    int32_t         cont_prev_audio;
+    /* VSTEP (final step of window k >= 1): blend the lane's saved clean continuation tail from
+     * window k-1 into the head of window k's newly denoised b_vstate / b_astate. cont_weights
+     * holds [0]=0.0f, [1]=2.0f, then (w, 1-w) pairs for cont_blend_v video overlap frames and
+     * cont_blend_a audio overlap segments. */
+    int32_t         cont_blend_v;
+    int32_t         cont_blend_a;
+    int32_t         cont_blend_a_step;
+    int32_t         cont_blend_a_total;
+    const float*    cont_weights;
+} RadVideoGenCont;
+
+/* The current video generator pass's continuation state (RadVideoGenCont); NULL on every other
+ * step. Additive export; RAD_ABI_VERSION does not move. */
+const RadVideoGenCont* rad_video_gen_cont(RadCtx* c);
 
 enum { RAD_SAMPLER_EULER = 0, RAD_SAMPLER_RES_MULTISTEP = 1, RAD_SAMPLER_UNIPC = 2 };
 enum { RAD_VIDEO_UNIPC_COEFF_OFFSET = 6 };
@@ -825,6 +901,24 @@ typedef struct RadShapeGenBatch {
     const float*    query;
     const int32_t*  query_cu;
 } RadShapeGenBatch;
+
+/* An image filter's pass (abi/rad_builder.h, rad_declare_image_filter): one tile of a picture.
+ *
+ *   FILTER   `n_tok` is tile * tile, `pixels` [tile, tile * 3] f32 device: the tile's RGB values
+ *            in [0, 1], row-major, its halo included (the picture's edge rows and columns repeated
+ *            where the tile overhangs it), already resized up for a PRESCALED filter (the whole
+ *            picture resized to the tile for RESIZE). The plugin writes the tile's result,
+ *            [out, out * 3] f32 RGB (out = tile * scale, or tile when PRESCALED or RESIZE; a mask
+ *            filter's [out, out], RadImageFilterDecl::output), into its declared `image_out`,
+ *            which the core reads back and crops to the tile's centre or blends
+ *            (RadImageFilterDecl::blend). */
+typedef struct RadFilterBatch {
+    const float* pixels;
+    int32_t      tile;
+    int32_t      scale;          /* the request's: one the declaration serves */
+    int32_t      level;          /* the request's strength level, 0..levels-1; 0 with none */
+    int32_t      reserved;
+} RadFilterBatch;
 
 /* RadVideoGenBatch::enc_kind: the media an encode pass carries, numbered from 1 within a kind. A
  * keyframe is 1 for the first frame and 2 for the last. Additive; RAD_ABI_VERSION does not move. */
@@ -919,8 +1013,13 @@ typedef struct RadOperand {
     ((RadOperand){ RAD_OPK_RAW, (dt), 0, (void*)(ptr), 0, (r), (c) })
 #define RAD_NONE            ((RadOperand){ RAD_OPK_NONE,   RAD_DT_INVALID, 0, 0, 0, 0, 0 })
 
+#if defined(__cplusplus) && __cplusplus >= 202002L
+#define RAD_OPD(...)  (std::to_array<RadOperand>({ __VA_ARGS__ }).data()), \
+                      (int)std::tuple_size_v<decltype(std::to_array<RadOperand>({ __VA_ARGS__ }))>
+#else
 #define RAD_OPD(...)  ((const RadOperand[]){ __VA_ARGS__ }), \
                       (int)(sizeof((const RadOperand[]){ __VA_ARGS__ }) / sizeof(RadOperand))
+#endif
 
 /* ================================================================== issue */
 /* The core resolves each weight handle to a pointer, waits on the mover's event if the weight is
@@ -992,6 +1091,9 @@ int             rad_world_size(RadCtx* c);
 int             rad_ctx_wgp_count(RadCtx* c);
 RadStream       rad_stream(RadCtx* c);
 
+/* The domain this deployment's issue dispatches `op` to: RAD_DOMAIN_DEVICE or RAD_DOMAIN_HOST. */
+int             rad_op_domain(RadCtx* c, rad_op op);
+
 /* The routing result for a MoE layer, resolved on device against the current residency table.
  * Routing never blocks the compute stream: the histogram is copied back asynchronously and the
  * heat engine consumes it on the next step (spec §5.5). These are device-side buffers the plugin
@@ -1031,10 +1133,12 @@ int32_t* rad_route_counts(RadCtx* c, int layer, int64_t n_expert);
  * `parts` names, for each of the next layer's experts, the weights its unit is made of (at most
  * four, e.g. the gate-up matrix and its scales and the down matrix and its scales), as the routed
  * GEMMs read them through weight tables; 0 where an expert has fewer or none. An expert is
- * prefetched only where each of its weights is in exactly one table and all of them sit in one pool
- * slot. The arrays must outlive the context; the core reads the routing counts only to rank and
- * count, never to choose an expert's bytes. `layer` is the next layer's index as rad_route_report
- * and rad_expert_prefetch_step name it; `router` is its router, [n_expert, n_embd] bf16. */
+ * prefetched only where each of its weights is in one or two tables (two ops may read one run, e.g.
+ * a fused and an unfused form of a projection; every entry naming the slot is redirected) and they
+ * sit in one pool slot. The arrays must outlive the context; the core reads the routing counts only
+ * to rank and count, never to choose an expert's bytes. `layer` is the next layer's index as
+ * rad_route_report and rad_expert_prefetch_step name it; `router` is its router, [n_expert, n_embd]
+ * bf16. */
 typedef struct RadPrefetchNext {
     int               layer;
     rad_weight        router;
@@ -1044,6 +1148,10 @@ typedef struct RadPrefetchNext {
     const int32_t*    count_at;   /* [n_expert]: where the expert's count is in the layer's routing
                                      counts (rad_route_counts), -1 for nowhere; null when each
                                      expert's count is at its own index */
+    /* A sigmoid router (selection by sigmoid(logit) + score_bias, f32 [n_expert] or 0 for none)
+     * instead of softmax; router_f32: `router` is f32 rather than bf16. */
+    int32_t           sigmoid, router_f32;
+    rad_weight        score_bias;
 } RadPrefetchNext;
 
 /* At this layer's router input: `h` rows [r0, r0 + rows) of n_embd bf16, read in place on another
@@ -1055,6 +1163,25 @@ int rad_expert_prefetch(RadCtx* c, const RadPrefetchNext* next, rad_buf h, int64
 int rad_expert_prefetch_mark(RadCtx* c);
 /* Ahead of `layer`'s routed GEMMs, on every routed layer of every pass. */
 int rad_expert_prefetch_step(RadCtx* c, int layer);
+
+/* The CPU tail (core/runtime/cputail.h, RADIANCE_CPU_TAIL=1): at a decode pass of a routed layer
+ * with int8 rotated experts, the experts the step reads from the pinned host pool are computed on
+ * the CPU while the card computes the rest. rad_cpu_tail_post goes after the scatter and the
+ * routed input's quantiser and before the grouped GEMMs; it returns 1 when it issued its kernel,
+ * and then rad_cpu_tail_merge must follow the down GEMM. `parts` is [n_reg * 4] by place: gate_up
+ * codes and scales, down codes and scales. `wq` are the two parity classes' widths on this rank,
+ * `wmax` the widest. The arrays must outlive the call. Additive; RAD_ABI_VERSION does not move. */
+typedef struct RadCpuTail {
+    int32_t           layer;
+    int32_t           pad;
+    int64_t           r0, rows, top_k, n_reg, n_embd, a_group;
+    int64_t           wq[2], wmax;
+    const rad_weight* parts;
+    rad_buf           sorted, eoff, aq, as;
+} RadCpuTail;
+int rad_cpu_tail_on(RadCtx* c);
+int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d);
+int rad_cpu_tail_merge(RadCtx* c, rad_buf edn, int64_t n_embd);
 
 /* A weight's pointer, for the rare plugin-private kernel invoked outside the op vocabulary. Waits
  * on the mover. The weight may move afterwards, so the pointer is valid only within one issue. */

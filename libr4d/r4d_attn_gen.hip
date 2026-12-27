@@ -653,7 +653,7 @@ static int r4d_attn_ps_launch(const void* q, const void* k, const void* k8, cons
     return e == hipSuccess ? 0 : -100 - (int)e;
 }
 
-/* head_dim 128 at gqa 1, 2, 4 and 8, and 64 (an audio stream's heads) without a prefix or the
+/* head_dim 128 at gqa 1..8, and 64 (an audio stream's heads) without a prefix or the
  * int8 and fp8 forms. Null `used`/`bt`/`kvc` means no prefix (the dense form).
  * `max_q` is the total query rows over all sequences and bounds the flat grid. Non-null `k8`
  * selects the int8 Q.K form (own-key codes, `k8_ld` bytes per row; a scale per (row, head) in
@@ -670,6 +670,7 @@ static int r4d_attn_ps(const void* q, const void* k, const void* k8, const float
 {
     if (n_head <= 0 || n_head_kv <= 0 || n_head % n_head_kv) return -2;
     if ((q_ld | k_ld | v_ld | o_ld) & 7) return -3;
+    if (((uintptr_t)q | (uintptr_t)k | (uintptr_t)v | (uintptr_t)o | (uintptr_t)kvc) & 15) return -3;
     if (k8 && ((k8_ld & 15) || ((uintptr_t)k8 & 15) || !ks)) return -3;
     if (num_seqs <= 0 || max_q <= 0) return 0;
     const int gqa = n_head / n_head_kv;
@@ -717,7 +718,18 @@ static int r4d_attn_ps(const void* q, const void* k, const void* k8, const float
     switch (gqa) {
         case 1: R4D_PS(1, 16, 64, false);
         case 2: R4D_PS(2, 4, 64, false);
-        case 4: R4D_PS(4, 2, 64, false);
+        /* At long sequences a head's K/V exceed L2, so doubling query tiles per workgroup
+         * (12 waves for gqa 3, 16 waves = 256 Q-rows for gqa 4, matching gqa 1) halves DRAM K/V
+         * traffic while shorter batches keep smaller blocks for CU occupancy. */
+        case 3:
+            if ((int64_t)max_q >= 2048LL * num_seqs) R4D_PS(3, 4, 64, false);
+            R4D_PS(3, 2, 64, false);
+        case 4:
+            if ((int64_t)max_q >= 2048LL * num_seqs) R4D_PS(4, 4, 64, false);
+            R4D_PS(4, 2, 64, false);
+        case 5: R4D_PS(5, 1, 64, false);
+        case 6: R4D_PS(6, 1, 64, false);
+        case 7: R4D_PS(7, 1, 64, false);
         case 8: R4D_PS(8, 1, 64, false);
         default: return -1;
     }
@@ -757,7 +769,7 @@ extern "C" int r4d_rad_attn_prefix_self(const RadArgs* a, RadStream s) {
     if (pv8 && r4d_geti_or(a, "gqa", 1) != 1) return R4D_NO(RAD_E_UNSUPPORTED);
     const long long hd = r4d_geti_or(a, "head_dim", 0), gqa = r4d_geti_or(a, "gqa", 1);
     if (hd != 128 || gqa <= 0) return R4D_NO(RAD_E_SHAPE);
-    if (pre && (kv->rank != 4 || kv->shape[2] != 16 || kv->shape[3] != 2 * hd))
+    if (pre && (kv->rank != 4 || kv->shape[2] != 16 || kv->shape[3] != 2 * hd || !r4d_contig(kv)))
         return R4D_NO(RAD_E_SHAPE);
     if (!r4d_contig(cu) || (pre && !r4d_contig(su)) || cu->rank != 1 || cu->shape[0] < 2)
         return R4D_NO(RAD_E_SHAPE);
@@ -773,8 +785,20 @@ extern "C" int r4d_rad_attn_prefix_self(const RadArgs* a, RadStream s) {
     if (hk != hv || ho != nh || hk * gqa != nh || (pre && hk != kv->shape[1]))
         return R4D_NO(RAD_E_SHAPE);
     if (tk < total || tv < total || to < total) return R4D_NO(RAD_E_SHAPE);
-    const long long bt_pitch = !pre ? 0 : bt->rank >= 2 ? bt->shape[1] : r4d_numel(bt) / num_seqs;
-    if (pre && bt->rank >= 2 && bt->stride[1] != 1) return R4D_NO(RAD_E_STRIDE);
+    long long bt_pitch = 0;
+    if (pre) {
+        if (bt->rank == 2) {
+            if (bt->shape[0] < num_seqs) return R4D_NO(RAD_E_SHAPE);
+            if (bt->stride[1] != 1 || bt->stride[0] < bt->shape[1]) return R4D_NO(RAD_E_STRIDE);
+            bt_pitch = bt->stride[0];
+        } else if (bt->rank == 1) {
+            if (!r4d_contig(bt)) return R4D_NO(RAD_E_STRIDE);
+            if (r4d_numel(bt) < num_seqs) return R4D_NO(RAD_E_SHAPE);
+            bt_pitch = r4d_numel(bt) / num_seqs;
+        } else {
+            return R4D_NO(RAD_E_SHAPE);
+        }
+    }
     const long long mq = total;
     /* Int8 Q.K form (`qk` "i8"): own-key codes [tokens, kv_heads * head_dim] and scales
      * [tokens, kv_heads], as quant_act_i8g writes them at group head_dim. */

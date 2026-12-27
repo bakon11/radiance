@@ -7,11 +7,14 @@
 #pragma once
 #include "rad_internal.h"
 #include "lora/config.h"
+#include "plugin/options.h"
 
+#include <cstddef>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -182,6 +185,17 @@ struct WeightInfo {
     int            n_part_spans = 0;
     int64_t        part_lo[RAD_MAX_ROW_PARTS] = {0}, part_hi[RAD_MAX_ROW_PARTS] = {0};
     int64_t        part_total[RAD_MAX_ROW_PARTS] = {0};
+    /* rad_weight_row_order: declared row i is the entry's row row_order[i]; empty is stored
+     * order. */
+    std::vector<int32_t> row_order;
+    /* A whole single-plane view declared with fewer rows than its source's plane: a row selection
+     * to come (rad_weight_row_order), and the plane's rows it chooses among. 0: none. */
+    int64_t        select_of = 0;
+    /* rad_weight_alias: logical zero-copy slice of `alias_of` at `alias_row_off` along dim 0.
+     * finish_layouts() verifies layout compatibility and sets `alias_byte_off`. */
+    rad_weight     alias_of = 0;
+    int64_t        alias_row_off = 0;
+    int64_t        alias_byte_off = 0;
 
     /* The view's source (RadWeightDecl::source and ::planes, spec §4.3). `enc` is the source's
      * encoding as the model holds it, or plain in the declared dtype when nothing is behind the
@@ -248,11 +262,17 @@ inline void weight_planes(const WeightInfo& w, RadTensor* t) {
     }
 }
 
+/* Container byte size of selected plane `k` (0 <= k < w.n_sel) when held whole. */
+inline int64_t weight_plane_bytes(const WeightInfo& w, int k) {
+    if (k < 0 || k >= w.n_sel || w.sel[k] < 0 || w.sel[k] >= RAD_ENC_MAX_PLANES) return 0;
+    return w.sel_rows[k] * rad_enc_row_bytes(w.enc.plane[w.sel[k]].dtype, w.sel_cols[k]);
+}
+
 /* Whether the bytes can be read where they lie in the container (the file tier's O_DIRECT stage,
  * the mapped tier's pointer): only when they are the selected plane unchanged and this rank holds
  * all of it. A relayout is not in the file, and a column shard is not one contiguous range. */
 inline bool weight_file_direct(const WeightInfo& w, int world_size) {
-    return w.identity && !w.widen && !w.narrow &&
+    return w.identity && !w.widen && !w.narrow && w.row_order.empty() &&
            (w.decl.shard == RAD_SHARD_NONE || world_size <= 1);
 }
 
@@ -295,6 +315,14 @@ struct OpInfo {
      * follow): recorded unresolved and never handed to the plugin, so it is never issued and the
      * reference-kernel gate does not count it. */
     bool                  lora_declined = false;
+    /* Declined at declare because an optional op probe (rad_decl_op_optional / RAD_OP_OPT) did not
+     * resolve cleanly on the active device: recorded unresolved and never handed to the plugin, so
+     * it is never issued and the reference-kernel gate does not count it. */
+    bool                  optional_declined = false;
+    /* Any declared buffer read or written by this op lives in RAD_DOMAIN_DEVICE (the card's
+     * arena). On a GPU, a RAD_DOMAIN_HOST kernel cannot dereference device pointers, so the
+     * planner must not place this op's weights on Site::Host. */
+    bool                  device_bufs = false;
 };
 
 struct KVGroupInfo {
@@ -309,6 +337,10 @@ struct KVGroupInfo {
      * it cannot stream and must hold every sequence's context while a sibling streams. */
     bool            dense_read = false;
     bool            replicated = false; /* rad_kv_group_replicated: the same bytes on every rank */
+    /* rad_kv_group_head_span: this rank's logical head offset inside `n_head_all` global heads
+     * (-1 when not declared by an older arch plugin; falls back to monotonic prefix-sum). */
+    int64_t         head_off = -1;
+    int64_t         n_head_all = -1;
     /* Bound only at meta.n_layers and above: the drafter's own cache, which no trunk layer reads.
      * Set at declare (Builder::finish_kv_groups). */
     bool            drafter = false;
@@ -344,7 +376,7 @@ struct LoraIssueSite {
  * [S, N] f32, persistent buffers, so the arena plan (and with it the KV budget) holds them. */
 struct LoraPool {
     std::string weight;
-    rad_buf     a = 0, b = 0, scale = 0;
+    rad_buf     a = 0, b = 0, scale = 0, r_scale = 0;
     int64_t     R = 0, K = 0, N = 0, S = 0;
 };
 /* The f32 intermediate t = A.x of one rank capacity R, one per lane (lane 1 runs beside lane 0). */
@@ -363,6 +395,17 @@ struct LoraAlias {
     int64_t     from_lo = 0, from_hi = 0, to_lo = 0;
 };
 
+/* Every RadVideoGenBatch the core hands a plugin (RadBatch::vgen_b) is the first member of one of
+ * these, so rad_video_gen_cont finds the pass's continuation state beside it. */
+struct VideoGenPass {
+    RadVideoGenBatch v{};
+    RadVideoGenCont  cont{};
+    static const VideoGenPass* of(const RadVideoGenBatch* b) {
+        return reinterpret_cast<const VideoGenPass*>(b);
+    }
+};
+static_assert(std::is_standard_layout_v<VideoGenPass> && offsetof(VideoGenPass, v) == 0);
+
 /* Everything declare produced. The core owns it; the plugin only ever sees handles into it. */
 class Program {
 public:
@@ -375,6 +418,10 @@ public:
 
     RadBuildCtx  ctx{};
     RadModelMeta meta{};
+
+    /* --control-vector-slots: hc_project's switch carries direction offsets, which the op oracle
+     * cannot follow (Ctx::oracle_before). Set by the engine after declare. */
+    bool cvec_slots = false;
 
     /* The step's logits buffer (rad_declare_logits). Zero when the plugin declared none, as an
      * encoder-only or embedding-only plugin does; the engine refuses to serve such a program at
@@ -456,7 +503,7 @@ public:
     RadGeneratorDecl generator{};
     struct GenStrings {
         std::string name, tmpl_text, tmpl_edit, tmpl_image, tmpl_image_sep, drop_prefix,
-                    tmpl_transparent, default_negative;
+                    drop_prefix_edit, tmpl_transparent, default_negative;
         bool        has_default_negative = false;
         std::vector<double> sigmas;
     } gen_str;
@@ -468,8 +515,13 @@ public:
         /* "" for an absent template; tmpl_ref and ref_item RadAudioGenDecl's references */
         std::string name, tmpl, tmpl_plain, neg_tmpl, tmpl_ref, ref_item;
         std::string tmpl_ref_instruct, neg_tmpl_ref;
+        std::vector<std::string> voices;    /* rad_audio_voices */
     } agen_str;
     bool is_audio_generator() const { return audio_gen.max_lanes != 0; }
+    /* What it makes (rad_audio_kind): RAD_AUDIO_SPEECH or RAD_AUDIO_MUSIC, 0 when not stated. */
+    int32_t audio_kind = 0;
+    /* rad_audio_voices: 1 when names beyond agen_str.voices are taken too. */
+    int32_t audio_voice_free = 0;
     /* The declared video generator (rad_declare_video_generator); `max_lanes` 0 when none. */
     RadVideoGenDecl video_gen{};
     struct VideoGenStrings {
@@ -482,15 +534,35 @@ public:
         std::vector<int64_t>     decoder_max_area;
     } vgen_str;
     bool is_video_generator() const { return video_gen.max_lanes != 0; }
+    /* rad_video_long: all zero when not stated. */
+    struct VideoLong {
+        int64_t max_long_chunks = 0;
+        int32_t long_overlap_chunks = 0;
+        int32_t keyframes_with_refs = 0;
+    } video_long;
+    /* The image or video generator's recommended ranges (rad_gen_recommend): min_steps 0 when
+     * none were stated, the guidance pair negative when none was. */
+    struct GenRecommended {
+        int64_t min_steps = 0, max_steps = 0;
+        double  min_cfg = -1.0, max_cfg = -1.0;
+    } gen_recommended;
     /* The declared shape generator (rad_declare_shape_generator); `max_lanes` 0 when none. Its
      * name points at `sgen_name`. */
     RadShapeGenDecl shape_gen{};
     std::string     sgen_name;
     bool is_shape_generator() const { return shape_gen.max_lanes != 0; }
-    /* Driven by passes, not token steps: any generator. */
+    /* The declared image filter (rad_declare_image_filter); `scale` 0 when none. Its name points
+     * at `filt_name`. */
+    RadImageFilterDecl filter{};
+    std::string        filt_name;
+    bool is_image_filter() const { return filter.scale != 0; }
+    /* A native restoration engine (rad_declare_restoration), served as an image filter. */
+    RadRestorationDecl restoration{};
+    bool is_restoration() const { return restoration.output != RAD_NULL_HANDLE; }
+    /* Driven by passes, not token steps: any generator, the image filter and restoration. */
     bool is_pass_driven() const {
         return is_generator() || is_audio_generator() || is_video_generator() ||
-               is_shape_generator();
+               is_shape_generator() || is_image_filter() || is_restoration();
     }
 
     /* Two arenas, because a host-site activation cannot index device memory. The buffer plan
@@ -542,10 +614,12 @@ public:
     /* The device misses a request can hit, in `misses` order: device bands no kernel serves and no
      * host kernel stands in for. On the host backend a host kernel for the band stands in, since
      * every op without a device row runs on the host (Ctx::bind_ops). On a card it stands in only
-     * for an op with weights, because the planner moves an op to the host by placing its weights
-     * there; attention over a VRAM cache is the case that matters. Shared by the engine's startup
-     * refusal and the tools that count holes. */
-    std::vector<const Miss*> device_holes(bool host_backend) const;
+     * for an op with weights and no buffer in the card's arena, because the planner moves an op
+     * to the host by placing its weights there and a host kernel cannot read VRAM; attention over
+     * a VRAM cache and an image filter's convolution over its arena are the cases that matter.
+     * Shared by the engine's startup refusal and the tools that count holes. host_on_device is
+     * true on unified memory (device_unified()), where a host kernel can read the device arena. */
+    std::vector<const Miss*> device_holes(bool host_backend, bool host_on_device = false) const;
 
     /* One per kernel instantiation that rad-tune would benchmark (spec §15). `info` is the
      * kernel's row, so the tuner can read the RadTunable axes, their legal values and the validity
@@ -586,35 +660,68 @@ inline const RadKernelInfo* weight_layout_kernel(const Program& prog, const Weig
 
 /* Whether the file tier can serve `w` by relayouting it on every read, as the loader does once
  * for a resident weight: whole planes (no shard at a world above one, so each plane is one range
- * of the container), not widened, and a kernel that relayouts. */
+ * of the container), not widened/narrowed/reordered, and a kernel that relayouts. */
 inline bool weight_file_relaid(const Program& prog, const WeightInfo& w, int world_size) {
-    if (w.identity || w.widen) return false;
+    if (w.identity || w.widen || w.narrow || !w.row_order.empty()) return false;
     if (w.decl.shard != RAD_SHARD_NONE && world_size > 1) return false;
+    if (w.n_sel <= 0 || w.n_sel > RAD_ENC_MAX_PLANES) return false;
     const RadKernelInfo* ki = weight_layout_kernel(prog, w);
     return ki && ki->relayout;
 }
 
 /* ================================================================== requests */
 
+/* Where prefix-cache KV went when the cache gave it up, and why (PrefixCache::Stats::drop,
+ * radiance:kv_dropped_tokens_total). kDropVram and kDropHost lose the KV; kDropToHost only moves
+ * it off the card. */
+enum DropFrom : int { kDropVram = 0, kDropToHost, kDropHost, kDropFroms };
+enum DropWhy  : int { kDropPressure = 0, kDropReserve, kDropTtl, kDropRelease, kDropDead,
+                      kDropReset, kDropWhys };
+inline const char* drop_from_name(int f) {
+    static const char* const n[] = { "vram", "vram_to_host", "host" };
+    return f >= 0 && f < kDropFroms ? n[f] : "?";
+}
+inline const char* drop_why_name(int w) {
+    static const char* const n[] = { "pressure", "reserve", "ttl", "release", "dead", "reset" };
+    return w >= 0 && w < kDropWhys ? n[w] : "?";
+}
+
 enum class ReqState { Waiting, Running, Preempted, Finished, Failed, Cancelled };
 
 /* A chat reply's reasoning block by token id, so the engine can count and close it without
  * detokenising; the reply parser reads the same block as text (core/text/chatparse.h). It exists
- * only when both markers are single tokens (`<think>`/`</think>` are on every served model).
- * `close < 0` means no countable block: the reasoning is still split out as text, but is not
+ * when the parser's markers fit the token sequences below.
+ * Without a known close the reasoning is still split out as text, but is not
  * counted and cannot carry a budget.
  *
  * The block starts the reply: open from the first token when the generation prompt opened it
  * (`starts_open`), or opened by `open` as the first token; the first `close` ends it. A reply that
  * starts any other way has no block. */
 struct ReasoningSpan {
+    static constexpr int kMaxSeq = 8;
     int32_t open = -1;            /* the token a reply opens its own block with; -1 for none */
     int32_t close = -1;           /* the token that ends the block; -1: no countable block */
     bool    starts_open = false;  /* the generation prompt left the reply inside the block */
     /* A message header the reply writes before `open` (Inkling 2's <|message_model|>): passed
      * over, not counted, while the reply has not yet opened its block; -1 for none. */
     int32_t frame = -1;
-    bool known() const { return close >= 0; }
+    /* Optional multi-token BPE sequences (for tokenizers where <think>/</think> are multiple BPE
+     * tokens). When n_close > 1, open_seq/close_seq govern matching and sequential force-close;
+     * open_alt_last / close_alt_last match the newline-merged final token (e.g. ">\n"). */
+    int32_t open_seq[kMaxSeq]  = {};
+    int32_t close_seq[kMaxSeq] = {};
+    uint8_t n_open  = 0;
+    uint8_t n_close = 0;
+    int32_t open_alt_first = -1;  /* leading space merged into the first opener token */
+    int32_t open_alt_last  = -1;
+    int32_t close_alt_last = -1;
+    bool known() const { return close >= 0 || n_close > 0; }
+};
+
+/* Bounds on a reasoning block's body. A negative maximum is unbounded. */
+struct ThinkingTokenRange {
+    int32_t min_tokens = 0;
+    int32_t max_tokens = -1;
 };
 
 /* A reply's position relative to its ReasoningSpan, advanced one emitted token at a time. Shared
@@ -624,23 +731,80 @@ struct ReasoningCount {
     State   st = Lead;
     int64_t tokens = 0;           /* reasoning tokens: the markers the reply wrote, and the body */
     int64_t body = 0;             /* the tokens between the markers, which a budget limits */
+    uint8_t open_pos = 0;
+    uint8_t close_pos = 0;
 
     void start(const ReasoningSpan& s) {
         st = !s.known() ? Done : s.starts_open ? Think : Lead;
         tokens = body = 0;
+        open_pos = close_pos = 0;
     }
     void push(const ReasoningSpan& s, int32_t tok) {
         if (st == Lead) {
-            if (s.open >= 0 && tok == s.open) { st = Think; ++tokens; }
-            else if (s.frame >= 0 && tok == s.frame) {}   /* the header before the opener */
-            else st = Done;
+            if (s.n_open > 1) {
+                if (open_pos == 0 && s.frame >= 0 && tok == s.frame) return;
+                const bool last = (open_pos + 1 == s.n_open);
+                const bool match = (tok == s.open_seq[open_pos]) ||
+                                   (open_pos == 0 && s.open_alt_first >= 0 && tok == s.open_alt_first) ||
+                                   (last && s.open_alt_last >= 0 && tok == s.open_alt_last);
+                if (match) {
+                    ++open_pos;
+                    if (open_pos == s.n_open) {
+                        tokens += s.n_open;
+                        st = Think;
+                    }
+                } else {
+                    open_pos = 0;
+                    st = Done;
+                }
+            } else {
+                if (s.open >= 0 && tok == s.open) { st = Think; ++tokens; }
+                else if (s.frame >= 0 && tok == s.frame) {}   /* the header before the opener */
+                else st = Done;
+            }
         } else if (st == Think) {
             ++tokens;
-            if (tok == s.close) st = Done;
-            else ++body;
+            if (s.n_close > 1) {
+                const bool last = (close_pos + 1 == s.n_close);
+                const bool match = (tok == s.close_seq[close_pos]) ||
+                                   (last && s.close_alt_last >= 0 && tok == s.close_alt_last);
+                if (match) {
+                    ++close_pos;
+                    if (close_pos == s.n_close) {
+                        st = Done;
+                    }
+                } else {
+                    uint8_t next_pos = 0;
+                    for (uint8_t len = close_pos; len >= 1; --len) {
+                        if (s.close_seq[len - 1] != tok) continue;
+                        bool prefix_ok = true;
+                        for (uint8_t j = 0; j + 1 < len; ++j) {
+                            if (s.close_seq[j] != s.close_seq[close_pos - len + 1 + j]) {
+                                prefix_ok = false;
+                                break;
+                            }
+                        }
+                        if (prefix_ok) { next_pos = len; break; }
+                    }
+                    body += (int64_t)(close_pos + 1) - (int64_t)next_pos;
+                    close_pos = next_pos;
+                }
+            } else {
+                if (tok == s.close) st = Done;
+                else ++body;
+            }
         }
     }
+    int32_t next_close(const ReasoningSpan& s) const {
+        if (s.n_close > 1) {
+            const uint8_t k = close_pos < s.n_close ? close_pos : 0;
+            if (k + 1 == s.n_close && s.close_alt_last >= 0) return s.close_alt_last;
+            return s.close_seq[k];
+        }
+        return s.close;
+    }
     bool inside() const { return st == Think; }
+    bool opening() const { return st == Lead && open_pos > 0; }
 };
 
 /* Most alternatives one token's logprobs may carry: OpenAI's top_logprobs bound; larger requests
@@ -689,10 +853,11 @@ struct SamplingParams {
     std::string grammar;             /* GBNF, or "" */
     std::vector<std::string> dry_seq_breakers;
 
-    /* The reasoning block and its body's token limit (-1 = none). At the limit the sampler masks
-     * every position still inside the block to `reasoning.close`, so the answer follows (vLLM's
-     * `thinking_token_budget`). A budget needs a known span; the server refuses one otherwise. */
+    /* Bounds on the reasoning block's body. Before the minimum the close token is suppressed; at
+     * the maximum the sampler masks every position still inside the block to `reasoning.close`.
+     * Bounds need a known span; the server refuses them otherwise. */
     ReasoningSpan reasoning;
+    int32_t       thinking_min_tokens = 0;
     int32_t       thinking_budget = -1;
 
     /* A lazy grammar constrains nothing until a trigger fires. That is the only way to enforce a
@@ -704,6 +869,11 @@ struct SamplingParams {
     struct GrammarTrigger { int type = 0; std::string value; };
     bool                        grammar_lazy = false;
     std::vector<GrammarTrigger> grammar_triggers;
+    /* A lazy grammar does not see the reply while its reasoning block (`reasoning`) is open, so a
+     * trigger word written while thinking (a call quoted in the reasoning) arms nothing, as in
+     * llama.cpp's sampler. Set by the server for a reply format that holds a call opener in an
+     * open block until the block's fate is known (ReplyParser::holds_calls_in_reasoning). */
+    bool                        grammar_after_reasoning = false;
 
     /* Text the grammar has already seen: a chat template's grammar describes the whole assistant
      * turn, generation prompt included, but those bytes are in the prompt rather than in what is
@@ -750,6 +920,8 @@ struct TokenScores {
     std::vector<float>   logits;
 };
 
+struct KVParcel;   /* core/mem/parcel.h */
+
 struct Request {
     uint64_t             id = 0;
     /* The runtime LoRA adapter this request runs with (core/lora/): its slot in the adapter pools,
@@ -757,6 +929,27 @@ struct Request {
      * keys on the uid, so a reload under the same name starts cold. */
     int32_t              lora_slot = -1;
     uint64_t             lora_uid = 0;
+    /* With --control-vector-slots, which slot's directions a projected request
+     * (SamplingParams::use_control_vector) takes (core/cvec.h, CvecSlots::Lease): the first
+     * element of its block in the table, the hash of the block's bytes, which keys its
+     * prefix-cache blocks, and the claim that keeps the block from being written. The scheduler
+     * drops the claim when it closes the request; the salt stays. All zero without slots. */
+    int32_t              cvec_offset = 0;
+    uint64_t             cvec_salt = 0;
+    bool                 cvec_add = false;
+    std::shared_ptr<void> cvec_hold;
+    /* Optional second stacked control-vector slot (applied right after pass 1 on every steered
+     * layer, e.g. project refusal then add style). Only valid with --control-vector-slots. */
+    bool                 cvec_on2 = false;
+    int32_t              cvec_offset2 = 0;
+    bool                 cvec_add2 = false;
+    std::shared_ptr<void> cvec_hold2;
+    /* Per-request reasoning_effort (e.g. "low", "medium", "high") for think_exit_by_effort;
+     * empty falls back to server-global Config::reasoning_effort. */
+    std::string          reasoning_effort;
+    /* True when the request supplied non-empty `tools`; used by CAST to bypass Answer-phase
+     * (phase 4) expert steering while keeping <think>-phase (phase 2/3) steering active. */
+    bool                 has_tools = false;
     std::vector<int32_t> prompt;
     std::vector<int32_t> output;
     SamplingParams       sp;
@@ -793,6 +986,7 @@ struct Request {
      * sequence's own history, not drawn from the head's law. The coupled sampler binds no state to
      * its rows, whatever stale states the head's own draft for the same positions left. */
     bool                 draft_suffix = false;
+    bool                 draft_ngram  = false;
     int32_t              n_accepted = 0;      /* from the previous verify */
 
     /* Whether this request may be speculated on. Written by the engine after every step, read by
@@ -824,6 +1018,15 @@ struct Request {
      * quantum) and writes a checkpoint (Scheduler::plan_chunk), so following requests reuse the
      * whole head. /v1/systemone sets it on the first of several questions over one state. */
     int64_t              checkpoint_at = 0;
+    /* Where this prompt's rendered chat history ends, in prompt tokens: the template's generation
+     * prompt (the assistant prefix, and whatever a template puts before it, such as a reasoning
+     * effort block) follows it. 0 when unknown. The next turn of the conversation renders the same
+     * history and replaces the generation prompt with the reply, so it diverges from this prompt
+     * exactly here. Under --prefix-resume nearest the scheduler snapshots the linear state here
+     * (rounded down to its quantum) in place of the prompt's tail snapshot, which lies past that
+     * point (Scheduler::plan_chunk). Set by the server for a chat request
+     * (oai.cpp chat_history_end). */
+    int64_t              history_end = 0;
 
     /* Non-null: read the raw logits at these ids at the prompt's last position (TokenScores).
      * The request still samples the one token max_tokens allows; the caller discards it. */
@@ -844,6 +1047,22 @@ struct Request {
     /* The client's conversation id (OpenRouter's `session_id`), "" when absent. A label for the
      * prefix cache's session on /sessions and the dashboard; it does not affect serving. */
     std::string          session_label;
+
+    /* Disaggregated prefill (docs/DISAGG.md): a prompt computed by one engine and generated from
+     * by another engine of the same model, the KV crossing in a parcel (core/mem/parcel.h).
+     *
+     * `parcel_out`: this request only prefills. Its prompt is the prefix to hand over, a whole
+     * number of cache entries. Once computed, the request keeps its blocks while the engine copies
+     * them and the state behind them into the parcel (Engine::export_tick), and then finishes
+     * with reason "handoff" and nothing generated: the token its last step samples is dropped,
+     * and no step is issued ahead of it, which would advance the state the parcel must hold.
+     *
+     * `parcel_in`: the first parcel_in->n_tokens tokens of this prompt are in the parcel. The
+     * admission scatters them into this engine's pool and indexes them in its prefix cache, so
+     * the lookup that follows finds a hit ending there. A parcel that cannot be used (another
+     * layout, no room) is ignored and the prompt is computed here. */
+    std::shared_ptr<KVParcel> parcel_out;
+    std::shared_ptr<KVParcel> parcel_in;
 
     std::string          finish_reason;
     void*                sink = nullptr;      /* the server's per-request stream sink */
@@ -869,6 +1088,8 @@ struct Config {
      * element plus a bf16 scale per 64) instead of 16 bits per element, 2.4x fewer bytes over
      * PCIe. The received sum then differs undetectably, hence a named flag, not a heuristic. */
     int   tp_wire_exact = 1;          /* --tp-wire exact|wht6 */
+    int   shard_trunk = 0;            /* --shard-trunk auto|on|off: 0 auto, 1 on, -1 off */
+    int   shard_attn = 0;             /* --shard-attn auto|on|off: 0 auto, 1 on, -1 off */
     /* --tp-attn-split heads|rows: 1 runs a prefill-sized step's attention by rows over the ranks
      * (RadBuildCtx::tp_attn_rows). Not bit-identical to the head split, so heads is the default. */
     int   tp_attn_rows = 0;
@@ -876,6 +1097,11 @@ struct Config {
      * collectives (RadBuildCtx::weight_prefetch_off), for an engine that shares its cards with
      * another server, where the second lane's read costs a queue switch every decode step. */
     bool  weight_prefetch = true;
+    /* off: a prefill step reads its pooled experts in place over the link instead of copying
+     * them into the arena's ring first. Faster when the link is otherwise idle (2026-12-09, 4xR9700:
+     * 12k prefill 2690 tok/s on, 2984-3007 off in two harness runs; mean 1.5k-47k 2700 on, 2871 off);
+     * the copy path overlaps better when the link is busy. */
+    bool  prefill_staging = true;
     /* --row-prefetch: read a host gather's table rows on the mapped tier ahead of or beside its
      * kernel (runtime/rowprefetch.h); CtxDesc::row_prefetch. */
     bool  row_prefetch = true;
@@ -899,28 +1125,37 @@ struct Config {
      * the chunk at N tokens on such a step. See Scheduler::step, docs/GUIDE.md. */
     int64_t busy_prefill_chunk = -1;
     double  prefill_interleave_share = 0.25;   /* --prefill-interleave auto[:SHARE] */
-    /* Whether --prefill-interleave was given. Not given, engine bring-up serves auto:1 (decode-only
-     * steps for as long as a chunk step took) except under --deterministic, in KL mode and for a
-     * generator; the Config default 0 is what a Scheduler built directly (tests) gets. */
+    /* Whether --prefill-interleave was given. Not given, engine bring-up serves auto:0.25
+     * (decode-only steps for a quarter of a chunk step's time) except under --deterministic,
+     * in KL mode and for a generator; the Config default 0 is what a Scheduler built directly
+     * (tests) gets. */
     bool    prefill_interleave_set = false;
-    /* --long-prefill-token-threshold: cap a long prefill's chunk at N tokens while other
-     * requests exist. The effective cap is max(N, token budget / eligible requests), so a lone
-     * prefill still gets the whole budget. 0 (default) is off; this is the vLLM-style throttle
-     * that stops one long prompt from taking every token in a mixed step. */
+    /* Optional cap on a long prefill's chunk at N tokens while other requests exist. The
+     * effective cap is max(N, token budget / eligible requests), so a lone prefill still gets
+     * the whole budget. 0 is off; internal tuning only. */
     int64_t long_prefill_token_threshold = 0;
-    int64_t prefill_interleave = 0;    /* --prefill-interleave: decode-only steps between chunks;
+    int64_t prefill_interleave = 0;    /* decode-only steps between chunks;
                                         * -1 auto (Scheduler::interleave_steps) */
-    /* --mixed-step-target-ms: soft duration target for a mixed prefill/decode step. The scheduler
-     * learns an aggregate prefill-row cap from completed mixed steps; 0 keeps the fixed policy. */
+    /* Optional soft duration target for a mixed prefill/decode step. The scheduler learns an
+     * aggregate prefill-row cap from completed mixed steps; 0 keeps the fixed policy. Internal
+     * tuning only. */
     int64_t mixed_step_target_ms = 0;
-    /* --prefill-room-gate: a fresh prefill starts only when its whole prompt plus one decode
-     * position fits beside every runner. Off (the default) admits the first chunk alone, which
-     * can fill the pool and be preempted back to zero at the first decode step. */
+    /* Optional admission gate: a fresh prefill starts only when its whole prompt plus one
+     * decode position fits beside every runner. Off admits the first chunk alone, which can
+     * fill the pool and be preempted back to zero at the first decode step. Internal tuning. */
     bool prefill_room_gate = false;
     /* --preempt-wait-ms: how long a preempted prefill may wait for the whole-recompute gate
      * before the scheduler evicts cache blocks and preempts a lower-priority running request to
      * make room for it. 0 = fall back on the next step; default 5000 ms. */
     int64_t preempt_wait_ms = 5000;
+    /* Admission order within one request priority. Serving defaults to Throughput, which takes
+     * the request with the least prefill to do first (its prompt less what the prefix cache
+     * holds, a host-tier restore counted at a fraction of a prefill), so cached sessions keep
+     * decoding before cold ones evict them. Latency is arrival order (kept for Scheduler unit
+     * tests). --sched-max-wait-ms bounds every request's wait; the wait restarts on preemption. */
+    enum class SchedPolicy : uint8_t { Latency, Throughput };
+    SchedPolicy sched_policy = SchedPolicy::Throughput;
+    int64_t     sched_max_wait_ms = 120000;
     int64_t max_seqs = 256;
     int64_t max_ctx = 0;               /* 0 = the model's training context */
     /* --rope-scaling: "yarn:FACTOR[:ORIG]" writes YaRN over the checkpoint's own rotary keys (the
@@ -946,19 +1181,27 @@ struct Config {
     /* --gpu-memory-mib: claim this much of every card; 0 uses gpu_headroom_mib. Inverse of
      * headroom: N + headroom = the card, in MiB. Not with --gpu-headroom-mib. */
     int64_t gpu_memory_mib = 0;
-    /* --kv-cache-dtype bf16|i8|fp8. i8 keeps K and V as int8 codes with one f16 scale each per
-     * (token, head) (abi/rad_builder.h); it halves the per-token cost, most of the KV pool at
-     * production context. fp8 is an E4M3 cache, served only where the plugin's probe says so
+    /* --kv-cache-dtype bf16|i8|i6r|i4r|fp8. i8 keeps K and V as int8 codes with one f16 scale each
+     * per (token, head) (abi/rad_builder.h); it halves the per-token cost, most of the KV pool at
+     * production context. i6r/i4r keep them rotated (a signed Hadamard) at 6 or 4 bits with one f16
+     * scale each (abi/rad_kv_i4r.h), 1.5 head_dim + 4 and head_dim + 4 bytes a token and head; only
+     * a plugin that asks for them serves them (rad_kv_cache_dtype_i4r), every other refuses them at
+     * declare. fp8 is an E4M3 cache, served only where the plugin's probe says so
      * (RadArchProbe::kv_fp8_ok: GLM-5.3's latent attention; DeepSeek-V4.1's compressed latent
-     * and index keys, which E4M3 entries hold exactly). i8 and GLM-5.3's fp8 change the model's
-     * output slightly, so the dtype is explicit and bf16 is the default. No "auto": it would
-     * always resolve to bf16 and only add another name. */
+     * and index keys, which E4M3 entries hold exactly). i8, i6r, i4r and GLM-5.3's fp8 change the
+     * model's output slightly, so the dtype is explicit and bf16 is the default. No "auto": it
+     * would always resolve to bf16 and only add another name. */
     std::string kv_cache_dtype = "bf16";
     std::string state_cache_dtype = "f32";   /* --state-cache-dtype: f32 | f16 */
     /* --kv-resident N: tokens of the sparse attention group's context its VRAM ring holds
      * (docs/KV-STREAMING.md). 0 is off; a ring that covers `max_seqs x max_ctx` streams nothing; a
      * ring below kStreamFloorTokens or one decode step's selection is raised to it. */
     int64_t kv_resident = 0;
+    /* --kv-host-tokens N: with --kv-resident, the tokens every sequence together keeps in the
+     * streamed group's host mirror; its block ids, mirror, maps and stage, and the dense-read
+     * floor beside it, are sized for N instead of max_seqs x max_ctx (kvstream_id_blocks). 0 is
+     * that product. Refused below max_ctx plus one step; ignored without --kv-resident. */
+    int64_t kv_host_tokens = 0;
     /* Derived: whether a group streams, set by kvstream_cap_probe before the pool is sized (a
      * streamed group's ceiling is its ring and stage, not its cache); the KV MiB rounding reads it. */
     bool kv_streams = false;
@@ -971,6 +1214,12 @@ struct Config {
      * exact prefetch, a routed expert a routed layer at a time). Off by default because disk
      * paces the step, so an accidental spill makes the server orders of magnitude slower. */
     bool    weights_disk_tier = false;
+
+    /* Copyless-resident experts: every movable expert keeps a host copy (a pool slot) for life,
+     * seeded from the slab at load if resident, so a demotion is a copyless drop -- no D2H. The
+     * planner charges both the slab and the host copy; the mover keeps the pool slot on promotion.
+     * Off by default (the classic overflow pool). --copyless-residents. */
+    bool    copyless_residents = false;
 
     std::string placement = "auto";    /* all_vram | layer_offload | expert_tiered | auto */
     /* --embedding-placement and --ngram-placement as given (see TablePlacement), and their
@@ -1004,6 +1253,11 @@ struct Config {
     int64_t        tower_host_mib  = 0;
     /* The pinned host pool one rank allocates: --host-pool-mib and the tables placed beside it. */
     int64_t host_pool_total_mib() const { return host_pool_mib + embedding_host_mib + tower_host_mib; }
+    /* The encoder tower is replicated across TP ranks and read-only, so rank 0 pins one shared
+     * copy in host memory and ranks 1..tp-1 reuse its device-mapped pointer. */
+    int64_t host_pool_total_mib_for_rank(int rank) const {
+        return host_pool_mib + embedding_host_mib + (rank == 0 ? tower_host_mib : 0);
+    }
     bool    deterministic = false;
     /* --control-vector off|on. Without the flag (`disabled`) no vector is loaded: the program
      * declares no projection op, an off request costs the stock model's launches, and a request
@@ -1012,6 +1266,16 @@ struct Config {
      * default on. The graph is declared once, so this flag is the deployment's only decision about
      * whether the op exists at all; the value names the startup switch. */
     std::string control_vector = "disabled";
+    /* --control-vector was given: without it, --control-vector-slots turns the feature on with
+     * the default off. */
+    bool control_vector_given = false;
+    /* --control-vector-file PATH: load a model's control vector at this exact file, instead
+     * of the one discovery finds for the container (sidecar, model dir, $RADIANCE_HOME/vectors).
+     * An empty value reverts to auto-discovery. A file that does not load is refused at startup. */
+    std::string control_vector_file;
+    /* --control-vector-slots: 0 is the one vector found at startup; N holds N vectors on each
+     * card, uploaded and replaced while serving (core/cvec.h, CvecSlots). */
+    int control_vector_slots = 0;
     /* --control-vector-variant NAME: a second name for this model, listed as MODEL:NAME the way an
      * adapter is, whose requests run with the vector on whatever the default; the model's own name
      * keeps the default. Empty -- the default -- lists nothing, so a deployment that does not pick
@@ -1034,7 +1298,7 @@ struct Config {
      * planes are then a step tall (on Qwen3.8-Flash-Next at a 4096 budget 165 MiB more arena a
      * rank), and the output differs from piece passes at tie level, as a spanned step's at one or
      * two ranks already does. Off (piece): a routed pass a piece. */
-    bool    prefill_span_step = false;
+    bool    prefill_span_step = true;
     /* --prefill-span-min auto|N: the shortest prompt, in tokens, a lone prefill spans for
      * (Scheduler::set_span_min). -1 is auto, which Engine::serve resolves: eight intervals where
      * routed experts are staged from host memory (a spanned step runs at the full plan, which lends
@@ -1052,18 +1316,26 @@ struct Config {
      * the tail snapshot at its own boundary. Output of a cold prompt differs only as another
      * chunking does. */
     bool    prefill_tail_snapshot = true;
-    /* --prefill-span-first on|off: whether a span may start at a prompt's first token (off, the
-     * default: from its second interval on, Scheduler::plan_chunk). On, the first interval is no
+    /* --prefill-tail-64: checkpoint linear state just before a short editable suffix. */
+    bool    prefill_tail_64 = false;
+    /* --prefill-span-first on|off: whether a span may start at a prompt's first token (on, the
+     * default: from its first token; off starts at its second interval, Scheduler::plan_chunk). On, the first interval is no
      * step of its own: its rows read the indexer's selection where the dense pass served them,
      * the same keys below QSA's exactness bound summed in another order, and on routed models the
      * first interval's experts are read once with the span's rows. */
-    bool    prefill_span_first = false;
+    bool    prefill_span_first = true;
     /* Cap on linear-state (or sliding-window) snapshots held at once, for the whole server. The
      * slots are pinned host memory, all allocated at startup and never on the card (spec §7.3).
      * A slot is a sizeable fraction of a gigabyte on a linear-attention model, so raising the cap
      * trades host RAM for retained checkpoints. -1 is `auto`, resolved by the engine when the
      * store is opened (checkpoint_slots_auto in core/mem/prefix.h). */
     int64_t checkpoint_slots = -1;
+    /* --checkpoint-dtype f32|bf16|f16: the precision a snapshot stores an f32 recurrent state in.
+     * f32 (the default) stores it as it is; bf16 and f16 halve a slot's bytes for that state, so
+     * the same pinned memory holds about twice the snapshots, at one rounding of the state per
+     * resume. Only the stored copy changes (KVManager::checkpoint_dtype): the live state keeps its
+     * declared dtype, and a group already narrower (a bf16 conv window) is stored as it is. */
+    std::string checkpoint_dtype = "f32";
     bool    prefix_cache = true;
     /* Engine-internal, not a flag: plan a checkpoint stage on the card (KVManager::ckpt_stage).
      * The engine sets it at startup where the plugin can cut a step at a tail snapshot and
@@ -1103,6 +1375,32 @@ struct Config {
     /* Seconds an unused conversation is kept in any tier (VRAM, host memory, its snapshots). 0
      * keeps everything until the memory is needed. */
     int64_t prefix_cache_ttl = 3600;
+    /* Older expired conversations are discarded as usual; when the last cached conversation would
+     * be discarded by the prefix-cache TTL, the idle model is unloaded gracefully instead (draining
+     * it and saving with --prefix-cache-save), so the next request loads the cache back. Off by
+     * default. Needs --prefix-cache-save and a --prefix-cache-ttl above 0. */
+    bool    prefix_cache_ttl_stop = false;
+    /* A file the host tier and the snapshot store are written to at a graceful stop and read back
+     * from (then unlinked) at the next start, so a restart keeps the cache. Empty is off. Nothing
+     * touches it while the server runs (PrefixCache::save). */
+    std::string prefix_cache_save;
+
+    /* Disaggregated prefill (docs/DISAGG.md): two engines of one model on disjoint cards, one
+     * computing prompts and one generating, the computed prefix crossing in pinned host memory.
+     *
+     * `handoff_pool_mib` makes this engine a prefill end: that much pinned host memory holds the
+     * prefixes on their way out (core/mem/parcel.h). 0 is off.
+     * `prefill_model` makes it a decode end: the fleet model whose engine computes its prompts.
+     * `handoff_min_tokens` is the shortest prefix worth the trip; a shorter prompt is computed
+     * where it is generated.
+     *
+     * Both ends need the host tier's transfer (--prefix-cache-mib): a handoff is the tiers'
+     * gather on one engine and scatter on the other. */
+    int64_t     handoff_pool_mib = 0;
+    int64_t     handoff_p2p_mib = 0;
+    std::string prefill_model;
+    int64_t     handoff_min_tokens = 1024;
+    bool        handoff_mixed_quant = false;
 
     /* The cache always lends; there is no flag. It keeps the blocks in use plus a derived buffer
      * and lends the rest to the expert plane at addresses it already owns (core/mem/kv.h). The
@@ -1157,10 +1455,10 @@ struct Config {
     bool    draft_depth0 = false;
     int     draft_probe = 16;
     int     draft_probe_backoff = 0;
-    /* --draft-hybrid: beside a chain draft head, a sequence whose prompt lookup matches at least
-     * --draft-hybrid-match tokens back verifies the lookup's proposal instead of the head's (the
-     * scheduler's hybrid_). Off by default. */
-    bool    draft_hybrid = false;
+    /* Beside a chain draft head, a sequence whose prompt lookup matches at least
+     * draft_hybrid_match tokens back verifies the lookup's proposal instead of the head's (the
+     * scheduler's hybrid_). On by default; a deployment without a chain head turns it off. */
+    bool    draft_hybrid = true;
     int     draft_hybrid_match = 8;
     /* --dspark-walk: DeepSeek-V4.1's DSpark drafter walks its Markov tables over the whole
      * vocabulary (RadBuildCtx::dspark_walk). Off by default: the walk re-ranks the head's top
@@ -1174,9 +1472,9 @@ struct Config {
     bool        draft_coupling = false;
     /* --draft-verify token|block|traversal: how a coupled draft chain is verified. token (default):
      * each row's maximal coupling (above). block: Block Verification (arXiv 2403.10444,
-     * abi/rad_mtp_block.h), the chain's drafts accepted jointly; the same output law, at least as
+     * abi/rad_spechub.h), the chain's drafts accepted jointly; the same output law, at least as
      * many accepted tokens. block switches --draft-coupling on (the drafting half is shared).
-     * traversal: Traversal Verification (arXiv 2505.12398, abi/rad_mtp_traversal.h) walks the
+     * traversal: Traversal Verification (arXiv 2505.12398, abi/rad_spechub.h) walks the
      * chain from its last draft back to its first; the same output law, never fewer accepted
      * tokens than token-wise, and it needs --draft-coupling on. */
     bool        draft_verify_block = false;
@@ -1196,6 +1494,10 @@ struct Config {
     int         draft_depth_lag = 1;
     int         draft_depth_stat = 0;
     double      draft_depth_stop = 0.85;
+    /* --draft-depth-lawless N: on a coupled block drafter under --draft-depth adaptive, cap the
+     * verified drafts of a row with no law (such as a greedy row) via draft_depth_block_cut.
+     * 0 (default): off (verify all drafts produced by the block). */
+    int         draft_depth_lawless = 0;
     /* --draft-depth-load on|off (core/sched/draft_depth.h): the load-aware depth rule. A step that
      * drafts for draft_depth_load_from sequences or more runs round j only for the rows whose
      * expected accepted drafts pay their verify rows, the kernel tile those rows open and the
@@ -1256,6 +1558,7 @@ struct Config {
     int32_t     calib_layer_hi = 0;
     bool calib() const { return !calib_corpus.empty(); }
     std::string kld_out;                /* --kld-out FILE: the report as JSON, rows beside it */
+    std::string kld_progress;           /* --kld-progress FILE: a line a document as it finishes */
     bool kld() const { return !kld_record.empty() || !kld_ref.empty(); }
 
     /* ---------------- DIAGNOSIS (core/diag/diagnose.h, core/engine_diagnose.cpp) ----------------
@@ -1273,6 +1576,10 @@ struct Config {
     std::string diagnose_corpus;        /* --diagnose-corpus FILE; empty is the built-in one */
     std::string diagnose_baseline;      /* --diagnose-baseline FILE: an earlier diagnose.json to compare outputs with */
     bool diagnose_mode() const { return !diagnose.empty(); }
+    /* --autodiagnose: run automated correctness checks (greedy determinism, op-repeat, op-oracle
+     * vs libref, prefix-cache consistency) on short forward passes and exit (#812). */
+    bool autodiagnose = false;
+    bool autodiagnose_mode() const { return autodiagnose; }
 
     /* --mm-max-patches: the most patches one encoder pass carries, which bounds the largest image
      * (one image is one pass) and sizes the encoder's activations. -1 is `auto`: the default below
@@ -1295,8 +1602,10 @@ struct Config {
     /* --reasoning-effort-map FROM=TO,...: an effort a request sends, replaced before the template
      * sees it. */
     std::map<std::string, std::string> reasoning_effort_map;
-    /* --thinking-token-budget: the chat endpoint's default `thinking_token_budget`, -1 for none. */
+    /* --thinking-token-budget: the chat endpoint's default maximum, -1 for none. */
     int64_t     thinking_token_budget = -1;
+    /* --reasoning-effort-budgets: body-token ranges selected after reasoning-effort-map. */
+    std::map<std::string, ThinkingTokenRange> reasoning_effort_budgets;
     int         port = 8000;
     /* --api-key: the bearer key every request but the probes and the dashboard page must carry.
      * Empty serves without one. */
@@ -1307,6 +1616,10 @@ struct Config {
     /* --allow-host, repeatable: Host names the keyless loopback-only routes accept beside the
      * loopback names themselves, for operators who reach the box by another name. */
     std::vector<std::string> allow_hosts;
+    /* The DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey
+     * switch: the keyless "loopback only" guards stop asking for a loopback socket and a loopback
+     * Host (the foreign-Origin refusal stays). Refused together with an API key. */
+    bool keyless_remote_access = false;
     /* --trusted-proxy, repeatable: CIDRs whose sockets may vouch for the caller behind them
      * through X-Forwarded-For. The vouched address names who the log and audit talk about --
      * it grants nothing: loopback, the Host name and the key stay the guards' whole world. */
@@ -1370,6 +1683,10 @@ struct Config {
      * key -> JSON text (a string arrives still quoted, as the template context wants it). A key
      * the request's own chat_template_kwargs names is the request's. */
     std::map<std::string, std::string> chat_template_kwargs;
+    /* --keep-token, repeatable: control tokens a chat reply keeps as text instead of dropping
+     * them (HuggingFace's skip_special_tokens=False for just these). For a model whose output
+     * format is built from control tokens, e.g. Unlimited-OCR's <td>/<tr> table cells. */
+    std::vector<std::string> keep_tokens;
     /* --reasoning-format auto|none: `auto` returns a reasoning block as reasoning_content, `none`
      * leaves it inline in content for a client that reads it there. */
     std::string reasoning_format = "auto";
@@ -1399,12 +1716,31 @@ struct Config {
                max_source_pixels || image_tokens;
     }
 
+    /* ---------------- FILES IN A CHAT MESSAGE ----------------
+     * See DocOptions (server/documents.h). Off by default: a file part is refused. */
+    bool        documents = false;
+    std::string document_layers = "both";    /* both | image | text */
+    std::string document_text_order = "layout";   /* layout | stream */
+    int64_t     document_max_pages = 100;
+    int64_t     document_max_mib = 50;
+    int32_t     document_page_tokens = 1568;
+    int32_t     document_timeout_s = 60;
+    int64_t     document_cache_mib = 512;
+
     /* An operator-supplied generation_config.json, overriding the search described above. */
     std::string generation_config;
     /* --override-chat-template: a Jinja file replacing the template the container (or checkpoint
      * directory) carries, for chat rendering and for the reply format derived from it (reasoning
      * markers, tool calls). Empty serves the container's. */
     std::string override_chat_template;
+    /* --voice-dir: a speech model's voice library, audio.cpp's layout: `<name>.wav` clips and a
+     * `prompt_text` file of `<name>|<transcript>` lines. A request's `voice` naming one clips the
+     * voice from it (server/audio_gen.cpp). Empty: none. */
+    std::string voice_dir;
+    /* --aligner: the fleet model that aligns this speech model's audio with its input
+     * (RadAudioFormat::align_prompt), asked through the Front when a request sets
+     * `timestamp_granularities` (server/audio_gen.cpp). Empty: such a request is refused. */
+    std::string aligner;
 
     bool    debug_graph = false;
     bool    debug_selection = false;
@@ -1421,8 +1757,13 @@ struct Config {
      * container's profile. */
     std::string expert_profile;
     /* --expert-split LIST: the routed experts a layer each rank holds, in rank order
-     * (RadBuildCtx::expert_split, arch/common/rad_expert_split.h); empty is the even split. */
+     * (RadBuildCtx::expert_split, rad_expert_split.h); empty is the even split. */
     std::string expert_split;
+    /* --per-card-budget on|off: under an uneven --expert-split on cards of different capacity,
+     * `on` sizes each card by its own memory, moving a larger card's surplus to its weights pool
+     * (core/mem/vram_budget.h, VramBudget::per_card); `off` (the default) keeps the smallest card's
+     * budget for every rank. Equal cards are unaffected either way. */
+    std::string per_card_budget = "off";
     /* --weight-sidecar FILE: a container whose entries replace the model container's of the same
      * name and logical shape in another encoding (Engine::open_weight_sidecar); empty is none. */
     std::string weight_sidecar;
@@ -1452,6 +1793,11 @@ struct Config {
      * line" or the supplying environment variable. Absent means default or resolved at startup;
      * the startup report (core/diag/diag.h) prints this beside every value. */
     std::map<std::string, std::string> given;
+
+    /* plugin-options: from the YAML file (docs/GUIDE.md): the server-wide level with this model's
+     * laid over it, unchecked until the plugins are known (plugin/options.h). Empty from the
+     * command-line tools, whose plugins then run on their declared defaults. */
+    PluginOptionSettings plugin_options;
 };
 
 }  /* namespace rad */
@@ -1459,7 +1805,7 @@ struct Config {
 /* Declared here because config.cpp is owned by the engine, and every tool parses the same flags,
  * so `rad-info --model X` and `radiance --model X` agree on what a flag means. */
 namespace rad {
-int  config_parse(int argc, char** argv, Config* c);
+int  config_parse(int argc, char** argv, Config* c, bool dry_run = false);
 void config_usage(const char* argv0);
 
 /* One entry of the option table: the flag with its dashes, the argument's placeholder (null for a
@@ -1469,6 +1815,7 @@ struct ConfigFlag {
     const char* name;
     const char* arg;
     const char* help;
+    const char* alias = nullptr;
 };
 /* The table in order; *n is its length. */
 const ConfigFlag* config_flags(size_t* n);

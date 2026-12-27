@@ -7,6 +7,7 @@
 #include "engine_priv.h"
 #include "device/device.h"
 #include "mm/media.h"
+#include "rank_cards.h"
 
 #include <algorithm>
 
@@ -33,6 +34,45 @@ void Engine::identify_devices(const std::vector<std::string>& names) {
 
 void Engine::print_unsupported_banner() {
     for (const std::string& l : diag::unsupported_banner()) RAD_WARN("%s", l.c_str());
+}
+
+void Engine::pair_ranks_with_links(std::vector<int>* devs) {
+    const int n = cfg_.tp;
+    if (n < 2 || cfg_.expert_split.empty() || (int)devs->size() < n) return;
+    const diag::Facts f = hardware_facts(false);
+    std::vector<RankCard> cards((size_t)n);
+    std::vector<std::string> bdf((size_t)n), link((size_t)n);
+    for (int i = 0; i < n; ++i)
+        for (const diag::CardFacts& c : f.cards) {
+            if (c.device != (*devs)[(size_t)i]) continue;
+            /* The narrowest hop at its rated rate: an idle link parks below it, and the root port
+             * above an on-card switch can be narrower than the card's own link. */
+            RankCard& k = cards[(size_t)i];
+            for (const diag::PciHop& h : c.chain) {
+                const int64_t r = rad_link_rate(h.max_speed, h.max_width);
+                if (r <= 0 || (k.link > 0 && r >= k.link)) continue;
+                k.link = r;
+                link[(size_t)i] = diag::link_text(h.max_speed, h.max_width);
+            }
+            if (!c.gfx.empty() && c.vram_total > 0) k.chip = c.gfx + " " + std::to_string(c.vram_total);
+            bdf[(size_t)i] = c.bdf;
+        }
+    const std::vector<int> order = rad_rank_cards(cfg_.expert_split, cards);
+    std::vector<int> head((size_t)n);
+    std::string value;
+    bool moved = false;
+    for (int i = 0; i < n; ++i) {
+        const int j = order[(size_t)i];
+        moved = moved || j != i;
+        head[(size_t)i] = (*devs)[(size_t)j];
+        value += fmt("%srank %d %s (%s)", i ? ", " : "", i, bdf[(size_t)j].c_str(), link[(size_t)j].c_str());
+    }
+    if (!moved) return;
+    std::copy(head.begin(), head.end(), devs->begin());
+    if (!cfg_.devices.empty()) cfg_.devices = *devs;
+    decide("rank-cards", value,
+           "--expert-split " + cfg_.expert_split + ": the ranks with the most experts take the cards "
+           "with the widest links, so the fewest are streamed over the narrowest");
 }
 
 int Engine::check_configuration(const std::vector<int>& devs) {
@@ -76,6 +116,11 @@ diag::Facts Engine::hardware_facts(bool serving) const {
             c.name = id.name;
             c.device = id.device;
             c.integrated = id.integrated;
+            if (c.integrated) {
+                RadDeviceProps dp{};
+                if (rad_dev_props(id.device, &dp) == RAD_OK && dp.vram_bytes > c.vram_total)
+                    c.vram_total = dp.vram_bytes;
+            }
             for (const auto& r : ranks_)
                 if (r->device == id.device) c.rank = r->index;
             if (c.rank >= 0) c.dma = dev_dma_lane(id.device);
@@ -108,6 +153,12 @@ diag::RunFacts Engine::run_facts(bool failed) const {
         rad_dev_alloc_totals(RAD_MEM_HOST_PINNED, &pinned, &n);
         rad_dev_alloc_totals(RAD_MEM_HOST_MAPPED, &mapped, &n);
         r.pinned_bytes = pinned + mapped;
+        const PinnedNumaStats ns = dev_pinned_numa_stats();
+        r.pinned_numa_target        = ns.target_node;
+        r.pinned_numa_spilled_node  = ns.spilled_node;
+        r.pinned_numa_spilled_bytes = ns.spilled_bytes;
+        r.pinned_mbind_errno        = ns.mbind_errno;
+        r.pinned_numa_bind          = dev_pinned_numa_bind.load(std::memory_order_relaxed);
     }
     /* The most any rank streams from the host, since each step waits for the slowest rank.
      * Excludes host-placed tables (the embedding, read a few rows per step; the towers, once per
@@ -142,6 +193,10 @@ void Engine::print_startup_report(int status) {
     std::vector<diag::ConfigRow> rows = diag::config_rows(cfg_);
     std::vector<diag::Decision> derived;
     diag::merge(&rows, decisions_, &derived);
+    if (cfg_.max_seqs > 0)
+        derived.push_back({ "max-in-flight", std::to_string(max_in_flight()),
+                            fmt("live concurrency cap (ceiling --max-num-seqs %lld)",
+                                (long long)cfg_.max_seqs) });
     const diag::Facts f = hardware_facts(false);
     const diag::RunFacts r = run_facts(status < 0);
     const std::vector<diag::Finding> found = diag::check(f, r);
@@ -177,6 +232,10 @@ std::string Engine::diagnostics_json() const {
     std::vector<diag::ConfigRow> rows = diag::config_rows(cfg_);
     std::vector<diag::Decision> derived;
     diag::merge(&rows, decisions_, &derived);
+    if (cfg_.max_seqs > 0)
+        derived.push_back({ "max-in-flight", std::to_string(max_in_flight()),
+                            fmt("live concurrency cap (ceiling --max-num-seqs %lld)",
+                                (long long)cfg_.max_seqs) });
     diag::Facts f;
     {
         std::lock_guard<std::mutex> lk(diag_mu_);

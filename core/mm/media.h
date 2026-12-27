@@ -15,6 +15,7 @@
  */
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -48,10 +49,10 @@ int decode_image(const uint8_t* data, size_t n, int64_t max_pixels, Frame* out, 
 int decode_image_rgba(const uint8_t* data, size_t n, int64_t max_pixels, FrameRGBA* out,
                       std::string* why);
 
-/* Encodes `px`, [h, w, ch] 8-bit with ch 3 (RGB) or 4 (RGBA), as an image file; `format` is png,
- * jpeg or webp. `quality` 0..100 applies to jpeg and lossy webp (0 or above 100 picks the
- * format's default); png is lossless and webp is lossless at 100. jpeg refuses alpha. Returns
- * RAD_E_UNSUPPORTED, with the reason, for a format this build cannot encode.
+/* Encodes `px`, [h, w, ch] 8-bit with ch 1 (grey), 3 (RGB) or 4 (RGBA), as an image file;
+ * `format` is png, jpeg or webp. `quality` 0..100 applies to jpeg and lossy webp (0 or above 100
+ * picks the format's default); png is lossless and webp is lossless at 100. jpeg refuses alpha.
+ * Returns RAD_E_UNSUPPORTED, with the reason, for a format this build cannot encode.
  *
  * Lossless webp is written by libwebp; FFmpeg's native VP8L decoder refuses some valid
  * libwebp streams ("Invalid data", reproducible with ffmpeg 8.0.1 on a low-colour picture),
@@ -79,6 +80,13 @@ struct Video {
 
 int decode_video(const uint8_t* data, size_t n, SampleFn sample, const void* user,
                  int64_t max_pixels, Video* out, std::string* why);
+
+struct AacTrack;
+/* Decode all CFR frames. If requested, retain the optional supported AAC track for remuxing. */
+int decode_restoration_clip(const uint8_t* data, size_t n, int max_frames, int max_side,
+                            int64_t decoder_pixel_limit, std::vector<Frame>* frames,
+                            int* fps_num, int* fps_den, std::string* why,
+                            std::shared_ptr<AacTrack>* audio = nullptr);
 
 /* The first audio stream as mono float samples at `rate` Hz. Resampled with libswresample at the
  * source's channel layout, then averaged across channels: the plain mean reference loaders

@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_attn_gen.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // Halo attention over a paged prefix and the pass's own rows (attn_prefix_self), the causal dense
 // attention a text encoder's prompt pass needs (attn_dense_h128), cross attention (attn_cross) and
 // the wide-head dense form of an image decoder's mid block (attn_dense_wide).
@@ -641,7 +639,7 @@ static int halo_attn_ps_launch(const void* q, const void* k, const void* k8, con
 {
     constexpr int BQ = NQB * 16;
     // At most total / BQ full blocks plus one partial block per sequence.
-    dim3 grid((max_q + BQ - 1) / BQ + num_seqs, n_head_kv, 1);
+    dim3 grid((unsigned)(((int64_t)max_q + BQ - 1) / BQ + num_seqs), n_head_kv, 1);
     hipLaunchKernelGGL((halo_attn_ps_kernel<HD, GQA, NQB, TILE, I8, PV8>), grid,
                        dim3(NQB * GQA * 32), 0, s,
                        (const uint16_t*)q, (const uint16_t*)k, (const int8_t*)k8, ks,
@@ -652,7 +650,7 @@ static int halo_attn_ps_launch(const void* q, const void* k, const void* k8, con
     return e == hipSuccess ? 0 : -100 - (int)e;
 }
 
-/* head_dim 128 at gqa 1, 2, 4 and 8, and 64 (an audio stream's heads) without a prefix or the int8
+/* head_dim 128 at gqa 1..8, and 64 (an audio stream's heads) without a prefix or the int8
  * and fp8 forms. Null `used`/`bt`/`kvc` means no prefix (the dense form). `max_q` is the total query
  * rows over all sequences and bounds the flat grid. Non-null `k8` selects the int8 Q.K form, gqa 1
  * only. Non-null `vs` selects the fp8 P.V form, gqa 1 and no prefix only. */
@@ -666,6 +664,7 @@ static int halo_attn_ps(const void* q, const void* k, const void* k8, const floa
 {
     if (n_head <= 0 || n_head_kv <= 0 || n_head % n_head_kv) return -2;
     if ((q_ld | k_ld | v_ld | o_ld) & 7) return -3;
+    if (((uintptr_t)q | (uintptr_t)k | (uintptr_t)v | (uintptr_t)kvc) & 15) return -3;
     if (k8 && ((k8_ld & 15) || ((uintptr_t)k8 & 15) || !ks)) return -3;
     if (num_seqs <= 0 || max_q <= 0) return 0;
     const int gqa = n_head / n_head_kv;
@@ -711,7 +710,15 @@ static int halo_attn_ps(const void* q, const void* k, const void* k8, const floa
     switch (gqa) {
         case 1: HALO_PS(1, 16, 64, false);
         case 2: HALO_PS(2, 4, 64, false);
-        case 4: HALO_PS(4, 2, 64, false);
+        case 3:
+            if ((int64_t)max_q >= 2048LL * num_seqs) HALO_PS(3, 4, 64, false);
+            HALO_PS(3, 2, 64, false);
+        case 4:
+            if ((int64_t)max_q >= 2048LL * num_seqs) HALO_PS(4, 4, 64, false);
+            HALO_PS(4, 2, 64, false);
+        case 5: HALO_PS(5, 1, 64, false);
+        case 6: HALO_PS(6, 1, 64, false);
+        case 7: HALO_PS(7, 1, 64, false);
         case 8: HALO_PS(8, 1, 64, false);
         default: return -1;
     }
@@ -751,7 +758,7 @@ extern "C" int halo_rad_attn_prefix_self(const RadArgs* a, RadStream s) {
     if (pv8 && halo_geti_or(a, "gqa", 1) != 1) return HALO_NO(RAD_E_UNSUPPORTED);
     const long long hd = halo_geti_or(a, "head_dim", 0), gqa = halo_geti_or(a, "gqa", 1);
     if (hd != 128 || gqa <= 0) return HALO_NO(RAD_E_SHAPE);
-    if (pre && (kv->rank != 4 || kv->shape[2] != 16 || kv->shape[3] != 2 * hd))
+    if (pre && (kv->rank != 4 || kv->shape[2] != 16 || kv->shape[3] != 2 * hd || !halo_contig(kv)))
         return HALO_NO(RAD_E_SHAPE);
     if (!halo_contig(cu) || (pre && !halo_contig(su)) || cu->rank != 1 || cu->shape[0] < 2)
         return HALO_NO(RAD_E_SHAPE);
@@ -767,8 +774,20 @@ extern "C" int halo_rad_attn_prefix_self(const RadArgs* a, RadStream s) {
     if (hk != hv || ho != nh || hk * gqa != nh || (pre && hk != kv->shape[1]))
         return HALO_NO(RAD_E_SHAPE);
     if (tk < total || tv < total || to < total) return HALO_NO(RAD_E_SHAPE);
-    const long long bt_pitch = !pre ? 0 : bt->rank >= 2 ? bt->shape[1] : halo_numel(bt) / num_seqs;
-    if (pre && bt->rank >= 2 && bt->stride[1] != 1) return HALO_NO(RAD_E_STRIDE);
+    long long bt_pitch = 0;
+    if (pre) {
+        if (bt->rank == 2) {
+            if (bt->shape[0] < num_seqs) return HALO_NO(RAD_E_SHAPE);
+            if (bt->stride[1] != 1 || bt->stride[0] < bt->shape[1]) return HALO_NO(RAD_E_STRIDE);
+            bt_pitch = bt->stride[0];
+        } else if (bt->rank == 1) {
+            if (!halo_contig(bt)) return HALO_NO(RAD_E_STRIDE);
+            if (halo_numel(bt) < num_seqs) return HALO_NO(RAD_E_SHAPE);
+            bt_pitch = halo_numel(bt) / num_seqs;
+        } else {
+            return HALO_NO(RAD_E_SHAPE);
+        }
+    }
     const long long mq = total;
     /* Int8 Q.K form (`qk` "i8"): own-key codes [tokens, kv_heads * head_dim] and scales
      * [tokens, kv_heads], as quant_act_i8g writes them at group head_dim. */
@@ -1059,6 +1078,9 @@ extern "C" int halo_rad_attn_dense_wide(const RadArgs* a, RadStream s) {
     if (hk != nh || hv != nh || ho != nh) return HALO_NO(RAD_E_SHAPE);
     if (tk < total || tv < total || to < total) return HALO_NO(RAD_E_SHAPE);
     if ((q_ld | k_ld | v_ld | o_ld) & 7) return HALO_NO(RAD_E_STRIDE);
+    if (((uintptr_t)q->data | (uintptr_t)k->data | (uintptr_t)v->data | (uintptr_t)o->data) & 15)
+        return HALO_NO(RAD_E_STRIDE);
+    if (nh > 65535) return HALO_NO(RAD_E_SHAPE);
     const int num_seqs = (int)(cu->shape[0] - 1);
     const float scale = (float)halo_getf(a, "scale", 1.0 / std::sqrt((double)hd));
     dim3 grid((unsigned)((total + 15) / 16 + num_seqs), (unsigned)nh);

@@ -307,7 +307,8 @@ static void run_case(const Check& ck, const Case& c, Stats* st) {
             }
         auto reset = [&] {
             for (Opd& o : pr.opd)
-                if (!o.absent && o.n > 0 && (o.role == RAD_OPD_OUT || o.role == RAD_OPD_INOUT))
+                if (!o.absent && o.n > 0 && !o.master.empty() &&
+                    (o.role == RAD_OPD_OUT || o.role == RAD_OPD_INOUT))
                     std::memcpy(o.b.data(), o.master.data(), o.master.size());
             if (!pr.sb.empty()) std::memset(pr.sb.data(), 0, pr.sb.size());
         };
@@ -412,7 +413,8 @@ static bool zero_row_cases(const Check& ck, const std::vector<Case>& cases) {
         bool untouched = true;
         for (const Opd& o : pr.opd)
             untouched = untouched && o.b.guard_hit() == 0 &&
-                        std::memcmp(o.b.data(), o.master.data(), o.master.size()) == 0;
+                        (o.master.empty() ||
+                         std::memcmp(o.b.data(), o.master.data(), o.master.size()) == 0);
         ++checked;
         if (ra != RAD_E_SHAPE || !untouched) {
             ++failed;
@@ -818,6 +820,7 @@ int main(int argc, char** argv) {
              * no alignment (like btrfs), so the gather uses the block size. Only the read differs
              * there, so it runs once. */
             if (lvl == top && !row_ahead_case(lib, at, ck.verbose)) rc = 1;
+            if (lvl == top && !row_lifecycle_case(lib, at, ck.verbose)) rc = 1;
             if (lvl == top) {
                 const char* tmp = std::getenv("TMPDIR");
                 if (!row_gather_case(lib, tmp && *tmp ? tmp : "/tmp", calls, seed, ck.verbose,

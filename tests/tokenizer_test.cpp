@@ -16,6 +16,10 @@
 #include "tokref.h"
 
 #include "rad_internal.h"
+#include "rad_format.h"
+#include "server/bridges.h"
+#include "server/oai.h"
+#include "text/chat.h"
 #include "text/tokenizer_bpe.h"
 #include "text/tokenizer_nfc.h"
 #include "text/token_view.h"
@@ -23,7 +27,9 @@
 #include "sample/gbnf.h"
 #include "llama/src/unicode.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <map>
@@ -595,6 +601,140 @@ TEST(a_text_that_opens_with_bos_gets_no_second_one) {
     CHECK(enc("<|end|>x", true, false) == (std::vector<int32_t>{ 12, 11 }));
 }
 
+/* tools/tekken_to_hf.py's output for a Mistral Tekken model: a `<s> $A` TemplateProcessing and
+ * add_bos_token true in tokenizer_config.json. A completion's plain encode gets BOS exactly once;
+ * a text that already opens with `<s>` (the chat template's own) gets no second one, and an encode
+ * with add_special off gets none. */
+TEST(a_tekken_bos_post_processor_prepends_one_bos_to_a_plain_encode) {
+    std::string tmpl = radtest::tmpdir() + "/tok_tekken_bos.XXXXXX";
+    REQUIRE(mkdtemp(tmpl.data()) != nullptr);
+    const std::string dir = tmpl;
+    static const char* k_tok = R"JSON({
+  "added_tokens": [ {"id": 0, "content": "<unk>", "special": true},
+                    {"id": 1, "content": "<s>", "special": true} ],
+  "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false, "use_regex": false },
+  "decoder": { "type": "ByteLevel", "add_prefix_space": true, "use_regex": true },
+  "model": { "type": "BPE", "ignore_merges": true,
+    "vocab": {"<unk>": 0, "<s>": 1, "a": 2, "b": 3, "ab": 4},
+    "merges": ["a b"] },
+  "post_processor": { "type": "TemplateProcessing",
+    "single": [ { "SpecialToken": { "id": "<s>", "type_id": 0 } },
+                { "Sequence": { "id": "A", "type_id": 0 } } ],
+    "pair": [ { "SpecialToken": { "id": "<s>", "type_id": 0 } },
+              { "Sequence": { "id": "A", "type_id": 0 } },
+              { "Sequence": { "id": "B", "type_id": 1 } } ],
+    "special_tokens": { "<s>": { "id": "<s>", "ids": [1], "tokens": ["<s>"] } } }
+})JSON";
+    static const char* k_cfg = R"JSON({"add_bos_token": true, "add_eos_token": false,
+  "bos_token": "<s>", "eos_token": "</s>"})JSON";
+    auto w = [&](const char* name, const char* body) {
+        FILE* f = std::fopen((dir + "/" + name).c_str(), "wb");
+        REQUIRE(f != nullptr);
+        const bool ok = std::fwrite(body, 1, std::strlen(body), f) == std::strlen(body);
+        std::fclose(f);
+        REQUIRE(ok);
+    };
+    w("tokenizer.json", k_tok);
+    w("tokenizer_config.json", k_cfg);
+    VocabBuild vb;
+    REQUIRE(parse_tokenizer_json((dir + "/tokenizer.json").c_str(), vb, true) >= 0);
+    CHECK(vb.add_bos);
+    CHECK_EQ(vb.bos, 1);
+    auto v = load(std::move(vb));
+    REQUIRE(v != nullptr);
+    Tokenizer t;
+    CHECK_OK(t.init(v));
+    auto enc = [&](const char* s, bool add_special) {
+        std::vector<int32_t> ids;
+        t.encode(s, ids, add_special, /*parse_special=*/true);
+        return ids;
+    };
+    CHECK(enc("ab", true) == (std::vector<int32_t>{ 1, 4 }));
+    CHECK(enc("ab", false) == (std::vector<int32_t>{ 4 }));
+    CHECK(enc("<s>ab", true) == (std::vector<int32_t>{ 1, 4 }));
+    CHECK(enc("<s>ab", false) == (std::vector<int32_t>{ 1, 4 }));
+}
+
+/* Newer transformers dumps wrap the post-processor in a Sequence ([ByteLevel, ...,
+ * TemplateProcessing]); the trailing-special-token rule must fire through the wrapper, and it must
+ * record the id the template appends -- an embedding model pools exactly that token, the one
+ * HuggingFace's encode leaves last. */
+TEST(a_sequence_wrapped_template_processor_states_the_appended_token) {
+    static const char* k_seq = R"JSON({
+  "added_tokens": [ {"id": 5, "content": "</turn>", "special": true} ],
+  "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": true, "use_regex": true },
+  "decoder": { "type": "ByteLevel" },
+  "model": { "type": "BPE",
+    "vocab": {"a": 0, "b": 1, "Ġ": 2, "ab": 3, "Ġa": 4},
+    "merges": ["a b", "Ġ a"] },
+  "post_processor": { "type": "Sequence", "processors": [
+      { "type": "ByteLevel" },
+      { "type": "TemplateProcessing",
+        "single": [ { "Sequence": { "id": "A", "type_id": 0 } },
+                    { "SpecialToken": { "id": "</turn>", "type_id": 0 } } ],
+        "pair":  [ { "Sequence": { "id": "A", "type_id": 0 } },
+                   { "Sequence": { "id": "B", "type_id": 0 } },
+                   { "SpecialToken": { "id": "</turn>", "type_id": 0 } } ] } ] }
+})JSON";
+    VocabBuild vb;
+    REQUIRE(parse_tokenizer_json_buf(k_seq, "test.json", vb, true) >= 0);
+    CHECK(vb.add_eos);
+    CHECK(!vb.add_bos);
+    CHECK_EQ(vb.eos, 5);
+    CHECK_EQ(vb.bos, -1);
+    auto v = load(std::move(vb));
+    REQUIRE(v != nullptr);
+    Tokenizer t;
+    CHECK_OK(t.init(v));
+    std::vector<int32_t> ids;
+    t.encode("a", ids, true, true);
+    REQUIRE(!ids.empty());
+    CHECK_EQ(ids.back(), 5);
+}
+
+/* The post-processor's own token is what HuggingFace's encode appends, so where the config names
+ * a different eos (Qwen3's post-processor ends on <|endoftext|>; tokenizer_config.json names
+ * <|im_end|> as eos_token) the post-processor's id stays. The config supplies the token only where
+ * the post-processor said nothing. */
+TEST(the_post_processor_eos_can_override_the_config_name_for_qwen3_embeddings) {
+    std::string tmpl = radtest::tmpdir() + "/tok_pp_cfg.XXXXXX";
+    REQUIRE(mkdtemp(tmpl.data()) != nullptr);
+    const std::string dir = tmpl;
+    static const char* k_seq = R"JSON({
+  "added_tokens": [ {"id": 5, "content": "<|endoftext|>", "special": true} ],
+  "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": true, "use_regex": true },
+  "decoder": { "type": "ByteLevel" },
+  "model": { "type": "BPE",
+    "vocab": {"a": 0, "b": 1, "Ġ": 2, "ab": 3, "Ġa": 4, "<|im_end|>": 6},
+    "merges": ["a b", "Ġ a"] },
+  "post_processor": { "type": "Sequence", "processors": [
+      { "type": "ByteLevel" },
+      { "type": "TemplateProcessing",
+        "single": [ { "Sequence": { "id": "A", "type_id": 0 } },
+                    { "SpecialToken": { "id": "<|endoftext|>", "type_id": 0 } } ] } ] }
+})JSON";
+    static const char* k_cfg = R"JSON({"add_bos_token": false, "eos_token": "<|im_end|>"})JSON";
+    auto w = [&](const char* name, const char* body) {
+        FILE* f = std::fopen((dir + "/" + name).c_str(), "wb");
+        REQUIRE(f != nullptr);
+        const bool ok = std::fwrite(body, 1, std::strlen(body), f) == std::strlen(body);
+        std::fclose(f);
+        REQUIRE(ok);
+    };
+    w("tokenizer.json", k_seq);
+    w("tokenizer_config.json", k_cfg);
+    VocabBuild vb;
+    REQUIRE(parse_tokenizer_json((dir + "/tokenizer.json").c_str(), vb) >= 0);
+    CHECK_EQ(vb.eos, 6);
+    CHECK_EQ(vb.eot, 6);
+    CHECK(!vb.add_eos);
+    REQUIRE(parse_tokenizer_json((dir + "/tokenizer.json").c_str(), vb, true) >= 0);
+    CHECK(vb.add_eos);
+    CHECK(!vb.add_bos);
+    CHECK_EQ(vb.eos, 5);   /* <|endoftext|>, not the config's <|im_end|> (id 6) */
+    CHECK_EQ(vb.eot, 6);
+}
+
 /* Special tokens are claimed longest first, not leftmost: "bcde" beats "ab" in "abcde" even
  * though "ab" starts earlier, and "<|im_start|>" is never cut by its prefix "<|im". */
 TEST(special_tokens_are_claimed_by_priority) {
@@ -1049,6 +1189,1261 @@ TEST(an_added_whitespace_run_decodes_to_spaces_as_huggingface_does) {
     TokenView tv;
     CHECK_OK(tv.init(v));
     CHECK_EQ(tv.token_piece(3), std::string("  "));
+}
+
+/* ERNIE-5.5's digit-grouping pre-tokenizer translates its three `\G`/`\A`/`\z` Split patterns into
+ * RAD_PRE_DIGITS flags 2..4 while keeping general `\G` refused; roundtrips through
+ * vocab_serialize/vocab_deserialize cleanly. */
+TEST(ernie55_digit_grouping_splits_and_roundtrips_through_vocab_serialize) {
+    /* Arbitrary \G Split patterns outside ERNIE-5.5's known patterns are still refused. */
+    VocabBuild rej;
+    const char* bad_js = R"JSON({
+      "pre_tokenizer": { "type": "Split", "pattern": { "Regex": "\\G\\d{3}" },
+                         "behavior": "Isolated", "invert": false },
+      "model": { "type": "BPE", "vocab": { "0": 0 }, "merges": [] }
+    })JSON";
+    CHECK_EQ(parse_tokenizer_json_buf(bad_js, "bad_g.json", rej), RAD_E_UNSUPPORTED);
+
+    /* Construct a BPE+ByteLevel vocab whose rank-0 cross-boundary merges only fire if a digit
+     * split boundary is missed, while lower-rank merges assemble 1..3-digit tokens. Non-ASCII
+     * Arabic-Indic digits (0xD9 0xA1..0xA4 -> ByteLevel U+00D9 U+00A1..A4) and superscript '²'
+     * (0xC2 0xB2 -> U+00C2 U+00B2) use GPT-2 byte-level token spellings in vocab/merges. */
+    const std::string base_js = R"JSON({
+      "pre_tokenizer": {
+        "type": "Sequence",
+        "pretokenizers": [
+          { "type": "Digits", "individual_digits": false },
+          { "type": "Split", "pattern": { "Regex": "\\p{Nd}{1,510}(?=(?>\\p{Nd}{510})*(?:\\P{Nd}|$))|\\G\\p{Nd}{510}" },
+            "behavior": "Isolated", "invert": false },
+          { "type": "Split", "pattern": { "Regex": "\\A\\p{Nd}{1,2}(?=\\p{Nd}{3}+\\z)" },
+            "behavior": "Isolated", "invert": false },
+          { "type": "Split", "pattern": { "Regex": "\\A\\p{Nd}{3}|\\G\\p{Nd}{3}" },
+            "behavior": "Isolated", "invert": false },
+          { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false }
+        ]
+      },
+      "decoder": { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false },
+      "model": { "type": "BPE", "vocab": {
+        "0":0,"1":1,"2":2,"3":3,"4":4,"5":5,"6":6,"7":7,"8":8,"9":9,"a":10,
+        "12":11,"34":12,"23":13,"45":14,"56":15,"67":16,"78":17,"89":18,"90":19,"09":20,
+        "123":21,"234":22,"345":23,"456":24,"567":25,"678":26,"789":27,"11":28,"111":29,
+        "\u00c2":30,"\u00b2":31,"\u00c2\u00b2":32,
+        "\u00d9":33,"\u00a1":34,"\u00a2":35,"\u00a3":36,"\u00a4":37,
+        "\u00d9\u00a1":38,"\u00d9\u00a2":39,"\u00d9\u00a3":40,"\u00d9\u00a4":41,
+        "\u00d9\u00a2\u00d9\u00a3":42,"\u00d9\u00a2\u00d9\u00a3\u00d9\u00a4":43,
+        "\u00c2\u00b21":44
+      }, "merges": [
+        "\u00c2 \u00b2", "\u00d9 \u00a1", "\u00d9 \u00a2", "\u00d9 \u00a3", "\u00d9 \u00a4",
+        "\u00c2\u00b2 1",
+        "1 2", "2 3", "12 3", "23 4", "3 4", "34 5", "4 5", "45 6", "5 6", "56 7", "6 7", "67 8",
+        "7 8", "78 9", "8 9", "9 0", "0 9", "1 1", "11 1",
+        "\u00d9\u00a2 \u00d9\u00a3", "\u00d9\u00a2\u00d9\u00a3 \u00d9\u00a4"
+      ] }
+    })JSON";
+    VocabBuild raw_vb;
+    REQUIRE_EQ(parse_tokenizer_json_buf(base_js.c_str(), "ernie_test.json", raw_vb), RAD_OK);
+    /* Verify the translated step flags in VocabBuild. */
+    REQUIRE_EQ(raw_vb.steps.size(), (size_t)6);
+    CHECK_EQ(raw_vb.steps[0].kind, (uint32_t)RAD_PRE_DIGITS);
+    CHECK_EQ(raw_vb.steps[0].flags, (uint32_t)0);
+    CHECK_EQ(raw_vb.steps[1].kind, (uint32_t)RAD_PRE_DIGITS);
+    CHECK_EQ(raw_vb.steps[1].flags, (uint32_t)2);
+    CHECK_EQ(raw_vb.steps[1].iarg, (int64_t)510);
+    CHECK_EQ(raw_vb.steps[2].kind, (uint32_t)RAD_PRE_DIGITS);
+    CHECK_EQ(raw_vb.steps[2].flags, (uint32_t)3);
+    CHECK_EQ(raw_vb.steps[2].iarg, (int64_t)3);
+    CHECK_EQ(raw_vb.steps[3].kind, (uint32_t)RAD_PRE_DIGITS);
+    CHECK_EQ(raw_vb.steps[3].flags, (uint32_t)4);
+    CHECK_EQ(raw_vb.steps[3].iarg, (int64_t)3);
+
+    /* Roundtrip VocabBuild through vocab_serialize / vocab_deserialize before running tests. */
+    struct MemSink : StringSink {
+        std::string blob{ '\0' };
+        rad_stroff intern(std::string_view s) override {
+            if (s.empty()) return 0;
+            const rad_stroff at = blob.size();
+            blob.append(s);
+            blob.push_back('\0');
+            return at;
+        }
+    };
+    MemSink sink1, sink2;
+    std::vector<uint8_t> sec;
+    const uint64_t str_off = sizeof(RadFileHeader);
+    REQUIRE_EQ(vocab_serialize(raw_vb, sink1, 0, sec), RAD_OK);
+    const uint64_t sec_off = (str_off + sink1.blob.size() + 7) & ~(uint64_t)7;
+    sec.clear();
+    REQUIRE_EQ(vocab_serialize(raw_vb, sink2, sec_off, sec), RAD_OK);
+    std::vector<uint8_t> file(sec_off + sec.size(), 0);
+    auto* fh = reinterpret_cast<RadFileHeader*>(file.data());
+    fh->magic = RAD_MAGIC;
+    fh->version = RAD_FORMAT_VER;
+    fh->str_off = str_off;
+    fh->str_bytes = sink2.blob.size();
+    fh->vocab_off = sec_off;
+    fh->vocab_bytes = sec.size();
+    std::memcpy(file.data() + str_off, sink2.blob.data(), sink2.blob.size());
+    std::memcpy(file.data() + sec_off, sec.data(), sec.size());
+    VocabBuild rt_vb;
+    REQUIRE_EQ(vocab_deserialize(file.data(), file.size(),
+                                 reinterpret_cast<const RadVocabHeader*>(file.data() + sec_off),
+                                 rt_vb),
+               RAD_OK);
+
+    auto v = load(std::move(rt_vb));
+    REQUIRE(v != nullptr);
+    Tokenizer t;
+    CHECK_OK(t.init(v));
+    t.set_segment_cache(false);
+
+    auto enc = [&](const std::string& s) {
+        std::vector<int32_t> ids;
+        CHECK_OK(t.encode(s, ids, false, false));
+        std::vector<std::string> pieces;
+        for (int32_t id : ids) pieces.push_back(t.piece(id, false));
+        return pieces;
+    };
+    CHECK(enc("7") == std::vector<std::string>({ "7" }));
+    CHECK(enc("12") == std::vector<std::string>({ "12" }));
+    CHECK(enc("123") == std::vector<std::string>({ "123" }));
+    CHECK(enc("1234") == std::vector<std::string>({ "1", "234" }));
+    CHECK(enc("12345") == std::vector<std::string>({ "12", "345" }));
+    CHECK(enc("123456") == std::vector<std::string>({ "123", "456" }));
+    CHECK(enc("1234567") == std::vector<std::string>({ "1", "234", "567" }));
+    CHECK(enc("12345678") == std::vector<std::string>({ "12", "345", "678" }));
+    CHECK(enc("123456789") == std::vector<std::string>({ "123", "456", "789" }));
+    /* Non-Nd number '²' (gc No) stays separate from \p{Nd} digits. */
+    CHECK(enc("\xc2\xb2" "1234a") == std::vector<std::string>({ "\xc2\xb2", "1", "234", "a" }));
+    /* Non-ASCII \p{Nd} Arabic-Indic digits ١٢٣٤ (U+0661..0664) split as ["١", "٢٣٤"]. */
+    CHECK(enc("\xd9\xa1\xd9\xa2\xd9\xa3\xd9\xa4") ==
+          std::vector<std::string>({ "\xd9\xa1", "\xd9\xa2\xd9\xa3\xd9\xa4" }));
+
+    /* > 510 digits: 511 digits = "9" + 510 * '1' -> "9" + 170 * "111". */
+    std::string d511 = "9" + std::string(510, '1');
+    std::vector<std::string> exp511 = { "9" };
+    for (int i = 0; i < 170; ++i) exp511.push_back("111");
+    CHECK(enc(d511) == exp511);
+
+    /* Directly exercise RAD_PRE_DIGITS flags=2 alone with a smaller chunk size (group=4) to ensure
+     * 510-style grouping splits inside long digit runs regardless of step 3..4. */
+    VocabBuild vb_grp4;
+    vb_grp4.kind = RAD_TOK_BPE;
+    vb_grp4.tokens = { "0", "1", "2", "3", "4", "01", "12", "23", "34" };
+    vb_grp4.merges = { { 0, 1 }, { 1, 2 }, { 2, 3 }, { 3, 4 } };
+    VocabStep g4; g4.kind = RAD_PRE_DIGITS; g4.flags = 2; g4.iarg = 4;
+    vb_grp4.steps.push_back(g4);
+    auto vg4 = load(std::move(vb_grp4));
+    REQUIRE(vg4 != nullptr);
+    Tokenizer tg4;
+    CHECK_OK(tg4.init(vg4));
+    std::vector<int32_t> g4_ids;
+    /* "01234": remainder 1 ("0") + chunk 4 ("1234"), so "0 1" cannot merge -> [0, 6 ("12"), 8 ("34")]. */
+    CHECK_OK(tg4.encode("01234", g4_ids, false, false));
+    CHECK(g4_ids == std::vector<int32_t>({ 0, 6, 8 }));
+}
+
+TEST(detokenize_preserved_controls_and_unclosed_reasoning_stop_deferral) {
+    /* Preserved control tokens render even when render_special is false, while other controls stay
+     * suppressed. */
+    VocabBuild vb;
+    vb.kind = RAD_TOK_BPE;
+    vb.tokens = { "hi", "<|im_start|>", "<|im_end|>", "a ", "Q:", " b", "</think>", " tail" };
+    vb.types = { RAD_TT_NORMAL, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_NORMAL,
+                 RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL };
+    auto v = load(std::move(vb));
+    REQUIRE(v != nullptr);
+
+    {
+        Detokenizer d(v, {}, /*render_special=*/false, /*preserved=*/{ "<|im_start|>" });
+        CHECK_EQ(d.push(1), std::string("<|im_start|>"));
+        CHECK_EQ(d.push(0), std::string("hi"));
+        CHECK_EQ(d.push(2), std::string(""));
+        CHECK_EQ(d.flush(), std::string(""));
+    }
+
+    /* Stop string "Q:" inside unclosed reasoning never fires; flush emits everything. */
+    {
+        Detokenizer d(v, { "Q:" });
+        d.defer_stops_until("</think>");
+        std::string out;
+        for (int32_t id : { 3, 4, 5 }) out += d.push(id);
+        CHECK(!d.stopped());
+        out += d.flush();
+        CHECK(!d.stopped());
+        CHECK_EQ(out, std::string("a Q: b"));
+    }
+
+    /* Stop string "Q:" immediately after "</think>" fires right after "</think>". */
+    {
+        Detokenizer d(v, { "Q:" });
+        d.defer_stops_until("</think>");
+        std::string out;
+        for (int32_t id : { 3, 4, 5, 6, 4, 7 }) {
+            out += d.push(id);
+            if (d.stopped()) break;
+        }
+        CHECK(d.stopped());
+        out += d.flush();
+        CHECK_EQ(out, std::string("a Q: b</think>"));
+    }
+}
+
+TEST(vocab_load_refuses_invalid_digits_step_and_textless_vocab_loads) {
+    for (const auto& bad : { std::pair<uint32_t, int64_t>{ 5, 3 },
+                             std::pair<uint32_t, int64_t>{ 2, 0 },
+                             std::pair<uint32_t, int64_t>{ 3, -1 } }) {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_BPE;
+        vb.tokens = { "0", "1" };
+        VocabStep st;
+        st.kind = RAD_PRE_DIGITS;
+        st.flags = bad.first;
+        st.iarg = bad.second;
+        vb.steps.push_back(st);
+        Vocab v;
+        CHECK_EQ(v.load(std::move(vb)), RAD_E_UNSUPPORTED);
+    }
+
+    VocabBuild tl;
+    vocab_textless(tl);
+    auto v = load(std::move(tl));
+    REQUIRE(v != nullptr);
+    Tokenizer tok;
+    CHECK_OK(tok.init(v));
+    CHECK(meta_textless("none"));
+    CHECK(!meta_textless("text"));
+    CHECK(!meta_textless(nullptr));
+}
+
+/* ================================================================== the digit-groups3 step */
+
+/* Raon-1's pre-tokenizer pattern, byte for byte as its tokenizer.json spells it (the CJK
+ * ranges are literal characters once the JSON is decoded), and the split its step runs: the
+ * pattern without the digit alternative. */
+constexpr std::string_view kRaonPrePattern =
+    " ?[一-龥぀-ゟ゠-ヿ]+| ?(?:(?:(?![一-龥぀-ゟ゠-ヿ])\\p{L})\\p{M}*)+(?: (?:(?:(?![一-龥぀-ゟ゠-ヿ])\\p{L})\\p{M}*)+)*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+constexpr std::string_view kRaonPrePatternSplit =
+    " ?[一-龥぀-ゟ゠-ヿ]+| ?(?:(?:(?![一-龥぀-ゟ゠-ヿ])\\p{L})\\p{M}*)+(?: (?:(?:(?![一-龥぀-ゟ゠-ヿ])\\p{L})\\p{M}*)+)*| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+/* tiktoken's llama-3 regex, verbatim, unstripped: its digit alternative carries the lookahead
+ * HF's converter strips to the plain \p{N}{1,3} (k_llama3). */
+constexpr std::string_view kLlama3Unstripped =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+constexpr std::string_view kLlama3UnstrippedSplit =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+/* The other spellings of the digit-groups3 rule, as one alternative of the GPT-2 pattern: the
+ * negative form and the GLM-family \D-anchored variant. Both lookarounds are wider than one
+ * codepoint, so a pattern carrying one is refused as a plain Split. */
+constexpr std::string_view kGpt2NegativeDigits =
+    "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+|(?!(?:[0-9]{3})+(?![0-9]))[0-9]+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)";
+constexpr std::string_view kGlmAnchoredDigits =
+    "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+|(?=(?:\\d{3})*\\D)\\d+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)";
+
+/* Escape a pattern for a JSON string: a pre-tokenizer pattern carries backslashes and no
+ * control characters or quotes, so only the backslash doubles. */
+std::string json_escape(const std::string& s) {
+    std::string o;
+    for (char c : s) {
+        if (c == '\\' || c == '"') o += '\\';
+        o += c;
+    }
+    return o;
+}
+
+/* A tokenizer.json whose Split carries `pattern`: an NFC normalizer, the Split and a ByteLevel
+ * pre-tokenizer, a ByteLevel decoder, a two-token BPE -- the shape Raon-1's file has. */
+std::string split_pre_json(const std::string& pattern) {
+    return std::string(R"({"version":"1.0","normalizer":{"type":"NFC"},"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":")"
+        + json_escape(pattern)
+        + R"("},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]},"decoder":{"type":"ByteLevel"},"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}})"
+    );
+}
+
+/* The digit-groups3 step, as rad-convert emits it: the Split without its digit alternative. */
+VocabStep digit_groups3_step(const std::string& pattern = std::string(kRaonPrePatternSplit)) {
+    VocabStep s;
+    s.kind = RAD_PRE_DIGIT_GROUPS3;
+    s.arg0 = pattern;
+    return s;
+}
+
+/* A Split that carries the digit-groups3 alternative by shape parses to the step, and the step
+ * carries the remaining alternatives: the Raon pattern takes it, and so does the same rule in a
+ * pattern that is not Raon's. */
+TEST(a_split_with_the_digit_groups3_alternative_parses_to_the_step) {
+    {
+        VocabBuild vb;
+        CHECK_EQ(parse_tokenizer_json_buf(split_pre_json(std::string(kRaonPrePattern)),
+                                          "test.json", vb),
+                 RAD_OK);
+        CHECK_EQ(vb.steps.size(), (size_t)4);
+        CHECK_EQ(vb.steps[0].kind, (uint32_t)RAD_NORM_NFC);
+        CHECK_EQ(vb.steps[1].kind, (uint32_t)RAD_PRE_DIGIT_GROUPS3);
+        CHECK(vb.steps[1].arg0 == kRaonPrePatternSplit);
+        CHECK_EQ(vb.steps[1].flags, (uint32_t)0);
+        CHECK_EQ(vb.steps[1].iarg, (int64_t)0);
+        CHECK_EQ(vb.steps[2].kind, (uint32_t)RAD_PRE_BYTELEVEL);
+        CHECK_EQ(vb.steps[3].kind, (uint32_t)RAD_DEC_BYTELEVEL);
+    }
+    {   /* The same rule in another pattern: tiktoken's llama-3 regex, unstripped. */
+        VocabBuild vb;
+        CHECK_EQ(parse_tokenizer_json_buf(split_pre_json(std::string(kLlama3Unstripped)),
+                                          "test.json", vb),
+                 RAD_OK);
+        CHECK_EQ(vb.steps[1].kind, (uint32_t)RAD_PRE_DIGIT_GROUPS3);
+        CHECK(vb.steps[1].arg0 == kLlama3UnstrippedSplit);
+    }
+    {   /* The GPT-2-family negative spelling of the rule: not the accepted shape, so the
+         * pattern keeps the plain Split and the compiler's refusal, rather than an
+         * approximation. */
+        VocabBuild vb;
+        CHECK_EQ(parse_tokenizer_json_buf(split_pre_json(std::string(kGpt2NegativeDigits)), "test.json", vb),
+                 RAD_E_UNSUPPORTED);
+    }
+    {   /* ... and the GLM-family \D-anchored variant, refused the same way. */
+        VocabBuild vb;
+        CHECK_EQ(parse_tokenizer_json_buf(split_pre_json(std::string(kGlmAnchoredDigits)), "test.json", vb),
+                 RAD_E_UNSUPPORTED);
+    }
+    {   /* The stripped rule, plain \p{N}{1,3}: a different shape, an ordinary pattern and an
+         * ordinary Split, as before. */
+        VocabBuild vb;
+        CHECK_EQ(parse_tokenizer_json_buf(split_pre_json(k_llama3), "test.json", vb), RAD_OK);
+        CHECK_EQ(vb.steps[1].kind, (uint32_t)RAD_PRE_SPLIT);
+        CHECK(vb.steps[1].arg0 == k_llama3);
+    }
+    {   /* The Raon pattern as an ordinary Split step: refused at load, the wide lookahead
+         * outside the dialect. */
+        VocabBuild vb = trained();
+        vb.steps = { split_step(std::string(kRaonPrePattern).c_str()), bytelevel_step() };
+        auto v = load(std::move(vb));
+        CHECK(v == nullptr);
+    }
+    {   /* A loaded .rad whose step's arg0 still carries the full pattern (as a pre-rework
+         * container wrote it) does not load: the digit alternative's lookahead is what the
+         * step's split must not carry. */
+        VocabBuild vb = trained();
+        vb.steps = { digit_groups3_step(std::string(kRaonPrePattern)), bytelevel_step() };
+        auto v = load(std::move(vb));
+        CHECK(v == nullptr);
+    }
+}
+
+/* Mistral Tekken v15 (tekken.json `config.pattern`, as tools/tekken_to_hf.py writes it): the rule
+ * is followed by a `\p{N}{1,2}` that can never match, since the rule matches at every digit. It
+ * is dropped with the rule, so the step's split has no alternative that matches a digit; kept, it
+ * took "123" as "12" "3". A digit-run alternative before the rule, or of the other class, is not
+ * dead and stays. */
+constexpr std::string_view kTekkenV15Pattern =
+    "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+constexpr std::string_view kTekkenV15Split =
+    "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+TEST(a_dead_digit_run_after_the_digit_groups3_rule_is_dropped_with_it) {
+    {
+        VocabBuild vb;
+        CHECK_EQ(parse_tokenizer_json_buf(split_pre_json(std::string(kTekkenV15Pattern)),
+                                          "test.json", vb),
+                 RAD_OK);
+        CHECK_EQ(vb.steps[1].kind, (uint32_t)RAD_PRE_DIGIT_GROUPS3);
+        CHECK(vb.steps[1].arg0 == kTekkenV15Split);
+    }
+    {   /* Every spelling of a run of the rule's class after it is dead. */
+        for (const char* dead : { "\\p{N}", "\\p{N}+", "\\p{N}{2}", "\\p{N}{1,2}", "\\p{N}{1,}" }) {
+            VocabBuild vb;
+            const std::string pat = std::string("\\p{L}+|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|") +
+                                    dead + "|\\s+";
+            CHECK_EQ(parse_tokenizer_json_buf(split_pre_json(pat), "test.json", vb), RAD_OK);
+            CHECK(vb.steps[1].arg0 == "\\p{L}+|\\s+");
+        }
+    }
+    {   /* Not dead: zero repetitions allowed, another class, or before the rule. */
+        for (const char* live : { "\\p{N}*", "\\p{N}{0,2}", "\\d{1,2}", "\\p{N}{1,2}x" }) {
+            VocabBuild vb;
+            const std::string pat = std::string("\\p{L}+|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|") +
+                                    live + "|\\s+";
+            const int rc = parse_tokenizer_json_buf(split_pre_json(pat), "test.json", vb);
+            if (rc == RAD_OK) CHECK(vb.steps[1].arg0 == std::string("\\p{L}+|") + live + "|\\s+");
+        }
+        VocabBuild vb;
+        CHECK_EQ(parse_tokenizer_json_buf(
+                     split_pre_json("\\p{N}{1,2}|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\s+"),
+                     "test.json", vb),
+                 RAD_OK);
+        CHECK(vb.steps[1].arg0 == "\\p{N}{1,2}|\\s+");
+    }
+}
+
+/* Raon's digit runs through the step: a run of N digits takes a first group of N mod 3 (3 when
+ * divisible), then groups of three -- the runs grouped from the right, what the digit
+ * alternative says under leftmost-first. A whole pre-token in the vocab is emitted whole
+ * (ignore_merges), so the grouping shows in the ids: a flat or wrong cut would fall back to
+ * the single digits. */
+TEST(raon_digit_runs_are_grouped_in_threes_from_the_right) {
+    VocabBuild vb;
+    vb.kind = RAD_TOK_BPE;
+    vb.ignore_merges = true;
+    const char* toks[] = { "1", "2", "3", "4", "5", "6", "7",
+                           "12", "123", "234", "345", "456", "567" };
+    for (const char* t : toks) vb.tokens.push_back(t);
+    vb.types.assign(vb.tokens.size(), (uint8_t)RAD_TT_NORMAL);
+    vb.steps = { digit_groups3_step() };
+    auto v = load(std::move(vb));
+    REQUIRE(v != nullptr);
+    Tokenizer t;
+    CHECK_OK(t.init(v));
+    CHECK(encode_new(t, "1234567") == (std::vector<int32_t>{ 0, 9, 12 }));   /* 1|234|567 */
+    CHECK(encode_new(t, "12345")   == (std::vector<int32_t>{ 7, 10 }));      /* 12|345  */
+    CHECK(encode_new(t, "123456")  == (std::vector<int32_t>{ 8, 11 }));      /* 123|456 */
+    CHECK(encode_new(t, "1234")    == (std::vector<int32_t>{ 0, 9 }));       /* 1|234   */
+    CHECK(encode_new(t, "7")       == (std::vector<int32_t>{ 6 }));          /* 7       */
+}
+
+/* The rule in a pattern that is not Raon's: tiktoken's llama-3 regex, unstripped. The step
+ * runs the remaining alternatives as an ordinary split, and a digit run tokenizes the way the
+ * Raon step tokenizes it: the same ids, run for run. */
+TEST(the_digit_groups3_rule_runs_in_a_pattern_that_is_not_raons) {
+    /* REQUIRE's bare return would clash with a lambda that returns a value, so the lambda
+     * reports and returns null, and the case checks. */
+    auto vocab = [](const std::string& split_pat) -> std::shared_ptr<const Vocab> {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_BPE;
+        vb.ignore_merges = true;
+        const char* toks[] = { "1", "2", "3", "4", "5", "6", "7",
+                               "12", "123", "234", "345", "456", "567" };
+        for (const char* t : toks) vb.tokens.push_back(t);
+        vb.types.assign(vb.tokens.size(), (uint8_t)RAD_TT_NORMAL);
+        vb.steps = { digit_groups3_step(split_pat) };
+        auto v = load(std::move(vb));
+        if (!v) { ::radtest::fail(__FILE__, __LINE__, "the digit-groups3 vocab does not load"); return nullptr; }
+        return v;
+    };
+    auto vr = vocab(std::string(kRaonPrePatternSplit));
+    auto vl = vocab(std::string(kLlama3UnstrippedSplit));
+    REQUIRE(vr != nullptr && vl != nullptr);
+    Tokenizer tr, tl;
+    CHECK_OK(tr.init(vr));
+    CHECK_OK(tl.init(vl));
+    /* Every remainder of N mod 3 and both run lengths: the two splits agree, run for run. */
+    for (const char* run : { "1234567", "12345", "123456", "1234", "4567", "234567", "7" })
+        CHECK(encode_new(tr, run) == encode_new(tl, run));
+    CHECK(encode_new(tr, "1234567") == (std::vector<int32_t>{ 0, 9, 12 }));   /* 1|234|567 */
+    CHECK(encode_new(tl, "1234567") == (std::vector<int32_t>{ 0, 9, 12 }));
+    CHECK(encode_new(tl, "12345")   == (std::vector<int32_t>{ 7, 10 }));      /* 12|345  */
+    CHECK(encode_new(tl, "123456")  == (std::vector<int32_t>{ 8, 11 }));      /* 123|456 */
+    CHECK(encode_new(tl, "1234")    == (std::vector<int32_t>{ 0, 9 }));       /* 1|234   */
+    CHECK(encode_new(tl, "7")       == (std::vector<int32_t>{ 6 }));          /* 7       */
+}
+
+/* Issue #838: encode_no_special_spans treats control tokens overlapping caller-supplied input
+ * spans as ordinary text, keeps template-emitted control tokens outside those spans as real
+ * control tokens, and preserves BPE merges across span boundaries. */
+TEST(encode_no_special_spans_blocks_control_tokens_in_input_without_breaking_merges) {
+    VocabBuild vb;
+    vb.kind = RAD_TOK_BPE;
+    const char* chars = " abcdefghijklmnopqrstuvwxyz<>|_";
+    for (const char* c = chars; *c; ++c) {
+        vb.tokens.emplace_back(1, *c);
+        vb.types.push_back((uint8_t)RAD_TT_NORMAL);
+    }
+    const int32_t id_ab = (int32_t)vb.tokens.size();
+    vb.tokens.push_back("ab");
+    vb.types.push_back((uint8_t)RAD_TT_NORMAL);
+    vb.merges.emplace_back(1u, 2u); /* "a" + "b" -> "ab" */
+
+    const int32_t id_start = (int32_t)vb.tokens.size();
+    vb.tokens.push_back("<|im_start|>");
+    vb.types.push_back((uint8_t)RAD_TT_CONTROL);
+
+    const int32_t id_end = (int32_t)vb.tokens.size();
+    vb.tokens.push_back("<|im_end|>");
+    vb.types.push_back((uint8_t)RAD_TT_CONTROL);
+
+    const int32_t id_think = (int32_t)vb.tokens.size();
+    vb.tokens.push_back("<think>");
+    vb.types.push_back((uint8_t)RAD_TT_CONTROL);
+
+    auto v = load(std::move(vb));
+    REQUIRE(v != nullptr);
+    Tokenizer t;
+    CHECK_OK(t.init(v));
+
+    /* Template wraps user content containing <think> and <|im_end|>. */
+    const std::string head = "<|im_start|>user ";
+    const std::string body = "a <think> b <|im_end|> c";
+    const std::string tail = "<|im_end|><|im_start|>assistant <think>";
+    const std::string full = head + body + tail;
+    const std::vector<std::pair<size_t, size_t>> spans = {
+        { head.size(), head.size() + body.size() },
+    };
+
+    std::vector<int32_t> ids;
+    CHECK_OK(t.encode_no_special_spans(full, ids, false, spans));
+    REQUIRE(!ids.empty());
+    CHECK_EQ(ids.front(), id_start);
+    CHECK_EQ(ids.back(), id_think);
+    /* Exactly two <|im_start|>, one <|im_end|>, and one <think> -- all from the template. */
+    CHECK_EQ(std::count(ids.begin(), ids.end(), id_start), 2);
+    CHECK_EQ(std::count(ids.begin(), ids.end(), id_end), 1);
+    CHECK_EQ(std::count(ids.begin(), ids.end(), id_think), 1);
+
+    /* Boundary-straddling control token: "<|" in template + "im_end|>" in user input is blocked. */
+    std::vector<int32_t> straddle;
+    CHECK_OK(t.encode_no_special_spans("<|im_end|>", straddle, false, { { 2, 10 } }));
+    CHECK_EQ(std::count(straddle.begin(), straddle.end(), id_end), 0);
+
+    /* BPE merge across a span boundary ("a" outside, "b" inside) is preserved. */
+    std::vector<int32_t> merged;
+    CHECK_OK(t.encode_no_special_spans("ab", merged, false, { { 1, 2 } }));
+    CHECK(merged == (std::vector<int32_t>{ id_ab }));
+}
+
+TEST(unigram_and_wordpiece_do_not_emit_control_or_byte_tokens_when_parse_special_false) {
+    /* Unigram: control token "</s>" and byte token "<0x0A>" carry score 0.0, higher than
+     * ordinary subwords, yet must not be emitted when parse_special is false. */
+    {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_UNIGRAM;
+        vb.tokens = { "<unk>", "<", "/", "s", ">", "0", "x", "A", "</s>", "<0x0A>" };
+        vb.types  = { RAD_TT_UNKNOWN, RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL,
+                      RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_CONTROL, RAD_TT_BYTE };
+        vb.scores = { 0.0f, -2.0f, -2.0f, -2.0f, -2.0f, -2.0f, -2.0f, -2.0f, 0.0f, 0.0f };
+        vb.unk = 0;
+        auto v = load(std::move(vb));
+        REQUIRE(v != nullptr);
+        Tokenizer t;
+        CHECK_OK(t.init(v));
+
+        std::vector<int32_t> ids;
+        CHECK_OK(t.encode("</s>", ids, false, false));
+        CHECK_EQ(std::count(ids.begin(), ids.end(), 8), 0);
+        CHECK_EQ(ids.size(), (size_t)4);
+
+        ids.clear();
+        CHECK_OK(t.encode("<0x0A>", ids, false, true));
+        CHECK_EQ(std::count(ids.begin(), ids.end(), 9), 0);
+        CHECK_EQ(ids.size(), (size_t)6);
+    }
+
+    /* WordPiece: a control token in the vocab must not be emitted when parse_special is false. */
+    {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_WORDPIECE;
+        vb.tokens = { "[UNK]", "a", "##b", "ab" };
+        vb.types  = { RAD_TT_UNKNOWN, RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_CONTROL };
+        vb.unk = 0;
+        vb.steps = { simple_step(RAD_PRE_WHITESPACE) };
+        auto v = load(std::move(vb));
+        REQUIRE(v != nullptr);
+        Tokenizer t;
+        CHECK_OK(t.init(v));
+
+        std::vector<int32_t> ids;
+        CHECK_OK(t.encode("ab", ids, false, false));
+        CHECK_EQ(std::count(ids.begin(), ids.end(), 3), 0);
+        CHECK(ids == (std::vector<int32_t>{ 1, 2 }));
+    }
+}
+
+/* ============================================================ the 1214 prompt contract
+
+ * Two halves, as the reference splits them: the render (chat.cpp gives the template the message
+ * JSON itself, so content blocks, tasks and wo_eos survive) and the token boundary (control
+ * spans become tokens, everything else is literal, so a special spelling a user typed stays
+ * text). The template below is the model's own, with its picture marker in the sanitized
+ * spelling; ChatTemplate::load puts the real bytes back.
+ */
+
+/* The picture marker, byte-escaped: it is the one spelling that must not appear literally. */
+static const std::string kImg = "<\xEF\xBD\x9C" "deepseek_image" "\xEF\xBD\x9C>";
+/* The server's picture marker, which chat.cpp leaves in the prompt for the media path. */
+static const std::string kMedia = "<__media__>";
+
+/* The template sanitized for the model API, verbatim. */
+static const char* kV41Template = R"T41(
+{#- DeepSeek-V4.1 chat template, ported from encoding/encoding.py in the model repo.
+    Extra kwargs: thinking_mode ("thinking" | "chat", default "thinking"; thinking=true/false and enable_thinking=true/false
+    are accepted as aliases), drop_thinking (default true), reasoning_effort (int in [1, 100] or "low"/"high"/"max",
+    default "high"; the OpenAI values "none"/"minimal"/"medium"/"xhigh" map like DeepSeek's Chat Completions adapter, and
+    "none" turns thinking off unless it is set explicitly). Assistant reasoning is read from reasoning_content, or from
+    thinking as an alias. Tool call arguments must be dicts. -#}
+{%- set IMG = "«IMG»" -%}
+{%- set DSML = "｜DSML｜" -%}
+
+{%- if thinking_mode is not defined -%}
+    {%- if thinking is defined and thinking is not none -%}
+        {%- set thinking_mode = "thinking" if thinking else "chat" -%}
+    {%- elif enable_thinking is defined and enable_thinking is not none -%}
+        {%- set thinking_mode = "thinking" if enable_thinking else "chat" -%}
+    {%- else -%}
+        {%- set thinking_mode = "chat" if (reasoning_effort is defined and reasoning_effort == "none") else "thinking" -%}
+    {%- endif -%}
+{%- endif -%}
+{%- if thinking_mode not in ["chat", "thinking"] -%}
+    {{- raise_exception("Invalid thinking_mode `" ~ thinking_mode ~ "`, should be \"chat\" or \"thinking\"") -}}
+{%- endif -%}
+{%- if drop_thinking is not defined -%}{%- set drop_thinking = true -%}{%- endif -%}
+{%- if add_generation_prompt is not defined -%}{%- set add_generation_prompt = false -%}{%- endif -%}
+{%- if tools is not defined -%}{%- set tools = none -%}{%- endif -%}
+
+{%- if reasoning_effort is not defined or reasoning_effort is none -%}{%- set reasoning_effort = "high" -%}{%- endif -%}
+{%- set effort_map = {"none": 75, "minimal": 50, "low": 50, "medium": 75, "high": 75, "xhigh": 75, "max": 100} -%}
+{%- if reasoning_effort is string and reasoning_effort in effort_map -%}
+    {%- set budget = effort_map[reasoning_effort] -%}
+{%- elif reasoning_effort is integer and 1 <= reasoning_effort <= 100 -%}
+    {%- set budget = reasoning_effort -%}
+{%- else -%}
+    {{- raise_exception("Invalid reasoning effort: " ~ reasoning_effort ~ ", should be int within [1,100] or one of \"low\", \"high\", \"max\"") -}}
+{%- endif -%}
+
+{#- Text of text/image blocks joined by blank lines; other block types are dropped. -#}
+{%- macro joined_text(blocks) -%}
+    {%- set jt = namespace(parts=[]) -%}
+    {%- for b in blocks -%}
+        {%- if b.type == "text" -%}
+            {%- if IMG in (b.text or "") -%}{{- raise_exception("Text block contains image placeholder " ~ IMG ~ ". Images should be separate content blocks.") -}}{%- endif -%}
+            {%- set jt.parts = jt.parts + [b.text or ""] -%}
+        {%- elif b.type in ["image", "image_url"] -%}
+            {%- set jt.parts = jt.parts + [IMG] -%}
+        {%- endif -%}
+    {%- endfor -%}
+    {{- jt.parts | join("\n\n") -}}
+{%- endmacro -%}
+
+{#- Splits/validates "ns::name" against an explicit namespace and returns the qualified name. -#}
+{%- macro qualified_name(name, ns) -%}
+    {%- if ns is mapping -%}{%- set ns = ns.name -%}{%- endif -%}
+    {%- set parts = name.split("::", 1) -%}
+    {%- if parts | length == 2 -%}
+        {%- if ns is not none and ns != parts[0] -%}{{- raise_exception("Conflicting tool namespaces: " ~ ns ~ " != " ~ parts[0]) -}}{%- endif -%}
+        {%- set ns = parts[0] -%}
+        {%- set name = parts[1] -%}
+    {%- endif -%}
+    {%- if "::" in name -%}{{- raise_exception("Tool name must not contain '::': " ~ name) -}}{%- endif -%}
+    {%- if ns is not none and "::" in ns -%}{{- raise_exception("Tool namespace must not contain '::': " ~ ns) -}}{%- endif -%}
+    {{- name if ns is none else ns ~ "::" ~ name -}}
+{%- endmacro -%}
+
+{%- macro render_tools(tool_list) -%}
+    {%- set ts = namespace(schemas=[]) -%}
+    {%- for tool in tool_list -%}
+        {%- set fn = tool.function if tool.function is defined else tool -%}
+        {%- set ns = tool.namespace if tool.namespace is defined and tool.namespace is not none else fn.get("namespace") -%}
+        {%- set schema = namespace(d={}) -%}
+        {%- for k, v in fn.items() if k != "namespace" -%}{%- set schema.d = dict(schema.d, **{k: v}) -%}{%- endfor -%}
+        {%- set schema.d = dict(schema.d, name=qualified_name(fn.name, ns)) -%}
+        {%- if ns is mapping and ns.description -%}
+            {%- set schema.d = dict(schema.d, description=ns.description ~ "\n" ~ (fn.description or "")) -%}
+        {%- endif -%}
+        {%- set ts.schemas = ts.schemas + [schema.d | tojson] -%}
+    {%- endfor -%}
+    {{- "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n" -}}
+    {{- ts.schemas | join("\n") -}}
+    {{- "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n" -}}
+{%- endmacro -%}
+
+{#- 1. Merge tool results (and consecutive user turns) into user messages made of content blocks. -#}
+{%- set mns = namespace(list=[]) -%}
+{%- for msg in messages -%}
+    {%- set content = msg.get("content") -%}
+    {%- if msg.role == "user" and msg.get("content_blocks") is not none -%}
+        {%- set content = msg.content_blocks -%}
+    {%- elif msg.role == "tool" and msg.get("content_blocks") and content is not string -%}
+        {%- set content = msg.content_blocks -%}
+    {%- endif -%}
+    {%- set is_blocks = content is iterable and content is not string and content is not mapping -%}
+    {%- if content is string and IMG in content -%}
+        {{- raise_exception("Message content contains image special token " ~ IMG ~ ". Images should be provided as image content blocks.") -}}
+    {%- endif -%}
+    {%- set rc = msg.reasoning_content if msg.get("reasoning_content") is not none else msg.get("thinking") -%}
+    {%- if rc is string and IMG in rc -%}
+        {{- raise_exception("reasoning_content contains image special token " ~ IMG) -}}
+    {%- endif -%}
+    {%- set prev = mns.list[-1] if mns.list else none -%}
+    {%- if msg.role == "tool" -%}
+        {%- set tblock = {"type": "tool_result", "tool_use_id": msg.get("tool_call_id", ""), "content": content if is_blocks else (content or "")} -%}
+        {%- if prev is not none and prev.role == "user" -%}
+            {%- set mns.list = mns.list[:-1] + [dict(prev, content_blocks=prev.content_blocks + [tblock])] -%}
+        {%- else -%}
+            {%- set mns.list = mns.list + [{"role": "user", "content_blocks": [tblock]}] -%}
+        {%- endif -%}
+    {%- elif msg.role == "user" -%}
+        {%- set blocks = content if is_blocks else [{"type": "text", "text": content or ""}] -%}
+        {%- if prev is not none and prev.role == "user" and prev.get("task") is none -%}
+            {%- set mns.list = mns.list[:-1] + [dict(prev, content_blocks=prev.content_blocks + blocks)] -%}
+        {%- else -%}
+            {%- set mns.list = mns.list + [dict(msg, content_blocks=blocks)] -%}
+        {%- endif -%}
+    {%- else -%}
+        {%- set mns.list = mns.list + [msg] -%}
+    {%- endif -%}
+{%- endfor -%}
+
+{#- Top-level tools attach to a leading system message, or to a new empty one. -#}
+{%- if tools -%}
+    {%- if mns.list and mns.list[0].role == "system" -%}
+        {%- if not mns.list[0].get("tools") -%}{%- set mns.list = [dict(mns.list[0], tools=tools)] + mns.list[1:] -%}{%- endif -%}
+    {%- else -%}
+        {%- set mns.list = [{"role": "system", "content": "", "tools": tools}] + mns.list -%}
+    {%- endif -%}
+{%- endif -%}
+
+{#- 2. Reorder tool results to match the tool_calls order of the preceding assistant message. -#}
+{%- set sns = namespace(list=[], ids=[]) -%}
+{%- for m in mns.list -%}
+    {%- if m.role == "assistant" and m.get("tool_calls") -%}
+        {%- set sns.ids = [] -%}
+        {%- for tc in m.tool_calls -%}
+            {%- set sns.ids = sns.ids + [tc.get("id") or tc.get("function", {}).get("id", "")] -%}
+        {%- endfor -%}
+        {%- set sns.list = sns.list + [m] -%}
+    {%- elif m.role == "user" and m.content_blocks -%}
+        {%- set tb = namespace(blocks=[]) -%}
+        {%- for b in m.content_blocks if b.type == "tool_result" -%}
+            {%- set order = namespace(idx=0) -%}
+            {%- for tc_id in sns.ids -%}
+                {%- if tc_id and tc_id == b.get("tool_use_id", "") -%}{%- set order.idx = loop.index0 -%}{%- endif -%}
+            {%- endfor -%}
+            {%- set tb.blocks = tb.blocks + [dict(b, _order=order.idx)] -%}
+        {%- endfor -%}
+        {%- if tb.blocks | length > 1 -%}
+            {%- set sorted_blocks = tb.blocks | sort(attribute="_order") -%}
+            {%- set rb = namespace(blocks=[], i=0) -%}
+            {%- for b in m.content_blocks -%}
+                {%- if b.type == "tool_result" -%}
+                    {%- set rb.blocks = rb.blocks + [sorted_blocks[rb.i]] -%}
+                    {%- set rb.i = rb.i + 1 -%}
+                {%- else -%}
+                    {%- set rb.blocks = rb.blocks + [b] -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- set sns.list = sns.list + [dict(m, content_blocks=rb.blocks)] -%}
+        {%- else -%}
+            {%- set sns.list = sns.list + [m] -%}
+        {%- endif -%}
+    {%- else -%}
+        {%- set sns.list = sns.list + [m] -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- set msgs = sns.list -%}
+
+{#- Mid-conversation system messages count as user turns; user messages holding only tool results do not.
+    Tools anywhere disable drop_thinking. -#}
+{%- set state = namespace(last_user=-1, has_tools=false) -%}
+{%- for m in msgs -%}
+    {%- set starts_turn = (m.role == "system" and loop.index0 > 0) -%}
+    {%- if m.role == "user" -%}
+        {%- set turn = namespace(found=not m.content_blocks) -%}
+        {%- for b in m.content_blocks or [] -%}
+            {%- if b.type in ["text", "image", "image_url"] -%}{%- set turn.found = true -%}{%- endif -%}
+        {%- endfor -%}
+        {%- set starts_turn = turn.found -%}
+    {%- endif -%}
+    {%- if starts_turn -%}{%- set state.last_user = loop.index0 -%}{%- endif -%}
+    {%- if m.get("tools") -%}{%- set state.has_tools = true -%}{%- endif -%}
+{%- endfor -%}
+{%- set effective_drop = drop_thinking and not state.has_tools -%}
+{%- set thinking = thinking_mode == "thinking" -%}
+
+{{- "<｜begin▁of▁sentence｜>" -}}
+{#- 3. Render each message. -#}
+{%- for m in msgs -%}
+    {%- set idx = loop.index0 -%}
+    {%- set content = m.get("content") -%}
+    {%- if m.role != "user" and content is not string and m.get("content_blocks") -%}{%- set content = m.content_blocks -%}{%- endif -%}
+    {%- if content is iterable and content is not string and content is not mapping -%}{%- set content = joined_text(content) -%}{%- endif -%}
+
+    {%- if idx == 0 -%}
+        {%- if thinking or m.role == "system" -%}{{- "<｜System｜>" -}}{%- endif -%}
+        {%- if thinking -%}{{- "Reasoning Effort: " ~ budget ~ " (range 1-100, the higher the value, the more thorough the reasoning)\n\n" -}}{%- endif -%}
+    {%- endif -%}
+
+    {%- if m.role == "system" -%}
+        {%- if idx > 0 -%}{{- "<｜System｜>" -}}{%- endif -%}
+        {{- content or "" -}}
+        {%- if m.get("tools") -%}{{- "\n\n" ~ render_tools(m.tools) -}}{%- endif -%}
+        {%- if m.get("response_format") -%}
+            {{- "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n" ~ (m.response_format | tojson) -}}
+        {%- endif -%}
+
+    {%- elif m.role == "user" -%}
+        {{- "<｜User｜>" -}}
+        {%- set up = namespace(parts=[]) -%}
+        {%- for b in m.content_blocks -%}
+            {%- if b.type == "text" -%}
+                {%- if IMG in (b.text or "") -%}{{- raise_exception("Text block contains image placeholder " ~ IMG ~ ". Images should be separate content blocks.") -}}{%- endif -%}
+                {%- set up.parts = up.parts + [b.text or ""] -%}
+            {%- elif b.type in ["image", "image_url"] -%}
+                {%- set up.parts = up.parts + [IMG] -%}
+            {%- elif b.type == "tool_result" -%}
+                {%- set tc = b.get("content", "") -%}
+                {%- if tc is iterable and tc is not string and tc is not mapping -%}
+                    {%- set sub = namespace(parts=[]) -%}
+                    {%- for s in tc -%}
+                        {%- if s.type == "text" -%}
+                            {%- if IMG in (s.get("text") or "") -%}{{- raise_exception("Text block contains image placeholder " ~ IMG ~ ". Images should be separate content blocks.") -}}{%- endif -%}
+                            {%- set sub.parts = sub.parts + [s.get("text") or ""] -%}
+                        {%- elif s.type in ["image", "image_url"] -%}{%- set sub.parts = sub.parts + [IMG] -%}
+                        {%- else -%}{%- set sub.parts = sub.parts + ["[Unsupported " ~ s.type ~ "]"] -%}
+                        {%- endif -%}
+                    {%- endfor -%}
+                    {%- set tc = sub.parts | join("\n\n") -%}
+                {%- endif -%}
+                {%- set up.parts = up.parts + ["<tool_result>" ~ tc ~ "</tool_result>"] -%}
+            {%- else -%}
+                {%- set up.parts = up.parts + ["[Unsupported " ~ b.type ~ "]"] -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {{- up.parts | join("\n\n") -}}
+
+    {%- elif m.role == "latest_reminder" -%}
+        {{- "<｜latest_reminder｜>" ~ content -}}
+
+    {%- elif m.role == "assistant" -%}
+        {%- set prev_has_task = idx > 0 and msgs[idx - 1].get("task") is not none -%}
+        {%- if thinking and not prev_has_task and (not effective_drop or idx > state.last_user) -%}
+            {{- ((m.reasoning_content if m.get("reasoning_content") is not none else m.get("thinking")) or "") ~ "</think>" -}}
+        {%- endif -%}
+        {{- content or "" -}}
+        {%- if m.get("tool_calls") -%}
+            {%- set tcs = namespace(lines=[]) -%}
+            {%- for tc in m.tool_calls -%}
+                {%- set fn = tc.function -%}
+                {%- set params = namespace(lines=[]) -%}
+                {%- if fn.arguments is string -%}{{- raise_exception("Tool call arguments must be a dict, not a JSON string") -}}{%- endif -%}
+                {%- set args = fn.arguments if fn.arguments is mapping else {"arguments": fn.arguments} -%}
+                {%- for k, v in args.items() -%}
+                    {%- set params.lines = params.lines + ["<" ~ DSML ~ " parameter name=\"" ~ k ~ "\" string=\"" ~ ("true" if v is string else "false") ~ "\">" ~ (v if v is string else v | tojson) ~ "</" ~ DSML ~ " parameter>"] -%}
+                {%- endfor -%}
+                {%- set name = qualified_name(fn.name, tc.get("namespace") or fn.get("namespace")) -%}
+                {%- set tcs.lines = tcs.lines + ["<" ~ DSML ~ " invoke name=\"" ~ name ~ "\">\n" ~ params.lines | join("\n") ~ "\n</" ~ DSML ~ " invoke>"] -%}
+            {%- endfor -%}
+            {{- "\n\n<" ~ DSML ~ " calls>\n" ~ tcs.lines | join("\n") ~ "\n</" ~ DSML ~ " calls>" -}}
+        {%- endif -%}
+        {%- if not m.get("wo_eos", false) -%}{{- "<｜end▁of▁sentence｜>" -}}{%- endif -%}
+
+    {%- else -%}
+        {{- raise_exception("Unknown role: " ~ m.role) -}}
+    {%- endif -%}
+
+    {#- Transition tokens, only when the next message is an assistant/latest_reminder turn or this is the last one. -#}
+    {%- if loop.last or msgs[idx + 1].role in ["assistant", "latest_reminder"] -%}
+        {%- set task = m.get("task") -%}
+        {%- if task is not none -%}
+            {%- set task_tokens = {"action": "<｜action｜>", "query": "<｜query｜>", "authority": "<｜authority｜>", "domain": "<｜domain｜>", "title": "<｜title｜>", "read_url": "<｜read_url｜>"} -%}
+            {%- if task not in task_tokens -%}{{- raise_exception("Invalid task: '" ~ task ~ "'") -}}{%- endif -%}
+            {%- if task == "action" -%}{{- "<｜Assistant｜>" ~ ("<think>" if thinking else "</think>") -}}{%- endif -%}
+            {{- task_tokens[task] -}}
+        {%- elif (m.role == "user" or (m.role == "system" and idx > 0)) and (add_generation_prompt or not loop.last) -%}
+            {{- "<｜Assistant｜>" ~ ("<think>" if thinking and (not effective_drop or idx >= state.last_user) else "</think>") -}}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+)T41";
+
+/* A byte vocabulary with the contract's added tokens: the turn markers are user-defined (as in
+ * the live tokenizer), BOS/EOS control. */
+struct V41Vocab {
+    std::shared_ptr<const Vocab> v;
+    int32_t bos = -1, eos = -1, system = -1, user = -1, assistant = -1, think = -1, end_think = -1,
+            dsml = -1, box = -1, box_end = -1, image = -1, query = -1;
+};
+
+static V41Vocab* v41_vocab() {
+    static V41Vocab built = [] {
+        V41Vocab out;
+        VocabBuild vb;
+        vb.kind = RAD_TOK_BPE;
+        for (int c = 0; c < 256; ++c) {
+            vb.tokens.emplace_back(1, (char)c);
+            vb.types.push_back((uint8_t)RAD_TT_NORMAL);
+        }
+        auto add = [&](const std::string& text, uint8_t type) {
+            const int32_t id = (int32_t)vb.tokens.size();
+            vb.tokens.push_back(text);
+            vb.types.push_back(type);
+            return id;
+        };
+        out.bos       = add("<\xEF\xBD\x9C" "begin\xE2\x96\x81of\xE2\x96\x81sentence" "\xEF\xBD\x9C>", RAD_TT_CONTROL);
+        out.eos       = add("<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence" "\xEF\xBD\x9C>", RAD_TT_CONTROL);
+        out.system    = add("<\xEF\xBD\x9C" "System" "\xEF\xBD\x9C>", RAD_TT_USER_DEFINED);
+        out.user      = add("<\xEF\xBD\x9C" "User" "\xEF\xBD\x9C>", RAD_TT_USER_DEFINED);
+        out.assistant = add("<\xEF\xBD\x9C" "Assistant" "\xEF\xBD\x9C>", RAD_TT_USER_DEFINED);
+        out.think     = add("<think>", RAD_TT_USER_DEFINED);
+        out.end_think = add("</think>", RAD_TT_USER_DEFINED);
+        out.dsml      = add("\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C", RAD_TT_USER_DEFINED);
+        out.box       = add("<\xEF\xBD\x9C" "box" "\xEF\xBD\x9C>", RAD_TT_USER_DEFINED);
+        out.box_end   = add("<\xEF\xBD\x9C" "/box" "\xEF\xBD\x9C>", RAD_TT_USER_DEFINED);
+        out.image     = add(kImg, RAD_TT_USER_DEFINED);
+        out.query     = add("<\xEF\xBD\x9C" "query" "\xEF\xBD\x9C>", RAD_TT_USER_DEFINED);
+        vb.bos = out.bos;
+        vb.eos = out.eos;
+        vb.add_bos = true;
+        vb.chat_template = kV41Template;
+        out.v = load(std::move(vb));
+        return out;
+    }();
+    return &built;
+}
+
+TEST(encode_prompt_emits_spans_as_tokens_and_reads_the_rest_literally) {
+    VocabBuild vb;
+    vb.kind = RAD_TOK_BPE;
+    const char* chars = " abcdefghijklmnopqrstuvwxyz<>|_";
+    for (const char* c = chars; *c; ++c) {
+        vb.tokens.emplace_back(1, *c);
+        vb.types.push_back((uint8_t)RAD_TT_NORMAL);
+    }
+    /* "<think>" is an added token the template writes; one the user types must stay bytes. */
+    const int32_t id_think = (int32_t)vb.tokens.size();
+    vb.tokens.push_back("<think>");
+    vb.types.push_back((uint8_t)RAD_TT_USER_DEFINED);
+    const int32_t id_role = (int32_t)vb.tokens.size();
+    vb.tokens.push_back("<|u|>");
+    vb.types.push_back((uint8_t)RAD_TT_CONTROL);
+    vb.bos = id_role;
+    vb.add_bos = true;
+    auto v = load(std::move(vb));
+    REQUIRE(v != nullptr);
+    Tokenizer t;
+    CHECK_OK(t.init(v));
+
+    /* Same spelling twice: the user's first, the template's last. Only the last is a span. */
+    const std::string prompt = "<|u|>explain <think> please<think>";
+    const std::vector<std::pair<size_t, size_t>> spans = {
+        { 0, 5 },
+        { prompt.size() - 7, prompt.size() },
+    };
+    std::vector<int32_t> ids;
+    CHECK_OK(t.encode_prompt(prompt, ids, spans));
+    REQUIRE(!ids.empty());
+    CHECK_EQ(ids.front(), id_role);
+    CHECK_EQ(ids.back(), id_think);
+    CHECK_EQ(std::count(ids.begin(), ids.end(), id_think), 1);
+    CHECK_EQ(std::count(ids.begin(), ids.end(), id_role), 1);
+    /* No BOS is added: the prompt carries it. One token per span, one per gap byte. */
+    CHECK_EQ(ids.size(), (size_t)2 + (prompt.size() - 12));
+    CHECK_EQ(t.decode(ids, true), prompt);
+}
+
+TEST(encode_prompt_refuses_a_stranger_an_empty_span_and_a_disorder) {
+    V41Vocab* f = v41_vocab();
+    REQUIRE(f->v != nullptr);
+    Tokenizer t;
+    CHECK_OK(t.init(f->v));
+
+    std::vector<int32_t> ids;
+    /* A user-defined added token is a legal span (1214's turn markers are typed that way). */
+    CHECK_OK(t.encode_prompt("ab<think>cd", ids, { { 2, 9 } }));
+    CHECK_EQ(std::count(ids.begin(), ids.end(), f->think), 1);
+
+    ids.clear();
+    CHECK_EQ(t.encode_prompt("ab nope cd", ids, { { 3, 7 } }), RAD_E_INVAL);
+    ids.clear();
+    CHECK_EQ(t.encode_prompt("abcd", ids, { { 1, 1 } }), RAD_E_INVAL);
+    ids.clear();
+    CHECK_EQ(t.encode_prompt("abcd", ids, { { 2, 3 }, { 1, 2 } }), RAD_E_INVAL);
+    ids.clear();
+    CHECK_EQ(t.encode_prompt("abcd", ids, { { 0, 5 } }), RAD_E_INVAL);
+    /* The span text must be an added token, not just a byte range. */
+    ids.clear();
+    CHECK_EQ(t.encode_prompt("abcd", ids, { { 0, 2 } }), RAD_E_INVAL);
+}
+
+/* Two calls answer out of order, the last turn is left open (wo_eos), the assistant grounds in its
+ * reasoning, its answer and an argument, and the user spells three control markers as text. */
+TEST(chat_1214_render_keeps_blocks_wosort_and_control_boundaries) {
+    V41Vocab* f = v41_vocab();
+    REQUIRE(f->v != nullptr);
+    ChatTemplate t;
+    REQUIRE_OK(t.load_from_vocab(*f->v));
+
+    const std::string box     = "<\xEF\xBD\x9C" "box" "\xEF\xBD\x9C>";
+    const std::string box_end = "<\xEF\xBD\x9C" "/box" "\xEF\xBD\x9C>";
+    const std::string user_sp = "<\xEF\xBD\x9C" "User" "\xEF\xBD\x9C>";
+    const Json messages = Json::parse(
+        R"J([{"role": "system", "content": "sys"},
+      {"role": "user", "content_blocks": [
+        {"type": "text", "text": "Look <think> <|User|> and <think>: "},
+        {"type": "image_url", "image_url": {"url": "x.png"}},
+        {"type": "text", "text": "then"}
+      ]},
+      {"role": "assistant", "reasoning_content": "reason )J" + box +
+        R"J(",
+       "content": "found )J" + box + R"J(1,2)J" + box_end + R"J(",
+       "tool_calls": [
+         {"id": "a", "type": "function", "function": {"name": "f", "arguments": {"q": ")J" + box +
+        R"J(x"}}},
+         {"id": "b", "type": "function", "function": {"name": "f", "arguments": {}}}
+       ],
+       "wo_eos": true},
+      {"role": "tool", "tool_call_id": "b", "content": "r-b"},
+      {"role": "tool", "tool_call_id": "a", "content": "r-a"}])J");
+
+    ChatOptions opt;
+    opt.add_generation_prompt = true;
+    ChatPrompt p;
+    REQUIRE_OK(t.apply(messages, Json(), opt, &p));
+
+    /* The picture is a block, joined by a blank line; the user's markers are text. */
+    CHECK(p.prompt.find(user_sp + "Look <think> <|User|> and <think>: \n\n" + kMedia +
+                        "\n\nthen") != std::string::npos);
+    /* The assistant turn keeps the markers it wrote, and its wo_eos drops the end token. */
+    CHECK(p.prompt.find("reason " + box) != std::string::npos);
+    CHECK(p.prompt.find("found " + box + "1,2" + box_end) != std::string::npos);
+    CHECK(p.prompt.find("end\xE2\x96\x81of\xE2\x96\x81sentence") == std::string::npos);
+    /* Tool results are sorted by their call order, whatever order they arrived in. */
+    CHECK(p.prompt.find("<tool_result>r-a</tool_result>\n\n<tool_result>r-b</tool_result>") !=
+          std::string::npos);
+    /* The picture reached the server in the media marker's spelling. */
+    CHECK(p.prompt.find(kImg) == std::string::npos);
+    CHECK(p.prompt.find(kMedia) != std::string::npos);
+
+    /* A special span is either inside caller content (a grounding marker the assistant wrote) or
+     * outside it (a template marker), never straddling an input boundary. */
+    REQUIRE(!p.special_spans.empty());
+    for (const auto& s : p.special_spans) {
+        bool inside = false;
+        for (const auto& i : p.input_spans)
+            inside = inside || (s.first >= i.first && s.second <= i.second);
+        bool disjoint = true;
+        for (const auto& i : p.input_spans)
+            disjoint = disjoint && (s.first >= i.second || s.second <= i.first);
+        CHECK(inside || disjoint);
+    }
+
+    /* Tokenising the render: each template marker once, each user spelling as bytes. */
+    Tokenizer tok;
+    REQUIRE_OK(tok.init(f->v));
+    std::vector<int32_t> ids;
+    REQUIRE_OK(tok.encode_prompt(p.prompt, ids, p.special_spans));
+    CHECK_EQ(std::count(ids.begin(), ids.end(), f->user), 2);   /* the user turn and the results */
+    CHECK_EQ(std::count(ids.begin(), ids.end(), f->system), 1);
+    CHECK_EQ(std::count(ids.begin(), ids.end(), f->box), 3);    /* reasoning, answer, argument */
+    CHECK_EQ(std::count(ids.begin(), ids.end(), f->box_end), 1);
+    /* Only the two assistant headers' <think> are tokens: the two the user typed are bytes. */
+    CHECK_EQ(std::count(ids.begin(), ids.end(), f->think), 2);
+    CHECK_EQ(tok.decode(ids, true), p.prompt);
+}
+
+/* A task token is appended and suppresses the assistant header; it must survive as a token. */
+TEST(chat_1214_task_token_is_rendered_and_marked) {
+    V41Vocab* f = v41_vocab();
+    REQUIRE(f->v != nullptr);
+    ChatTemplate t;
+    REQUIRE_OK(t.load_from_vocab(*f->v));
+
+    const Json messages = Json::parse(R"J([
+      {"role": "user", "content": "classify me", "task": "query"}
+    ])J");
+    ChatOptions opt;
+    ChatPrompt p;
+    REQUIRE_OK(t.apply(messages, Json(), opt, &p));
+    CHECK(p.prompt.ends_with("classify me<\xEF\xBD\x9C" "query" "\xEF\xBD\x9C>"));
+    CHECK(p.prompt.find("<\xEF\xBD\x9C" "Assistant" "\xEF\xBD\x9C>") == std::string::npos);
+
+    Tokenizer tok;
+    REQUIRE_OK(tok.init(f->v));
+    std::vector<int32_t> ids;
+    REQUIRE_OK(tok.encode_prompt(p.prompt, ids, p.special_spans));
+    CHECK_EQ(ids.back(), f->query);
+    CHECK_EQ(std::count(ids.begin(), ids.end(), f->query), 1);
+}
+
+/* A picture marker inside a text block is refused, pictures must be blocks. */
+TEST(chat_1214_refuses_the_picture_marker_in_text) {
+    V41Vocab* f = v41_vocab();
+    REQUIRE(f->v != nullptr);
+    ChatTemplate t;
+    REQUIRE_OK(t.load_from_vocab(*f->v));
+
+    ChatOptions opt;
+    ChatPrompt p;
+    Json block = Json::array({ Json{ { "type", "text" }, { "text", "see " + kImg } } });
+    Json messages = Json::array(
+        { Json{ { "role", "user" }, { "content", block } } });
+    CHECK_EQ(t.apply(messages, Json(), opt, &p), RAD_E_INVAL);
+    CHECK(p.error.find("image placeholder") != std::string::npos);
+
+    messages = Json::array({ Json{ { "role", "user" }, { "content", "see " + kImg } } });
+    CHECK_EQ(t.apply(messages, Json(), opt, &p), RAD_E_INVAL);
+}
+
+
+/* Through the real serving request path: Bridge render -> ChatRender spans -> tokenizer. A user
+ * who spells a user-defined marker as text must get ordinary bytes, while the template's own
+ * marker remains a token. */
+TEST(chat_1214_serving_path_keeps_user_special_spellings_literal) {
+    V41Vocab* f = v41_vocab();
+    REQUIRE(f->v != nullptr);
+    rad::server::TokenizerBridge tok(f->v);
+    rad::server::ChatTemplateBridge chat;
+    REQUIRE_OK(chat.init(*f->v));
+    rad::server::OaiDeps d;
+    d.tok = &tok;
+    d.chat = &chat;
+    rad::server::OaiLimits lim;
+    lim.model_id = "v41";
+    lim.default_max_tokens = 32;
+
+    const std::string user_sp = "<\xEF\xBD\x9C" "User" "\xEF\xBD\x9C>";
+    const std::string user_think = "<think>";
+    const std::string content = "say " + user_sp + " and" + user_think + " here";
+    Json body = Json::object();
+    body["model"] = "v41";
+    body["messages"] = Json::array({ Json{ { "role", "user" }, { "content", content } } });
+
+    rad::server::OaiRequest req;
+    rad::server::ApiError err;
+    bool threw = false;
+    int st = RAD_E_STATE;
+    try {
+        st = rad::server::parse_chat_request(body.dump(), d, lim, &req, &err);
+    } catch (...) {
+        threw = true;
+    }
+    CHECK(!threw);
+    REQUIRE_OK(st);
+    REQUIRE_EQ(req.prompts.size(), (size_t)1);
+    const std::vector<int32_t>& ids = req.prompts[0].tokens;
+    CHECK_EQ(std::count(ids.begin(), ids.end(), f->user), 1);
+    CHECK_EQ(std::count(ids.begin(), ids.end(), f->think), 1);
+    CHECK_EQ(std::count(ids.begin(), ids.end(), f->assistant), 1);
+}
+
+/* Adjacent user messages and a user directly followed by a tool result are normal input: the
+ * shaped content must already be an array, never throw out of apply(). */
+TEST(chat_1214_adjacent_user_and_tool_turns_never_throw) {
+    V41Vocab* f = v41_vocab();
+    REQUIRE(f->v != nullptr);
+    ChatTemplate t;
+    REQUIRE_OK(t.load_from_vocab(*f->v));
+    ChatOptions opt;
+    ChatPrompt p;
+
+    const Json adjacent = Json::parse(
+        R"J([{"role":"user","content":"one"},{"role":"user","content":"two"}])J");
+    bool threw = false;
+    int st = RAD_E_STATE;
+    try {
+        st = t.apply(adjacent, Json(), opt, &p);
+    } catch (...) {
+        threw = true;
+    }
+    CHECK(!threw);
+    REQUIRE_OK(st);
+    CHECK(p.prompt.find("one\n\ntwo") != std::string::npos);
+
+    const Json user_tool = Json::parse(
+        R"J([{"role":"user","content":"one"},
+            {"role":"tool","tool_call_id":"c1","content":"ok"}])J");
+    threw = false;
+    st = RAD_E_STATE;
+    try {
+        st = t.apply(user_tool, Json(), opt, &p);
+    } catch (...) {
+        threw = true;
+    }
+    CHECK(!threw);
+    REQUIRE_OK(st);
+    CHECK(p.prompt.find("one\n\n<tool_result>ok</tool_result>") != std::string::npos);
+}
+
+/* The assistant's grounding marker is marked control even when an earlier user turn quotes the
+ * same bytes; only the assistant occurrence may be in special_spans. */
+TEST(chat_1214_grounding_marker_marks_only_the_assistant_occurrence) {
+    V41Vocab* f = v41_vocab();
+    REQUIRE(f->v != nullptr);
+    ChatTemplate t;
+    REQUIRE_OK(t.load_from_vocab(*f->v));
+    const std::string box = "<\xEF\xBD\x9C" "box" "\xEF\xBD\x9C>";
+    const Json messages = Json::array({
+        Json{ { "role", "user" }, { "content", "quote " + box } },
+        Json{ { "role", "assistant" }, { "content", box } },
+    });
+    ChatOptions opt;
+    ChatPrompt p;
+    REQUIRE_OK(t.apply(messages, Json(), opt, &p));
+
+    const size_t user_at = p.prompt.find("quote " + box);
+    REQUIRE(user_at != std::string::npos);
+    const size_t user_box = user_at + std::string("quote ").size();
+    const size_t assistant_at = p.prompt.find(box, user_box + box.size());
+    REQUIRE(assistant_at != std::string::npos);
+
+    bool user_marked = false, assistant_marked = false;
+    for (const auto& s : p.special_spans) {
+        if (s.first <= user_box && s.second >= user_box + box.size()) user_marked = true;
+        if (s.first <= assistant_at && s.second >= assistant_at + box.size())
+            assistant_marked = true;
+    }
+    CHECK(!user_marked);
+    CHECK(assistant_marked);
+}
+
+/* A user message carrying both string content and content_blocks keeps the blocks, as the
+ * reference merge_tool_messages does. */
+TEST(chat_1214_prefers_user_content_blocks_over_string_content) {
+    V41Vocab* f = v41_vocab();
+    REQUIRE(f->v != nullptr);
+    ChatTemplate t;
+    REQUIRE_OK(t.load_from_vocab(*f->v));
+    const Json messages = Json::array({ Json{
+        { "role", "user" },
+        { "content", "fallback text" },
+        { "content_blocks",
+          Json::array({ Json{ { "type", "text" }, { "text", "preferred block" } } }) },
+    } });
+    ChatOptions opt;
+    ChatPrompt p;
+    REQUIRE_OK(t.apply(messages, Json(), opt, &p));
+    CHECK(p.prompt.find("preferred block") != std::string::npos);
+    CHECK(p.prompt.find("fallback text") == std::string::npos);
+}
+
+/* A request response_format schema renders the template's Response Format section. */
+TEST(chat_1214_renders_response_format_on_system_message) {
+    V41Vocab* f = v41_vocab();
+    REQUIRE(f->v != nullptr);
+    ChatTemplate t;
+    REQUIRE_OK(t.load_from_vocab(*f->v));
+    ChatOptions opt;
+    opt.json_schema = R"({"type":"object","properties":{"answer":{"type":"string"}}})";
+    ChatPrompt p;
+
+    const Json with_system = Json::parse(
+        R"J([{"role":"system","content":"sys"},{"role":"user","content":"hi"}])J");
+    REQUIRE_OK(t.apply(with_system, Json(), opt, &p));
+    CHECK(p.prompt.find("## Response Format:") != std::string::npos);
+    CHECK(p.prompt.find("\"answer\"") != std::string::npos);
+
+    const Json no_system = Json::parse(R"J([{"role":"user","content":"hi"}])J");
+    REQUIRE_OK(t.apply(no_system, Json(), opt, &p));
+    CHECK(p.prompt.find("## Response Format:") != std::string::npos);
+}
+
+/* An added token with an empty spelling must not make the control scan spin on
+ * prompt.find("", p + 0). */
+TEST(chat_1214_skips_an_empty_control_token_spelling) {
+    VocabBuild vb;
+    vb.kind = RAD_TOK_BPE;
+    for (int c = 0; c < 256; ++c) {
+        vb.tokens.emplace_back(1, (char)c);
+        vb.types.push_back((uint8_t)RAD_TT_NORMAL);
+    }
+    vb.tokens.push_back("");
+    vb.types.push_back((uint8_t)RAD_TT_CONTROL);
+    vb.chat_template = kV41Template;
+    auto v = load(std::move(vb));
+    REQUIRE(v != nullptr);
+    ChatTemplate t;
+    REQUIRE_OK(t.load_from_vocab(*v));
+    const Json messages = Json::parse(R"J([{"role":"user","content":"hi"}])J");
+    ChatOptions opt;
+    ChatPrompt p;
+    REQUIRE_OK(t.apply(messages, Json(), opt, &p));
+    CHECK(p.prompt.find("hi") != std::string::npos);
 }
 
 RAD_TEST_MAIN()

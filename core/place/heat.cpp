@@ -35,7 +35,17 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
      * candidate) until the mover admits one and marks it evictable. */
     cls_.assign(n, -1);
     {
+        /* Pooled classes of the same kind share ONE two-frontier VRAM arena, so map them to ONE
+         * unified heat class: HeatEngine compares both sizes directly by heat(u) (= exact PCIe
+         * bytes saved per VRAM byte) and proposes cross-class swaps. Non-pooled classes keep
+         * their distinct slab_class index untouched. */
         std::vector<int32_t> dense;
+        auto key_of = [&plan](int32_t sc_idx) -> int32_t {
+            if (sc_idx >= 0 && (size_t)sc_idx < plan.classes.size() &&
+                plan.classes[(size_t)sc_idx].pooled)
+                return -(plan.classes[(size_t)sc_idx].kind + 1);
+            return sc_idx;
+        };
         auto dense_of = [&dense](int32_t k) {
             auto it = std::find(dense.begin(), dense.end(), k);
             if (it == dense.end()) { dense.push_back(k); it = dense.end() - 1; }
@@ -43,8 +53,8 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
         };
         for (size_t u = 0; u < n; ++u) {
             const MoveUnit& mu = plan.units[u];
-            if (mu.movable) cls_[u] = dense_of(mu.slab_class);
-            else if (mu.tier == Tier::SSD && mu.slab_class >= 0) cls_[u] = dense_of(mu.slab_class);
+            if (mu.movable) cls_[u] = dense_of(key_of(mu.slab_class));
+            else if (mu.tier == Tier::SSD && mu.slab_class >= 0) cls_[u] = dense_of(key_of(mu.slab_class));
         }
         n_cls_ = dense.empty() ? 1 : (int32_t)dense.size();
     }
@@ -55,6 +65,11 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     n_layer_ = 0;
     for (const MoveUnit& mu : plan.units) n_layer_ = std::max(n_layer_, mu.layer + 1);
     res_count_.assign((size_t)n_layer_, 0);
+    cls_layer_res_.assign((size_t)n_cls_ * (size_t)n_layer_, 0);
+    cls_layer_busy_res_.assign((size_t)n_cls_ * (size_t)n_layer_, 0);
+    cls_total_res_.assign((size_t)n_cls_, 0);
+    cls_active_layers_.assign((size_t)n_cls_, 0);
+    std::vector<uint8_t> cls_has_layer((size_t)n_cls_ * (size_t)n_layer_, 0u);
 
     /* Each layer's units by expert id, and each slot's other movable units in plan order (slot
      * n_layer_ holds those with no layer). If two units name one (layer, expert), the later one
@@ -63,8 +78,10 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     std::vector<std::vector<int32_t>> by_expert((size_t)n_layer_);
     std::vector<std::vector<int32_t>> other((size_t)n_layer_ + 1);
     int64_t movable = 0;
+    has_ssd_ = false;
     for (size_t u = 0; u < n; ++u) {
         const MoveUnit& mu = plan.units[u];
+        if (mu.tier == Tier::SSD) has_ssd_ = true;
         tier_[u] = mu.tier;
         tier_pub_.set(u, (uint8_t)mu.tier);
         layer_of_[u] = mu.layer;
@@ -75,6 +92,14 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
         if (mu.layer < 0) {
             if (mu.movable) other[(size_t)n_layer_].push_back((int32_t)u);
             continue;
+        }
+        if (cls_[u] >= 0) {
+            const size_t idx = (size_t)cls_[u] * (size_t)n_layer_ + (size_t)mu.layer;
+            cls_has_layer[idx] = 1u;
+            if (mu.tier == Tier::VRAM) {
+                ++cls_layer_res_[idx];
+                ++cls_total_res_[(size_t)cls_[u]];
+            }
         }
         if (mu.tier == Tier::VRAM) ++res_count_[(size_t)mu.layer];
         if (mu.expert >= 0) {
@@ -108,6 +133,12 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
         while (unit_at_.size() % (size_t)to) place(-1);
     }
     slot_lo_[(size_t)n_layer_ + 1] = (int32_t)unit_at_.size();
+    for (int32_t c = 0; c < n_cls_; ++c) {
+        int32_t active = 0;
+        for (int32_t l = 0; l < n_layer_; ++l)
+            if (cls_has_layer[(size_t)c * (size_t)n_layer_ + (size_t)l]) ++active;
+        cls_active_layers_[(size_t)c] = active;
+    }
     for (size_t u = 0; u < n; ++u)
         if (pos_[u] < 0) place((int32_t)u);
 
@@ -148,11 +179,12 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     }
     enabled_ = true;
     RAD_INFO("heat engine: %lld movable units, %d move%s a step, "
-             "decay %.3f hysteresis %.2f min-gain %.2f credit cap %.0f admit-heat %.1f",
+             "decay %.3f hysteresis %.2f min-gain %.2f layer-floor %.2f credit cap %.0f admit-heat %.1f",
              (long long)movable, params_.moves_per_step,
              params_.moves_per_step == 1 ? "" : "s",
              (double)params_.decay, (double)params_.hysteresis, (double)params_.min_gain,
-             (double)params_.credit_cap, (double)params_.admit_heat);
+             (double)params_.layer_floor_frac, (double)params_.credit_cap,
+             (double)params_.admit_heat);
     return RAD_OK;
 }
 
@@ -188,7 +220,8 @@ void HeatEngine::observe_ids(int32_t layer, const int32_t* experts, const int32_
  * usually a crowd (every resident unit not routed to lately sits at zero). When the last is
  * credited the layer is rebuilt from its positions. Ties created by decay are not counted, which
  * can only cause an unneeded rebuild. */
-void HeatEngine::observe(int32_t layer, const int32_t* counts, int32_t n_expert, float weight) {
+void HeatEngine::observe(int32_t layer, const int32_t* counts, int32_t n_expert, float weight,
+                         bool prefill) {
     if (!enabled_ || layer < 0 || layer >= n_layer_ || !counts) return;
     if (!(weight > 0.0f)) weight = 1.0f;
     /* Routing passes this histogram stands for (see heat.h: observe); at least one. */
@@ -198,12 +231,29 @@ void HeatEngine::observe(int32_t layer, const int32_t* counts, int32_t n_expert,
     const int32_t lo = slot_lo_[l], len = slot_lo_[l + 1] - lo;
     /* Positions past the histogram's or the layer's last expert get no credit. */
     const int32_t n = std::max(0, std::min(n_expert, n_ex_[l]));
-    const float d = params_.decay;
 
     /* The histogram arrives by DMA and is not in cache. Prefetching every line at once overlaps
      * the misses with each other and with the decay; a caller sweeping layers may prefetch
      * earlier still. */
     prefetch(counts, n);
+
+    if (prefill && has_ssd_) {
+        int32_t routed = 0, resident = 0;
+        int64_t miss = 0;
+        for (int32_t j = 0; j < n; ++j) {
+            if (counts[j] <= 0) continue;
+            const size_t q = (size_t)(lo + j);
+            routed += routed_as_[q] != 0;
+            resident += routed_as_[q] == 2;
+            miss += miss_bytes_[q];
+        }
+        stats_.routed += (uint64_t)routed * passes;
+        stats_.routed_resident += (uint64_t)resident * passes;
+        stats_.stream_bytes += (uint64_t)miss * passes;
+        return;
+    }
+
+    const float d = params_.decay;
 
     /* The credit cap (HeatParams::credit_cap) scales the whole histogram, preserving order.
      * Pricing ignores the cap. */
@@ -265,6 +315,17 @@ void HeatEngine::set_tier(int32_t unit, Tier t) {
     if (l >= 0) {
         if (was == Tier::VRAM && t != Tier::VRAM) --res_count_[(size_t)l];
         else if (was != Tier::VRAM && t == Tier::VRAM) ++res_count_[(size_t)l];
+        const int32_t c = cls_[(size_t)unit];
+        if (c >= 0 && was != t && (was == Tier::VRAM || t == Tier::VRAM)) {
+            const int32_t delta = t == Tier::VRAM ? 1 : -1;
+            const size_t idx = (size_t)c * (size_t)n_layer_ + (size_t)l;
+            cls_layer_res_[idx] += delta;
+            if (busy_[(size_t)unit]) cls_layer_busy_res_[idx] += delta;
+            cls_total_res_[(size_t)c] += delta;
+            /* Changing a class's total shifts the per-layer floor across all layers. */
+            if (params_.layer_floor_frac > 0.0f && cls_active_layers_[(size_t)c] >= 2)
+                std::fill(end_ok_.begin(), end_ok_.end(), 0u);
+        }
     }
     tier_[(size_t)unit] = t;
     tier_pub_.set((size_t)unit, (uint8_t)t);
@@ -283,7 +344,14 @@ void HeatEngine::set_tier(int32_t unit, Tier t) {
 
 void HeatEngine::set_busy(int32_t unit, bool busy) {
     if (unit < 0 || (size_t)unit >= busy_.size()) return;
-    busy_[(size_t)unit] = busy ? 1u : 0u;
+    const uint8_t next = busy ? 1u : 0u;
+    if (busy_[(size_t)unit] != next) {
+        busy_[(size_t)unit] = next;
+        const int32_t l = layer_of_[(size_t)unit];
+        const int32_t c = cls_[(size_t)unit];
+        if (l >= 0 && c >= 0 && tier_[(size_t)unit] == Tier::VRAM)
+            cls_layer_busy_res_[(size_t)c * (size_t)n_layer_ + (size_t)l] += next ? 1 : -1;
+    }
     set_place(unit);
     end_invalidate(unit);
 }
@@ -311,9 +379,8 @@ void HeatEngine::set_place(int32_t unit) {
      * candidate to leave the card: it ranks as off-device only, so a promotion can still target
      * it but a demotion cannot. */
     rank_as_[p] = busy_[u] ? 0u
-        : (!movable_[u] && !evictable_[u]) ? 0u
-        : (pinned_[u] && vram) ? 0u
-        : vram ? 2u : 1u;
+        : vram ? ((!movable_[u] && !evictable_[u]) || pinned_[u] ? 0u : 2u)
+        : (movable_[u] ? 1u : 0u);
     routed_as_[p] = vram ? 2u : 1u;
     miss_bytes_[p] = vram ? 0 : bytes_[u];
 }
@@ -326,6 +393,8 @@ void HeatEngine::end_rebuild(size_t slot) {
         if (!r) continue;
         const float h = heat_[(size_t)p];
         if (r == 2) {
+            const int32_t u = unit_at_[(size_t)p];
+            if (u >= 0 && !layer_can_demote(cls_[(size_t)u], layer_of_[(size_t)u])) continue;
             if (n_on++ == 0 || h < cold) { cold = h; n_cold = 1; }
             else if (h == cold) ++n_cold;
         } else {
@@ -343,6 +412,14 @@ void HeatEngine::end_rebuild(size_t slot) {
 void HeatEngine::abandon(const Swap& s) {
     set_busy(s.promote, false);
     set_busy(s.demote, false);
+}
+
+bool HeatEngine::can_demote_unit(int32_t unit) const {
+    if (!enabled_ || unit < 0 || (size_t)unit >= tier_.size()) return false;
+    const size_t i = (size_t)unit;
+    if (tier_[i] != Tier::VRAM || busy_[i] || pinned_[i]) return false;
+    if (!movable_[i] && !evictable_[i]) return false;
+    return layer_can_demote(cls_[i], layer_of_[i]);
 }
 
 /* The one-pair pick, kept as the reference definition of the ranking: the hottest movable unit
@@ -365,6 +442,7 @@ bool HeatEngine::pick(Swap* out) const {
         if (tier_[i] == Tier::VRAM) {
             /* A pinned resident never leaves the card, whatever its heat. */
             if (pinned_[i]) continue;
+            if (!layer_can_demote(cls_[i], l)) continue;
             /* Colder wins; on a tie, take from the layer holding the most resident units. */
             if (cold[c] < 0 || h < cold_h[c] || (h == cold_h[c] && rc > cold_res[c])) {
                 cold[c] = (int32_t)i; cold_h[c] = h; cold_res[c] = rc;
@@ -437,6 +515,7 @@ int HeatEngine::step(std::vector<Swap>* out) {
     if (!out) return RAD_E_INVAL;
     out->clear();
     if (!enabled_) return RAD_OK;
+    if (!warm()) { ++stats_.refused; return RAD_OK; }
     const int k = params_.moves_per_step;
     if (k <= 0) return RAD_OK;
 
@@ -535,37 +614,88 @@ int HeatEngine::step(std::vector<Swap>* out) {
                 const int32_t l = layer_of_[(size_t)u];
                 const int32_t c = cls_[(size_t)u];
                 const Ranked r{ hp[b + j], l >= 0 ? res_count_[(size_t)l] : 0, u };
-                if (pass[j] & 2) keep_best(cold + c * k, &n_cold[c], k, r, colder);
-                else             keep_best(hot + c * k, &n_hot[c], k, r, hotter);
+                if (pass[j] & 2) {
+                    if (!layer_can_demote(c, l)) continue;
+                    keep_best(cold + c * k, &n_cold[c], k, r, colder);
+                } else {
+                    keep_best(hot + c * k, &n_hot[c], k, r, hotter);
+                }
             }
         }
     }
 
-    /* Each class's m-th hottest against its m-th coldest while that passes the guard (the first
-     * failure ends the class), at most `k` per class, taken across classes hottest first: the
-     * order repeated pick() calls would return. */
+    /* Each class's m-th hottest against its coldest demotable unit while that passes the guard
+     * (the first failure ends the class), at most `k` per class, taken across classes hottest
+     * first: the order repeated pick() calls would return. When layer_floor_frac skips units in a
+     * class's top-k cold list and exhausts it, fall back to scanning remaining non-busy VRAM units
+     * of that class so step() stays identical to repeated pick(). */
+    auto find_next_cold = [&](int c, Ranked* out_r) -> bool {
+        bool found = false;
+        Ranked best{};
+        for (int32_t sl = 0; sl <= n_layer_; ++sl) {
+            if (sl < n_layer_ && !layer_can_demote(c, sl)) continue;
+            const int32_t lo = slot_lo_[(size_t)sl], hi = slot_lo_[(size_t)sl + 1];
+            for (int32_t pos = lo; pos < hi; ++pos) {
+                if (ra[pos] != 2) continue;
+                const int32_t u = unit_at_[(size_t)pos];
+                if (cls_[(size_t)u] != c) continue;
+                const int32_t l = layer_of_[(size_t)u];
+                if (!layer_can_demote(c, l)) continue;
+                const Ranked cand{ hp[pos], l >= 0 ? res_count_[(size_t)l] : 0, u };
+                if (!found || colder(cand, best)) { best = cand; found = true; }
+            }
+        }
+        if (found) *out_r = best;
+        return found;
+    };
     int32_t* m_of = m_of_.data();
     for (int c = 0; c < nc; ++c) m_of[c] = 0;
+    std::vector<int32_t> mc_of((size_t)nc, 0);
     int made = 0;
     bool short_of_budget = false;
     for (;;) {
         int best = -1;
+        Ranked best_cold{};
         for (int c = 0; c < nc; ++c) {
-            const int32_t m = m_of[c];
-            if (m >= k) continue;
-            if (m >= n_hot[c] || m >= n_cold[c]) { short_of_budget = true; continue; }
-            const Ranked& h = hot[c * k + m];
-            if (h.h < cold[c * k + m].h * params_.hysteresis + params_.min_gain) {
+            const int32_t mh = m_of[c];
+            if (mh >= k || mh >= n_hot[c]) {
+                if (mh < k) short_of_budget = true;
+                continue;
+            }
+            /* Skip cold candidates whose layer has already hit its floor from earlier picks
+             * in this step or in-flight demotions. */
+            while (mc_of[(size_t)c] < n_cold[c]) {
+                const int32_t cu = cold[c * k + mc_of[(size_t)c]].unit;
+                if (!busy_[(size_t)cu] && layer_can_demote(c, layer_of_[(size_t)cu])) break;
+                ++mc_of[(size_t)c];
+            }
+            Ranked cur_cold{};
+            bool have_cold = false;
+            if (mc_of[(size_t)c] < n_cold[c]) {
+                cur_cold = cold[c * k + mc_of[(size_t)c]];
+                have_cold = true;
+            } else if (n_cold[c] == k && params_.layer_floor_frac > 0.0f) {
+                have_cold = find_next_cold(c, &cur_cold);
+            }
+            if (!have_cold) { short_of_budget = true; continue; }
+            const Ranked& h = hot[c * k + mh];
+            if (h.h < cur_cold.h * params_.hysteresis + params_.min_gain) {
                 short_of_budget = true;
                 continue;
             }
-            if (best < 0 || hotter(h, hot[best * k + m_of[best]])) best = c;
+            if (best < 0 || hotter(h, hot[best * k + m_of[best]])) {
+                best = c;
+                best_cold = cur_cold;
+            }
         }
         if (best < 0) break;
         Swap s;
         s.promote = hot[best * k + m_of[best]].unit;
-        s.demote = cold[best * k + m_of[best]].unit;
+        s.demote = best_cold.unit;
         ++m_of[best];
+        if (mc_of[(size_t)best] < n_cold[best] &&
+            cold[best * k + mc_of[(size_t)best]].unit == best_cold.unit)
+            ++mc_of[(size_t)best];
         /* The caller owns the pair until it publishes or abandons it. */
         set_busy(s.promote, true);
         set_busy(s.demote, true);

@@ -1,0 +1,6 @@
+# Kernel rows a replay of this fixture reaches (rad-kbench --coverage).
+# A row listed here and not reached fails the replay; regenerate with
+# --coverage-write when a row is added or deliberately retired.
+moe_gemm_ggml_dec256
+moe_gemm_ggml_qk256_gemv
+moe_gemm_ggml_qk256_tiled

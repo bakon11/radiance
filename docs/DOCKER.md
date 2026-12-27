@@ -7,10 +7,11 @@ Docker, an AMD GPU and an `amdgpu` kernel driver that supports ROCm 10.1. It doe
 compiler or FFmpeg.
 
 The image is published as [`stilldeadcode/radiance`](https://hub.docker.com/r/stilldeadcode/radiance),
-with its kernels built for RDNA4 (`gfx1201`, libr4d), RDNA3 (`gfx11-generic`, libr3d) and Strix Halo
-(`gfx1151`, libhalo): `docker pull stilldeadcode/radiance`. Build it yourself for
-other cards or another commit. The examples below use `radiance`, the tag a local build gets; with
-the published image, write `stilldeadcode/radiance` instead.
+with its kernels built for RDNA4 (`gfx1201` & `gfx12-generic`, `libr4d`), RDNA3 (`gfx11-generic`,
+`libr3d`), Strix Halo (`gfx1151`, `libhalo`) and the shared hardware-neutral fallback (`libgeneric`):
+`docker pull stilldeadcode/radiance`. Build it yourself with `-t` for other cards (`gfx10-3-generic`
+for `libr2d`, `gfx906` for `libv20`, `gfx908` for `libcdna`) or another commit. The examples below use `radiance`, the tag a
+local build gets; with the published image, write `stilldeadcode/radiance` instead.
 
 Besides radiance (Apache-2.0, `/opt/radiance/share/doc/radiance/`), the image holds glibc,
 libstdc++, the ROCm runtime, FFmpeg, busybox, curl, jq and a few other libraries, each under its own
@@ -23,11 +24,13 @@ the build if a file in the image cannot be traced to a package.
 ```sh
 docker/build.sh                        # HEAD, tagged radiance:<version>, radiance:<commit>, radiance:latest
 docker/build.sh -s gpu-host            # stream the commit over ssh; gpu-host builds and keeps the image
-docker/build.sh -j 8                   # cap compile jobs (a device kernel takes 2-3 GB under hipcc)
+docker/build.sh -j 8                   # compile jobs (default: one per core, at most one per 3 GB available;
+                                       # a device kernel takes 2-3 GB under hipcc)
 docker/build.sh -J 4                   # tests at a time (default: the compile jobs)
 docker/build.sh -B 5                   # every test's CPU budget times 5, for a host slower per thread
 docker/build.sh -E tokenizer_perf_test # leave tests matching a regex out of the test stage
-docker/build.sh -t 'gfx1200;gfx1201'   # GPU architectures (default 'gfx1201;gfx11-generic;gfx1151')
+docker/build.sh -t 'gfx1200;gfx1201'   # GPU architectures
+                                       # (default 'gfx1201;gfx12-generic;gfx11-generic;gfx1151')
 docker/build.sh -r <commit>            # any other commit
 docker/build.sh --target build         # stop at a stage, tagged radiance-<stage>
 ```
@@ -41,10 +44,10 @@ The `Dockerfile` stages:
 
 | stage | what it does |
 |---|---|
-| `ffmpeg` | FFmpeg 8.1 with only the demuxers `core/mm/media.cpp` admits, the decoders their streams carry (still images, H.264, HEVC, VP8, VP9, AV1 through dav1d, MPEG-1/2/4, Theora, FLV/H.263, and audio) and the three encoders the images API writes (PNG, JPEG, WebP). The distribution's build brings about 200 packages the engine never uses |
+| `ffmpeg` | FFmpeg 8.1.3 with only the demuxers `core/mm/media.cpp` admits, the decoders their streams carry (still images, H.264, HEVC, VP8, VP9, AV1 through dav1d, MPEG-1/2/4, Theora, FLV/H.263, and audio), the five encoders the image/video APIs write (PNG, JPEG, WebP, H.264 via libopenh264, AAC) and the MP4 muxer. The distribution's build brings about 200 packages the engine never uses |
 | `llvm` | ROCm's `libLLVM` rebuilt from ROCm's llvm-project at the commit the image's `clang --version` names, configured as ROCm ships it, with `docker/llvm-vopd-pairing.patch` applied. ROCm 10.1's clang does not compile the same source to the same code twice (its VOPD pairing follows heap addresses); the patch makes it repeatable. This library is the only compiler file that changes |
 | `build` | `rocm/dev-ubuntu-24.04:10.1.0-full` plus cmake, ninja and g++-14. Device code is compiled by ROCm's clang from `/opt/rocm-repeatable`, a shadow of the ROCm tree whose `libLLVM` is the `llvm` stage's (`-DRAD_HIP_VOPD_REPEATABLE=ON`, `--rocm-path=/opt/rocm`); the HIP runtime and comgr in the image are ROCm's own. Configures with kernels for `GPU_TARGETS`, builds, and installs to `/opt/radiance` with the recipes. Device code is not stored compressed: the engine's AQL backend reads the fat binaries itself and refuses a compressed bundle |
-| `test` | `docker/llvm-check.sh`, then `ctest -LE 'gpu\|oot'`: every suite that runs without a card. The check recompiles one kernel file four ways: with pairing off, the image's compiler must emit ROCm's device code byte for byte; with pairing on, two compiles must match the build's own object. The image is produced only if both pass |
+| `test` | `docker/llvm-check.sh`, then `ctest -LE 'gpu\|oot\|parity'`: every suite that runs without a card. The check recompiles one kernel file four ways: with pairing off, the image's compiler must emit ROCm's device code byte for byte; with pairing on, two compiles must match the build's own object. The image is produced only if both pass |
 | `rootfs` | The stripped install tree, every shared library its binaries and plugins load (resolved by `ldd`, glibc and the ROCm runtime included) in one directory the loader searches by default, a static busybox, and `curl`, `jq` and the CA bundle. ROCm's `libdrm_amdgpu` has the card name table compiled in, so no `amdgpu.ids` is needed. Every ELF file is then resolved from inside a chroot of the tree, so the build fails on a library the image lacks |
 | `runtime` | `FROM scratch` and the rootfs. This is the image that ships |
 
@@ -73,7 +76,7 @@ docker run --rm --device /dev/kfd --device /dev/dri --security-opt seccomp=uncon
 ## Run it
 
 The entrypoint is `radiance`, which reads its settings from a YAML file named by `--config`
-([`docs/GUIDE.md`](GUIDE.md) §4, [`docs/MULTIMODEL.md`](MULTIMODEL.md) §4). The other installed tools (`rad-convert`, `rad-info`, `rad-kbench`,
+([`docs/GUIDE.md`](GUIDE.md), [`docs/MULTIMODEL.md`](MULTIMODEL.md)). The other installed tools (`rad-convert`, `rad-sidecar`, `rad-info`, `rad-kbench`,
 `rad-tune`, `rad-schemas`, `rad-tokcheck`, `rad-yaml`, and `rad-export`, which runs on the host
 since the image has no Python) are on `PATH`, and the recipes are in
 `/opt/radiance/share/radiance/recipes/`.
@@ -134,14 +137,15 @@ docker run ... -v /srv/radiance-plugins:/plugins:ro \
 
 `/plugins` holds any of `kernels/`, `architectures/` and `quantizers/`, built against the same
 radiance version (`docs/PLUGIN.md` §13). The engine in the image starts on any AMD GPU family: the
-image's `GPU_TARGETS` are what its bundled kernel library, libr4d, is compiled for, not a limit on
-the cards the engine runs on.
+image's `GPU_TARGETS` are what its bundled kernel libraries (`libr4d`, `libhalo`, `libr3d`,
+`libgeneric`) are compiled for, not a limit on the cards the engine runs on.
 
 ## Compose
 
-`deploy/compose/` has two compose files, `tp1.yaml` for one card (`RADIANCE_GPU` names
-it) and `tp2.yaml` for two, each with the server's configuration in a file beside it
-(`tp1.radiance.yaml`, `tp2.radiance.yaml`). Each runs one container that serves eleven models behind one port and
+`deploy/compose/` has four compose files — `tp1.yaml` for one card (`RADIANCE_GPU` names it),
+`tp2.yaml` for two, `tp4.yaml` for four, and `unified-128.yaml` for 128 GiB unified-memory Strix
+Halo systems — each paired with a `.radiance.yaml` file beside it
+(and a tailored `seccomp-radiance.json` profile). Each runs one container behind one port and
 brings a model onto the cards when a request names it, parking or unloading others to make room
 ([`docs/MULTIMODEL.md`](MULTIMODEL.md));
 [`deploy/compose/README.md`](../deploy/compose/README.md) lists the models of each.
@@ -156,17 +160,18 @@ and Compose substitutes nothing in it, so the port is the
 stays in the container's environment, read through `server.api-key-env`, and never appears in the
 configuration. An entry's name under `models:` is the model id a request gives in `model`. Delete
 the entries of the containers you do not have; any other model is added as an entry with its keys
-from the table in [`RADIANCE.md`](RADIANCE.md#run-without-docker) (a `memory:` key holds for the
+from the table in [`README.md`](../README.md#run-without-docker) (a `memory:` key holds for the
 whole file). To change a setting, edit the model's entry.
 
 The entries carry no `priority`, so the model used least recently gives way to the one a request
 asks for. Priorities are strict: a model never displaces an idle one of higher priority, so with
 priorities on the small models MiniMax-Music3 and Hunyuan3D-2 waited out `scheduler.load-timeout`.
 On `tp1.yaml`, Flash-Next pins a 42 GiB expert pool in host memory and the fleet keeps 8 GiB of the
-host free; on a host with 61 GB of memory it is unloaded when another model loads and answered its
-next request after 17 to 19 s, loaded from its container again (its entry's `prefix-cache-mib: 1024`
-keeps its host pins within that host). Qwen-Image's `max-model-len` in both files keeps its cache
-grant within the cards beside the other models ([`RADIANCE.md`](RADIANCE.md#run-without-docker)).
+host free (`memory.host-floor-mib`); on a host with 61 GB of memory it is unloaded when another
+model loads and answered its next request after 17 to 19 s, loaded from its container again (its
+entry's `prefix-cache-mib: 1024` keeps its host pins within that host). Qwen-Image's `max-model-len`
+in both files keeps its cache grant within the cards beside the other models
+([`README.md`](../README.md#run-without-docker)).
 
 Copy the directory to the serving host and fill in `.env` from `.env.example`. It sets the image,
 the models directory (mounted read-only at `/models`), the API key, the user and GPU
@@ -184,8 +189,8 @@ docker compose -f tp2.yaml down       # stop
 
 `tp1.yaml` takes the same commands. The two files listen on the same port, so run one at a time:
 `down` one before `up` on the other. The server runs as the host user given in `.env`. `/health`,
-`/ping` and the dashboard page answer without the API key, and the health check fetches `/health`
-with busybox's `wget`.
+`/v1/health`, `/ping` and the dashboard page answer without the API key, and the health check
+fetches `/health` with busybox's `wget`.
 
 A container serving MiniMax-H3 also serves ComfyUI's Radiance MiniMax node
 (`integrations/comfyui/ComfyUI-Radiance-MiniMax`), a client of `/v1/videos`. With

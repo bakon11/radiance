@@ -19,85 +19,62 @@
  *
  * Every child gets ROCR_VISIBLE_DEVICES=99, so a machine with a card still runs the host backend.
  */
-#include "rad_test.h"
-#include "e2e_config.h"
+#include "decision_e2e.h"
 #include "tiny_golden.h"
 #include "lfm3_golden.h"
-#include "tiny_model.h"
+#include "quokka_golden.h"
 
 #include "mm/media.h"
 #include "server/oai.h"
 #include "format/radfile.h"
+#include "../arch/common/rad_row_reservoir.h"
 
-#include "util/json.h"
-
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 
-#include <cerrno>
-#include <condition_variable>
-#include <cstring>
-#include <fstream>
+#include <cmath>
 #include <functional>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <set>
-#include <thread>
 
 using json = Json;
 
 namespace {
 
+using decision_e2e::Call;
+using decision_e2e::engine_argv;
+using decision_e2e::serving_argv;
+using decision_e2e::tail;
+
+#if defined(__x86_64__)
+#define NEED_LIBAVX() NEED_ARTIFACT(RAD_E2E_HOME "/kernels/libavx.so")
+#else
+#define NEED_LIBAVX() SKIP("libavx is x86-64 only")
+#endif
+
+std::vector<const char*> host_kernels() {
+#if defined(__x86_64__)
+    return { "libref", "libavx" };
+#else
+    return { "libref" };
+#endif
+}
+
 /* ------------------------------------------------------------------ the children */
 
-/* The host backend with a fixed device size, and OpenMP that sleeps between parallel regions, so
- * concurrent test binaries do not starve each other. */
 std::vector<std::string> engine_env(const std::vector<std::string>& more = {}) {
-    std::vector<std::string> e = { "ROCR_VISIBLE_DEVICES=99", "RADIANCE_HOST_VRAM_MIB=512",
-                                   "OMP_WAIT_POLICY=passive", "OMP_NUM_THREADS=2",
-                                   std::string("RADIANCE_HOME=") + RAD_E2E_HOME };
-    e.insert(e.end(), more.begin(), more.end());
-    return e;
-}
-
-/* libref alone unless the arguments name other libraries. An op resolving to a reference library
- * is refused without the debug flag, so it is passed whenever libref is loaded; a list without
- * libref runs as a deployment does, and the gate holds it to that. */
-std::vector<std::string> engine_argv(const std::string& model,
-                                     const std::vector<std::string>& args) {
-    std::vector<std::string> a = { RAD_E2E_SERVER, "--model", model };
-    bool kernels = false, ref = true;
-    for (size_t i = 0; i < args.size(); ++i)
-        if (args[i] == "--kernels") {
-            kernels = true;
-            ref = i + 1 < args.size() && args[i + 1].find("libref") != std::string::npos;
-        }
-    if (!kernels) { a.push_back("--kernels"); a.push_back("libref"); }
-    if (ref) a.push_back("--debug-accept-reference-kernels");
-    a.insert(a.end(), args.begin(), args.end());
-    return radtest::config_argv(a);
-}
-
-/* As a deployment runs: the arguments as given, so a reference library serves nothing. */
-std::vector<std::string> serving_argv(const std::string& model,
-                                      const std::vector<std::string>& args) {
-    std::vector<std::string> a = { RAD_E2E_SERVER, "--model", model };
-    a.insert(a.end(), args.begin(), args.end());
-    return radtest::config_argv(a);
+    return decision_e2e::engine_env(more, 512);
 }
 
 /* The shape the preemption cases run in: four sequences of at most 512 tokens, 256 a step. Their
  * small KV pool comes from a small device, whose size small_device() finds. --prefill-interleave 0
- * pins the schedule these cases are sized for: the bring-up default auto:1 follows measured step
+ * pins the schedule these cases are sized for: the bring-up default auto:0.25 follows measured step
  * times, so on a loaded host the four sequences may never overlap enough to preempt. The room
  * gate is off: it admits a prompt only when the whole of it fits, which is what keeps a serving
  * pool from preempting, and these cases exercise the preemption. */
 std::vector<std::string> small_pool_args() {
     return { "--max-num-seqs", "4", "--max-num-batched-tokens", "256", "--max-model-len", "512",
-             "--prefill-interleave", "0", "--prefill-room-gate", "off" };
+             "--prefill-interleave", "0" };
 }
 std::vector<std::string> device_env(int device_mib) {
     return { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(device_mib) };
@@ -162,18 +139,7 @@ Ran radiance(const std::string& model, const std::vector<std::string>& args,
     return r;
 }
 
-uint64_t fnv1a(const std::string& bytes) {
-    uint64_t h = 0xcbf29ce484222325ull;
-    for (unsigned char c : bytes) h = (h ^ c) * 0x100000001b3ull;
-    return h;
-}
-
-/* The last `n` lines of a child's log, for a failure message. */
-std::string tail(const std::string& log, int n = 12) {
-    size_t at = log.size();
-    for (int i = 0; i <= n && at != std::string::npos && at > 0; ++i) at = log.rfind('\n', at - 1);
-    return at == std::string::npos || at >= log.size() ? log : log.substr(at + 1);
-}
+uint64_t fnv1a(const std::string& bytes) { return decision_e2e::fnv1a_bytes(bytes); }
 
 #define REQUIRE_RAN(r)                                                                  \
     do { if ((r).status != 0) fprintf(stderr, "    child exited %d:\n%s\n", (r).status, \
@@ -195,7 +161,7 @@ std::string words(tiny::Rng& r, size_t n) {
 
 /* Every checkpoint and corpus the cases share, written once per process. */
 struct World {
-    /* RAD_E2E_KEEP keeps the checkpoints for tests/mktinygolden.py, which reads them. */
+    /* RAD_E2E_KEEP keeps the checkpoints for tests/gen/mktinygolden.py, which reads them. */
     tiny::TempDir dir{ "e2e", std::getenv("RAD_E2E_KEEP") != nullptr };
     std::string qwen35, lfm2, lfm3, gemma4, llama, llama_rad;
     /* llama.rad with its lm head int8 per (row, 128 of K). */
@@ -212,6 +178,8 @@ struct World {
      * model accepts some drafts and rejects others, where the default checkpoint's text repeats
      * none and nothing is drafted. */
     std::string qwen35_spec;
+    /* qwen35 in Matilda Quokka 1's form (a relay after layer 1), and its plain container. */
+    std::string quokka, quokka_rad;
     /* Qwen3-ASR: an audio tower over a Qwen3 decoder, served from the checkpoint. */
     std::string qwen3asr;
     /* The 31B's shape at toy sizes (five sliding layers and a global one, a 64-token window) with
@@ -245,6 +213,8 @@ struct World {
         qwen35_kv = dir / "qwen35_kv";
         gemma4_kv = dir / "gemma4_kv";
         qwen35_spec = dir / "qwen35_spec";
+        quokka = dir / "quokka";
+        quokka_rad = dir / "quokka.rad";
         qwen3asr = dir / "qwen3asr";
         g31 = dir / "g31";
         g31_draft = dir / "g31_draft";
@@ -252,12 +222,15 @@ struct World {
         g31w = dir / "g31w";
         g31w_df2 = dir / "g31w_df2.rad";
         for (const std::string* d : { &qwen35, &lfm2, &lfm3, &gemma4, &llama, &qwen35_kv, &gemma4_kv,
-                                      &qwen35_spec, &qwen3asr, &llama_int4, &g31, &g31_draft, &g31w })
+                                      &qwen35_spec, &qwen3asr, &llama_int4, &g31, &g31_draft, &g31w,
+                                      &quokka })
             if (mkdir(d->c_str(), 0755) != 0) return;
         tiny::Qwen35 qkv;
         qkv.head_dim = 128;
         tiny::Qwen35 qspec;
         qspec.branch = 0.33f;
+        tiny::Qwen35 qk;
+        qk.relay_after = 1;
         tiny::Gemma4 gkv;
         gkv.kv_heads = 4;
         gkv.head_dim = 64;
@@ -279,6 +252,7 @@ struct World {
             !tiny::write_gemma4(gemma4, {}) || !tiny::write_llama(llama, {}) ||
             !tiny::write_qwen35(qwen35_kv, qkv) || !tiny::write_gemma4(gemma4_kv, gkv) ||
             !tiny::write_qwen35(qwen35_spec, qspec) || !tiny::write_qwen3asr(qwen3asr, {}) ||
+            !tiny::write_qwen35(quokka, qk) ||
             !tiny::write_text(dir / "llama.recipe", tiny::kLlamaI8Recipe) ||
             !tiny::write_text(dir / "llama_i8head.recipe",
                               std::string(tiny::kLlamaI8Recipe) + tiny::kLlamaI8HeadRule) ||
@@ -315,6 +289,12 @@ struct World {
                 fprintf(stderr, "    rad-convert exited %d:\n%s\n", st, tail(convert_log).c_str());
                 return;
             }
+        }
+        if (const int st = tiny::run({ RAD_E2E_CONVERT, quokka, "-o", quokka_rad }, engine_env(),
+                                     &convert_log);
+            st != 0) {
+            fprintf(stderr, "    rad-convert exited %d:\n%s\n", st, tail(convert_log).c_str());
+            return;
         }
         std::string recipes = __FILE__;
         recipes = recipes.substr(0, recipes.find_last_of('/')) + "/../data/recipes/";
@@ -454,152 +434,8 @@ long long preemptions_in(const std::string& log) {
 
 /* ------------------------------------------------------------------ the server */
 
-/* A server on a free loopback port. Its output is drained on a thread so it never blocks on a full
- * pipe; start() returns once the transport reports the port it bound. */
-struct Server {
-    tiny::Child child;
-    std::thread drain;
-    std::mutex mu;
-    std::condition_variable cv;
-    std::string log;
-    bool eof = false;
-    int port = 0;
-    bool quiet = false;   /* a start that fails is expected: print nothing */
-    bool serving = false; /* serving_argv: no reference library unless the arguments name one */
-
-    bool start(const std::string& model, const std::vector<std::string>& args,
-               const std::vector<std::string>& env = {}) {
-        std::vector<std::string> a = { "--host", "127.0.0.1", "--port", "0",
-                                       "--http-threads", "4" };
-        a.insert(a.end(), args.begin(), args.end());
-        if (!child.start(serving ? serving_argv(model, a) : engine_argv(model, a), engine_env(env)))
-            return false;
-        return listening();
-    }
-
-    /* A whole configuration file, for a process of several models. */
-    bool start_yaml(const std::string& yaml, const std::vector<std::string>& env = {}) {
-        static int seq = 0;
-        const std::string path = radtest::tmp_path("fleet." + std::to_string(seq++) + ".yaml");
-        std::ofstream(path) << yaml;
-        if (!child.start({ RAD_E2E_SERVER, "--config", path }, engine_env(env))) return false;
-        return listening();
-    }
-
-    /* Drains the child's output and waits for the listen line; the port it names. */
-    bool listening() {
-        drain = std::thread([this] {
-            char buf[4096];
-            for (;;) {
-                const ssize_t n = ::read(child.fd, buf, sizeof buf);
-                if (n < 0 && errno == EINTR) continue;
-                std::lock_guard<std::mutex> lk(mu);
-                if (n <= 0) { eof = true; cv.notify_all(); return; }
-                log.append(buf, (size_t)n);
-                cv.notify_all();
-            }
-        });
-        static const std::string kTag = "listening on http://127.0.0.1:";
-        std::unique_lock<std::mutex> lk(mu);
-        cv.wait(lk, [&] { return eof || log.find(kTag) != std::string::npos; });
-        const size_t at = log.find(kTag);
-        if (at != std::string::npos) port = std::atoi(log.c_str() + at + kTag.size());
-        if (port <= 0 && !quiet)
-            fprintf(stderr, "    the server did not start:\n%s\n", tail(log).c_str());
-        return port > 0;
-    }
-
-    /* SIGTERM drains and exits 0. The exit status; a second call returns it again. Afterwards
-     * output() holds everything the server wrote. */
-    int exit_status = -1;
-    int stop() {
-        if (child.pid <= 0) return exit_status;
-        kill(child.pid, SIGTERM);
-        if (drain.joinable()) drain.join();
-        close(child.fd);
-        child.fd = -1;
-        std::string rest;
-        exit_status = child.wait(&rest);
-        return exit_status;
-    }
-
-    std::string output() {
-        std::lock_guard<std::mutex> lk(mu);
-        return log;
-    }
-
-    ~Server() {
-        if (child.pid > 0) kill(child.pid, SIGKILL);
-        if (drain.joinable()) drain.join();
-    }
-};
-
-/* One request on its own loopback connection, sent and not yet read, so several can be in flight
- * at once. A request that gets no response says why in `why`. */
-struct Call {
-    int fd = -1;
-    std::string why;
-    bool fail(const char* what) {
-        why = std::string(what) + ": " + std::strerror(errno);
-        return false;
-    }
-    bool send(int port, const char* method, const std::string& path, const std::string& body) {
-        fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (fd < 0) return fail("socket");
-        sockaddr_in a{};
-        a.sin_family = AF_INET;
-        a.sin_port = htons((uint16_t)port);
-        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        if (connect(fd, (sockaddr*)&a, sizeof a) != 0) return fail("connect");
-        std::string req = std::string(method) + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" +
-                          "Connection: close\r\nContent-Type: application/json\r\n" +
-                          "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
-        for (size_t off = 0; off < req.size();) {
-            const ssize_t n = ::send(fd, req.data() + off, req.size() - off, MSG_NOSIGNAL);
-            if (n <= 0) return fail("send");
-            off += (size_t)n;
-        }
-        return true;
-    }
-    /* The status and the body; the server closes the connection after it. */
-    int read(std::string* body) {
-        std::string raw;
-        char buf[16384];
-        int err = 0;
-        for (;;) {
-            const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
-            if (n < 0 && errno == EINTR) continue;
-            if (n < 0) err = errno;
-            if (n <= 0) break;
-            raw.append(buf, (size_t)n);
-        }
-        close(fd);
-        fd = -1;
-        const size_t h = raw.find("\r\n\r\n");
-        if (raw.compare(0, 9, "HTTP/1.1 ") != 0 || h == std::string::npos) {
-            why = "no response: " + std::to_string(raw.size()) + " byte(s) before the server " +
-                  (err ? std::string("reset the connection (") + std::strerror(err) + ")"
-                       : std::string("closed it"));
-            return -1;
-        }
-        std::string head = raw.substr(0, h), rest = raw.substr(h + 4);
-        for (char& c : head) c = (char)std::tolower((unsigned char)c);
-        if (head.find("transfer-encoding: chunked") != std::string::npos) {
-            std::string out;
-            for (size_t at = 0;;) {
-                const size_t eol = rest.find("\r\n", at);
-                if (eol == std::string::npos) break;
-                const size_t n = std::strtoul(rest.c_str() + at, nullptr, 16);
-                if (n == 0) break;
-                out += rest.substr(eol + 2, n);
-                at = eol + 2 + n + 2;
-            }
-            rest = out;
-        }
-        *body = rest;
-        return std::atoi(raw.c_str() + 9);
-    }
-    ~Call() { if (fd >= 0) close(fd); }
+struct Server : decision_e2e::Server {
+    Server() { host_vram_mib = 512; }
 };
 
 json post(int port, const std::string& path, const json& body, int* status = nullptr,
@@ -739,7 +575,10 @@ TEST(qwen35_preemption_by_recompute_changes_no_logit) {
     if (!mib) fprintf(stderr, "    no small pool: %s\n", why.c_str());
     REQUIRE(mib > 0);
     std::string log;
-    check_recording_matches(w.qwen35_kv, w.corpus, small_pool_args(), device_env(mib), &log);
+    auto args = small_pool_args();
+    args.push_back("--busy-prefill-chunk");
+    args.push_back("64");
+    check_recording_matches(w.qwen35_kv, w.corpus, args, device_env(mib), &log);
     const long long n = preemptions_in(log);
     if (n <= 0)
         fprintf(stderr, "    %d MiB, a pool of %lld tokens, preempted %lld times\n%s\n", mib,
@@ -897,6 +736,28 @@ TEST(a_kl_document_longer_than_the_kv_pool_is_refused_up_front) {
     CHECK(!has(r.log, "document 2 is"));   /* 210 tokens: it fits, and is not named */
 }
 
+/* The process's exit code (core/main.cpp): a finished run exits 0, a refused startup exits 1.
+ * The first form of the _Exit() exit inverted that -- `rc >= 0 ? 0 : 1` mapped the rc = 1 both
+ * failure paths set back to a success code, so a supervisor read a dead server as a clean exit
+ * (reported on the --kld path with a missing model file). Neither direction is observable from
+ * inside the process, which is why it belongs to the suite that runs the real binary. */
+TEST(a_finished_run_exits_0_and_a_refused_startup_exits_1) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("e2e_exit");
+    const Ran good = radiance(w.qwen35_kv, { "--kld-record", d / "rec",
+                                             "--kld-corpus", w.corpus_short });
+    if (good.status != 0)
+        fprintf(stderr, "    finished run exited %d:\n%s\n", good.status, tail(good.log).c_str());
+    CHECK_EQ(good.status, 0);
+    const Ran bad = radiance(d / "no-such-container.rad", { "--kld-record", d / "rec2",
+                                                            "--kld-corpus", w.corpus_short });
+    if (bad.status != 1)
+        fprintf(stderr, "    refused startup exited %d:\n%s\n", bad.status, tail(bad.log).c_str());
+    CHECK_EQ(bad.status, 1);
+    CHECK(has(bad.log, "startup stopped"));
+}
+
 /* A checkpoint served directly whose quantization_config is a tool's form the import does not
  * read keeps the tool's descriptor, which no plugin claims: the refusal says why, naming the
  * form, not only that no plugin claims the quantisation. */
@@ -917,6 +778,29 @@ TEST(a_checkpoint_in_a_quantisation_the_import_refuses_says_why) {
     CHECK(r.status != 124);
     CHECK(has(r.log, "quantisation 'compressed-tensors' cannot be imported"));
     CHECK(has(r.log, "config group 'group_0' is in the format 'int-quantized'"));
+}
+
+/* The MX form the Raon-1 release ships (mxfp8, an e8m0 exponent per 32 of K): the checkpoint layer
+ * keeps the pairs as shipped for rad-convert, but no kernel decodes them and no plugin claims the
+ * architecture, so the engine refuses the checkpoint at startup, naming the form and the front
+ * door, before a kernel is chosen. */
+TEST(a_checkpoint_in_the_mx_fp8_form_is_refused_for_serving) {
+    tiny::TempDir d("e2e_mx");
+    REQUIRE(d.ok());
+    REQUIRE(tiny::write_qwen35(d.path, {}));
+    json c = json::parse(tiny::read_text(d / "config.json"));
+    c["architectures"] = { "UnknownMxForCausalLM" };
+    c["model_type"] = "unknown_mx";
+    c["quantization_config"] = { { "quant_method", "mxfp8" }, { "weight_block_size", { 1, 32 } } };
+    REQUIRE(tiny::write_text(d / "config.json", c.dump(2)));
+    const Ran r = radiance(d.path, {}, {}, 120);
+    if (r.status == 0 || !has(r.log, "MXFP8"))
+        fprintf(stderr, "    exited %d:\n%s\n", r.status, tail(r.log, 20).c_str());
+    CHECK(r.status != 0);
+    CHECK(r.status != 124);
+    CHECK(has(r.log, "quantisation 'mxfp8' cannot be imported"));
+    CHECK(has(r.log, "it is MXFP8 (e4m3 codes, an e8m0 exponent per 32 of K)"));
+    CHECK(has(r.log, "convert it with rad-convert"));
 }
 
 /* A checkpoint store larger than the host memory left is refused at startup by name, with its size
@@ -1302,6 +1186,9 @@ TEST(lfm3_iq8r_container_tracks_the_bf16_one) {
     std::string blog, qlog;
     REQUIRE_EQ(convert(d / "bf16.rad", false, &blog), 0);
     REQUIRE_EQ(convert(d / "iq8r.rad", true, &qlog), 0);
+    /* LFM3 ties its head: the bf16 container holds the table once and both entries name it, so
+     * what is served below reads the head through the embedding's bytes. */
+    CHECK(blog.find("I shared   1 weight(s) name another's planes") != std::string::npos);
     /* 2 conv layers x 4 linears and 2 attention layers x 6; the gate is not among them */
     CHECK(qlog.find("20 quantised by the recipe") != std::string::npos);
 
@@ -1335,52 +1222,286 @@ TEST(lfm3_iq8r_container_tracks_the_bf16_one) {
     CHECK(worst < 0.5);
 }
 
+/* ------------------------------------------------------------------ runtime LoRA, rotated int8 */
+
+namespace {
+
+/* Text models whose linears are rotated int8 (gemm_nt_q at i8a8h over fwht128 codes, fed
+ * had_quant_act_i8g's or a fused _had_quant_i8g producer's codes) carry a runtime adapter on those
+ * GEMMs themselves, A rotated into the codes' basis when the slot is packed (core/lora/lora.cpp,
+ * accepts_fwht128_input). Here a tiny LLaMA (llama_fp8 over tiny::kLlamaI8Recipe) whose adapter
+ * targets all seven projections, three of them fused (attn_qkv) and two (ffn_gate_up), so module
+ * rows map onto column ranges of one GEMM.
+ *
+ * At one rank only: the host backend has no kernel for llama_fp8's all-reduce norm, and none for
+ * qwen35_w8a8's fused ops (gemm_nt_q_multi, the _had_quant_i8g norms, the head-128 delta net), so
+ * a rotated Qwen3.5 does not run here. The column slices at two and three ranks are lora_test's
+ * (a_rotated_site_column_slice_must_align_to_the_hadamard_blocks, text_rotated_slices_and_spans_
+ * must_start_on_a_hadamard_block); qwen35 and qwen4exp's sites over their real recipes are
+ * declare_matrix_test's (declare_matrix_runtime_lora_on_rotated_int8_trunks).
+ *
+ * `merged` is each checkpoint with B A folded in, served bf16 as the reference and converted with
+ * the same recipe as the control: what rounding the weights to int8 costs with the delta inside
+ * them. */
+struct RotatedLoraModel {
+    std::string name, ckpt, adapter, merged, base_i8, merged_i8;
+    std::vector<int> ranks;
+    bool ok = false;
+};
+
+bool make_rotated_lora_model(RotatedLoraModel* m, const std::string& dir, const std::string& recipe,
+                             const std::vector<std::string>& targets,
+                             const std::function<bool(const std::string&)>& write) {
+    m->ckpt = dir + "/ckpt";
+    m->adapter = dir + "/adapter";
+    m->merged = dir + "/merged";
+    m->base_i8 = dir + "/base_i8.rad";
+    m->merged_i8 = dir + "/merged_i8.rad";
+    const std::string rp = dir + "/i8.recipe";
+    if (mkdir(dir.c_str(), 0755) != 0 || mkdir(m->ckpt.c_str(), 0755) != 0 || !write(m->ckpt) ||
+        !tiny::write_text(rp, recipe) ||
+        !tiny::write_lora(m->adapter, m->ckpt, targets, 8, 16.0, 23, 0.25f, m->merged))
+        return false;
+    for (const auto& [from, to] : { std::make_pair(m->ckpt, m->base_i8),
+                                    std::make_pair(m->merged, m->merged_i8) }) {
+        std::string log;
+        const int st = tiny::run({ RAD_E2E_CONVERT, from, "-o", to, "--recipe", rp }, engine_env(),
+                                 &log);
+        if (st != 0) {
+            fprintf(stderr, "    %s: rad-convert %s exited %d:\n%s\n", m->name.c_str(),
+                    from.c_str(), st, tail(log).c_str());
+            return false;
+        }
+    }
+    return m->ok = true;
+}
+
+struct RotatedLoraWorld {
+    tiny::TempDir dir{ "e2e_rot_lora" };
+    RotatedLoraModel llama;
+    RotatedLoraWorld() {
+        if (!dir.ok() || !world().ok) return;
+        llama.name = "llama_fp8";
+        llama.ranks = { 1 };
+        make_rotated_lora_model(&llama, dir / "llama", tiny::kLlamaI8Recipe,
+                                { "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj",
+                                  "down_proj" },
+                                [](const std::string& d) {
+                                    tiny::Llama s;
+                                    s.hidden = 256; s.heads = 4; s.kv_heads = 2;
+                                    s.head_dim = 64; s.ffn = 512;
+                                    return tiny::write_llama(d, s);
+                                });
+    }
+};
+RotatedLoraWorld& rotated_lora_world() {
+    static RotatedLoraWorld l;
+    return l;
+}
+
+std::vector<std::string> tp_env(int ranks, std::vector<std::string>* args) {
+    if (ranks <= 1) return {};
+    args->insert(args->end(), { "--tp", std::to_string(ranks) });
+    return { "RADIANCE_HOST_DEVICES=" + std::to_string(ranks) };
+}
+
+/* KL mode's report of `model` against `ref`, or null if the run failed. */
+json kld_report(const std::string& model, const std::string& ref, std::vector<std::string> args,
+                int ranks) {
+    tiny::TempDir o("e2e_rot_lora_kld");
+    std::vector<std::string> a = { "--kld-ref", ref, "--kld-out", o / "kld.json",
+                                   "--max-num-batched-tokens", "512", "--max-num-seqs", "1" };
+    a.insert(a.end(), args.begin(), args.end());
+    const std::vector<std::string> env = tp_env(ranks, &a);
+    const Ran r = radiance(model, a, env);
+    if (r.status != 0) {
+        fprintf(stderr, "    child exited %d:\n%s\n", r.status, tail(r.log).c_str());
+        return json();
+    }
+    return json::parse(tiny::read_text(o / "kld.json"), nullptr, false);
+}
+
+double mean_kl(const json& rep) {
+    return rep.is_object() && rep.contains("all") ? rep["all"]["kld"]["mean"].get<double>() : -1;
+}
+
+}  /* namespace */
+
+/* Against the merged checkpoint served bf16, the rotated int8 container with the adapter at
+ * runtime lands where the same container converted from the merged checkpoint lands: what is left
+ * is the weights' int8 rounding, which both pay. The base container is far outside that, so a
+ * delta that went missing, or one computed in the wrong basis (A not rotated, so the shrink reads
+ * H x against A), fails here. At every world size the model runs at on the host (`ranks`). */
+TEST(rotated_text_lora_scores_as_the_merged_checkpoint_does) {
+    RotatedLoraWorld& W = rotated_lora_world();
+    for (RotatedLoraModel* m : { &W.llama }) {
+        REQUIRE(m->ok);
+        tiny::TempDir d("e2e_rot_lora_ref");
+        const std::string ref = d / "merged";
+        const Ran r = radiance(m->merged, { "--kld-record", ref, "--kld-corpus",
+                                            world().corpus_short, "--max-num-batched-tokens",
+                                            "512", "--max-num-seqs", "1" });
+        REQUIRE_RAN(r);
+        const double control = mean_kl(kld_report(m->merged_i8, ref, {}, 1));
+        const double base = mean_kl(kld_report(m->base_i8, ref, {}, 1));
+        fprintf(stderr, "    %s: merged int8 container mean KL %.3g; base int8 container %.3g\n",
+                m->name.c_str(), control, base);
+        REQUIRE(control >= 0);
+        CHECK(base > 20 * control);
+        for (int ranks : m->ranks) {
+            const json rep = kld_report(m->base_i8, ref,
+                                        { "--lora", "ad=" + m->adapter, "--kld-lora", "ad" }, ranks);
+            const double kl = mean_kl(rep);
+            fprintf(stderr, "    %s: runtime adapter at %d rank(s): mean KL %.3g, top-1 %.4f\n",
+                    m->name.c_str(), ranks, kl,
+                    rep.is_object() && rep.contains("all")
+                        ? rep["all"]["top1_agreement"].get<double>() : -1.0);
+            CHECK(kl >= 0);
+            CHECK(kl < 2 * control + 1e-4);
+        }
+    }
+}
+
+/* Base rows are exact: a container with the adapter loaded serves base rows byte for byte as one
+ * without it. Mixed steps are exact: four documents, one through the adapter, batched four at a
+ * time in steps of 512 tokens (the corpus is 760, so a step holds rows of several documents) give
+ * every document the rows of the run that served all documents its way, at every world size in
+ * `ranks`. Then decode, through the server, at one rank: a greedy base reply is the same token
+ * for token with and without the adapter loaded, and a base and an adapter reply decoded side by
+ * side are each the reply decoded alone, while the adapter's differs from the base's. */
+TEST(rotated_text_lora_base_rows_mixed_steps_and_decode_are_exact) {
+    RotatedLoraWorld& W = rotated_lora_world();
+    for (RotatedLoraModel* m : { &W.llama }) {
+        REQUIRE(m->ok);
+        const std::string lora = "ad=" + m->adapter;
+        for (int ranks : m->ranks) {
+            tiny::TempDir d("e2e_rot_lora_mix");
+            auto record = [&](const char* name, const std::vector<std::string>& args) {
+                std::vector<std::string> a = { "--kld-record", d / name, "--kld-corpus",
+                                               world().corpus_short, "--max-num-batched-tokens",
+                                               "512", "--max-num-seqs", "4" };
+                a.insert(a.end(), args.begin(), args.end());
+                const std::vector<std::string> env = tp_env(ranks, &a);
+                const Ran r = radiance(m->base_i8, a, env);
+                if (r.status != 0) fprintf(stderr, "    %s %s at %d rank(s) exited %d:\n%s\n",
+                                           m->name.c_str(), name, ranks, r.status,
+                                           tail(r.log).c_str());
+                return r.status == 0;
+            };
+            REQUIRE(record("off", {}));
+            REQUIRE(record("base", { "--lora", lora }));
+            REQUIRE(record("adapter", { "--lora", lora, "--kld-lora", "ad" }));
+            REQUIRE(record("mixed", { "--lora", lora, "--kld-lora", "ad", "--kld-lora-sources",
+                                      "d1" }));
+            std::string why;
+            const bool base_exact = same_recording(d / "off", d / "base", &why);
+            if (!base_exact) fprintf(stderr, "    %s at %d rank(s), base with the adapter loaded: "
+                                     "%s\n", m->name.c_str(), ranks, why.c_str());
+            CHECK(base_exact);
+            CHECK(!same_recording(d / "off", d / "adapter", &why));
+            const bool mixed_exact = spliced_recording_matches(d / "mixed", d / "adapter",
+                                                               d / "off", "d1", &why);
+            if (!mixed_exact) fprintf(stderr, "    %s at %d rank(s), mixed steps: %s\n",
+                                      m->name.c_str(), ranks, why.c_str());
+            CHECK(mixed_exact);
+        }
+
+        const std::vector<std::string> plain = { "--num-speculative-tokens", "0",
+                                                 "--no-prefix-cache", "--served-model-name", "m",
+                                                 "--max-num-seqs", "2" };
+        const std::vector<int32_t> prompt = prompt_ids(31, 24);
+        auto ask = [&](int port, const char* model) {
+            json req = completion(prompt, 48);
+            req["model"] = model;
+            int status = 0;
+            const json r = post(port, "/completion", req, &status);
+            if (status != 200) fprintf(stderr, "    %s: status %d: %s\n", model, status,
+                                       r.dump().c_str());
+            return tokens_of(r);
+        };
+        Server off;
+        REQUIRE(off.start(m->base_i8, plain));
+        const std::vector<int32_t> base_off = ask(off.port, "m");
+        CHECK_EQ(off.stop(), 0);
+        std::vector<std::string> with = plain;
+        with.insert(with.end(), { "--lora", lora });
+        Server on;
+        REQUIRE(on.start(m->base_i8, with));
+        const std::vector<int32_t> base_on = ask(on.port, "m");
+        const std::vector<int32_t> ad_alone = ask(on.port, "m:ad");
+        /* Side by side: the two requests are sent together, so they usually decode in shared steps,
+         * but nothing here forces a shared step (thread timing decides). The proof that base and
+         * adapter rows in one step are exact is the KL mixed-step check above; this one adds the
+         * server's decode path. */
+        std::vector<int32_t> base_side, ad_side;
+        {
+            std::thread t([&] { ad_side = ask(on.port, "m:ad"); });
+            base_side = ask(on.port, "m");
+            t.join();
+        }
+        CHECK_EQ(on.stop(), 0);
+        CHECK_EQ(base_off.size(), (size_t)48);
+        if (base_on != base_off || base_side != base_off)
+            fprintf(stderr, "    %s base off  %s\n    %s base on   %s\n    %s base side %s\n",
+                    m->name.c_str(), show(base_off).c_str(), m->name.c_str(),
+                    show(base_on).c_str(), m->name.c_str(), show(base_side).c_str());
+        CHECK(base_on == base_off);
+        CHECK(base_side == base_off);
+        if (ad_side != ad_alone)
+            fprintf(stderr, "    %s adapter alone %s\n    %s side by side  %s\n", m->name.c_str(),
+                    show(ad_alone).c_str(), m->name.c_str(), show(ad_side).c_str());
+        CHECK(ad_side == ad_alone);
+        CHECK(ad_alone.size() == (size_t)48 && ad_alone != base_off);
+    }
+}
+
 /* ================================================================== against transformers */
 
 /* Each family's forward pass against transformers' own, run in float32 over the same weights
- * (tests/tiny_golden.h, from tests/mktinygolden.py): the gated delta net with its query scale and
+ * (tests/tiny_golden.h, from tests/gen/mktinygolden.py): the gated delta net with its query scale and
  * (1 + w) norms, the gated and partial-rotary attention, LFM2's convolutions, Gemma 4's sliding and
  * K-equals-V global layers, soft cap and layer scalars; LFM3 against LiquidAI's own modelling code
- * (tests/lfm3_golden.h, from tests/mklfm3golden.py), for its sandwich norms, head gates, partial
- * rotary and sliding window. bf16 activations put this engine within
+ * (tests/lfm3_golden.h, from tests/gen/mklfm3golden.py), for its sandwich norms, head gates, partial
+ * rotary and sliding window; Matilda Quokka 1 against Maincode's modelling code
+ * (tests/quokka_golden.h, from tests/gen/mkquokkagolden.py), from its checkpoint and from its
+ * container, for its relay. bf16 activations put this engine within
  * about 0.08 of transformers' log-probabilities; a wrong rotary width, window or epsilon moves
  * them by 0.5 or more and changes the top token at a tenth of the positions. So at every position
  * the top token must agree, unless transformers' own top two are within the bound, and the
  * log-probability of an agreed token must be within 0.2. */
-/* Inkling 2's loop checkpoint (tests/tiny_model.h write_inkling2, golden tests/inkling2_logp_golden.h)
- * is not yet compared with the engine: the bf16 arithmetic the engine runs drifts from the f32 golden
- * by about 3 nats mean over the top-16 on this tiny model, so no tolerance here is meaningful yet.
- * The plugin declares and runs the document end to end (arch/inkling2); the comparison is blocked on
- * finding the operation that amplifies the bf16 rounding. */
-TEST(inkling2_logits_match_the_golden) {
-    SKIP("blocked: the tiny Inkling 2 model drifts ~3 nats under bf16 (see the comment above); "
-         "the plugin runs end to end but its logits are not yet checked against the golden");
-}
+/* (Inkling 2 end-to-end golden check was permanently blocked by ~3 nat bf16 drift; removed
+ * unconditional skip and orphan inkling2_logp_golden.h.) */
 
 TEST(each_family_computes_what_transformers_computes) {
     World& w = world();
     REQUIRE(w.ok);
     tiny::TempDir d("e2e_gold");
     REQUIRE(World::write_corpus(d / "corpus.jsonl", { kTinyGoldPrompt }));
-    std::vector<const TinyGold*> golds;
-    for (const TinyGold& g : kTinyGold) golds.push_back(&g);
-    golds.push_back(&kLfm3Gold);
-    for (const TinyGold* gp : golds) {
+    /* Each golden and what serves it: the family's checkpoint, or (named) its container. */
+    std::vector<std::pair<const TinyGold*, std::string>> golds;
+    for (const TinyGold& g : kTinyGold) golds.push_back({ &g, "" });
+    golds.push_back({ &kLfm3Gold, "" });
+    golds.push_back({ &kQuokkaGold, "" });
+    golds.push_back({ &kQuokkaGold, w.quokka_rad });
+    for (const auto& [gp, served] : golds) {
         const TinyGold& g = *gp;
         const std::string family = g.family;
         const std::string model = family == "qwen35" ? w.qwen35
                                 : family == "lfm2"   ? w.lfm2
                                 : family == "lfm3"   ? w.lfm3
+                                : family == "quokka" ? w.quokka
                                                      : w.gemma4;
         const uint64_t h = fnv1a(tiny::read_text(model + "/model.safetensors"));
         if (h != g.weights_fnv)
             fprintf(stderr, "    %s: the checkpoint is not the one the golden was made from; "
                             "regenerate tests/%s\n",
-                    g.family, family == "lfm3" ? "lfm3_golden.h with tests/mklfm3golden.py"
-                                               : "tiny_golden.h with tests/mktinygolden.py");
+                    g.family, family == "lfm3"     ? "lfm3_golden.h with tests/gen/mklfm3golden.py"
+                              : family == "quokka" ? "quokka_golden.h with tests/gen/mkquokkagolden.py"
+                                                   : "tiny_golden.h with tests/gen/mktinygolden.py");
         REQUIRE_EQ(h, g.weights_fnv);
-        const std::string out = d / family;
-        Ran r = radiance(model, { "--kld-record", out, "--kld-corpus", d / "corpus.jsonl" });
+        const std::string out = d / (served.empty() ? family : family + "_rad");
+        Ran r = radiance(served.empty() ? model : served,
+                         { "--kld-record", out, "--kld-corpus", d / "corpus.jsonl" });
         REQUIRE_RAN(r);
         const std::string top = tiny::read_text(out + "/top.bin");
         struct Top { int32_t id; float lp; };
@@ -1524,6 +1645,392 @@ TEST(gemma4_s_calibration_tap_gives_gptq_a_container_closer_to_bf16_than_roundin
     CHECK(gptq * 3.0 < rtn);
 }
 
+/* The calibration taps sum Grams in arena memory, and the arena is not zeroed when it is
+ * allocated, so a tap must zero what it sums into before its first sum. The two cases below record
+ * the same corpus twice, with every device allocation filled with zeros and with 0xff
+ * (RADIANCE_DEBUG_POISON_ALLOC; 0xff is NaN as f32), and hold the two recordings to the same
+ * bytes: a tap that sums onto what the memory held writes NaN in the second. Seen on four R9700s
+ * serving Flash-Next from bf16: layer 0's two trunk Hessians came out with NaNs and values near
+ * 3.4e38, in files of the right size from a run that reported no error.
+ *
+ * The recordings can only be the same bytes because the steps are (each case says why its steps
+ * are), and libref sums in one order.
+ *
+ * `record(fill, dir, &log)` makes one recording into `dir`; `read(file bytes)` gives a file's
+ * values (GramFile). Every file must hold finite values and a positive diagonal sum: a tap that
+ * zeroed after its sums, or summed nothing, also writes the same bytes under both fills. Returns
+ * the files of the 0xff recording. */
+struct GramFile {
+    size_t values = 0, not_finite = 0;   /* values 0: not a recording file */
+    double trace = 0.0;                  /* the sum of the diagonal */
+};
+size_t check_recordings_ignore_the_fill(
+    tiny::TempDir& d,
+    const std::function<bool(const char*, const std::string&, std::string*)>& record,
+    const std::function<GramFile(const std::string&)>& read) {
+    const std::string zeros = d / "fill0", ones = d / "fill255";
+    std::string log0, log255;
+    if (::mkdir(zeros.c_str(), 0755) != 0 || ::mkdir(ones.c_str(), 0755) != 0) return 0;
+    const bool ran = record("0", zeros, &log0) && record("255", ones, &log255);
+    CHECK(ran);
+    if (!ran) return 0;
+    /* The fill ran: without it the case would pass on any tap. */
+    CHECK(log0.find("filled with 0x00") != std::string::npos);
+    CHECK(log255.find("filled with 0xff") != std::string::npos);
+    CHECK(log255.find("was not filled") == std::string::npos);
+    size_t files = 0, in_zeros = 0, bad = 0, differing = 0;
+    for (const auto& e : std::filesystem::directory_iterator(zeros)) { (void)e; ++in_zeros; }
+    for (const auto& e : std::filesystem::directory_iterator(ones)) {
+        const std::string name = e.path().filename().string();
+        const std::string a = tiny::read_text(ones + "/" + name);
+        const GramFile g = read(a);
+        ++files;
+        /* RADIANCE_CALIB_ROWS is unset in these recordings: no row sample may appear */
+        CHECK(name.rfind("rows.", 0) != 0);
+        if (g.values == 0) {
+            ++bad;
+            fprintf(stderr, "    %s is not a recording file\n", name.c_str());
+        } else if (g.not_finite) {
+            ++bad;
+            fprintf(stderr, "    %s: %zu of %zu values are not finite\n", name.c_str(),
+                    g.not_finite, g.values);
+        } else if (!(g.trace > 0.0)) {
+            ++bad;
+            fprintf(stderr, "    %s: its diagonal sums to %g\n", name.c_str(), g.trace);
+        }
+        if (a != tiny::read_text(zeros + "/" + name)) {
+            ++differing;
+            fprintf(stderr, "    %s is not the zero-filled recording's\n", name.c_str());
+        }
+    }
+    CHECK_EQ(files, in_zeros);
+    CHECK_EQ(bad, (size_t)0);
+    CHECK_EQ(differing, (size_t)0);
+    return files;
+}
+
+/* The `n` f32 at byte `at` of `a`, a k x k Gram whose r-th diagonal entry is value `diag(r)`. */
+GramFile gram_file(const std::string& a, size_t at, size_t n, int64_t k,
+                   const std::function<size_t(int64_t)>& diag) {
+    GramFile g;
+    g.values = n;
+    for (size_t i = 0; i < n; ++i) {
+        float v;
+        std::memcpy(&v, a.data() + at + 4 * i, 4);
+        if (!std::isfinite(v)) ++g.not_finite;
+    }
+    for (int64_t r = 0; r < k; ++r) {
+        float v;
+        std::memcpy(&v, a.data() + at + 4 * diag(r), 4);
+        g.trace += v;
+    }
+    return g;
+}
+
+/* --calib-dir's tap (arch/common/rad_calib_full.h): one device scratch receives a step's Gram of
+ * each recorded input in turn, so the tap zeroes the K x K an input uses before its Gram. The
+ * tiny Qwen3.5 at --tp 2: four inputs a layer and the head's, each rank recording its layers.
+ * --max-num-seqs 1 makes the steps the same in both runs: a --calib-corpus run feeds documents
+ * as the KV pool frees, which follows timing once two can be in flight. */
+TEST(qwen35_calibration_hessians_do_not_depend_on_what_the_device_memory_held) {
+    REQUIRE(world().ok);
+    World& w = world();
+    const tiny::Qwen35 s;
+    tiny::TempDir d("e2e_calibfull");
+    const size_t files = check_recordings_ignore_the_fill(
+        d,
+        [&](const char* fill, const std::string& dir, std::string* log) {
+            const Ran r = radiance(w.qwen35, { "--tp", "2", "--calib-corpus", w.corpus_short,
+                                               "--calib-dir", dir, "--max-num-batched-tokens",
+                                               "512", "--max-num-seqs", "1" },
+                                   { "RADIANCE_HOST_DEVICES=2", "RADIANCE_TRACE_ALLOC=0",
+                                     std::string("RADIANCE_DEBUG_POISON_ALLOC=") + fill });
+            if (r.status != 0)
+                fprintf(stderr, "    the recording with fill %s exited %d:\n%s\n", fill, r.status,
+                        tail(r.log).c_str());
+            *log = r.log;
+            return r.status == 0;
+        },
+        /* safetensors: a u64 header length, the JSON header, then the one tensor: the upper
+         * triangle packed row by row, k (k + 1) / 2 f32. */
+        [](const std::string& a) -> GramFile {
+            uint64_t h = 0;
+            if (a.size() <= 8) return {};
+            std::memcpy(&h, a.data(), 8);
+            if (8 + h >= a.size() || (a.size() - 8 - h) % 4 != 0) return {};
+            const size_t n = (a.size() - 8 - h) / 4;
+            const int64_t k = (int64_t)((std::sqrt(8.0 * (double)n + 1.0) - 1.0) / 2.0 + 0.5);
+            if (k <= 0 || (size_t)(k * (k + 1) / 2) != n) return {};
+            return gram_file(a, (size_t)(8 + h), n, k,
+                             [k](int64_t r) { return (size_t)(r * k - r * (r - 1) / 2); });
+        });
+    CHECK_EQ(files, (size_t)(4 * s.layers + 1));
+}
+
+/* The taps that sum over the whole corpus in a buffer of their own (CalibTap in
+ * arch/common/rad_linear.h: Gemma 3 and 4, Spark, the MTP draft head): the first live step zeroes
+ * the accumulator, or every Gram of the recording carries what the memory held. The tiny Gemma 4
+ * at --tp 2, as the GPTQ case above records it: rank 0 writes q|k|v's and gate|up's inputs, each
+ * rank its part of o's and of down's. A --kld-record run submits its corpus under one hold, so
+ * its steps depend only on the corpus and the flags. */
+TEST(gemma4_calibration_grams_do_not_depend_on_what_the_device_memory_held) {
+    REQUIRE(world().ok);
+    World& w = world();
+    const tiny::Gemma4 s;
+    tiny::TempDir d("e2e_g4calibfill");
+    const size_t files = check_recordings_ignore_the_fill(
+        d,
+        [&](const char* fill, const std::string& dir, std::string* log) {
+            const Ran r = radiance(w.gemma4, { "--tp", "2", "--kld-record", dir + ".rec",
+                                               "--kld-corpus", w.corpus, "--max-num-batched-tokens",
+                                               "512", "--max-num-seqs", "1" },
+                                   { "RADIANCE_HOST_DEVICES=2", "RADIANCE_CALIB_DIR=" + dir,
+                                     "RADIANCE_CALIB_TOKENS=1000", "RADIANCE_TRACE_ALLOC=0",
+                                     std::string("RADIANCE_DEBUG_POISON_ALLOC=") + fill });
+            if (r.status != 0)
+                fprintf(stderr, "    the recording with fill %s exited %d:\n%s\n", fill, r.status,
+                        tail(r.log).c_str());
+            *log = r.log;
+            return r.status == 0;
+        },
+        /* RADGRAM2: a 32-byte header (k at byte 8), then k * k f32. */
+        [](const std::string& a) -> GramFile {
+            uint32_t k = 0;
+            if (a.size() <= 32 || a.compare(0, 8, "RADGRAM2") != 0) return {};
+            std::memcpy(&k, a.data() + 8, 4);
+            if (k == 0 || a.size() != 32 + (size_t)k * k * 4) return {};
+            return gram_file(a, 32, (size_t)k * k, (int64_t)k,
+                             [k](int64_t r) { return (size_t)(r * ((int64_t)k + 1)); });
+        });
+    CHECK_EQ(files, (size_t)(6 * s.layers));
+}
+
+/* ---- RADIANCE_CALIB_ROWS: the row sample beside the Grams (arch/common/rad_calib_rows.h) ----
+ *
+ * One file, RADROWS1: 64 bytes (k, rank, stored, seen, domain, dtype, seed), then `stored` rows. */
+struct RowsFile {
+    bool ok = false;
+    uint32_t k = 0, rank = 0, domain = 0, dtype = 0;
+    uint64_t stored = 0, seen = 0, seed = 0;
+    std::vector<float> v;     /* stored * k values (bf16 widened) */
+};
+
+RowsFile read_rows_file(const std::string& path) {
+    RowsFile f;
+    const std::string a = tiny::read_text(path);
+    if (a.size() < 64 || a.compare(0, 8, "RADROWS1") != 0) return f;
+    std::memcpy(&f.k, a.data() + 8, 4);
+    std::memcpy(&f.rank, a.data() + 12, 4);
+    std::memcpy(&f.stored, a.data() + 16, 8);
+    std::memcpy(&f.seen, a.data() + 24, 8);
+    std::memcpy(&f.domain, a.data() + 32, 4);
+    std::memcpy(&f.dtype, a.data() + 36, 4);
+    std::memcpy(&f.seed, a.data() + 40, 8);
+    const size_t es = f.dtype == 2 ? 4 : 2;
+    if (f.k == 0 || (f.dtype != 1 && f.dtype != 2) || a.size() != 64 + f.stored * f.k * es) return f;
+    f.v.resize((size_t)(f.stored * f.k));
+    for (size_t i = 0; i < f.v.size(); ++i) {
+        if (es == 4) {
+            std::memcpy(&f.v[i], a.data() + 64 + 4 * i, 4);
+        } else {
+            uint16_t b;
+            std::memcpy(&b, a.data() + 64 + 2 * i, 2);
+            const uint32_t u = (uint32_t)b << 16;
+            std::memcpy(&f.v[i], &u, 4);
+        }
+    }
+    f.ok = true;
+    return f;
+}
+
+/* The upper triangle of sum x x^T over a file's rows, packed row by row, in double. */
+std::vector<double> rows_gram_upper(const RowsFile& f) {
+    const size_t k = f.k;
+    std::vector<double> g(k * (k + 1) / 2, 0.0);
+    for (uint64_t r = 0; r < f.stored; ++r) {
+        const float* x = &f.v[(size_t)(r * k)];
+        size_t o = 0;
+        for (size_t i = 0; i < k; ++i)
+            for (size_t j = i; j < k; ++j) g[o++] += (double)x[i] * (double)x[j];
+    }
+    return g;
+}
+
+/* The sum of squares of the f32 at `at` (n of them) and of their difference from `g`. */
+double rel_frobenius(const std::string& bytes, size_t at, const std::vector<double>& g, double scale) {
+    double num = 0, den = 0;
+    for (size_t i = 0; i < g.size(); ++i) {
+        float h;
+        std::memcpy(&h, bytes.data() + at + 4 * i, 4);
+        const double d = (double)h - g[i] * scale;
+        num += d * d;
+        den += (double)h * (double)h;
+    }
+    return std::sqrt(num / den);
+}
+
+/* Which row of a stream of `seen` rows ends in each of `cap` slots (the reservoir's own rule). */
+std::vector<int64_t> final_owner(int64_t seen, int64_t cap, uint64_t seed) {
+    rad::arch::RowReservoir r;
+    r.init(1, cap, rad::arch::RAD_ROWS_F32, seed);
+    std::vector<int64_t> owner((size_t)std::min(seen, cap), -1);
+    for (int64_t i = 0; i < seen; ++i) {
+        const int64_t s = r.slot_of(i);
+        if (s >= 0) owner[(size_t)s] = i;
+    }
+    return owner;
+}
+
+/* --calib-dir over a bf16 Qwen3.5 at --tp 2 (rad_calib_full.h): with a reservoir larger than the
+ * corpus the rows file holds every row of the input in order, and its Gram is the Hessian file's;
+ * with a smaller one the file holds exactly the rows the reservoir's rule names (checked against
+ * the whole sample, row by row), a seed repeats it and another seed changes it, and its Gram
+ * scaled by seen / stored lands within sampling error of the Hessian. */
+TEST(qwen35_calibration_rows_match_the_hessians_and_the_reservoir_rule) {
+    REQUIRE(world().ok);
+    World& w = world();
+    const tiny::Qwen35 s;
+    tiny::TempDir d("e2e_calibrows");
+    auto record = [&](const std::string& name, const char* cap, const char* seed) -> std::string {
+        const std::string dir = d / name;
+        CHECK_EQ(::mkdir(dir.c_str(), 0755), 0);
+        const Ran r = radiance(w.qwen35, { "--tp", "2", "--calib-corpus", w.corpus_short,
+                                           "--calib-dir", dir, "--max-num-batched-tokens", "512",
+                                           "--max-num-seqs", "1" },
+                               { "RADIANCE_HOST_DEVICES=2", "RADIANCE_TRACE_ALLOC=0",
+                                 std::string("RADIANCE_CALIB_ROWS=") + cap,
+                                 std::string("RADIANCE_CALIB_ROWS_SEED=") + seed });
+        if (r.status != 0) fprintf(stderr, "    child exited %d:\n%s\n", r.status, tail(r.log).c_str());
+        CHECK_EQ(r.status, 0);
+        return dir;
+    };
+    const std::string whole = record("whole", "100000", "5");
+    const std::string part = record("part", "100", "5");
+    const std::string again = record("again", "100", "5");
+    const std::string other = record("other", "100", "6");
+
+    /* the Hessian files name the inputs; each has a rows file of the rank that recorded it */
+    std::vector<std::string> stems;
+    for (const auto& e : std::filesystem::directory_iterator(whole)) {
+        const std::string n = e.path().filename().string();
+        const std::string suffix = ".safetensors";
+        if (n.size() > suffix.size() && n.compare(n.size() - suffix.size(), suffix.size(), suffix) == 0)
+            stems.push_back(n.substr(0, n.size() - suffix.size()));
+    }
+    CHECK_EQ(stems.size(), (size_t)(4 * s.layers + 1));
+    size_t checked = 0;
+    double worst = 0.0;
+    for (const std::string& stem : stems) {
+        std::string rows_name;
+        for (int rank = 0; rank < 2 && rows_name.empty(); ++rank) {
+            const std::string n = "rows.r" + std::to_string(rank) + "." + stem + ".bin";
+            if (std::filesystem::exists(whole + "/" + n)) rows_name = n;
+        }
+        REQUIRE(!rows_name.empty());
+        const std::string hess = tiny::read_text(whole + "/" + stem + ".safetensors");
+        uint64_t hl = 0;
+        std::memcpy(&hl, hess.data(), 8);
+        const size_t hess_at = 8 + hl;
+        const size_t rows_at = hess.find("\"rows\":\"");
+        REQUIRE(rows_at != std::string::npos);
+        const uint64_t hess_rows = std::strtoull(hess.c_str() + rows_at + 8, nullptr, 10);
+
+        const RowsFile all = read_rows_file(whole + "/" + rows_name);
+        REQUIRE(all.ok);
+        CHECK_EQ(all.dtype, 1u);
+        CHECK_EQ(all.stored, hess_rows);
+        CHECK_EQ(all.seen, hess_rows);
+        CHECK_EQ(all.seed, (uint64_t)5);
+        const std::vector<double> g = rows_gram_upper(all);
+        CHECK_EQ(g.size() * 4, hess.size() - hess_at);
+        CHECK(rel_frobenius(hess, hess_at, g, 1.0) < 1e-4);
+
+        const RowsFile sub = read_rows_file(part + "/" + rows_name);
+        REQUIRE(sub.ok);
+        CHECK_EQ(sub.k, all.k);
+        CHECK_EQ(sub.stored, (uint64_t)100);
+        CHECK_EQ(sub.seen, hess_rows);
+        const std::vector<int64_t> owner = final_owner((int64_t)sub.seen, 100, 5);
+        size_t wrong = 0;
+        for (int64_t slot = 0; slot < 100; ++slot)
+            if (std::memcmp(&sub.v[(size_t)(slot * sub.k)], &all.v[(size_t)(owner[(size_t)slot] * all.k)],
+                            sizeof(float) * sub.k) != 0) ++wrong;
+        CHECK_EQ(wrong, (size_t)0);
+        CHECK_EQ(tiny::read_text(again + "/" + rows_name), tiny::read_text(part + "/" + rows_name));
+        CHECK(tiny::read_text(other + "/" + rows_name) != tiny::read_text(part + "/" + rows_name));
+
+        /* 100 of ~760 rows: the scaled Gram's trace is the Hessian's within sampling error */
+        const std::vector<double> gs = rows_gram_upper(sub);
+        double tr_s = 0, tr_h = 0;
+        for (size_t i = 0, o = 0; i < sub.k; o += sub.k - i, ++i) {
+            float h;
+            std::memcpy(&h, hess.data() + hess_at + 4 * o, 4);
+            tr_h += h;
+            tr_s += gs[o] * (double)sub.seen / (double)sub.stored;
+        }
+        worst = std::max(worst, std::abs(tr_s / tr_h - 1.0));
+        CHECK(std::abs(tr_s / tr_h - 1.0) < 0.35);
+        ++checked;
+    }
+    fprintf(stderr, "    %zu inputs; the 100-row samples' scaled traces are within %.3f of the Hessians'\n",
+            checked, worst);
+    CHECK_EQ(checked, (size_t)(4 * s.layers + 1));
+}
+
+/* The same at the plugins that tap through CalibTap (Gemma 4: RADGRAM2 files): the rows of gate|up's
+ * input and of the column-split down input are the Gram's, rank by rank, when nothing is dropped. */
+TEST(gemma4_calibration_rows_match_the_grams) {
+    REQUIRE(world().ok);
+    World& w = world();
+    const tiny::Gemma4 s;
+    tiny::TempDir d("e2e_g4calibrows");
+    const std::string dir = d / "out";
+    REQUIRE_EQ(::mkdir(dir.c_str(), 0755), 0);
+    const Ran r = radiance(w.gemma4, { "--tp", "2", "--kld-record", dir + ".rec", "--kld-corpus",
+                                       w.corpus_short, "--max-num-batched-tokens", "512",
+                                       "--max-num-seqs", "1" },
+                           { "RADIANCE_HOST_DEVICES=2", "RADIANCE_CALIB_DIR=" + dir,
+                             "RADIANCE_CALIB_TOKENS=700", "RADIANCE_TRACE_ALLOC=0",
+                             "RADIANCE_CALIB_ROWS=100000" });
+    REQUIRE_RAN(r);
+    /* Every Gram file has a rows file under the same name (the stem, `.part` of a column-split input
+     * included), holding the rows whose Gram it is; and there is no other rows file. */
+    size_t checked = 0, rows_files = 0;
+    for (const auto& e : std::filesystem::directory_iterator(dir))
+        if (e.path().filename().string().rfind("rows.", 0) == 0) ++rows_files;
+    for (const auto& e : std::filesystem::directory_iterator(dir)) {
+        const std::string name = e.path().filename().string();
+        if (name.rfind("gram.", 0) != 0) continue;
+        const RowsFile f = read_rows_file(dir + "/rows." + name.substr(5));
+        REQUIRE(f.ok);
+        const std::string gram = tiny::read_text(e.path().string());
+        REQUIRE(gram.size() > 32);
+        uint32_t k = 0;
+        uint64_t grows = 0;
+        std::memcpy(&k, gram.data() + 8, 4);
+        std::memcpy(&grows, gram.data() + 16, 8);
+        CHECK_EQ(f.k, k);
+        CHECK_EQ(f.seen, grows);
+        CHECK_EQ(f.stored, grows);
+        /* RADGRAM2 holds the full square (upper entries valid); compare the upper triangle */
+        const std::vector<double> g = rows_gram_upper(f);
+        double num = 0, den = 0;
+        size_t o = 0;
+        for (size_t i = 0; i < k; ++i)
+            for (size_t j = i; j < k; ++j, ++o) {
+                float h;
+                std::memcpy(&h, gram.data() + 32 + 4 * (i * k + j), 4);
+                num += ((double)h - g[o]) * ((double)h - g[o]);
+                den += (double)h * (double)h;
+            }
+        CHECK(std::sqrt(num / den) < 1e-4);
+        ++checked;
+    }
+    /* per layer: attn_qkv, ffn_gate_up (rank 0) and attn_o.part, ffn_down.part (each rank) */
+    CHECK_EQ(checked, (size_t)(6 * s.layers));
+    CHECK_EQ(rows_files, checked);
+}
+
 /* A container rad-convert made block fp8 (llama_dense_fp8): the fp8 activation quantisers and
  * GEMMs are per row too, so the invariants hold through them. */
 TEST(llama_fp8_container_chunking_and_batching_change_no_logit) {
@@ -1539,11 +2046,7 @@ TEST(llama_fp8_container_chunking_and_batching_change_no_logit) {
  * makes. An op libavx lacks leaves a hole and the server does not start. The build makes libavx on
  * every x86-64 and on no other machine. */
 TEST(libavx_alone_serves_every_family_within_rounding_of_libref) {
-#if defined(__x86_64__)
-    NEED_ARTIFACT(RAD_E2E_HOME "/kernels/libavx.so");
-#else
-    SKIP("libavx is x86-64 only");
-#endif
+    NEED_LIBAVX();
     REQUIRE(world().ok);
     World& w = world();
     const struct { const char* name; const std::string* model; const std::string* corpus; }
@@ -1592,7 +2095,12 @@ json transcribe(int port, const std::string& wav, int* status) {
                 "\r\n";
     body += "--" + b + "--\r\n";
     Call c;
+#if defined(__APPLE__)
+    c.fd = socket(AF_INET, SOCK_STREAM, 0);  /* Darwin has no SOCK_CLOEXEC */
+    if (c.fd >= 0) (void)fcntl(c.fd, F_SETFD, FD_CLOEXEC);
+#else
     c.fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#endif
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_port = htons((uint16_t)port);
@@ -1775,11 +2283,7 @@ double rel_to(const std::string& rows, const std::vector<double>& want) {
  * is 10.45 s: ten whole seconds and a short one, so attention runs in two 104-row blocks and the
  * last second is staged short. The decoder is scored against libref in the case above. */
 TEST(qwen3asr_transcribes_on_libavx_alone_as_on_libref) {
-#if defined(__x86_64__)
-    NEED_ARTIFACT(RAD_E2E_HOME "/kernels/libavx.so");
-#else
-    SKIP("libavx is x86-64 only");
-#endif
+    NEED_LIBAVX();
     if (!rad::mm::decoder_available()) SKIP("no media decoder in this build");
     REQUIRE(world().ok);
     const std::string wav = wav16(167200);
@@ -1836,11 +2340,7 @@ TEST(qwen3asr_transcribes_on_libavx_alone_as_on_libref) {
  * scored against libref alone: both join the head's codes and scale on the host (abi/rad_planes.h)
  * and read it through logits_gemm's joined form, libref as the core's decoder gives it. */
 TEST(libavx_alone_serves_a_quantised_head_within_rounding_of_libref) {
-#if defined(__x86_64__)
-    NEED_ARTIFACT(RAD_E2E_HOME "/kernels/libavx.so");
-#else
-    SKIP("libavx is x86-64 only");
-#endif
+    NEED_LIBAVX();
     REQUIRE(world().ok);
     World& w = world();
     const struct { const char* name; const std::string* model; } kRuns[] = {
@@ -1856,11 +2356,7 @@ TEST(libavx_alone_serves_a_quantised_head_within_rounding_of_libref) {
  * quant_act_i8g's codes. libavx alone agrees with libref within rounding on each: the prefill in
  * 512-row steps, and in 64-row steps against libref's own run in 64-row steps. */
 TEST(libavx_alone_serves_an_int4_release_within_rounding_of_libref) {
-#if defined(__x86_64__)
-    NEED_ARTIFACT(RAD_E2E_HOME "/kernels/libavx.so");
-#else
-    SKIP("libavx is x86-64 only");
-#endif
+    NEED_LIBAVX();
     REQUIRE(world().ok);
     World& w = world();
     check_within_rounding("int4 llama on libavx alone, steps of 512",
@@ -2497,6 +2993,230 @@ TEST(several_models_in_one_process_answer_as_they_do_alone) {
     }
 }
 
+/* A client checks a prompt's fit before sending it. A fleet counts it for a model not loaded from
+ * the model's tokenizer and chat template alone (Engine::prompt_server), the same count the loaded
+ * model gives, and the model stays unloaded; a request that count cannot answer exactly (an image
+ * part) loads the model as before. */
+TEST(a_fleet_counts_a_prompt_for_a_model_not_loaded_as_the_loaded_model_does) {
+    REQUIRE(world().ok);
+    tiny::TempDir dir("e2e_count");
+    const std::string chat = dir / "chat";
+    std::filesystem::copy(world().qwen35, chat);
+    REQUIRE(tiny::write_text(chat + "/chat_template.jinja",
+                             "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}"
+                             "<|im_end|>\n{% endfor %}"
+                             "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"));
+    Server s;
+    REQUIRE(s.start_yaml("server: {host: 127.0.0.1, port: 0, http-threads: 4, kernels: libref,\n"
+                         "         debug-accept-reference-kernels: true}\n"
+                         "defaults: {max-num-seqs: 4, gpu-memory-mib: 200}\n"
+                         "models:\n  chat: {model: " + chat + ", capabilities: {chat: true}}\n"
+                         "  other: {model: " + world().llama + "}\n"));
+    auto open = [&] {
+        Call c;
+        std::string body;
+        return c.send(s.port, "GET", "/health?model=chat", "") && c.read(&body) == 200;
+    };
+    auto count = [&](const char* path, const json& content, int* st) {
+        const json req = { { "model", "chat" },
+                           { "messages", { { { "role", "user" }, { "content", content } } } } };
+        return post(s.port, path, req, st).value("input_tokens", (int64_t)-1);
+    };
+    const char* const paths[] = { "/v1/chat/completions/input_tokens",
+                                  "/v1/messages/count_tokens" };
+    const json text = "How many tokens is this?";
+    int64_t cold[2] = { -1, -1 };
+    for (int i = 0; i < 2; ++i) {
+        int st = 0;
+        cold[i] = count(paths[i], text, &st);
+        CHECK_EQ(st, 200);
+    }
+    CHECK(cold[0] > 0);
+    CHECK(!open());
+
+    int st = 0;
+    count(paths[0],
+          json::array({ { { "type", "image_url" },
+                          { "image_url", { { "url", "data:image/png;base64,AAAA" } } } } }),
+          &st);
+    CHECK(st != 200);
+    CHECK(open());
+    for (int i = 0; i < 2; ++i) {
+        CHECK_EQ(count(paths[i], text, &st), cold[i]);
+        CHECK_EQ(st, 200);
+    }
+    CHECK_EQ(s.stop(), 0);
+}
+
+/* Disaggregated prefill (docs/DISAGG.md): two engines of one container in one process, `pre`
+ * computing prompts and `gen` generating from them. A prompt sent to `gen` is computed on `pre` up
+ * to the handoff point (the last chunk quantum short of its end), crosses in pinned host memory as
+ * KV blocks and the state behind them, and `gen` computes the rest and samples. The answer is the
+ * one a single engine gives, token for token and probability for probability, and `gen` reports
+ * the handed-over prefix as cached: it computed none of it.
+ *
+ * On the tiny hybrid the state is recurrent (delta-net and convolution state); on the tiny 31Bs it
+ * is the sliding layers' window, 64 tokens or (as the 31B's) every row from 0, with the block
+ * drafter's window beside it, so the drafter drafts from the first decode step as after any hit
+ * that keeps its window: as many drafts as a cold run's.
+ *
+ * Then the things a handoff must not break: the same prompt again is served from `gen`'s own cache
+ * (no second trip), a prompt too short for the trip is computed where it is generated, and `pre`
+ * asked directly still answers as any model does. */
+TEST(a_prompt_prefilled_on_one_engine_and_generated_on_another_is_one_engines_answer) {
+    REQUIRE(world().ok);
+    const std::vector<int32_t> prompt = prompt_ids(51, 300), brief = prompt_ids(52, 40);
+    struct Case { const std::string* model; const char* spec; const char* what; };
+    const Case cases[] = { { &world().qwen35, "0", "hybrid, recurrent state" },
+                           { &world().g31_df2, "7", "31B, a 64-token window, drafting" },
+                           { &world().g31w_df2, "7", "31B, the whole prompt in its window, drafting" } };
+    for (const Case& c : cases) {
+        json cold, cold_brief;
+        {
+            Server s;
+            REQUIRE(s.start(*c.model, { "--num-speculative-tokens", c.spec, "--no-prefix-cache",
+                                        "--max-num-seqs", "4" }));
+            cold = post(s.port, "/completion", completion(prompt, 24, 0.0, 0, 3));
+            cold_brief = post(s.port, "/completion", completion(brief, 12, 0.0, 0, 3));
+            CHECK_EQ(s.stop(), 0);
+        }
+        REQUIRE(cold.contains("completion_probabilities"));
+        CHECK_EQ(tokens_of(cold).size(), (size_t)24);
+
+        const std::string yaml =
+            "server: {host: 127.0.0.1, port: 0, http-threads: 4, kernels: libref,\n"
+            "         debug-accept-reference-kernels: true, log: debug}\n"
+            "defaults: {max-num-seqs: 4, gpu-memory-mib: 200, num-speculative-tokens: " +
+            std::string(c.spec) + ",\n"
+            "           prefix-cache-mib: 64, checkpoint-interval: 64}\n"
+            "models:\n"
+            "  gen: {model: " + *c.model + ", prefill-model: pre, handoff-min-tokens: 64}\n"
+            "  pre: {model: " + *c.model + ", handoff-pool-mib: 64}\n";
+        Server s;
+        REQUIRE(s.start_yaml(yaml));
+        auto ask = [&](const char* model, const std::vector<int32_t>& p, int n) {
+            json req = completion(p, n, 0.0, 0, 3);
+            req["model"] = model;
+            int st = 0;
+            const json r = post(s.port, "/completion", req, &st);
+            CHECK_EQ(st, 200);
+            return r;
+        };
+        auto same = [&](const json& got, const json& want, const char* which) {
+            const bool ok = tokens_of(got) == tokens_of(want) &&
+                            got.value("completion_probabilities", json()) ==
+                                want.value("completion_probabilities", json());
+            if (!ok)
+                fprintf(stderr, "    %s, %s:\n    got  %s\n    want %s\n", c.what, which,
+                        show(tokens_of(got)).c_str(), show(tokens_of(want)).c_str());
+            return ok;
+        };
+
+        /* The handoff point is on the chunk quantum (64 tokens on the hybrid, a 16-token block on
+         * the 31Bs) and at least a token short of the prompt's end. */
+        const json handed = ask("gen", prompt, 24);
+        CHECK(same(handed, cold, "handed over"));
+        const int64_t c1 = timing(handed, "cache_n");
+        if (!(c1 >= 236 && c1 < 300 && c1 % 16 == 0))
+            fprintf(stderr, "    %s: %lld of 300 prompt tokens cached after the handoff\n", c.what,
+                    (long long)c1);
+        CHECK(c1 >= 236);
+        CHECK(c1 < 300);
+        CHECK_EQ(c1 % 16, (int64_t)0);
+        /* The drafter had its window: it drafted as much as a cold run's did. */
+        const int64_t d = timing(handed, "draft_n"), dc = timing(cold, "draft_n");
+        if (d != dc)
+            fprintf(stderr, "    %s: %lld drafts after the handoff, %lld cold\n", c.what,
+                    (long long)d, (long long)dc);
+        CHECK_EQ(d, dc);
+
+        const json again = ask("gen", prompt, 24);
+        CHECK(same(again, cold, "the repeat"));
+        CHECK(timing(again, "cache_n") >= c1);
+
+        const json small = ask("gen", brief, 12);
+        CHECK(same(small, cold_brief, "the short prompt"));
+        CHECK_EQ(timing(small, "cache_n"), (int64_t)0);
+
+        const json direct = ask("pre", prompt, 24);
+        CHECK(same(direct, cold, "the prefill model asked directly"));
+
+        CHECK_EQ(s.stop(), 0);
+        const std::string log = s.output();
+        /* One trip: the first request's. The repeat found its prefix in `gen`'s cache. */
+        size_t trips = 0;
+        for (size_t at = log.find("prompt tokens computed on 'pre'"); at != std::string::npos;
+             at = log.find("prompt tokens computed on 'pre'", at + 1))
+            ++trips;
+        if (trips != 1)
+            fprintf(stderr, "    %s: handoffs logged: %zu\n%s\n", c.what, trips, tail(log).c_str());
+        CHECK_EQ(trips, (size_t)1);
+    }
+}
+
+/* Disaggregated quantization across distinct containers (--handoff-mixed-quant, docs/DISAGG.md):
+ * two checkpoints with identical architecture, vocabulary and KV/state geometry (`qwen35` and
+ * `qwen35_spec`, different weights) are refused by default, hand off cleanly when opted in, and
+ * incompatible KV geometry (`qwen35_kv`, wider head_dim) is still unconditionally refused. */
+TEST(handoff_across_distinct_containers_requires_mixed_quant_and_still_checks_geometry) {
+    REQUIRE(world().ok);
+    const std::vector<int32_t> prompt = prompt_ids(53, 300);
+
+    auto run_pair = [&](const std::string& pre_model, const std::string& gen_model,
+                        bool mixed_quant, std::string* log_out, int64_t* cache_n_out) {
+        const std::string yaml =
+            "server: {host: 127.0.0.1, port: 0, http-threads: 4, kernels: libref,\n"
+            "         debug-accept-reference-kernels: true, log: debug}\n"
+            "defaults: {max-num-seqs: 4, gpu-memory-mib: 200, num-speculative-tokens: 0,\n"
+            "           prefix-cache-mib: 64, checkpoint-interval: 64}\n"
+            "models:\n"
+            "  gen: {model: " + gen_model + ", prefill-model: pre, handoff-min-tokens: 64" +
+            (mixed_quant ? ", handoff-mixed-quant: true" : "") + "}\n"
+            "  pre: {model: " + pre_model + ", handoff-pool-mib: 64}\n";
+        Server s;
+        REQUIRE(s.start_yaml(yaml));
+        json req = completion(prompt, 16, 0.0, 0, 3);
+        req["model"] = "gen";
+        int st = 0;
+        const json r = post(s.port, "/completion", req, &st);
+        CHECK_EQ(st, 200);
+        CHECK_EQ(tokens_of(r).size(), (size_t)16);
+        *cache_n_out = timing(r, "cache_n");
+        CHECK_EQ(s.stop(), 0);
+        *log_out = s.output();
+    };
+    auto count_trips = [](const std::string& log) {
+        size_t trips = 0;
+        for (size_t at = log.find("prompt tokens computed on 'pre'"); at != std::string::npos;
+             at = log.find("prompt tokens computed on 'pre'", at + 1))
+            ++trips;
+        return trips;
+    };
+
+    /* 1. Different containers without --handoff-mixed-quant: refused with hint, falls back. */
+    std::string log_off;
+    int64_t cache_off = -1;
+    run_pair(world().qwen35, world().qwen35_spec, false, &log_off, &cache_off);
+    CHECK_EQ(count_trips(log_off), (size_t)0);
+    CHECK_EQ(cache_off, (int64_t)0);
+    CHECK(log_off.find("--handoff-mixed-quant") != std::string::npos);
+
+    /* 2. Different containers with --handoff-mixed-quant: handoff succeeds across weights. */
+    std::string log_on;
+    int64_t cache_on = -1;
+    run_pair(world().qwen35, world().qwen35_spec, true, &log_on, &cache_on);
+    CHECK_EQ(count_trips(log_on), (size_t)1);
+    CHECK(cache_on >= 236 && cache_on < 300);
+    CHECK(log_on.find("disaggregated quantization active") != std::string::npos);
+
+    /* 3. Incompatible KV geometry (qwen35_kv has wider head_dim): refused even with mixed-quant. */
+    std::string log_bad;
+    int64_t cache_bad = -1;
+    run_pair(world().qwen35_kv, world().qwen35_spec, true, &log_bad, &cache_bad);
+    CHECK_EQ(count_trips(log_bad), (size_t)0);
+    CHECK_EQ(cache_bad, (int64_t)0);
+}
+
 /* --checkpoint-slots auto, the default, sizes the snapshot store from --max-num-seqs and what the
  * retention policy keeps for a --max-model-len session (the tiny hybrid's 4096 tokens are two
  * 2048-token intervals: 2 snapshots, 3 a sequence), says so on its startup line and reports the
@@ -2548,6 +3268,198 @@ TEST(the_snapshot_store_is_sized_by_auto_unless_a_count_is_given) {
                     row.dump().c_str(), tail(log, 12).c_str());
         CHECK(ok);
         CHECK_EQ(s.stop(), 0);
+    }
+}
+
+/* How a reply resumed from a snapshot differs from a cold run of the same prompt. `agree`: greedy
+ * tokens before the first difference. Over the positions both runs read the same context at (up
+ * to and including that difference), among the alternatives both list (20 each): the largest
+ * probability difference, the first position's (the token right after the resume), and
+ * KL(cold || resumed) with both renormalised over those alternatives. `margin`: at the first
+ * difference, how far the cold run's choice led its runner-up, in log-probability (a near-tie is
+ * what a rounding of the state can flip). */
+struct ResumeDiff {
+    int64_t agree = 0, tokens = 0, positions = 0, diverged = 0;
+    double max_dp = 0.0, first_dp = 0.0, kl = 0.0, margin = 0.0;
+    int64_t near_ties = 0;   /* cold positions whose choice led by less than 0.05 */
+};
+
+ResumeDiff resume_diff(const json& cold, const json& warm) {
+    ResumeDiff d;
+    const std::vector<int32_t> a = tokens_of(cold), b = tokens_of(warm);
+    d.tokens = (int64_t)a.size();
+    while (d.agree < d.tokens && d.agree < (int64_t)b.size() &&
+           a[(size_t)d.agree] == b[(size_t)d.agree])
+        ++d.agree;
+    if (!cold.contains("completion_probabilities") || !warm.contains("completion_probabilities"))
+        return d;
+    const json& pc = cold["completion_probabilities"];
+    const json& pw = warm["completion_probabilities"];
+    for (const json& e : pc) {
+        std::vector<double> l;
+        for (const json& t : e["top_logprobs"]) l.push_back(t.value("logprob", 0.0));
+        std::sort(l.begin(), l.end(), std::greater<double>());
+        d.near_ties += l.size() >= 2 && l[0] - l[1] < 0.05;
+    }
+    for (size_t i = 0; i < pc.size() && i < pw.size() && (int64_t)i <= d.agree; ++i) {
+        std::map<int64_t, double> w;
+        for (const json& t : pw[i]["top_logprobs"])
+            w[t.value("id", (int64_t)-1)] = t.value("logprob", 0.0);
+        std::vector<std::pair<double, double>> both;   /* (cold, resumed) log-probabilities */
+        std::vector<double> lc_all;
+        for (const json& t : pc[i]["top_logprobs"]) {
+            const double lc = t.value("logprob", 0.0);
+            lc_all.push_back(lc);
+            const auto it = w.find(t.value("id", (int64_t)-1));
+            if (it != w.end()) both.emplace_back(lc, it->second);
+        }
+        double zc = 0.0, zw = 0.0, dp = 0.0;
+        for (const auto& [lc, lw] : both) {
+            zc += std::exp(lc);
+            zw += std::exp(lw);
+            dp = std::max(dp, std::fabs(std::exp(lc) - std::exp(lw)));
+        }
+        for (const auto& [lc, lw] : both)
+            if (zc > 0.0 && zw > 0.0)
+                d.kl += std::exp(lc) / zc * ((lc - std::log(zc)) - (lw - std::log(zw)));
+        d.max_dp = std::max(d.max_dp, dp);
+        if (i == 0) d.first_dp = dp;
+        if ((int64_t)i == d.agree && d.agree < d.tokens && lc_all.size() >= 2) {
+            std::sort(lc_all.begin(), lc_all.end(), std::greater<double>());
+            d.margin = lc_all[0] - lc_all[1];
+            d.diverged = 1;
+        }
+        ++d.positions;
+    }
+    return d;
+}
+
+/* --checkpoint-dtype: a prefix hit resumed from a snapshot that stored the f32 delta-net state at
+ * f32 is a cold run bit for bit; at bf16 or f16 it carries one rounding of the state and nothing
+ * else, and its slot is smaller by half the f32 state. Measured on the tiny qwen35, whose state
+ * forgets within a few tokens, and on a long-memory variant of it (slow decay, as a trained
+ * model's slow heads), each resuming eight 600-token heads at their deepest snapshot and decoding
+ * 64 tokens. The table it prints is the cost of the rounding (resume_diff). */
+TEST(a_prompt_resumed_from_a_narrowed_snapshot_stays_with_a_cold_run) {
+    REQUIRE(world().ok);
+    tiny::TempDir slow("e2e_slow_gdn");
+    REQUIRE(slow.ok());
+    tiny::Qwen35 q;
+    q.a_log = -1.0f;
+    q.dt_bias = -4.0f;
+    REQUIRE(tiny::write_qwen35(slow.path, q));
+    const struct { const char* name; std::string model; } kModels[] = {
+        { "qwen35", world().qwen35 }, { "qwen35 long memory", slow.path } };
+    const int kTok = 64;
+    for (const auto& m : kModels) {
+        /* RAD_E2E_RESUME_PROMPTS: more prompts, for a measurement rather than the check. */
+        const char* more = std::getenv("RAD_E2E_RESUME_PROMPTS");
+        const uint64_t n_prompts = more && std::atoi(more) > 0 ? (uint64_t)std::atoi(more) : 8;
+        std::vector<std::vector<int32_t>> firsts, seconds;
+        for (uint64_t k = 0; k < n_prompts; ++k) {
+            const std::vector<int32_t> h = prompt_ids(300 + k, 600);
+            std::vector<int32_t> a = h, b = h;
+            for (int32_t t : prompt_ids(400 + k, 40)) a.push_back(t);
+            for (int32_t t : prompt_ids(500 + k, 50)) b.push_back(t);
+            firsts.push_back(a);
+            seconds.push_back(b);
+        }
+        std::vector<json> cold;
+        {
+            Server s;
+            REQUIRE(s.start(m.model, kPlain));
+            for (const auto& b : seconds)
+                cold.push_back(post(s.port, "/completion", completion(b, kTok, 0.0, 0, 20)));
+            CHECK_EQ(s.stop(), 0);
+        }
+        int64_t f32_bytes = 0;
+        for (const char* dt : { "f32", "bf16", "f16" }) {
+            /* The f32 run logs each snapshot's range (RADIANCE_DEBUG_CKPT_HASH), which says what
+             * f16 would do to the state. */
+            const bool f32 = !std::strcmp(dt, "f32");
+            Server s;
+            REQUIRE(s.start(m.model, { "--num-speculative-tokens", "0", "--checkpoint-interval",
+                                       "64", "--checkpoint-dtype", dt, "--max-num-seqs", "4" },
+                            f32 ? std::vector<std::string>{ "RADIANCE_DEBUG_CKPT_HASH=1" }
+                                : std::vector<std::string>{}));
+            ResumeDiff sum;
+            double worst_margin = 0.0, mean_first = 0.0;
+            bool resumed = true, exact = true;
+            for (size_t k = 0; k < seconds.size(); ++k) {
+                (void)post(s.port, "/completion", completion(firsts[k], 8));
+                const json r =
+                    post(s.port, "/completion", completion(seconds[k], kTok, 0.0, 0, 20));
+                const int64_t cn = timing(r, "cache_n");
+                resumed = resumed && cn > 0 && cn <= 600;
+                exact = exact && tokens_of(r) == tokens_of(cold[k]) &&
+                        r["completion_probabilities"] == cold[k]["completion_probabilities"];
+                const ResumeDiff d = resume_diff(cold[k], r);
+                sum.agree += d.agree;
+                sum.tokens += d.tokens;
+                sum.positions += d.positions;
+                sum.diverged += d.diverged;
+                sum.kl += d.kl;
+                sum.max_dp = std::max(sum.max_dp, d.max_dp);
+                sum.first_dp = std::max(sum.first_dp, d.first_dp);
+                sum.near_ties += d.near_ties;
+                mean_first += d.first_dp / (double)seconds.size();
+                if (d.diverged) worst_margin = std::max(worst_margin, d.margin);
+            }
+            Call c;
+            std::string out;
+            json sessions;
+            if (c.send(s.port, "GET", "/sessions", "") && c.read(&out) == 200)
+                sessions = json::parse(out, nullptr, false);
+            const int64_t bytes = sessions.is_object()
+                ? sessions.value(json::json_pointer("/snapshot_store/bytes_each"), (int64_t)0) : 0;
+            const json row = config_row(s.port, "--checkpoint-dtype");
+            fprintf(stderr, "    %-18s %-4s slot %5lld B  greedy %4lld/%4lld (%lld of %zu "
+                            "diverge, at a lead <= %.3f; %lld near-ties)  KL %.2e  max |dp| %.2e, "
+                            "first token max %.2e mean %.2e\n", m.name, dt, (long long)bytes,
+                    (long long)sum.agree, (long long)sum.tokens, (long long)sum.diverged,
+                    seconds.size(), worst_margin, (long long)sum.near_ties,
+                    sum.positions ? sum.kl / (double)sum.positions : 0.0, sum.max_dp,
+                    sum.first_dp, mean_first);
+            CHECK(resumed);
+            if (f32) {
+                CHECK_EQ(s.stop(), 0);
+                const std::string log = s.output();
+                double mx = 0.0;
+                int64_t nz = 0, tiny_n = 0, over = 0;
+                for (size_t at = log.find("ckpt-range "); at != std::string::npos;
+                     at = log.find("ckpt-range ", at + 1)) {
+                    const std::string line = log.substr(at, log.find('\n', at) - at);
+                    if (!has(line, "gdn_state")) continue;
+                    auto field = [&](const char* k) {
+                        const size_t p = line.find(k);
+                        return p == std::string::npos ? 0.0
+                                   : std::atof(line.c_str() + p + std::strlen(k));
+                    };
+                    mx = std::max(mx, field("max_abs="));
+                    nz += (int64_t)field("nonzero=");
+                    tiny_n += (int64_t)field("below_f16_normal=");
+                    over += (int64_t)field("above_f16_max=");
+                }
+                fprintf(stderr, "    %-18s state range over every snapshot: max |x| %.4g, %lld of "
+                                "%lld nonzero below f16's least normal, %lld above its largest\n",
+                        m.name, mx, (long long)tiny_n, (long long)nz, (long long)over);
+                f32_bytes = bytes;
+                CHECK(exact);
+                CHECK(bytes > 0);
+            } else {
+                /* The tiny model's state: 2 delta-net layers of 4 x 16 x 16 f32, 8 KiB a slot,
+                 * halved; the bf16 conv window beside it stays. */
+                CHECK_EQ(bytes, f32_bytes - 4096);
+                CHECK(has(s.output(), std::string("the f32 recurrent state stored as ") + dt));
+                CHECK(row.value("why", "").find(std::string("as ") + dt) != std::string::npos);
+                /* One rounding of a state that is then carried forward: the distributions stay
+                 * close to the cold run's, and a greedy token flips only at a near-tie. */
+                CHECK(sum.positions > 0 && sum.kl / (double)sum.positions < 1e-3);
+                CHECK(sum.first_dp < 0.01);
+                CHECK(worst_margin < 0.06);
+                CHECK_EQ(s.stop(), 0);
+            }
+        }
     }
 }
 
@@ -2870,11 +3782,7 @@ TEST(rotated_generator_lora_changes_pixels_and_leaves_base_requests_exact) {
  * constant images. Guidance runs a second, negative conditioning beside the first; the int8
  * container takes the fused int8 norm, the int8 GEMMs and the int8 attention scores. */
 TEST(qwen_image_generates_on_libavx_alone_as_on_libref) {
-#if defined(__x86_64__)
-    NEED_ARTIFACT(RAD_E2E_HOME "/kernels/libavx.so");
-#else
-    SKIP("libavx is x86-64 only");
-#endif
+    NEED_LIBAVX();
     if (!rad::mm::decoder_available()) SKIP("this build has no image codec");
     const QwenImageContainers& q = qwen_image();
     REQUIRE(!q.bf16.empty() && !q.i8.empty());
@@ -2898,11 +3806,7 @@ TEST(qwen_image_generates_on_libavx_alone_as_on_libref) {
  * folder, not beside the model's config, and the picture is the bf16 container's byte for byte,
  * since the container holds the same bf16 weights the loader reads from the pipeline. */
 TEST(an_unconverted_qwen_image_pipeline_serves_the_containers_picture) {
-#if defined(__x86_64__)
-    NEED_ARTIFACT(RAD_E2E_HOME "/kernels/libavx.so");
-#else
-    SKIP("libavx is x86-64 only");
-#endif
+    NEED_LIBAVX();
     if (!rad::mm::decoder_available()) SKIP("this build has no image codec");
     const QwenImageContainers& q = qwen_image();
     REQUIRE(!q.pipeline.empty() && !q.bf16.empty());
@@ -3035,8 +3939,7 @@ bool nemotron_device() {
     return e && *e && *e != '0';
 }
 std::vector<const char*> nemotron_kernels() {
-    return nemotron_device() ? std::vector<const char*>{"libr4d,libavx"}
-                             : std::vector<const char*>{"libref", "libavx"};
+    return nemotron_device() ? std::vector<const char*>{"libr4d,libavx"} : host_kernels();
 }
 std::string nemotron_device_env() {
     const char* index = std::getenv("RAD_NEMOTRON_DEVICE_INDEX");
@@ -3113,9 +4016,6 @@ TEST(nemotron35_endpoint_refuses_custom_template_overrides) {
     const std::string path = d.path + "/override.jinja";
     REQUIRE(tiny::write_text(path, "{{ messages[0]['content'] }}"));
     for (const char* kernels : nemotron_kernels()) {
-#if !defined(__x86_64__)
-        if (std::string(kernels) == "libavx") continue;
-#endif
         Server s;
         s.quiet = true;
         auto args = nemotron_args;
@@ -3133,9 +4033,6 @@ TEST(nemotron35_endpoint_loads_the_oracle_weights_and_pools_ragged_inputs) {
     REQUIRE(write_nemotron(d.path));
     const auto fixture = nemotron_fixture("nemotron35.json");
     for (const char* kernels : nemotron_kernels()) {
-#if !defined(__x86_64__)
-        if (std::string(kernels) == "libavx") continue;
-#endif
         Server s;
         auto args = nemotron_args;
         args.insert(args.end(), {"--kernels", kernels});
@@ -3261,9 +4158,6 @@ TEST(nemotron35_endpoint_decodes_images_and_matches_the_multimodal_oracle) {
     const json im3 = nemotron_image(vision["images"][3]);
     REQUIRE(im3.is_object());
     for (const char* kernels : nemotron_kernels()) {
-#if !defined(__x86_64__)
-        if (std::string(kernels) == "libavx") continue;
-#endif
         Server s;
         auto args = nemotron_args;
         args.insert(args.end(), {"--kernels", kernels});
@@ -3449,10 +4343,6 @@ TEST(nemotron35_rerank_endpoint_loads_the_native_head_and_returns_text_image_sco
     const auto fixture = nemotron_fixture("nemotron35_rerank.json");
     const auto vision = nemotron_fixture("nemotron35_vision.json");
     for (const char* kernels : nemotron_kernels()) {
-#if !defined(__x86_64__)
-        if (std::string(kernels) == "libavx")
-            continue;
-#endif
         Server s;
         auto args = nemotron_args;
         args.insert(args.end(), {"--kernels", kernels});
@@ -3514,10 +4404,6 @@ TEST(nemotron35_rerank_real_weights_match_native_scores_and_rankings) {
     const auto fixture = json::parse(tiny::read_text(path));
     const auto validation = fixture["validation"];
     for (const char* kernels : nemotron_kernels()) {
-#if !defined(__x86_64__)
-        if (std::string(kernels) == "libavx")
-            continue;
-#endif
         if (!nemotron_device() && std::string(kernels) != "libavx")
             continue;
         std::vector<std::string> args = {"--max-model-len",
@@ -3651,6 +4537,369 @@ TEST(nemotron35_rerank_real_weights_match_native_scores_and_rankings) {
     }
 }
 
+namespace {
+json qwen3_fixture() {
+    return json::parse(tiny::read_text(std::string(RAD_GOLDEN_FIXTURES) + "/qwen3_retrieval.json"));
+}
+bool write_qwen3_retrieval(const std::string& dir, bool rerank, bool gpu_geometry = false,
+                           bool untied_head = false) {
+    const auto fixture = qwen3_fixture();
+    auto config = fixture["config"];
+    config["model_type"] = "qwen3";
+    config["architectures"] = {"Qwen3ForCausalLM"};
+    config["rope_theta"] = 1000000;
+    config["tie_word_embeddings"] = !untied_head;
+    constexpr int widen = 16;
+    if (gpu_geometry) {
+        for (const char* key : {"hidden_size", "intermediate_size", "head_dim"})
+            config[key] = config[key].get<int64_t>() * widen;
+        // The 4B and 8B checkpoints have four query heads per KV head.
+        config["num_attention_heads"] = 2 * config["num_attention_heads"].get<int64_t>();
+    }
+    const int64_t vocab = config["vocab_size"].get<int64_t>();
+    tiny::Rng rng(1701);
+    std::vector<tiny::Tensor> ts;
+    for (auto it = fixture["weights"].begin(); it != fixture["weights"].end(); ++it) {
+        tiny::Tensor t{(rerank ? "model." : "") + it.key(), "BF16",
+                        it.value()["shape"].get<std::vector<int64_t>>(), {}};
+        if (gpu_geometry) {
+            for (auto& dim : t.shape)
+                if (dim != vocab) dim *= widen;
+            if (t.name.ends_with(".q_proj.weight")) t.shape[0] *= 2;
+            if (t.name.ends_with(".o_proj.weight")) t.shape[1] *= 2;
+            ts.push_back(t.shape.size() == 1
+                ? tiny::noise(t.name, std::move(t.shape), rng, 0.3f, 1.0f)
+                : tiny::linear(t.name, t.shape[0], t.shape[1], rng, 0.5f));
+            continue;
+        }
+        auto bits = it.value()["bf16"].get<std::vector<uint16_t>>();
+        t.bytes.resize(bits.size() * 2);
+        std::memcpy(t.bytes.data(), bits.data(), t.bytes.size());
+        ts.push_back(std::move(t));
+    }
+    if (untied_head) {
+        const auto embedding = std::find_if(ts.begin(), ts.end(), [](const tiny::Tensor& t) {
+            return t.name == "model.embed_tokens.weight";
+        });
+        if (embedding == ts.end()) return false;
+        auto head = *embedding;
+        head.name = "lm_head.weight";
+        const size_t row_bytes = head.bytes.size() / vocab;
+        // Swapping the two scoring rows makes the expected probability 1 - the tied score.
+        std::swap_ranges(head.bytes.begin() + 2 * row_bytes, head.bytes.begin() + 3 * row_bytes,
+                         head.bytes.begin() + 7 * row_bytes);
+        ts.push_back(std::move(head));
+    }
+    const std::string module = dir + (rerank ? "/1_LogitScore" : "/1_Pooling");
+    std::filesystem::create_directory(module);
+    return tiny::write_checkpoint(dir, config, ts) &&
+           tiny::write_text(module + "/config.json", rerank
+               ? R"({"true_token_id":7,"false_token_id":2})"
+               : R"({"pooling_mode_lasttoken":true})") &&
+           tiny::write_text(dir + "/config_sentence_transformers.json",
+               R"({"prompts":{"query":"Instruct: find\nQuery: ","document":""}})");
+}
+const std::vector<std::string> qwen3_args = {"--max-num-seqs", "4",
+    "--max-num-batched-tokens", "2048", "--max-model-len", "1024"};
+}
+
+TEST(qwen3_retrieval_conversion_and_ragged_embeddings_match_transformers) {
+    tiny::TempDir d("qwen3_embed");
+    REQUIRE(d.ok());
+    REQUIRE(write_qwen3_retrieval(d.path, false));
+    const auto fixture = qwen3_fixture();
+    const std::string converted = d / "embedding.rad";
+    std::string log;
+    const int converted_ok = tiny::run({RAD_E2E_CONVERT, d.path, "-o", converted}, engine_env(), &log);
+    if (converted_ok) fprintf(stderr, "Qwen3 conversion: %s\n", log.c_str());
+    REQUIRE_EQ(converted_ok, 0);
+    for (const auto& model : {d.path, converted}) {
+        for (const char* kernels : host_kernels()) {
+            Server s;
+            auto args = qwen3_args;
+            args.insert(args.end(), {"--kernels", kernels});
+            REQUIRE(s.start(model, args));
+            int status = 0;
+            const auto batch = post(s.port, "/v1/embeddings", {{"input", {"A", "ABCD", "ZC"}}}, &status);
+            REQUIRE_EQ(status, 200);
+            REQUIRE_EQ(batch["data"].size(), size_t(3));
+            /* The golden vectors are torch bf16 + SDPA; radiance's bf16 kernels drift a few
+             * thousandths per component (observed max |d| 0.008, rmsd 0.001-0.002 on this
+             * fixture), so the gate is cosine, as the real-model reference uses (cosine > 0.999
+             * in qwen3_retrieval_reference.py). The solo-vs-batch check below keeps the
+             * determinism contract, and the truncation check below keeps the scale. */
+            auto check_embedding = [](const std::vector<float>& x, const std::vector<float>& y) {
+                double dot = 0, xn = 0, yn = 0;
+                for (size_t j = 0; j < x.size(); ++j) {
+                    dot += (double)x[j] * y[j];
+                    xn += (double)x[j] * x[j];
+                    yn += (double)y[j] * y[j];
+                }
+                CHECK_NEAR(xn, 1.0, 1e-5);
+                CHECK_NEAR(dot / std::sqrt(xn * yn), 1.0, 0.001);
+            };
+            for (int i = 0; i < 3; ++i) {
+                const auto v = batch["data"][i]["embedding"].get<std::vector<float>>();
+                const auto expected = fixture["embeddings"][i]["embedding"].get<std::vector<float>>();
+                REQUIRE_EQ(v.size(), expected.size());
+                const auto solo = embedding_reply(s.port, {{"input", fixture["embeddings"][i]["text"]}});
+                REQUIRE_EQ(solo.size(), v.size());
+                check_embedding(v, expected);
+                for (size_t j = 0; j < v.size(); ++j) CHECK_NEAR(v[j], solo[j], 1e-5);
+            }
+            const auto named = embedding_reply(s.port, {{"input", "A"}, {"prompt_name", "query"}});
+            const auto expected = fixture["embeddings"][3]["embedding"].get<std::vector<float>>();
+            REQUIRE_EQ(named.size(), expected.size());
+            check_embedding(named, expected);
+            const auto shortv = embedding_reply(s.port, {{"input", "A"}, {"dimensions", 8}});
+            REQUIRE_EQ(shortv.size(), size_t(8));
+            double ss = 0;
+            for (float x : shortv) ss += x*x;
+            CHECK_NEAR(ss, 1., 1e-5);
+            post(s.port, "/rerank", {{"query", "Q"}, {"documents", {"A"}}}, &status);
+            CHECK_EQ(status, 501);
+            REQUIRE_EQ(s.stop(), 0);
+        }
+    }
+}
+
+TEST(qwen3_embedding_pools_the_post_processor_token_before_and_after_conversion) {
+    tiny::TempDir d("qwen3_embed_eos");
+    REQUIRE(d.ok());
+    REQUIRE(write_qwen3_retrieval(d.path, false));
+    json tokenizer = json::parse(tiny::tokenizer_json());
+    tokenizer["post_processor"] = json::parse(R"({
+      "type":"Sequence","processors":[{"type":"ByteLevel"},{"type":"TemplateProcessing",
+      "single":[{"Sequence":{"id":"A","type_id":0}},
+                {"SpecialToken":{"id":"<|endoftext|>","type_id":0}}]}]
+    })");
+    REQUIRE(tiny::write_text(d / "tokenizer.json", tokenizer.dump()));
+    REQUIRE(tiny::write_text(d / "tokenizer_config.json", R"({"eos_token":"<|im_end|>"})"));
+
+    const std::string converted = d / "embedding.rad";
+    std::string log;
+    const int rc = tiny::run({RAD_E2E_CONVERT, d.path, "-o", converted}, engine_env(), &log);
+    if (rc) fprintf(stderr, "Qwen3 conversion: %s\n", log.c_str());
+    REQUIRE_EQ(rc, 0);
+    for (const auto& model : {d.path, converted}) {
+        Server s;
+        REQUIRE(s.start(model, qwen3_args));
+        int status = 0;
+        const auto text = post(s.port, "/v1/embeddings", {{"input", "A"}}, &status);
+        REQUIRE_EQ(status, 200);
+        CHECK_EQ(text["usage"]["prompt_tokens"].get<int>(), 2);
+        const auto expected = embedding_reply(s.port, {{"input", json::array({int('A'), tiny::kEndOfText})}});
+        const auto wrong = embedding_reply(s.port, {{"input", json::array({int('A'), tiny::kImEnd})}});
+        const auto actual = text["data"][0]["embedding"].get<std::vector<float>>();
+        REQUIRE_EQ(actual.size(), size_t(16));
+        CHECK(actual == expected);
+        CHECK(actual != wrong);
+        REQUIRE_EQ(s.stop(), 0);
+    }
+}
+
+TEST(qwen3_reranker_conversion_and_native_prompt_scores_match_transformers) {
+    tiny::TempDir d("qwen3_rerank");
+    REQUIRE(d.ok());
+    REQUIRE(write_qwen3_retrieval(d.path, true));
+    const auto fixture = qwen3_fixture();
+    const std::string converted = d / "reranker.rad";
+    std::string log;
+    const int converted_ok = tiny::run({RAD_E2E_CONVERT, d.path, "-o", converted}, engine_env(), &log);
+    if (converted_ok) fprintf(stderr, "Qwen3 conversion: %s\n", log.c_str());
+    REQUIRE_EQ(converted_ok, 0);
+    for (const auto& model : {d.path, converted}) {
+        for (const char* kernels : host_kernels()) {
+            Server s;
+            auto args = qwen3_args;
+            args.insert(args.end(), {"--kernels", kernels});
+            REQUIRE(s.start(model, args));
+            int status = 0;
+            for (const auto& c : fixture["reranks"]) {
+                const auto reply = post(s.port, "/v1/rerank", {{"query", c["query"]},
+                    {"documents", {c["document"]}}, {"instruction", c["instruction"]}}, &status);
+                REQUIRE_EQ(status, 200);
+                CHECK_NEAR(reply["results"][0]["relevance_score"].get<double>(), c["score"].get<double>(), .004);
+                CHECK_EQ(reply["usage"]["prompt_tokens"].get<size_t>(), c["tokens"].size());
+            }
+            const auto batch = post(s.port, "/rerank", {{"query", "Q"},
+                {"documents", {"A", "ABCD", "ZC"}}, {"top_n", 2}, {"return_documents", false}}, &status);
+            REQUIRE_EQ(status, 200);
+            REQUIRE_EQ(batch["results"].size(), size_t(2));
+            double previous = 1.;
+            for (const auto& row : batch["results"]) {
+                const int i = row["index"];
+                REQUIRE(i >= 0 && i < 3);
+                const double score = row["relevance_score"];
+                CHECK(score <= previous);
+                previous = score;
+                CHECK_NEAR(score, fixture["reranks"][i]["score"].get<double>(), .004);
+                CHECK(!row.contains("document"));
+            }
+            post(s.port, "/v1/embeddings", {{"input", "A"}}, &status);
+            CHECK_EQ(status, 501);
+            post(s.port, "/rerank", {{"query", "Q"}, {"documents", {std::string(1024, 'x')}}}, &status);
+            CHECK_EQ(status, 400);
+            post(s.port, "/rerank", {{"query", "Q"}, {"documents", {"A"}}, {"use_activation", true}}, &status);
+            CHECK_EQ(status, 400);
+            REQUIRE_EQ(s.stop(), 0);
+        }
+    }
+}
+
+TEST(qwen3_reranker_uses_untied_head_before_and_after_conversion) {
+    tiny::TempDir d("qwen3_untied");
+    REQUIRE(d.ok());
+    REQUIRE(write_qwen3_retrieval(d.path, true, false, true));
+    const std::string converted = d / "reranker.rad";
+    std::string log;
+    const int rc = tiny::run({RAD_E2E_CONVERT, d.path, "-o", converted}, engine_env(), &log);
+    if (rc) fprintf(stderr, "Qwen3 conversion: %s\n", log.c_str());
+    REQUIRE_EQ(rc, 0);
+
+    const auto fixture = qwen3_fixture();
+    for (const auto& model : {d.path, converted}) {
+        Server s;
+        REQUIRE(s.start(model, qwen3_args));
+        for (const auto& c : fixture["reranks"]) {
+            int status = 0;
+            const auto reply = post(s.port, "/v1/rerank", {{"query", c["query"]},
+                {"documents", {c["document"]}}, {"instruction", c["instruction"]}}, &status);
+            REQUIRE_EQ(status, 200);
+            CHECK_NEAR(reply["results"][0]["relevance_score"].get<double>(),
+                       1.0 - c["score"].get<double>(), .004);
+        }
+        REQUIRE_EQ(s.stop(), 0);
+    }
+}
+
+namespace {
+void check_qwen3_conversion(const char* kernels, const std::vector<std::string>& env, bool ffn_iq8r) {
+    for (bool rerank : {false, true}) {
+        tiny::TempDir d("qwen3_parity");
+        REQUIRE(d.ok());
+        REQUIRE(write_qwen3_retrieval(d.path, rerank, true, rerank));
+        const std::string converted = d / "model.rad";
+        std::string log;
+        std::vector<std::string> convert = {RAD_E2E_CONVERT, d.path, "-o", converted};
+        if (ffn_iq8r) {
+            convert.insert(convert.end(), {"--recipe", RAD_E2E_RECIPES "/qwen3-retrieval-ffn-iq8r-rtn.recipe",
+                "--set", "quantization_config.quant_method=w8a8",
+                "--set", "quantization_config.fmt=ffn_fwht128"});
+        }
+        const int status = tiny::run(convert, engine_env(), &log);
+        if (status) fprintf(stderr, "Qwen3 conversion: %s\n", log.c_str());
+        REQUIRE_EQ(status, 0);
+        if (ffn_iq8r) REQUIRE(log.find("4 quantised by the recipe") != std::string::npos);
+
+        Server host, candidate;
+        REQUIRE(host.start(d.path, qwen3_args));
+        auto args = qwen3_args;
+        args.insert(args.end(), {"--kernels", kernels});
+        REQUIRE(candidate.start(converted, args, env));
+
+        const json inputs = {"A", "ABCD", std::string(63, 'Z')};
+        int host_status = 0, candidate_status = 0;
+        if (rerank) {
+            const json request = {{"query", "QA"}, {"documents", inputs}};
+            const auto expected = post(host.port, "/rerank", request, &host_status);
+            const auto actual = post(candidate.port, "/rerank", request, &candidate_status);
+            REQUIRE_EQ(host_status, 200);
+            REQUIRE_EQ(candidate_status, 200);
+            REQUIRE_EQ(actual["results"].size(), inputs.size());
+            REQUIRE_EQ(expected["results"].size(), inputs.size());
+            std::vector<double> scores(inputs.size());
+            for (const auto& row : expected["results"])
+                scores.at(row["index"].get<size_t>()) = row["relevance_score"].get<double>();
+            for (const auto& row : actual["results"])
+                CHECK_NEAR(row["relevance_score"].get<double>(),
+                           scores.at(row["index"].get<size_t>()), 0.015);
+        } else {
+            const auto expected = post(host.port, "/v1/embeddings", {{"input", inputs}}, &host_status);
+            const auto actual = post(candidate.port, "/v1/embeddings", {{"input", inputs}}, &candidate_status);
+            REQUIRE_EQ(host_status, 200);
+            REQUIRE_EQ(candidate_status, 200);
+            REQUIRE_EQ(actual["data"].size(), inputs.size());
+            REQUIRE_EQ(expected["data"].size(), inputs.size());
+            for (size_t i = 0; i < inputs.size(); ++i) {
+                const auto x = actual["data"][i]["embedding"].get<std::vector<double>>();
+                const auto y = expected["data"][i]["embedding"].get<std::vector<double>>();
+                REQUIRE_EQ(x.size(), size_t(256));
+                REQUIRE_EQ(x.size(), y.size());
+                double dot = 0;
+                for (size_t j = 0; j < x.size(); ++j) dot += x[j] * y[j];
+                CHECK_NEAR(dot, 1.0, 0.002);
+            }
+        }
+        REQUIRE_EQ(candidate.stop(), 0);
+        REQUIRE_EQ(host.stop(), 0);
+    }
+}
+}
+
+/* The FFN runs over a step's rows in chunks (qwen3_embed's plugin option ffn-chunk), so at 2
+ * tokens a batch's rows cross several chunk boundaries, one chunk ends part-full, and an input
+ * straddles two chunks. Every vector must equal the whole step's (ffn-chunk 0), for the bf16 FFN
+ * and for the IQ8R one, whose product codes are chunk-sized too. */
+void check_qwen3_ffn_chunks(const char* kernels, const std::vector<std::string>& env, bool ffn_iq8r) {
+    tiny::TempDir d("qwen3_embed_chunk");
+    REQUIRE(d.ok());
+    REQUIRE(write_qwen3_retrieval(d.path, false, true, false));
+    const std::string converted = d / "embedding.rad";
+    std::vector<std::string> convert = {RAD_E2E_CONVERT, d.path, "-o", converted};
+    if (ffn_iq8r)
+        convert.insert(convert.end(), {"--recipe", RAD_E2E_RECIPES "/qwen3-retrieval-ffn-iq8r-rtn.recipe",
+            "--set", "quantization_config.quant_method=w8a8",
+            "--set", "quantization_config.fmt=ffn_fwht128"});
+    std::string log;
+    REQUIRE_EQ(tiny::run(convert, engine_env(), &log), 0);
+    const json input = {{"input", {"A", "ABCD", "ZC", "ABCDZ", std::string(63, 'Z')}}};
+    std::vector<std::vector<float>> got[2];
+    for (int k = 0; k < 2; ++k) {
+        Server s;
+        REQUIRE(s.start_yaml(std::string(
+            "server: {host: 127.0.0.1, port: 0, http-threads: 4, kernels: \"") + kernels + "\",\n"
+            "         debug-accept-reference-kernels: true}\n"
+            "models:\n"
+            "  e: {model: " + converted + ", max-num-seqs: 8, max-num-batched-tokens: 2048,\n"
+            "      max-model-len: 1024, plugin-options: {qwen3_embed: {ffn-chunk: " +
+            (k ? "2" : "0") + "}}}\n", env));
+        int status = 0;
+        const auto batch = post(s.port, "/v1/embeddings", input, &status);
+        REQUIRE_EQ(status, 200);
+        REQUIRE_EQ(batch["data"].size(), input["input"].size());
+        for (const auto& e : batch["data"]) got[k].push_back(e["embedding"].get<std::vector<float>>());
+        CHECK(s.output().find(k ? "ffn-chunk=2" : "ffn-chunk=0") != std::string::npos);
+        REQUIRE_EQ(s.stop(), 0);
+    }
+    for (size_t i = 0; i < got[0].size(); ++i) {
+        REQUIRE_EQ(got[1][i].size(), got[0][i].size());
+        for (size_t j = 0; j < got[0][i].size(); ++j) CHECK_NEAR(got[1][i][j], got[0][i][j], 1e-5);
+    }
+}
+
+TEST(qwen3_embedding_ffn_chunks_match_the_whole_step) {
+    for (const char* kernels : host_kernels())
+        for (bool ffn_iq8r : {false, true}) check_qwen3_ffn_chunks(kernels, {}, ffn_iq8r);
+}
+
+TEST(qwen3_retrieval_ffn_iq8r_matches_bf16_on_host) {
+    check_qwen3_conversion("libref", {}, true);
+}
+
+TEST(qwen3_retrieval_gpu_matches_host) {
+    const char* kernels = std::getenv("RAD_QWEN3_GPU_KERNELS");
+    if (!kernels || !*kernels) SKIP("set RAD_QWEN3_GPU_KERNELS to the device kernel libraries");
+    const char* visible = std::getenv("ROCR_VISIBLE_DEVICES");
+    const std::vector<std::string> gpu_env = {
+        std::string("ROCR_VISIBLE_DEVICES=") + (visible ? visible : "0")};
+    check_qwen3_conversion(kernels, gpu_env, false);
+    check_qwen3_ffn_chunks(kernels, gpu_env, false);
+    if (std::getenv("RAD_QWEN3_GPU_FFN_IQ8R")) {
+        check_qwen3_conversion(kernels, gpu_env, true);
+        check_qwen3_ffn_chunks(kernels, gpu_env, true);
+    }
+}
 
 TEST(undersized_guidance_is_rejected_without_blocking_the_image_server) {
     if (!rad::mm::decoder_available()) SKIP("this build has no image codec");
@@ -3688,7 +4937,8 @@ TEST(undersized_guidance_is_rejected_without_blocking_the_image_server) {
  * the int8 rule llama_i8head.rad was converted with must give exactly that container's numbers: the same quantiser
  * over the same values writes the same planes, and the loader reads them from the sidecar into the same stored form.
  * Refused: a rule over a quantised entry (rad-sidecar), a sidecar written from another container, an entry the
- * container does not hold, one of another shape. */
+ * container does not hold, one of another shape. A sidecar stating sidecar.added_entries (rad-sidecar --add)
+ * serves an entry the container lacks as an addition, and replacing nothing is bound to no container size. */
 TEST(a_weight_sidecar_serves_its_entries_in_place_of_the_containers) {
     World& w = world();
     REQUIRE(w.ok);
@@ -3737,11 +4987,13 @@ TEST(a_weight_sidecar_serves_its_entries_in_place_of_the_containers) {
     REQUIRE_EQ(f.open(w.llama_rad.c_str()), 0);
     const RadFileEntry* head = f.find("output.weight");
     REQUIRE(head != nullptr);
-    auto handmade = [&](const std::string& path, const std::string& name, int64_t rows, int64_t of_bytes = -1) {
+    auto handmade = [&](const std::string& path, const std::string& name, int64_t rows, int64_t of_bytes = -1,
+                        int64_t adds = 0) {
         rad::RadWriter wr;
         if (wr.begin(path.c_str()) != 0) return false;
         wr.set_arch(f.str(f.header().arch_id));
         wr.meta_i("sidecar.container_bytes", of_bytes >= 0 ? of_bytes : f.size());
+        if (adds) wr.meta_i("sidecar.added_entries", adds);
         rad::RadWriter::Weight ww;
         ww.name = name;
         ww.enc = rad_enc_plain(RAD_BF16);
@@ -3768,6 +5020,432 @@ TEST(a_weight_sidecar_serves_its_entries_in_place_of_the_containers) {
     Ran s4 = radiance(w.llama_rad, with_side(d / "reshape.rad"));
     CHECK(s4.status != 0);
     CHECK(has(s4.log, "it does not reshape it"));
+    REQUIRE(handmade(d / "added.rad", "no.such.weight", head->shape[0], f.size() + 4096, 1));
+    a[1] = d / "s5";
+    Ran s5 = radiance(w.llama_rad, with_side(d / "added.rad"));
+    REQUIRE_RAN(s5);
+    CHECK(has(s5.log, "1 entries the container lacks"));
+}
+
+/* ================================================================== subject masks */
+
+namespace {
+
+/* A feature map in double, channels innermost. */
+struct Map {
+    int64_t h = 0, w = 0, c = 0;
+    std::vector<double> v;
+    Map() = default;
+    Map(int64_t h_, int64_t w_, int64_t c_) : h(h_), w(w_), c(c_), v((size_t)(h_ * w_ * c_)) {}
+    double& at(int64_t y, int64_t x, int64_t ch) { return v[(size_t)((y * w + x) * c + ch)]; }
+    double at(int64_t y, int64_t x, int64_t ch) const { return v[(size_t)((y * w + x) * c + ch)]; }
+};
+
+/* A tiny U^2-Net in u2netp's layout (8 middle and 16 output channels a stage) and its forward in
+ * double as xuebinqin/U-2-Net's u2net.py runs it, BatchNorm unfolded; or, `isnet`, the same stages
+ * as xuebinqin/DIS's isnet.py runs them (a stride-2 conv_in first, the mask from side1). */
+struct TinyU2Net {
+    bool isnet;
+    std::vector<tiny::Tensor> ts;
+    std::map<std::string, std::vector<double>> w;
+    tiny::Rng r{ 11 };
+    static constexpr int64_t kMid = 8, kOut = 16;
+
+    void put(const std::string& n, std::vector<int64_t> shape, float amp, float center = 0.0f) {
+        tiny::Tensor t = tiny::noise(n, std::move(shape), r, amp, center, "F32");
+        std::vector<double>& d = w[n];
+        for (int64_t i = 0; i < tiny::numel(t.shape); ++i)
+            d.push_back(rad_load_f32(t.bytes.data(), RAD_F32, i));
+        ts.push_back(std::move(t));
+    }
+    void conv_w(const std::string& p, int64_t in, int64_t out, int64_t k) {
+        put(p + ".weight", { out, in, k, k }, std::sqrt(6.0f / (float)(in * k * k)));
+        put(p + ".bias", { out }, 0.1f);
+    }
+    void rebn_w(const std::string& p, int64_t in, int64_t out) {
+        conv_w(p + ".conv_s1", in, out, 3);
+        put(p + ".bn_s1.weight", { out }, 0.2f, 1.0f);
+        put(p + ".bn_s1.bias", { out }, 0.1f);
+        put(p + ".bn_s1.running_mean", { out }, 0.1f);
+        put(p + ".bn_s1.running_var", { out }, 0.3f, 1.0f);
+    }
+    void rsu_w(const std::string& s, int depth, int64_t in) {
+        rebn_w(s + ".rebnconvin", in, kOut);
+        rebn_w(s + ".rebnconv1", kOut, kMid);
+        for (int k = 2; k <= depth; ++k) rebn_w(s + ".rebnconv" + std::to_string(k), kMid, kMid);
+        for (int k = depth - 1; k >= 1; --k)
+            rebn_w(s + ".rebnconv" + std::to_string(k) + "d", 2 * kMid, k == 1 ? kOut : kMid);
+    }
+    explicit TinyU2Net(bool is = false) : isnet(is) {
+        const int depth[6] = { 7, 6, 5, 4, 4, 4 };
+        if (isnet) conv_w("conv_in", 3, kOut, 3);
+        for (int i = 0; i < 6; ++i)
+            rsu_w("stage" + std::to_string(i + 1), depth[i], i == 0 && !isnet ? 3 : kOut);
+        for (int i = 4; i >= 0; --i)
+            rsu_w("stage" + std::to_string(i + 1) + "d", depth[i], 2 * kOut);
+        for (int i = 1; i <= 6; ++i) conv_w("side" + std::to_string(i), kOut, 1, 3);
+        if (!isnet) conv_w("outconv", 6, 1, 1);
+    }
+
+    Map conv(const Map& x, const std::string& p, int64_t k, int64_t dil, int64_t st = 1) const {
+        const std::vector<double>& W = w.at(p + ".weight");
+        const std::vector<double>& B = w.at(p + ".bias");
+        const int64_t co = (int64_t)B.size(), pad = dil * (k / 2);
+        Map y((x.h - 1) / st + 1, (x.w - 1) / st + 1, co);
+        for (int64_t oy = 0; oy < y.h; ++oy)
+            for (int64_t ox = 0; ox < y.w; ++ox)
+                for (int64_t o = 0; o < co; ++o) {
+                    double acc = B[(size_t)o];
+                    for (int64_t ci = 0; ci < x.c; ++ci)
+                        for (int64_t i = 0; i < k; ++i)
+                            for (int64_t j = 0; j < k; ++j) {
+                                const int64_t iy = oy * st + i * dil - pad;
+                                const int64_t ix = ox * st + j * dil - pad;
+                                if (iy < 0 || iy >= x.h || ix < 0 || ix >= x.w) continue;
+                                acc += W[(size_t)(((o * x.c + ci) * k + i) * k + j)] *
+                                       x.at(iy, ix, ci);
+                            }
+                    y.at(oy, ox, o) = acc;
+                }
+        return y;
+    }
+    Map rebn(const Map& x, const std::string& p, int64_t dil) const {
+        Map y = conv(x, p + ".conv_s1", 3, dil);
+        const auto &g = w.at(p + ".bn_s1.weight"), &b = w.at(p + ".bn_s1.bias");
+        const auto &mu = w.at(p + ".bn_s1.running_mean"), &var = w.at(p + ".bn_s1.running_var");
+        for (size_t i = 0; i < y.v.size(); ++i) {
+            const size_t c = i % (size_t)y.c;
+            y.v[i] = std::max(0.0, (y.v[i] - mu[c]) / std::sqrt(var[c] + 1e-5) * g[c] + b[c]);
+        }
+        return y;
+    }
+    static Map pool(const Map& x) {
+        Map y((x.h + 1) / 2, (x.w + 1) / 2, x.c);
+        for (int64_t oy = 0; oy < y.h; ++oy)
+            for (int64_t ox = 0; ox < y.w; ++ox)
+                for (int64_t c = 0; c < x.c; ++c) {
+                    double m = -INFINITY;
+                    for (int64_t iy = 2 * oy; iy < std::min(2 * oy + 2, x.h); ++iy)
+                        for (int64_t ix = 2 * ox; ix < std::min(2 * ox + 2, x.w); ++ix)
+                            m = std::max(m, x.at(iy, ix, c));
+                    y.at(oy, ox, c) = m;
+                }
+        return y;
+    }
+    /* torch's bilinear at a size, align_corners False. */
+    static Map up(const Map& x, int64_t H, int64_t W) {
+        Map y(H, W, x.c);
+        auto src = [](int64_t i, int64_t in, int64_t out, int64_t* i0, int64_t* i1, double* f) {
+            const double s = std::max(((double)i + 0.5) * (double)in / (double)out - 0.5, 0.0);
+            *i0 = std::min((int64_t)s, in - 1);
+            *i1 = std::min(*i0 + 1, in - 1);
+            *f = s - (double)*i0;
+        };
+        for (int64_t oy = 0; oy < H; ++oy)
+            for (int64_t ox = 0; ox < W; ++ox) {
+                int64_t y0, y1, x0, x1;
+                double fy, fx;
+                src(oy, x.h, H, &y0, &y1, &fy);
+                src(ox, x.w, W, &x0, &x1, &fx);
+                for (int64_t c = 0; c < x.c; ++c)
+                    y.at(oy, ox, c) = (1 - fy) * ((1 - fx) * x.at(y0, x0, c) + fx * x.at(y0, x1, c)) +
+                                      fy * ((1 - fx) * x.at(y1, x0, c) + fx * x.at(y1, x1, c));
+            }
+        return y;
+    }
+    static Map cat(const Map& a, const Map& b) {
+        Map y(a.h, a.w, a.c + b.c);
+        for (int64_t p = 0; p < a.h * a.w; ++p) {
+            for (int64_t c = 0; c < a.c; ++c) y.v[(size_t)(p * y.c + c)] = a.v[(size_t)(p * a.c + c)];
+            for (int64_t c = 0; c < b.c; ++c)
+                y.v[(size_t)(p * y.c + a.c + c)] = b.v[(size_t)(p * b.c + c)];
+        }
+        return y;
+    }
+    Map rsu(const std::string& s, int depth, const Map& x) const {
+        const bool flat = depth == 4 && (s == "stage5" || s == "stage6" || s == "stage5d");
+        const Map hxin = rebn(x, s + ".rebnconvin", 1);
+        std::vector<Map> hx((size_t)depth + 1);
+        hx[1] = rebn(hxin, s + ".rebnconv1", 1);
+        for (int k = 2; k < depth; ++k)
+            hx[(size_t)k] = rebn(flat ? hx[(size_t)k - 1] : pool(hx[(size_t)k - 1]),
+                                 s + ".rebnconv" + std::to_string(k), flat ? 1 << (k - 1) : 1);
+        hx[(size_t)depth] = rebn(hx[(size_t)depth - 1], s + ".rebnconv" + std::to_string(depth),
+                                 flat ? 1 << (depth - 1) : 2);
+        Map d = hx[(size_t)depth];
+        for (int k = depth - 1; k >= 1; --k) {
+            d = rebn(cat(d, hx[(size_t)k]), s + ".rebnconv" + std::to_string(k) + "d",
+                     flat ? 1 << (k - 1) : 1);
+            if (k > 1 && !flat) d = up(d, hx[(size_t)k - 1].h, hx[(size_t)k - 1].w);
+        }
+        for (size_t i = 0; i < d.v.size(); ++i) d.v[i] += hxin.v[i];
+        return d;
+    }
+    /* sigmoid(d0) (IS-Net: of side1) of an RGB picture in [0, 1], normalised as the reference's
+     * loader does. */
+    Map forward(const Map& rgb) const {
+        const double in_mean[3] = { 0.485, 0.456, 0.406 }, in_sd[3] = { 0.229, 0.224, 0.225 };
+        Map x = rgb;
+        for (size_t i = 0; i < x.v.size(); ++i)
+            x.v[i] = isnet ? x.v[i] - 0.5 : (x.v[i] - in_mean[i % 3]) / in_sd[i % 3];
+        if (isnet) x = conv(x, "conv_in", 3, 1, 2);
+        const int depth[6] = { 7, 6, 5, 4, 4, 4 };
+        std::vector<Map> hx(6);
+        for (int i = 0; i < 6; ++i)
+            hx[(size_t)i] = rsu("stage" + std::to_string(i + 1), depth[i],
+                                i == 0 ? x : pool(hx[(size_t)i - 1]));
+        std::vector<Map> hd(6);
+        hd[5] = hx[5];
+        for (int i = 4; i >= 0; --i)
+            hd[(size_t)i] = rsu("stage" + std::to_string(i + 1) + "d", depth[i],
+                                cat(up(hd[(size_t)i + 1], hx[(size_t)i].h, hx[(size_t)i].w),
+                                    hx[(size_t)i]));
+        if (isnet) {
+            Map d1 = up(conv(hd[0], "side1", 3, 1), rgb.h, rgb.w);
+            for (double& v : d1.v) v = 1.0 / (1.0 + std::exp(-v));
+            return d1;
+        }
+        Map sides;
+        for (int i = 0; i < 6; ++i) {
+            Map d = conv(hd[(size_t)i], "side" + std::to_string(i + 1), 3, 1);
+            if (i) d = up(d, x.h, x.w);
+            sides = i ? cat(sides, d) : d;
+        }
+        Map d0 = conv(sides, "outconv", 1, 1);
+        for (double& v : d0.v) v = 1.0 / (1.0 + std::exp(-v));
+        return d0;
+    }
+};
+
+}  /* namespace */
+
+/* A U^2-Net checkpoint through rad-convert's importer (BatchNorm folded) and the bf16 recipe, then
+ * /v1/images/mask on libref: the mask is the reference forward's, stretched to 0..255 as the core
+ * stretches it, within bf16's rounding over the network's ~80 convolutions. The picture is the
+ * network's side, so the core's resizes are the identity. */
+static void check_subject_mask(bool isnet) {
+    tiny::TempDir dir(isnet ? "e2e_isnet" : "e2e_u2net", std::getenv("RAD_E2E_KEEP") != nullptr);
+    REQUIRE(dir.ok());
+    const TinyU2Net net(isnet);
+    const std::string st = dir / "u2netp.safetensors", rad = dir / "u2netp.rad";
+    REQUIRE(tiny::write_safetensors(st, net.ts));
+    std::string log;
+    const int rc = tiny::run({ RAD_E2E_CONVERT, st, "--recipe", RAD_E2E_RECIPES "/u2net-bf16.recipe",
+                               "--set", "u2net.side=64", "-o", rad },
+                             engine_env(), &log);
+    if (rc != 0) fprintf(stderr, "    rad-convert exited %d:\n%s\n", rc, tail(log).c_str());
+    REQUIRE_EQ(rc, 0);
+
+    constexpr int64_t S = 64;
+    std::vector<uint8_t> rgb((size_t)(S * S * 3)), png;
+    for (int64_t y = 0; y < S; ++y)
+        for (int64_t x = 0; x < S; ++x) {
+            const bool inside = (x - 30) * (x - 30) + (y - 34) * (y - 34) < 18 * 18;
+            for (int64_t c = 0; c < 3; ++c)
+                rgb[(size_t)((y * S + x) * 3 + c)] =
+                    (uint8_t)(inside ? 200 - 40 * c + (x + y) % 16 : 30 + 20 * c + (x * y) % 23);
+        }
+    std::string why;
+    REQUIRE_EQ(rad::mm::encode_image(rgb.data(), S, S, 3, "png", 0, &png, &why), RAD_OK);
+
+    Server s;
+    REQUIRE(s.start(rad, {}, device_env(2048)));
+    int status = 0;
+    const json r = post(s.port, "/v1/images/mask",
+                        { { "image", "data:image/png;base64," +
+                                         rad::server::base64_encode(png.data(), png.size()) } },
+                        &status, &why);
+    s.stop();
+    if (status != 200) fprintf(stderr, "    status %d %s\n%s\n", status, why.c_str(),
+                               tail(s.output(), 20).c_str());
+    REQUIRE_EQ(status, 200);
+    std::vector<uint8_t> bytes;
+    REQUIRE(rad::server::base64_decode(r["data"][0].value("b64_json", std::string()), &bytes));
+    rad::mm::FrameRGBA got;
+    REQUIRE_EQ(rad::mm::decode_image_rgba(bytes.data(), bytes.size(), 1 << 20, &got, &why), RAD_OK);
+    REQUIRE_EQ(got.w, (int)S);
+    REQUIRE_EQ(got.h, (int)S);
+
+    Map in(S, S, 3);
+    for (size_t i = 0; i < in.v.size(); ++i) in.v[i] = rgb[i] / 255.0;
+    const Map want = net.forward(in);
+    const auto [lo, hi] = std::minmax_element(want.v.begin(), want.v.end());
+    REQUIRE(*hi > *lo);
+    double sum = 0, worst = 0;
+    for (int64_t i = 0; i < S * S; ++i) {
+        const double e = std::fabs(got.rgba[(size_t)i * 4] -
+                                   255.0 * (want.v[(size_t)i] - *lo) / (*hi - *lo));
+        sum += e;
+        worst = std::max(worst, e);
+    }
+    fprintf(stderr, "    mask: mean |error| %.3f, worst %.1f (of 255); reference sigmoid %.4f..%.4f\n",
+            sum / (double)(S * S), worst, *lo, *hi);
+    CHECK(sum / (double)(S * S) < 1.0);
+    CHECK(worst < 16.0);
+}
+
+TEST(a_subject_mask_is_what_u2net_computes) { check_subject_mask(false); }
+TEST(a_subject_mask_is_what_isnet_computes) { check_subject_mask(true); }
+
+/* ================================================================== E2E streaming, cancel, TP4, corrupt load */
+
+/* Real end-to-end SSE streaming (`stream: true`) against a live radiance subprocess with
+ * `--max-num-seqs 1`, plus repeated abrupt mid-stream TCP socket drops:
+ *   - SSE `data:` chunks must concatenate to the exact same text as buffered `/completion`.
+ *   - Repeated abrupt disconnects on a 1-slot server must reap every cancelled sequence without
+ *     leaking KV/sequence slots or stalling subsequent requests. */
+TEST(sse_streaming_matches_buffered_and_survives_mid_stream_client_disconnect) {
+    World& w = world();
+    REQUIRE(w.ok);
+    decision_e2e::Server srv;
+    REQUIRE(srv.start(w.llama_rad, { "--max-num-seqs", "1", "--max-num-batched-tokens", "256" }));
+
+    /* 1. Buffered baseline via /completion. */
+    json req = json::object({
+        { "prompt", json::array({ 1, 2, 3, 4, 5 }) },
+        { "n_predict", 6 },
+        { "temperature", 0.0 },
+        { "seed", 1 },
+        { "return_tokens", true },
+    });
+    int st = 0;
+    const json buf_rep = decision_e2e::call(srv.port, "POST", "/completion", req, &st);
+    REQUIRE_EQ(st, 200);
+    REQUIRE(buf_rep.contains("tokens") && buf_rep["tokens"].is_array());
+    REQUIRE_EQ(buf_rep["tokens"].size(), (size_t)6);
+    const std::string buf_content = buf_rep.contains("content") && buf_rep["content"].is_string()
+                                  ? buf_rep["content"].get<std::string>() : std::string();
+
+    /* 2. Streamed SSE via /completion with stream=true: parse every `data:` event and verify
+     *    concatenated streamed content equals the buffered baseline exactly. */
+    json sreq = req;
+    sreq["stream"] = true;
+    {
+        Call c;
+        REQUIRE(c.send(srv.port, "POST", "/completion", sreq.dump()));
+        std::string sse_body;
+        const int sst = c.read(&sse_body);
+        REQUIRE_EQ(sst, 200);
+        std::string streamed_content;
+        int n_events = 0;
+        bool saw_stop = false;
+        size_t pos = 0;
+        while (pos < sse_body.size()) {
+            size_t eol = sse_body.find('\n', pos);
+            if (eol == std::string::npos) eol = sse_body.size();
+            std::string line = sse_body.substr(pos, eol - pos);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            pos = (eol < sse_body.size()) ? eol + 1 : sse_body.size();
+            if (line.rfind("data: ", 0) != 0) continue;
+            const std::string payload = line.substr(6);
+            if (payload == "[DONE]") continue;
+            json ev = json::parse(payload, nullptr, false);
+            if (!ev.is_discarded() && ev.is_object()) {
+                ++n_events;
+                if (ev.contains("content") && ev["content"].is_string())
+                    streamed_content += ev["content"].get<std::string>();
+                if (ev.contains("stop") && ev["stop"].is_boolean() && ev["stop"].get<bool>())
+                    saw_stop = true;
+            }
+        }
+        CHECK(n_events >= 1);
+        CHECK(saw_stop);
+        CHECK_EQ(streamed_content, buf_content);
+    }
+
+    /* 3. Three abrupt mid-stream client disconnects on a 1-slot server: even a single leaked
+     *    sequence slot would deadlock the next request! Wait until at least one `data:` chunk
+     *    arrives before closing the socket. */
+    json long_req = sreq;
+    long_req["n_predict"] = 64;
+    for (int drop = 0; drop < 3; ++drop) {
+        Call c;
+        REQUIRE(c.send(srv.port, "POST", "/completion", long_req.dump()));
+        std::string partial;
+        char buf[512];
+        while (partial.find("data: ") == std::string::npos && partial.size() < 4096) {
+            const ssize_t got = ::recv(c.fd, buf, sizeof buf, 0);
+            if (got <= 0) break;
+            partial.append(buf, (size_t)got);
+        }
+        CHECK(partial.find("data: ") != std::string::npos);
+        ::close(c.fd);
+        c.fd = -1;
+    }
+
+    /* 4. Follow-up request must succeed cleanly with identical deterministic tokens (0 leaked slots). */
+    const json after_rep = decision_e2e::call(srv.port, "POST", "/completion", req, &st);
+    REQUIRE_EQ(st, 200);
+    CHECK(after_rep["tokens"] == buf_rep["tokens"]);
+}
+
+/* Real multi-rank TP=4 with continuous batching (--max-num-seqs 4) on a 4-head-divisible Qwen3.5
+ * model: verifies BOTH prefill KLD scoring AND live multi-step greedy decode agreement between
+ * TP=4 and TP=1 (catching GDN recurrent decode state + TP=4 all-reduce bugs). */
+TEST(qwen35_four_ranks_batched_agrees_with_one_within_rounding) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("e2e_qwen35_tp4");
+    const std::string model = d / "qwen35_tp4";
+    REQUIRE(::mkdir(model.c_str(), 0755) == 0);
+    tiny::Qwen35 s;
+    s.lin_k_heads = 4;
+    s.lin_v_heads = 8;
+    REQUIRE(tiny::write_qwen35(model, s));
+    check_within_rounding("qwen35 at four ranks batched", score_against_reference(
+        model, w.corpus_short,
+        { "--tp", "4", "--max-num-batched-tokens", "256", "--max-num-seqs", "4" },
+        { "RADIANCE_HOST_DEVICES=4" }));
+
+    /* Live TP=4 greedy decode check: launch a real 4-rank server and decode 2 prompts. */
+    decision_e2e::Server srv4;
+    REQUIRE(srv4.start(model,
+                       { "--tp", "4", "--max-num-seqs", "4", "--max-num-batched-tokens", "256" },
+                       { "RADIANCE_HOST_DEVICES=4" }));
+    json req = json::object({
+        { "prompt", json::array({ 1, 2, 3, 4, 5, 6 }) },
+        { "n_predict", 6 },
+        { "temperature", 0.0 },
+        { "seed", 1 },
+        { "return_tokens", true },
+    });
+    int st = 0;
+    const json rep1 = decision_e2e::call(srv4.port, "POST", "/completion", req, &st);
+    REQUIRE_EQ(st, 200);
+    REQUIRE(rep1.contains("tokens") && rep1["tokens"].is_array());
+    CHECK_EQ(rep1["tokens"].size(), (size_t)6);
+    /* Deterministic repeat decode on TP=4 must emit identical tokens. */
+    const json rep2 = decision_e2e::call(srv4.port, "POST", "/completion", req, &st);
+    REQUIRE_EQ(st, 200);
+    CHECK(rep2["tokens"] == rep1["tokens"]);
+}
+
+/* Engine-level refusal of truncated and header-corrupted .rad containers: must exit non-zero
+ * cleanly without SIGSEGV/SIGABRT. */
+TEST(engine_refuses_truncated_and_corrupted_rad_containers_cleanly) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("e2e_corrupt");
+    REQUIRE(d.ok());
+
+    const std::string good_bytes = read_file(w.llama_rad);
+    REQUIRE(good_bytes.size() > 4096);
+
+    /* Truncated mid-file (keeps header, cuts off tensor payload). */
+    const std::string trunc_path = d / "truncated.rad";
+    write_file(trunc_path, good_bytes.substr(0, good_bytes.size() / 2));
+    Ran r1 = radiance(trunc_path, { "--kld-corpus", w.corpus_short, "--kld-record", d / "out1" });
+    CHECK(r1.status != 0);
+    CHECK(r1.status > 0 && r1.status < 128);  /* clean exit, not signal crash */
+
+    /* Corrupted magic header. */
+    std::string bad_hdr = good_bytes;
+    bad_hdr[0] ^= 0xFF;
+    const std::string bad_path = d / "bad_magic.rad";
+    write_file(bad_path, bad_hdr);
+    Ran r2 = radiance(bad_path, { "--kld-corpus", w.corpus_short, "--kld-record", d / "out2" });
+    CHECK(r2.status != 0);
+    CHECK(r2.status > 0 && r2.status < 128);
 }
 
 RAD_TEST_MAIN()

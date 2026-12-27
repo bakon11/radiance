@@ -29,9 +29,10 @@
 #
 # GPU_TARGETS must be named: a build container has no card to detect, unlike a bare-metal
 # ./build.sh. They are the targets of the shipped kernel libraries, each of which keeps only its own
-# family: libr4d takes gfx1201 (RDNA4), libr3d gfx11-generic (every RDNA3 chip) and gfx1151, and
-# libhalo gfx1151 (Strix Halo), where the loader prefers it over libr3d. On any one card the other
-# libraries decline or are left out, so the default image serves all three. The engine's own
+# family: libr4d takes gfx1201 (RDNA4), libr3d gfx11-generic (every RDNA3 chip), gfx1150 and
+# gfx1151, and libhalo gfx1150 (Strix Point) and gfx1151 (Strix Halo), where the loader prefers it
+# over libr3d. On any one card the other libraries decline or are left out, so the default image
+# serves all three. The engine's own
 # kernels carry the generic family targets and run on every AMD GPU family, so a kernel library for
 # another card is added by mounting it on the search path:
 #   docker run ... -v /my/plugins:/plugins -e RADIANCE_HOME=/plugins:/opt/radiance/share/radiance
@@ -46,7 +47,7 @@ ARG FFMPEG_VERSION=8.1.3
 ARG FFMPEG_SHA256=7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3
 
 # ----------------------------------------------------------------------------------------- ffmpeg
-FROM ubuntu:${UBUNTU_VERSION} AS ffmpeg
+FROM docker.io/ubuntu:${UBUNTU_VERSION} AS ffmpeg
 ARG FFMPEG_VERSION
 ARG FFMPEG_SHA256
 ARG JOBS=
@@ -86,7 +87,7 @@ RUN echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true; \
       > /opt/ffmpeg/share/doc/ffmpeg/SOURCE
 
 # ------------------------------------------------------------------------------------------- llvm
-FROM rocm/dev-ubuntu-${UBUNTU_VERSION}:${ROCM_VERSION} AS llvm
+FROM docker.io/rocm/dev-ubuntu-${UBUNTU_VERSION}:${ROCM_VERSION} AS llvm
 ARG JOBS=
 # clang, lld and the offload tools all load lib/llvm/lib/libLLVM.so, so this stage rebuilds only
 # that file: ROCm's llvm-project at exactly the commit `clang --version` names (the stage stops if
@@ -126,17 +127,13 @@ RUN echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true; \
       -DCMAKE_C_COMPILER=$L/bin/clang -DCMAKE_CXX_COMPILER=$L/bin/clang++ > /tmp/llvm-configure.log 2>&1 \
       || { tail -40 /tmp/llvm-configure.log >&2; exit 1; }; \
     ninja -C /build-llvm ${JOBS:+-j${JOBS}} LLVM > /tmp/llvm-build.log 2>&1 \
-      || { grep -m20 -B2 -A8 'error' /tmp/llvm-build.log >&2; exit 1; }; \
+      || { tail -40 /tmp/llvm-build.log >&2; exit 1; }; \
     so=$(basename $(readlink -f $L/lib/libLLVM.so)); \
     mkdir -p /out; cp /build-llvm/lib/$so /out/; \
     rm -rf /build-llvm /llvm-project
 
 # ------------------------------------------------------------------------------------------ build
-FROM rocm/dev-ubuntu-${UBUNTU_VERSION}:${ROCM_VERSION} AS build
-ARG GPU_TARGETS="gfx1201;gfx11-generic;gfx1151"
-# Parallel compile jobs; empty means one per core. A device-kernel translation unit takes 2-3 GB
-# of RAM under hipcc, so lower it on a host that is also serving.
-ARG JOBS=
+FROM docker.io/rocm/dev-ubuntu-${UBUNTU_VERSION}:${ROCM_VERSION} AS build
 
 # g++-14 rather than the default 13: hipcc compiles device-side translation units against its
 # libstdc++, which is also the runtime image's. gawk: tools/ops_doc_check.sh uses gensub, which
@@ -147,7 +144,7 @@ ARG JOBS=
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       cmake ninja-build pkg-config g++-14 gawk libdav1d7 libwebp7 libopenh264-7 busybox-static \
-      libopenblas-dev \
+      libopenblas-dev ccache \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=ffmpeg /opt/ffmpeg /opt/ffmpeg
@@ -185,24 +182,53 @@ RUN set -e; R=/opt/rocm; D=/opt/rocm-repeatable; L=lib/llvm; \
     done; \
     rm -rf /tmp/llvm-out
 
+# bblanchon/pdfium-binaries' plain build (no V8, no XFA) for rad-pdf, which reads PDF parts in chat
+# messages; its top-level LICENSE goes into licenses/, which the install ships.
+ADD --checksum=sha256:d9a0530e58ba813240eb699ad47c1c699e4dd6f967941b4a76ca1e9e61f38d89 \
+    https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8206/pdfium-linux-x64.tgz \
+    /tmp/pdfium.tgz
+RUN mkdir -p /opt/pdfium && tar -xzf /tmp/pdfium.tgz -C /opt/pdfium \
+ && cp /opt/pdfium/LICENSE /opt/pdfium/licenses/LICENSE && rm /tmp/pdfium.tgz
+
 WORKDIR /src
 COPY . .
+
+# Declared after COPY so changing -t or -j keeps the layers above.
+ARG GPU_TARGETS="gfx1201;gfx12-generic;gfx11-generic;gfx1150;gfx1151;gfx1152"
+# Parallel compile jobs; empty means one per core. A device-kernel translation unit takes 2-3 GB
+# of RAM under hipcc, so lower it on a host that is also serving.
+ARG JOBS=
 
 # The prefix is fixed at configure time because the default $RADIANCE_HOME is compiled in as
 # <prefix>/share/radiance; DESTDIR stages the tree without moving that default.
 # oom_score_adj 1000: on a host that is also serving, the OOM killer takes the compiler first.
-RUN echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true; \
-    cmake -S . -B /build -G Ninja \
+# ccache: /build starts empty in every build (any source change re-runs this layer), so only a
+# content-keyed cache keeps the compiles. The rebuilt libLLVM is part of the key, so a VOPD or ROCm
+# change starts clean.
+RUN --mount=type=cache,id=radiance-ccache,target=/ccache \
+    echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true; \
+    export CCACHE_DIR=/ccache CCACHE_MAXSIZE=30G CCACHE_DEPEND=1 \
+      CCACHE_EXTRAFILES=/opt/rocm-repeatable/lib/llvm/lib/$(basename $(readlink -f /opt/rocm/lib/llvm/lib/libLLVM.so)); \
+    ccache -z > /dev/null \
+ && cmake -S . -B /build -G Ninja \
       -DCMAKE_INSTALL_PREFIX=/opt/radiance \
-      -DRAD_WITH_HIP=ON -DRAD_WITH_FFMPEG=ON \
+      -DRAD_WITH_HIP=ON -DRAD_WITH_FFMPEG=ON -DRAD_PDFIUM_DIR=/opt/pdfium \
+      -DRAD_HIP_RPATH=OFF \
       "-DRAD_GPU_TARGETS=${GPU_TARGETS}" \
       -DCMAKE_HIP_COMPILER=/opt/rocm-repeatable/lib/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm \
       -DCMAKE_HIP_FLAGS=--rocm-path=/opt/rocm \
       -DRAD_HIP_VOPD_REPEATABLE=ON \
+      -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+      -DCMAKE_HIP_COMPILER_LAUNCHER=ccache \
  && cmake --build /build ${JOBS:+-j${JOBS}} \
+ && ccache -s \
  && DESTDIR=/stage cmake --install /build \
  && mkdir -p /stage/opt/radiance/share/radiance/recipes \
- && cp data/recipes/*.recipe /stage/opt/radiance/share/radiance/recipes/
+ && cp data/recipes/*.recipe /stage/opt/radiance/share/radiance/recipes/ \
+ && find /build -name '*.o' \
+      ! -path '/build/libr4d/CMakeFiles/libr4d.dir/r4d_hc_bf16.hip.o' \
+      ! -path '/build/libgeneric/CMakeFiles/libgeneric.dir/*.hip.o' \
+      -delete
 
 # ------------------------------------------------------------------------------------------- test
 FROM build AS test
@@ -263,7 +289,7 @@ RUN set -e; R=/rootfs; L=$R/usr/lib/x86_64-linux-gnu; \
     elves=$(find $R/opt/radiance -type f -exec sh -c 'head -c4 "$1" | grep -q ELF' _ {} \; -print); \
     strip --strip-unneeded $elves; \
     libs=$(for f in $elves /usr/bin/curl /usr/bin/jq /opt/rocm/lib/libamd_comgr.so.3; do ldd "$f"; done \
-           | awk '/=> \//{print $3} /^\t\/lib64\//{print $1}' | sort -u); \
+           | awk '/=> \//{print $3} /^\t\/lib64\//{print $1}' | grep -v "^$R/" | sort -u); \
     if echo "$libs" | grep /opt/rocm-repeatable/; then \
       echo "these resolve through the compiler's shadow ROCm tree, not /opt/rocm" >&2; exit 1; fi; \
     for lib in $libs; do \
@@ -286,7 +312,7 @@ RUN set -e; R=/rootfs; L=$R/usr/lib/x86_64-linux-gnu; \
 
 # ---------------------------------------------------------------------------------------- runtime
 FROM scratch AS runtime
-ARG GPU_TARGETS="gfx1201;gfx11-generic;gfx1151"
+ARG GPU_TARGETS="gfx1201;gfx12-generic;gfx11-generic;gfx1150;gfx1151;gfx1152"
 ARG VERSION=dev
 ARG REVISION=unknown
 
@@ -300,12 +326,18 @@ LABEL org.opencontainers.image.title="radiance" \
 COPY --from=rootfs /rootfs/ /
 
 # Let one allocation take the whole card and the HIP heap grow to all of VRAM; the runtime's
-# defaults cap both below what the placement plan hands out.
+# defaults cap both below what the placement plan hands out. Point XDG_CACHE_HOME at the 1777 /tmp
+# directory so non-root runs (where FROM scratch has no /etc/passwd and Docker defaults HOME=/) can
+# cache auto-fetched control vectors and Hugging Face repos without extra mounts.
 ENV PATH=/opt/radiance/bin:/usr/bin:/bin \
+    XDG_CACHE_HOME=/tmp/.cache \
     GPU_MAX_ALLOC_PERCENT=100 \
     GPU_MAX_HEAP_SIZE=100
 
 WORKDIR /data
+# Default to an unprivileged numeric UID/GID so standalone `docker run` never executes as root;
+# Compose overrides this with host UID/GID and render/video supplementary groups.
+USER 65532:65532
 EXPOSE 8000
 ENTRYPOINT ["radiance"]
 CMD ["--help"]

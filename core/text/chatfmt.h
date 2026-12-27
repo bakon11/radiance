@@ -33,6 +33,11 @@
  * any other type is JSON, and text that does not parse as JSON is taken raw, since models often
  * write Python literals into a tag.
  *
+ * A value written on lines of its own (Qwen's) may hold its own suffix, as a file written through
+ * a tool does when it quotes the format: the suffix ends the value only where the next argument,
+ * the call's close or another call follows. The grammar admits both readings of each suffix
+ * when the request takes several calls; the vendored one ends every value at its first.
+ *
  * Object family (ChatArgs::Object): a call is its name and one object holding the arguments.
  *
  *   Gemma 4              <|tool_call>call:NAME{key:<|"|>text<|"|>,n:3}<tool_call|>
@@ -82,8 +87,9 @@ enum class ChatThink : uint32_t {
 
 /* How a call's arguments are written. The numbering is the ABI's (RAD_CHAT_ARGS_*). */
 enum class ChatArgs : uint32_t {
-    Tagged = 0,  /* each argument in its own tags: arg_prefix NAME .. VALUE arg_value_suffix */
-    Object = 1,  /* one object after the name: `{` key `:` value, ... `}` */
+    Tagged  = 0,  /* each argument in its own tags: arg_prefix NAME .. VALUE arg_value_suffix */
+    Object  = 1,  /* one object after the name: `{` key `:` value, ... `}` */
+    Harmony = 2,  /* OpenAI Harmony multi-channel protocol (GPT-OSS) */
 };
 
 struct ChatFormat {
@@ -102,12 +108,22 @@ struct ChatFormat {
     std::vector<std::string> reasoning_breaks;
     ChatThink   reasoning_in_prompt = ChatThink::FromPrompt;
     /* A block may also open later in the reply (after the answer, between calls) and is read as
-     * reasoning there; a close with no block open is dropped. Gemma 4 sometimes writes an empty
-     * block after its answer, or a lone close. Needs `reasoning_open`. */
+     * reasoning there; a close with no block open is dropped, and the reply is read as having
+     * left the format (ReplyStream::strict). Gemma 4 sometimes writes an empty block after its
+     * answer, or a lone close. An answer that closes with the same literal declares it as
+     * `content_close`, so its own close stays in the format. Needs `reasoning_open`. */
     bool        reasoning_anywhere = false;
     /* A header the model writes first when it answers without reasoning; dropped when the reply
      * starts with it. Empty: none. */
     std::string content_open;
+    /* What ends the answer message content_open began: dropped, and in the format once for each
+     * answer header read. Must be reasoning_close's literal (trimmed), with content_open and
+     * reasoning_anywhere set, since that close is the one the answer is scanned for. Empty: the
+     * answer has no close of its own, and a reasoning close in it leaves the format. */
+    std::string content_close;
+    /* A call's own message header around the tool's name (RadChatFormat::call_channel_open). */
+    std::string call_channel_open;
+    std::string call_channel_close;
     /* A header every message of the reply starts with. Before reasoning_open or content_open it
      * is punctuation and dropped; anywhere else it is read as written, and with tool calls it is
      * the call's name_prefix. Empty: none. */
@@ -164,10 +180,11 @@ struct ChatFormat {
      * reply is unconstrained. */
     std::vector<std::string> triggers;
 
-    bool has_reasoning() const { return !reasoning_close.empty(); }
+    bool has_reasoning() const { return !reasoning_close.empty() || harmony(); }
     bool typed_tags() const { return !arg_json_value_prefix.empty(); }
-    bool has_tools() const { return !name_prefix.empty(); }
+    bool has_tools() const { return !name_prefix.empty() || harmony(); }
     bool object_args() const { return args_form == ChatArgs::Object; }
+    bool harmony() const { return args_form == ChatArgs::Harmony; }
     bool args_envelope() const { return object_args() && !object_args_key.empty(); }
 };
 

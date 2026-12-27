@@ -46,6 +46,13 @@ void put(History::Row& r, const char* k, double v) {
     if (std::isfinite(v)) r.emplace_back(k, v);
 }
 
+template <class T>
+void append_capped(std::vector<T>& v, T val, size_t cap) {
+    if (v.size() == v.capacity())
+        v.reserve(std::min(cap, std::max<size_t>(v.capacity() * 2, 64)));
+    v.push_back(val);
+}
+
 /* A model's state as a level a chart can draw; an unknown state is 0. */
 double state_code(const std::string& s) {
     if (s == "resident") return 3;
@@ -209,6 +216,43 @@ History::Row History::model_row(const json& s, const json* prev, double dt) {
             put(row, "lkStream", d("stream_bytes") + d("kv_stream_bytes"));
         }
     }
+    /* KV given up, tokens a second (/stats `kv_dropped`, a counter per from and why). The chart
+     * stacks where it went; a drop because nothing could hit it (`dead`) is its own band whichever
+     * tier lost it, and a move to the host is drawn though nothing is lost. */
+    {
+        const json* kd = member(s, "kv_dropped");
+        const json* kp = member(p, "kv_dropped");
+        if (kd && kp) {
+            /* The whys of one from, `dead` alone or every other one; a counter that went back is
+             * nothing, not a negative rate. */
+            auto sum = [&](const char* from, bool dead) {
+                const json* a = member(*kd, from);
+                const json* b = member(*kp, from);
+                double v = 0;
+                if (!a || !b || !a->is_object()) return v;
+                for (auto it = a->begin(); it != a->end(); ++it)
+                    if ((it.key() == "dead") == dead)
+                        v += std::max(0.0, num0(*a, it.key().c_str()) - num0(*b, it.key().c_str()));
+                return v / dt;
+            };
+            put(row, "dropVram", sum("vram", false));
+            put(row, "dropDead", sum("vram", true) + sum("host", true));
+            put(row, "dropHost", sum("host", false));
+            put(row, "dropToHost", sum("vram_to_host", false) + sum("vram_to_host", true));
+            put(row, "dropRun", sum("running", false));
+            put(row, "dropHit", sum("hit", false));
+        }
+        const json* sd = member(s, "snapshots_dropped");
+        const json* sp = member(p, "snapshots_dropped");
+        if (sd && sp) {
+            auto d = [&](const char* f) { return std::max(0.0, (num0(*sd, f) - num0(*sp, f)) / dt); };
+            put(row, "snapRet", d("retention"));
+            put(row, "snapFull", d("store_full"));
+            put(row, "snapTtl", d("ttl"));
+            put(row, "snapRel", d("release"));
+            put(row, "snapDead", d("dead"));
+        }
+    }
     {
         const json* ex = member(s, "experts");
         const json* xp = member(p, "experts");
@@ -243,6 +287,7 @@ History::Row History::fleet_row(const json& f) {
         if (const double v = num(c, "temp_mem_c"); std::isfinite(v)) row.emplace_back(name("tmem"), v);
         if (const double v = num(c, "fan_pct"); std::isfinite(v)) row.emplace_back(name("fan"), v);
         if (const double v = num(c, "free_bytes"); std::isfinite(v)) row.emplace_back(name("free"), v);
+        if (const double v = num(c, "process_bytes"); std::isfinite(v)) row.emplace_back(name("process"), v);
         if (!models || !models->is_array()) continue;
         /* A model's bytes on this card, 0 where it holds none: the stacked memory chart draws a
          * model that left as an empty band, not as a gap. */
@@ -267,42 +312,64 @@ History::Row History::fleet_row(const json& f) {
 /* ------------------------------------------------------------------ the ring */
 
 void History::Series::push(double at, const Row& row) {
-    if (t.empty()) t.assign((size_t)kRows, 0.0);
-    const size_t i = head;
     /* Kept as it is written out, to the millisecond: a page asks for what came after the last
      * time it was given, and a time kept finer than it was sent would be later than itself. */
-    t[i] = std::round(at * 1000.0) / 1000.0;
-    for (auto& [k, col] : c) col[i] = std::numeric_limits<float>::quiet_NaN();
+    const double ts = std::round(at * 1000.0) / 1000.0;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    size_t i = 0;
+    if (t.size() < (size_t)kRows) {
+        i = t.size();
+        append_capped(t, ts, (size_t)kRows);
+        for (auto& [k, col] : c) append_capped(col.v, nan, (size_t)kRows);
+        head = t.size() % (size_t)kRows;
+    } else {
+        i = head;
+        t[i] = ts;
+        for (auto& [k, col] : c) col.v[i] = nan;
+        head = (head + 1) % (size_t)kRows;
+    }
     for (const auto& [k, v] : row) {
         auto it = c.find(k);
-        if (it == c.end())
-            it = c.emplace(k, std::vector<float>((size_t)kRows, std::numeric_limits<float>::quiet_NaN())).first;
-        it->second[i] = (float)v;
+        if (it == c.end()) {
+            Col col;
+            col.v.reserve(std::min<size_t>((size_t)kRows, std::max<size_t>(t.capacity(), 64)));
+            col.v.assign(t.size(), nan);
+            col.last = ts;
+            it = c.emplace(k, std::move(col)).first;
+        }
+        it->second.v[i] = (float)v;
+        if (ts > it->second.last) it->second.last = ts;
     }
-    head = (head + 1) % (size_t)kRows;
-    if (n < (size_t)kRows) ++n;
+    /* Drop columns whose newest finite value has aged past kKeepS: write() omits them anyway. */
+    for (auto it = c.begin(); it != c.end();) {
+        if (ts - it->second.last > (double)kKeepS) it = c.erase(it);
+        else ++it;
+    }
 }
 
 void History::Series::write(json& out, double since) const {
     json times = json::array();
     json cols = json::object();
     std::vector<size_t> at;
-    const size_t first = (head + (size_t)kRows - n) % (size_t)kRows;
-    /* The ring holds the hour at its fastest rate, so at one row a second it holds more than the
-     * hour: only what is within kKeepS of the latest row is given. */
-    const double oldest = n ? t[(head + (size_t)kRows - 1) % (size_t)kRows] - (double)kKeepS : 0.0;
-    for (size_t k = 0; k < n; ++k) {
-        const size_t i = (first + k) % (size_t)kRows;
-        if (t[i] > since && t[i] > oldest) at.push_back(i);
+    const size_t n = t.size();
+    if (n > 0) {
+        const size_t first = head % n;
+        /* The ring holds the hour at its fastest rate, so at one row a second it holds more than the
+         * hour: only what is within kKeepS of the latest row is given. */
+        const double oldest = t[(head + n - 1) % n] - (double)kKeepS;
+        for (size_t k = 0; k < n; ++k) {
+            const size_t i = (first + k) % n;
+            if (t[i] > since && t[i] > oldest) at.push_back(i);
+        }
     }
     for (size_t i : at) times.push_back(t[i]);
     for (const auto& [name, col] : c) {
         bool any = false;
-        for (size_t i : at) any = any || std::isfinite(col[i]);
+        for (size_t i : at) any = any || std::isfinite(col.v[i]);
         if (!any) continue;
         json a = json::array();
         for (size_t i : at) {
-            if (std::isfinite(col[i])) a.push_back(round4((double)col[i]));
+            if (std::isfinite(col.v[i])) a.push_back(round4((double)col.v[i]));
             else a.push_back(nullptr);
         }
         cols[name] = std::move(a);
@@ -321,6 +388,7 @@ void History::track_requests(Model& m, const json& stats, double t) {
         json h;
         h["id"] = text(r, "id");
         if (!text(r, "lora").empty()) h["lora"] = text(r, "lora");
+        if (!text(r, "session_id").empty()) h["session_id"] = text(r, "session_id");
         h["prompt"] = num0(r, "prompt");
         h["out"] = num0(r, "output");
         h["ctx"] = num0(r, "ctx");
@@ -355,6 +423,7 @@ void History::track_requests(Model& m, const json& stats, double t) {
 void History::model_sample(const std::string& id, const json& stats, double t, std::string body) {
     std::lock_guard<std::mutex> lk(mu_);
     Model& m = models_[id];
+    m.closed = false;
     m.latest = std::move(body);
     /* Counters start over with the model: a sample of another start is no predecessor. */
     const bool same = m.prev.is_object() && num(m.prev, "started_at") == num(stats, "started_at");
@@ -394,23 +463,24 @@ void History::fleet_sample(const json& fleet, double t, std::string body) {
                 for (const json& x : *on)
                     if (x.is_number()) model_cards_[text(m, "id")].push_back(std::to_string(x.get<long long>()));
     fleet_live_ = std::move(body);
+    /* Closed models whose last sample is past the kept hour have nothing left in the window. */
+    for (auto it = models_.begin(); it != models_.end();) {
+        if (it->second.closed && t - it->second.prev_t > (double)kKeepS) it = models_.erase(it);
+        else ++it;
+    }
 }
-
-namespace {
-int64_t steady_ns() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-               std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-}  // namespace
 
 bool History::watched(double seconds) const {
     const int64_t at = asked_ns_.load(std::memory_order_relaxed);
-    return at != 0 && (double)(steady_ns() - at) * 1e-9 < seconds;
+    return at != 0 && (double)((int64_t)rad_mono_ns() - at) * 1e-9 < seconds;
 }
 
 void History::model_closed(const std::string& id) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (auto it = models_.find(id); it != models_.end()) it->second.latest.clear();
+    if (auto it = models_.find(id); it != models_.end()) {
+        it->second.closed = true;
+        it->second.latest.clear();
+    }
 }
 
 void History::forget(const std::string& id) {
@@ -427,9 +497,12 @@ json History::model_since(const std::string& id, double since) const {
         Series().write(out, since);
     } else {
         it->second.series.write(out, since);
-        for (const json& h : it->second.finished)
-            /* In whole milliseconds on both sides, as `at` is. */
-            if (num0(h, "at") > (double)std::llround(since * 1000.0)) reqs.push_back(h);
+        if (std::isfinite(since)) {
+            const double since_ms = std::round(since * 1000.0);
+            for (const json& h : it->second.finished)
+                /* In whole milliseconds on both sides, as `at` is. */
+                if (num0(h, "at") > since_ms) reqs.push_back(h);
+        }
     }
     out["requests"] = std::move(reqs);
     return out;
@@ -455,7 +528,7 @@ std::string with_live(const json& o, const std::string& live) {
 }  // namespace
 
 std::string History::model_body(const std::string& id, double since) const {
-    asked_ns_.store(steady_ns(), std::memory_order_relaxed);
+    asked_ns_.store((int64_t)rad_mono_ns(), std::memory_order_relaxed);
     const json o = model_since(id, since);
     std::string live;
     {
@@ -466,7 +539,7 @@ std::string History::model_body(const std::string& id, double since) const {
 }
 
 std::string History::fleet_body(double since) const {
-    asked_ns_.store(steady_ns(), std::memory_order_relaxed);
+    asked_ns_.store((int64_t)rad_mono_ns(), std::memory_order_relaxed);
     const json o = fleet_since(since);
     std::string live;
     {

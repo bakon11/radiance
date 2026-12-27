@@ -609,8 +609,14 @@ std::string dump_graph_json(const Program& p, Registry* r) {
         j["schemas"] = pl.n_schemas;
         if (!pl.description.empty())  j["description"]  = pl.description;
         if (!pl.build_target.empty()) j["build_target"] = pl.build_target;
-        if (!pl.arch_id.empty())      j["arch"] = pl.arch_id + (pl.arch_quant.empty()
-                                                    ? std::string() : " " + pl.arch_quant);
+        if (!pl.arch_claims.empty()) {
+            std::string s;
+            for (const Plugin::ArchClaim& c : pl.arch_claims) {
+                if (!s.empty()) s += ", ";
+                s += c.arch_id + (c.quant.empty() ? std::string() : " " + c.quant);
+            }
+            j["arch"] = std::move(s);
+        }
         plugs.push_back(std::move(j));
     }
     root["plugins"] = std::move(plugs);
@@ -657,7 +663,7 @@ std::string dump_graph_json(const Program& p, Registry* r) {
         if (!o.ranged_key.empty()) { j["range_lo"] = o.range_lo; j["range_hi"] = o.range_hi; }
         /* Read through an atomic_ref: the step path stores this flag from the engine thread
          * (Ctx::flush_issued); a plain read here would race it. */
-        j["issued"] = std::atomic_ref<const bool>(o.issued).load(std::memory_order_relaxed);
+        j["issued"] = std::atomic_ref<bool>(const_cast<bool&>(o.issued)).load(std::memory_order_relaxed);
         j["schema"]   = schema_json(o.schema ? o.schema : reg.schema(o.op));
 
         json ws = json::array();

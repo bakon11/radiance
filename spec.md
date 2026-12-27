@@ -1,13 +1,18 @@
 # radiance engine specification
 
 The engine is C++: a monolithic core with `.so` plugins for the two things that change per model,
-the architecture and the kernels. Python appears only in a few offline helpers
-(`tools/pad_tp.py`, `tests/mkgolden.py`); neither the engine nor its tools run it.
+the architecture and the kernels. The server binary and C++ CLI tools have no Python dependency;
+Python is used only for offline helpers (`scripts/`, `tools/pad_tp.py`, `tools/rad-export`,
+`tests/gen/`) and a small set of Python-based CTest validation checks.
 
 Device code belongs to plugins, not to the core. `RAD_WITH_HIP` is `ON | OFF | AUTO`, and a
 host-only build with no device kernels is a supported configuration that exercises everything
-except the device kernels. Three kernel libraries are in the tree and only one is HIP: `libr4d` for
-AMD RDNA4, `libavx` in hand-written x86 SIMD, and `libref` in plain C++.
+except the device kernels. Nine core kernel libraries are in the tree — seven HIP (`libr4d` for
+AMD RDNA4, `libhalo` for RDNA 3.5 / Strix Halo WMMA, `libr3d` for RDNA3, `libr2d` for RDNA2,
+`libv20` for Vega 20 / MI60, `libcdna` for CDNA1 / MI100, and `libgeneric` as the shared
+hardware-neutral GPU fallback), `libavx` in hand-written x86 SIMD, and `libref` in plain C++ —
+alongside shared GPU kernel headers in `kernelcommon/` and specialized kernel plugins under
+`plugin/` (`glm`, `spechub`).
 
 ## Why
 
@@ -35,27 +40,33 @@ option was to patch the source. Here each has a designed extension point.
 ## Scope
 
 **In:** continuous batching, paged KV, prefix caching, tensor parallelism, speculative decoding,
-hybrid KV (full, sliding-window and linear-attention state in one model), weight placement across
-VRAM, RAM and SSD with runtime re-placement, a server for OpenAI, Anthropic and llama-server
-clients, embeddings, image generation, a quantiser, and PEFT LoRA adapters served beside the base
-model and picked per request (`docs/GUIDE.md` §4.9.1).
+hybrid KV (full, sliding-window, ring and linear-attention state in one model), weight placement
+across VRAM, RAM and SSD with runtime re-placement, a server for OpenAI, Anthropic and llama-server
+clients, embeddings and reranking, image, video, speech, music and 3D shape generation, ASR and
+realtime transcription, a quantiser, control vectors, and PEFT LoRA adapters served beside the base
+model and picked per request (`docs/GUIDE.md`).
 
-**Multimodal (§11).** Pictures and video on the Qwen and Gemma 4 plugins, pictures on LFM2-VL,
-and pictures, video and audio as EmbeddingGemma 2 input. The encoder is declared by the language
-model's own architecture plugin, its output travels in the step batch, and a picture is a
-prefix-cache hit by content.
+**Multimodal (§11).** Pictures, video and audio across ten processor families (`core/mm/processor.h`),
+including Qwen-VL, Gemma 4, LFM2-VL, GLM-5.3, Pixtral, Muse Glimmer, Inkling 2, DeepSeek-V4.1,
+Unlimited-OCR and EmbeddingGemma 2. The encoder is declared by the language model's own architecture
+plugin, its output travels in the step batch, and a picture is a prefix-cache hit by content.
 
-**Large MoE models.** Heat-driven expert placement (§5.4) and the 4-bit expert formats
-(`docs/MOE-W4.md`) serve Qwen3.8-Flash-Next. DeepSeek-V4-Flash is not ported.
+**Large MoE models.** Heat-driven expert placement (§5.4) and the low-bit expert formats
+(`docs/MOE-W4.md`, `docs/IQR.md`) serve Qwen3.8-Flash-Next, Qwen4-35B-A3B, DeepSeek-V4.1-Flash
+(`deepseek41`), GLM-5.3-Flash (`glm5next`), ERNIE-5.5-Flash (`ernie55`), OpenAI GPT-OSS 20B/120B
+(`gptoss`) and KRAFTON Raon-1 mini (`raon1mini`). Disaggregated prefill/decode pools across
+disjoint cards are supported inside one fleet process (`docs/DISAGG.md`).
 
-**Out:** training, pipeline parallelism, CUDA, disaggregated prefill. None is designed out and
-none is designed for.
+**Out:** training, pipeline parallelism, CUDA. None is designed out and none is designed for.
 
 **Hardware.** Everything above the device layer learns the machine at run time (architecture,
 compute units, wave width, LDS, VRAM). Everything that must be written per card is a kernel
 library, a plugin selected per op against declared constraints (§2.1). The shipped device
-library, `libr4d`, covers AMD RDNA4 (`gfx12xx`), the hardware the engine is measured on. A card no
-installed library covers is refused at startup with the unserved ops named (§17).
+libraries cover AMD RDNA4 (`libr4d`: `gfx12xx`), RDNA 3.5 (`libhalo`: `^gfx115`), RDNA 3
+(`libr3d`: `gfx11xx`), Vega 20 (`libv20`: `gfx906`), CDNA1 (`libcdna`: `gfx908`), and the shared
+hardware-neutral GPU fallback (`libgeneric`: `^gfx`), with out-of-tree plugins covering formats
+such as EXL3-V3. A card no installed library covers is refused at startup with the unserved ops
+named (§17).
 
 ---
 
@@ -89,14 +100,19 @@ weight it touches, and the order. The rest of this document relies on that.
 
 Three kinds, loaded from `$RADIANCE_HOME`: kernels (§2.1), architectures (§2.4) and quantisers
 (§4.5). All are C ABI only: C++ across an `.so` boundary invites mismatches that surface as
-corruption far from their cause, and this boundary is where users substitute their own builds.
+corruption far from their cause, and this boundary is where users substitute their own builds. Any
+kind may declare options an operator sets in `radiance.yaml` (§2.5).
 
-Every plugin exports a version symbol and is refused on mismatch:
+Every plugin exports version, layout-fingerprint and metadata symbols and is refused on mismatch:
 
 ```c
 uint32_t rad_plugin_abi_version(void);   /* must equal RAD_ABI_VERSION */
+uint64_t rad_plugin_abi_layout(void);    /* structural layout fingerprint (abi/rad_abi_layout.h) */
 const RadPluginInfo* rad_plugin_info(void);
 ```
+
+Kernel plugins may also export `rad_plugin_open` and `rad_plugin_close` to decline unsupported
+devices at load.
 
 ### 2.1 Kernel plugins
 
@@ -151,6 +167,7 @@ struct RadKernelInfo {
     RadShapeFn     opd_shape;  /* how to size and fill each operand, for a tool calling it cold */
     RadUnrelayoutFn unrelayout;/* the inverse, so a stored weight can be read back */
     RadFuseFn      replaces;   /* the chain of conventional ops this kernel does in one launch */
+    uint64_t       capabilities; /* RAD_KERNEL_CAP_* feature flags (dynamic prefill split, cvec) */
 };
 ```
 
@@ -214,6 +231,8 @@ struct RadArgs {
     void*            instance;         /* whatever init() returned for this resolved instance */
     int              rank;             /* tensor-parallel rank and world size, for collectives */
     int              world_size;
+    int32_t          kv_used_max_h;    /* max active KV length in the step batch */
+    int32_t          wgp_count;        /* target device WGP count for occupancy sizing */
 };
 ```
 
@@ -324,10 +343,9 @@ wants `rmsnorm`), and one plugin per quantisation keeps the declare function fre
 it, so it reads as a list of what the model does, in order.
 
 Dimensions come from metadata, so one plugin covers a family: `qwen35_fp8.so` serves Qwen3.5, 3.6
-and 3.8 dense models. Header-only composable blocks in `arch/common/` (attention, MoE, GDN and
-other layers) keep plugins from copying each other. Two `.so`s can share a source: `qwen35moe_fp8`
-is `qwen35_fp8` with a routed feed-forward, three macros and an include. They stay two plugins
-because the id is the selection key and a container reports `qwen35moe` or `qwen35`.
+and 3.8 dense and MoE models across both `fp8_e4m3` and `w8a8_fwht128` via multi-claim registration
+(`rad_arch_claims` / `RAD_ARCH_PLUGIN_CLAIMS`). Header-only composable blocks in `arch/common/`
+(attention, MoE, GDN and other layers) keep plugins from copying each other.
 
 The plugin owns the map from checkpoint tensor names to declared weight names, fusions included
 (q/k/v into one qkv, gate and up into gate_up, one expert out of a stacked tensor). Both readers of
@@ -339,12 +357,14 @@ a checkpoint use it: `rad-convert` (§4.4) and the engine loading a checkpoint d
 `gemm_nt_q`, int4 rotated experts behind `had_quant_act_i8g`, bf16 to the bf16 GEMM) and refuses by
 name an encoding it has no path for. No container key exists only to say how a weight was packed.
 
-Each plugin exports these; `rad_arch_quant`, `rad_arch_probe` and `rad_arch_chat_format` are
-optional:
+Each plugin exports these; `rad_arch_quant`, `rad_arch_claims`, `rad_arch_serves_imports`,
+`rad_arch_multi_instance`, `rad_arch_probe`, `rad_arch_chat_format` and `rad_arch_audio_format`
+are optional:
 
 ```c
 const char* rad_arch_id(void);
 const char* rad_arch_quant(void);     /* the other half of the selection key; "" if unquantised */
+int  rad_arch_claims(const RadArchClaim** out); /* multi-claim table (replaces single id/quant) */
 int  rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);
 const RadChatFormat* rad_arch_chat_format(const RadModelMeta* meta);       /* §12 */
 int  rad_arch_declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx);
@@ -355,16 +375,57 @@ void rad_arch_step(RadCtx* c, const RadBatch* batch);
 draft depth: `RadArchProbe{draft_depth, draft_depth_fixed}` resolves `num-speculative-tokens:
 auto` (§10) before declare, because `RadBuildCtx::max_spec` sizes buffers, bands kernels and sets
 the scheduler's window; otherwise the core would read the drafter's configuration keys itself. The
-probe also reports sizing-declare support (`shape_probe_ok`, §3.1), the encoder's merge, the audio
-encoder's longest clip and an image generator's pass sizes. Without the export every answer is
-zero, so `auto` resolves to 0.
+probe also reports sizing-declare support (`shape_probe_ok`, §3.1), encoder geometry, audio/video/
+image/shape generator sizing, and capability flags (`kv_fp8_ok`, `kv_stream_ok`,
+`control_vector_ok`, `state_f16_ok`, `tree_pays`, `chain_pays`, `ckpt_snap_ok`, `tp_attn_rows_ok`).
+Without the export every answer is zero, so `auto` resolves to 0. Architecture plugins may also
+supply optional hooks for audio/video/text preparation, multi-instance serving, and custom pass
+keys (`abi/rad_abi.h`).
 
 `RadBuildCtx` carries `rank` and `world_size` (declare runs per rank with dimensions already
 divided, §9); the deployment's bounds `max_tok`, `max_seqs`, `max_ctx`, `max_spec`,
 `max_enc_patches` and `max_audio_frames`, so buffers are sized for the worst step; the
-tensor-parallel wire choice `tp_wire_lossy` and its `tp_wire_min_bytes` cutover (§9); `kv_dtype`;
-`shape_probe` (§3.1); and `is_draft` / `scope`, which say whether this builder scope is the
-model, a drafter or an encoder.
+tensor-parallel wire choice `tp_wire_lossy` and its `tp_wire_min_bytes` cutover (§9); `kv_dtype`
+(`RAD_BF16`, `RAD_I8`, `RAD_F8E4M3`, `RAD_I4R`, `RAD_I6R`); `shape_probe` (§3.1); and
+`is_draft` / `scope`, which say whether this builder scope is the model, a drafter or an encoder.
+
+### 2.5 Plugin options
+
+A plugin of any kind may declare the settings an operator can give it. A setting is not a flag and
+not an environment variable: it is `plugin-options:` in `radiance.yaml`, at the top level
+(server-wide) and inside a `models:` entry, keyed by `RadPluginInfo::name`. Options that change what
+a model computes belong here for the reason `kv_dtype` is a field of `RadBuildCtx` and not a
+variable: a model has one visible answer, in the file.
+
+```c
+const RadOptionSpec* rad_plugin_option_at(int i);    /* both optional; a plugin exports both or neither */
+int                  rad_plugin_option_count(void);
+```
+
+`RadOptionSpec` is `{ key, type, deflt, values, n_values, help }`: `type` is `RAD_OPT_BOOL`, `_INT`,
+`_FLOAT`, `_ENUM` (with `values`) or `_STRING`, and `deflt` is the value as the file would write it.
+The loader copies the table and refuses the plugin by name if it is unusable (a key that is not
+lower-case letters, digits and `-`, a repeated key, an enum with no values, a default that is not a
+value of its own option). A plugin without the exports declares none, and a file that configures it
+is refused. The exports are optional and so no change of shape in themselves; the ABI version moved
+(49) with the structs they use (`RadOptionSpec`, `RadModelMeta::options`).
+
+The core resolves every declared option to the model's value, else the server-wide one, else
+`deflt`, and checks the file against the declarations at `--check`, before the server starts, on
+reload and when an engine starts (an unknown plugin, key or bad value is an error naming the file
+and line). It delivers the result per model, since one process holds one copy of each plugin and
+may serve models configured differently:
+
+- an architecture plugin reads its options from `RadModelMeta::options` (typed `RadParam`s with
+  plain keys) in every hook that takes the meta;
+- a kernel plugin's `init` receives them beside the frozen geometry as `option.<key>` parameters
+  (`RAD_OPTION_PARAM_PREFIX`), once per resolved instance; and
+- a tool that serves no model delivers every plugin its defaults.
+- a quantiser plugin may declare options (listed and validated), but none is delivered to it yet.
+
+Every declared option is delivered, so a plugin does not repeat its defaults in code. A plugin that
+wants an automatic default declares an enum with `auto` and decides what it means at declare or
+init. The options of any one plugin are not visible to another.
 
 ---
 
@@ -490,8 +551,8 @@ The container stores encodings only, in one canonical arrangement, and the kerne
 rearranges them at load (§4.3). A library may change every layout without touching a container;
 only a change in the numbers requires converting again. The kernel-specific part is small: in a
 Qwen3.8-Flash-Next container with int4 experts, 94% of the bytes (the experts and the fp8 n-gram
-table) are canonical as stored and about 3 GiB are kernel-permuted, while 82% of Qwen3.8-27B-FP8's
-bytes are fp8 the checkpoint holds row-major and its kernels read fragment-ordered.
+table) are canonical as stored and about 3 GiB are kernel-permuted, while most of an IQ8R dense
+trunk's bytes are row-major int8 codes that device kernels rearrange into fragment order at load.
 
 **An encoding is data, not an enum value** (`abi/rad_encoding.h`), so a quantiser can define one
 without a core change:
@@ -521,7 +582,8 @@ codebook, a lattice grid or a transform's parameters, carried whole by every sli
 narrower than a byte or not a power of two wide are a bit stream along the row, lowest bits first,
 each row starting on a byte. The dtypes are f32, bf16, f16, fp8 e4m3 and e5m2, fp6 e2m3 and e3m2,
 fp4 e2m1, e8m0, signed and unsigned integers of every width from one bit to eight plus 16 and 32,
-and 9- to 12-bit unsigned for lattice indices.
+9- to 12-bit unsigned for lattice indices, and rotated int4/int6 KV cache-row dtypes (`RAD_I4R`,
+`RAD_I6R`).
 
 `plain` is a single `codes` plane whose value is the code. `affine` is the scheme the core decodes,
 and it covers every format in common use:
@@ -636,7 +698,7 @@ of several planes. So one declaration serves a bf16 head with the bf16 GEMM and 
 the int8 one.
 
 Relayout is host code on a thread pool behind the load sweep, and must keep pace with the disk
-(Qwen3.8-27B-FP8 rearranges about 24 GiB of its 29 at every load). The sweep only reads, with
+(a 27B IQ8R container rearranges ~24 GiB of its 29 GiB at every load). The sweep only reads, with
 `O_DIRECT` into a ring of pinned windows; the pool makes the host copies out of the windows and the
 relayouts, in memory reused from weight to weight.
 
@@ -648,8 +710,8 @@ says so by name. The n-gram table, the weight these tiers exist for, has the ide
 is a source like a container: the name map (§2.4) resolves each declared weight to checkpoint
 tensors, concatenations and expert slices included, the reader states their encodings, and the
 same path runs. Trivial means read as stored (the plugin then accepts or refuses the encoding as it
-would a container's: block FP8 and MXFP4 trunk weights are refused, `linear_retired` in
-`arch/common/rad_linear.h`):
+would a container's: block FP8, MXFP4 trunk weights, M2XFP4 and ParoQuant are refused,
+`linear_retired` in `arch/common/rad_linear.h`):
 
 - `bf16`, `f16` and `f32`, and the exact widenings between them (a bf16 norm the plugin reads as
   f32);
@@ -763,6 +825,7 @@ Each algorithm pairs with any grid it makes sense for, and a recipe names all th
 |---|---|---|---|
 | `rtn` | round to nearest; `rule` absmax, mx, fixed or search | every one below | the grid |
 | `gptq` | error feedback against H; `act_order=1`; `cd=N` sweeps of coordinate descent after it | every one | the grid, `perm` under act order |
+| `gptqsim` | runs `gptq` on any grid, stores the decoded values as plain `bf16` for W16A16 measurement | every one | `plain` (`bf16`) |
 | `awq` | per-column activation scales searched against H, then a per-block clip | every untransformed one | the grid and a last scale level `[* x 1]` |
 | `autoround` | sign-gradient descent on rounding offsets and block ranges against H | integer codes, row blocks, one level | the grid |
 | `paroquant` | Givens pair rotations and channel scales fitted against H, then AutoRound | every untransformed one | the grid and a `givens` transform |
@@ -793,6 +856,24 @@ kernel multiplies it, rotated where the weight is stored rotated, so a Hessian i
 weight is quantised in. A layer-local objective is sum_r (w_hat_r - w_r) H (w_hat_r - w_r)^T, which
 decomposes over rows. AWQ, AutoRound and ParoQuant spend their time in D·H, and libquant sums it in
 a fixed order, so a weight converts to the same bytes on any machine and thread count.
+
+The Gram is all a Hessian-based quantiser needs, and all it keeps: a consumer that needs the
+activations themselves (a scale fit judged on held-out rows, a clipping search, a check that rows
+drawn from the Gram stand in for the real ones) has no source. `RADIANCE_CALIB_ROWS=N` makes each
+tap also keep a uniform sample of up to N of its input's rows over the whole calibration run (a
+reservoir; `RADIANCE_CALIB_ROWS_SEED` fixes the draw, default 0), written beside the Gram as
+`rows.r<rank>.<stem>.bin` under the stem of the Gram's own file (`gram.r<rank>.<stem>.bin`; an
+input with several Grams, such as attn_q / attn_k / attn_v, has a rows file under each; a
+column-split input's stem ends `.part` and its file holds that rank's columns, as its Gram does).
+`RADROWS1` is a 64-byte header with k, rank, rows stored, rows seen, domain, dtype and seed, then
+the rows (`arch/common/rad_row_reservoir.h`). `domain` means what RADGRAM2's does. Unset, a tap does
+nothing more than before. A row's place in the sample depends only on its index in the tap's stream
+and the seed, so every tap that sees the same rows keeps the same ones (layer 3's sample and
+layer 40's are the same tokens) and the sample does not change with how the corpus is cut into
+steps. A routed layer's experts are sampled per expert (`RADIANCE_CALIB_ROWS_EXPERT`, default
+`min(N, 128)`, 0 turns them off): a reservoir over the rows routed to that expert, for its down
+input and for the gate_up input of the tokens routed to it, written as
+`rows.r<rank>.<stem>.<expert>.bin` beside the per-expert Gram.
 
 ---
 
@@ -940,6 +1021,7 @@ utilisation fraction:
 | `memory.gpu-memory-mib` | VRAM claimed on every card; inverse of `gpu-headroom-mib` (headroom is the card less N). The two cannot be combined |
 | `host-pool-mib` | the pinned host tier for weights, all ranks' shares together |
 | `memory.host-headroom-mib` | host RAM left free for the system at startup (default 4096); a snapshot store's floor takes back the shortfall from it, down to 1 GiB |
+| `memory.host-floor-mib` | a fleet's, with more than one model: host RAM its loads and parks leave free beside what it pins (default 8192, 2048 or more); a model's bringup keeps the larger of its own `host-headroom-mib` and the floor plus what loads in flight will pin |
 | `weights-disk-tier` | the file tier for weights, read from the container; needs `O_DIRECT` |
 | `max-model-len`, `max-num-seqs` | the KV cache's bound |
 | `kv-resident` | stream the sparse attention group's KV from pinned host memory, keeping a ring of N tokens on the card; off by default. Raised to 32 768 and to one decode step's selection; a ring that covers the context streams nothing; ignored with a warning on an architecture that cannot stream (docs/KV-STREAMING.md) |
@@ -1022,7 +1104,14 @@ The scheduling model follows vLLM's.
 ### 7.1 Batching
 
 Continuous batching, chunked prefill, priority queue, preemption by recompute. One scheduler
-decision per step, producing one `RadBatch` (§8).
+decision per step, producing one `RadBatch` (§8). `sched-policy` selects admission order within a
+priority band (`latency` FIFO by default, or `throughput` least-remaining-prefill first, bounded by
+`sched-max-wait-ms`).
+
+A request's `priority` (a 32-bit integer, default 0) sets its band: higher is admitted first, and
+preemption takes the lowest first. Chat, completions, image and video requests take it; the image
+and video generators admit their waiting requests in priority then arrival order, never ahead of
+one already admitted, and do not preempt.
 
 The scheduler owns chunk boundaries. Chunks split at linear-state checkpoint intervals (§7.3), and
 the chunk quantum is the least common multiple of the attention block size and the linear-state
@@ -1037,9 +1126,9 @@ a kernel change needs no core edit.
 
 Hybrid models are the normal case: Qwen3.5-27B has 48 linear-attention and 16 full-attention
 layers, and Gemma 4 interleaves sliding-window and global layers. Each state kind is a **KV group**
-(`RAD_KV_FULL`, `RAD_KV_WINDOW`, `RAD_KV_LINEAR`, `RAD_KV_CONV`) with its own block geometry, pool
-and slot mapping in the step batch, so there is no common page size to pad layer bundles to (the
-padding vLLM's KV-group-sizing patch in the table at the top works around).
+(`RAD_KV_FULL`, `RAD_KV_WINDOW`, `RAD_KV_RING`, `RAD_KV_LINEAR`, `RAD_KV_CONV`) with its own block
+geometry, pool and slot mapping in the step batch, so there is no common page size to pad layer
+bundles to (the padding vLLM's KV-group-sizing patch in the table at the top works around).
 
 Linear-attention state (GDN recurrent state, conv state) is per-sequence and fixed-size rather
 than per-token, but it is a KV group too, allocated, mapped and freed by the same manager, so one
@@ -1102,7 +1191,9 @@ rule again each time the store fills keeps the same ladder instead of thinning i
 class (`core/mem/prefix.h`), so a new policy is a new class (§19.1).
 
 `checkpoint-slots` bounds the snapshots for the whole server, not per sequence: they come from
-one free list in pinned host memory. The default, `auto`, gives every sequence `max-num-seqs`
+one free list in pinned host memory (with snapshot precision controlled by
+`checkpoint-dtype: f32 | bf16 | f16`).
+The default, `auto`, gives every sequence `max-num-seqs`
 admits what the policy keeps for one session at `max-model-len`, plus one for the checkpoint a
 running turn writes (geometric backoff keeps 9 for a 200K-token session at a 2048-token interval,
 so 10 a sequence), within an eighth of host memory and what the host can pin after the rest of
@@ -1143,6 +1234,26 @@ a second; re-prefilling it takes minutes.
 never) leaves whichever tier holds it. A hit or a publish stamps every block of its chain, so a
 conversation expires from its tip inwards and a shared system prompt lives as long as any user of
 it. A snapshot expires with the entry it is keyed by.
+
+**An idle model can stop instead of discarding its last cached conversation** with
+`prefix-cache-ttl-stop` (default off), which needs `prefix-cache-save`. Expiry otherwise works as
+usual: conversations whose `prefix-cache-ttl` passes are discarded. When expiry would empty the
+cache, the engine keeps the last cached conversation, and the fleet drains and unloads the idle
+model; that graceful stop writes the cache to the save file as any other stop does. The next
+request loads the model again, and it starts from the saved cache. A one-model process exits after
+that unload, so a launcher starts it again on the next request; a multi-model process keeps
+serving the others and loads this model on demand. A pinned or held model, and a parked one, is
+not unloaded this way.
+
+**A graceful restart keeps the cache** with `prefix-cache-save FILE` (default off). After the step
+loop stops (SIGTERM, SIGINT, an unload), waiting host copies land and the host tier's entries, the
+valid snapshots on their chains and the session rows go to `FILE.tmp`, fsynced and renamed. The
+next start loads the file before the first step if its identity matches (the container's path,
+size and change time, the build, the KV layout), then deletes it; a mismatch, a short file or a bad
+checksum deletes it and starts cold. Nothing is written while serving and a load writes nothing, so
+the write volume is at most one host tier plus one snapshot store per stop. Rows served under a
+runtime LoRA adapter are not saved, nor their blocks: an adapter's load uid is part of every
+block's key, and the next process loads it under a new uid.
 
 **The pool is layer-major.** A logical block is `n_layers` fragments of a few hundred bytes, so
 moving blocks one at a time would be all dispatch cost. Within a layer blocks are dense rows, so
@@ -1329,16 +1440,31 @@ of a linear-attention kernel pair's schema (`docs/OPS.md`).
 ## 11. Multimodal
 
 **Coverage.** Pictures and video on every Qwen container that carries the vision tower
-(Qwen3.8-27B in bf16 and fp8, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next) and on Gemma 4 31B
-(`gemma4_bf16`); pictures on LFM2-VL and GLM-5.3-Flash; pictures, video and audio as EmbeddingGemma
-2 input. Media
+(Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3-VL) and on Gemma 4
+(`gemma4`, `gemma4_bf16`, and out-of-tree `gemma4_exl3`); pictures on LFM2-VL, GLM-5.3-Flash, Muse
+Glimmer, Inkling 2, DeepSeek-V4.1, Unlimited-OCR and Nemotron-3.5-Embed; pictures, video and audio
+as EmbeddingGemma 2 input; audio on Qwen3-ASR, Cohere Transcribe 2 and Gemma 4 E2B/E4B. Media
 arrive as `image_url` / `video_url` chat parts (`input_image` / `input_video` in the Responses
 API) and audio as `input_audio` / `audio_url`, as `data:` URLs only: fetching a caller's URL would
 make the server an SSRF proxy.
 
+**Files** (`--documents`, off by default) arrive inline as OpenAI's `file` part, the Responses
+API's `input_file` or Anthropic's `document` block. `core/server/documents.cpp` lowers a PDF before
+the chat template into a header text part, a picture part and a text part for each page, so the
+processor, the encoder and the prefix cache take a page as any picture; a text file becomes one
+text part. `tools/rad-pdf` (pdfium, built only with `RAD_PDFIUM_DIR`) reads each PDF in a process of
+its own under memory, CPU and wall-clock limits, and draws a page to a token budget on the
+processor's grid (`--document-page-tokens`), so the processor's resize leaves it as drawn. A
+page's text comes in layout order (`--document-text-order`): line by line down the page, columns
+of prose one at a time, a table's cells kept in their rows; `stream` keeps pdfium's order, which
+is the order the page draws them. Reads are cached by content, since a chat client sends the
+file again every turn.
+
 **The processor is `core/mm/`.** One decoder (libavformat/libavcodec) reads every image and video
 format from a memory buffer, with an empty protocol whitelist, and converts at the frame's own
-colour matrix and range. The family comes from the container (`core/mm/processor.h`):
+colour matrix and range. The family comes from the container (`core/mm/processor.h` defines ten
+families: `QwenVL`, `Gemma4`, `Lfm2`, `UnlimitedOcr`, `Glm5Next`, `Pixtral`, `Radio`,
+`MuseGlimmer`, `Inkling2` and `DeepSeek41`):
 
 - **Qwen-VL.** `smart_resize` fits a picture to multiples of patch x merge within its pixel band,
   resampled with PIL's antialiased bicubic; patches are normalised, in merge-block order, a picture
@@ -1353,19 +1479,31 @@ colour matrix and range. The family comes from the container (`core/mm/processor
   ratio, is resized only past the budget or under its floor, and is padded black to the canvas.
   Images only, the tokens at their positions (the language model has no rotary).
 
-`tests/mm_test.cpp` checks the processor against goldens generated by `tests/mkgolden.py` from
+`tests/mm_test.cpp` checks the processor against goldens generated by `tests/gen/mkgolden.py` from
 transformers' own functions. A media part reaches the chat template as a marker that the part join
 leaves unpadded, so an image prompt tokenises to the reference's ids.
 
 **The encoder is the language model's plugin.** The tower is declared last by the language model's
-plugin (for Qwen, `arch/common/rad_block_vit.h` in `qwen35_bf16`, `qwen35_fp8`, `qwen35moe_fp8` and
-`qwen4exp_fp8`; for GLM-5.3, `arch/common/rad_block_glm_vision.h` in `glm5next`) when the container
+plugin (for Qwen, `arch/common/rad_block_vit.h` in `qwen35_bf16`, `qwen35_fp8` and
+`qwen4exp_fp8`; for GLM-5.3, `arch/glm5next/rad_block_glm_vision.h` in `glm5next`) when the container
 carries its weights and the deployment asks for an encoder
 (`mm-max-patches`; `auto` is 16384 patches a pass when the container has a tower, a 2048 x 2048
 picture at 16x16 patches; a larger picture is resized to fit, since a segment is never split). Its
 weights are `RAD_ACCESS_PER_REQUEST` in groups past every text layer, declared with one
 `rad_declare_encoder`, and an encoder pass (`RadBatch::enc`) issues only the tower. A program
 declares at most two encoders: one for images and video, one for audio.
+
+**An encoder whose decoder cross-attends over the clip declares `cross`** (`RadEncoderDecl`), which
+says the clip is not in the token stream: there is no placeholder run to lay out, every sequence
+stages its whole item on every step, and `RadBatch::mm_cu` bounds one sequence's item rather than a
+run of tokens (`core/sched/batch.cpp`). The 1280-to-1024 bridge is part of the encoder pass, so
+`n_embd` is the width the decoder reads. Such an encoder may also declare `align_out` and
+`bound_out`, two buffers the pass writes and the core copies back onto the item
+(`Item::align` / `Item::bound`): a word-timestamp head's logits per encoder row and a
+word-boundary head's logit pair per spectrogram frame. They outlive the pass because the transcript
+they time is the decoder's, and `core/mm/align.cpp` turns them into word times once it exists --
+torchaudio's forced align over the labels of the transcript's words, then the reference's boundary
+dynamic program. `/v1/audio/transcriptions` with `timestamp_granularities[]=word` returns them.
 
 **Encoding happens between steps, never inside one** (`core/engine_mm.cpp`). The scheduler holds a
 request back until its items are encoded (`Scheduler::media_ready`). The engine packs whole
@@ -1408,7 +1546,7 @@ commit, the split and the reason for every row:
 |---|---|---|
 | Jinja engine | `common/jinja/` | lifted, 5.0k |
 | template capability probe | `common/jinja/caps.cpp` | lifted, 0.5k |
-| reply format analysis | `chat.cpp`, `chat-auto-parser*.cpp`, `chat-diff-analyzer.cpp` | lifted, most of the patch series; the markers only |
+| reply format analysis | `chat.cpp`, `chat-auto-parser*.cpp`, `chat-diff-analyzer.cpp` | lifted and maintained in place under `vendor/`; the markers only |
 | reply parsing | `chat-peg-parser.cpp`, `peg-parser.cpp` | rewritten → `core/text/chatparse.{h,cpp}`, one streaming pass |
 | JSON-schema → grammar | `json-schema-to-grammar.cpp` | lifted, 1.2k |
 | unicode and regex splitting | `common/unicode.cpp`, `src/unicode*` | lifted |
@@ -1456,6 +1594,13 @@ envelope is still read, as not strict. Both are read ahead of the parser's autom
 frame reader that holds at most a header and the opener after it, or the envelope's head and
 tail, so arguments still stream as they arrive. Zero in either is the format as before.
 
+`content_close` names what ends the answer message `content_open` began (Inkling 2's
+`<|end_message|>`): it is dropped and in the format, once for each answer header the reply wrote.
+The parser does not infer it from a close that happens to equal `reasoning_close`: without it, a
+reasoning close in the answer with no block open is still read as leaving the format. It is read
+only as `reasoning_close`, with `content_open` and `reasoning_anywhere` set, the one close the
+answer is scanned for; the checker refuses anything else as not read yet.
+
 The format comes from the architecture plugin's optional `rad_arch_chat_format` export
 (`abi/rad_builder.h`) when it has one, which covers a template the analysis cannot read. Otherwise
 it comes from llama.cpp's differential analysis of the chat template: render with and without
@@ -1497,7 +1642,7 @@ step; a host chain would add that transfer and a synchronisation to the step pat
 Every sampler is a kernel: temperature, top-k, top-p, min-p, typical, repetition, frequency and
 presence penalties, DRY, XTC, seeds. Sampler ops are declared and resolved like any other op
 (`core/sample/sampler.h`), with libref's rows as `rad-kbench`'s oracle (§17). llama.cpp's chain is
-ported to `core/sample/host_ref` as a host reference the test suite checks the chain against.
+ported to `core/sample/host_ref.{h,cpp}` as a host reference the test suite checks the chain against.
 
 Two deviations from upstream are deliberate:
 
@@ -1521,11 +1666,19 @@ states.
 
 ## 14. Server
 
-OpenAI's API: `/v1/chat/completions` (streaming and not), `/v1/completions`, `/v1/models` and
-`/v1/models/:id`, `/v1/embeddings`, `/v1/images/generations` and `/v1/images/edits`, with tool
-calls in and out and logprobs. `/v1/systemone` serves the decisions of LiquidAI's d1 when the
-container declares it. A Prometheus `/metrics` endpoint uses vLLM's metric names, so existing
-dashboards work.
+OpenAI's API: `/v1/chat/completions` (streaming and not, plus `/input_tokens`), `/v1/completions`,
+`/v1/models` and `/v1/models/*id`, `/v1/embeddings`, `/v1/rerank`, `/v1/classify` (vLLM's, for
+sequence classifiers), `/v1/images/generations` and `/v1/images/edits`, `/v1/audio/speech` (plus
+`/v1/audio/speech/stream` WebSocket and `/v1/audio/voices`, a voice library's names and the model's own), `/v1/audio/transcriptions`, `/v1/realtime` (WebSocket), and
+`/v1/videos` (`GET`/`POST`/`DELETE` and `/content`), with tool calls in and out and logprobs.
+`/v1/systemone` (alias `/v1/decisions`) serves decision models when the container declares it;
+`/generate`, `/send` and `/status/:uid` serve 3D shape generation (Hunyuan3D-2). A restoration
+model (`rad_declare_restoration`) is served as an image filter (`rad_declare_image_filter`):
+`/v1/images/edits` answers with the picture upscaled, and one that declares clips answers
+`/v1/videos` with the clip in `input_reference` upscaled, as a video job. An image filter that
+declares a mask output (`RAD_FILTER_OUTPUT_MASK*`) answers `/v1/images/mask` instead, with its
+subject's mask. A Prometheus
+`/metrics` endpoint uses vLLM's metric names, so existing dashboards work.
 
 Other clients' APIs are translated onto the same chat request rather than served by a second path:
 Anthropic's `/v1/messages` (and `/v1/messages/count_tokens`), OpenAI's `/v1/responses`, and
@@ -1546,8 +1699,12 @@ send beta fields that change what a request means (a `thread` continuation carri
 the conversation), so a field is read, taken because it cannot change the answer here, or refused
 by name (GUIDE §5.11).
 
-The operational set: `/health`, `/ping`, `/load`, `/version`, `/server_info`, `/diagnostics`,
-`/tokenize`, `/detokenize`, `/get_tokenizer_info`, `/reset_prefix_cache`. Methods follow vLLM's:
+The operational and admin set: `/health`, `/ping`, `/load`, `/version`, `/server_info`,
+`/diagnostics`, `/tokenize`, `/detokenize`, `/get_tokenizer_info`, `/reset_prefix_cache`,
+`/v1/loras` (plus `/v1/loras/validate`, `/v1/load_lora_adapter`, `/v1/unload_lora_adapter`),
+`/admin/prefix-cache/save`, `/admin/max-in-flight`, `/admin/control-vector[s]`,
+`DELETE /sessions[/:label]`, and fleet routes `/admin/fleet`, `/admin/reload`,
+`/admin/reload/check` and `/admin/models/:name/:action`. Methods follow vLLM's:
 `/tokenize` and `/detokenize` are POST (their input is a body), `/reset_prefix_cache` is POST (it
 changes state), and `/ping` takes GET and POST because load balancers differ. `/server_info`
 answers from the one route table.
@@ -1705,27 +1862,37 @@ pins it (§19.7). Under `prefix-resume: exact` a prefix hit is held to the cold 
 
 ```
 radiance/
-  core/            engine, scheduler, placement, sampler, server
+  core/            engine, scheduler, placement, sampler, server (incl. adapters/), fleet
   abi/             the C ABI -- the only thing plugins compile against
   arch/            architecture plugins, one directory each
+  kernelcommon/    shared HIP/host kernel helpers and collective entry code
+  libgeneric/      hardware-neutral HIP kernels (^gfx) loaded behind every GPU kernel library
   libr4d/          the RDNA4 (gfx12xx) kernel library -- ships with the engine
+  libhalo/         the RDNA 3.5 / Strix Halo (^gfx115) WMMA kernel library
+  libr3d/          the RDNA3 (gfx11xx) kernel library
+  libr2d/          the RDNA2 (gfx103x) kernel library (opt-in via RAD_GPU_TARGETS)
+  libv20/          the Vega 20 / MI60 (^gfx906) kernel library (opt-in via RAD_GPU_TARGETS)
+  libcdna/         the CDNA1 / MI100 (^gfx908) MFMA kernel library (opt-in via RAD_GPU_TARGETS)
   libref/          the conventional vocabulary in plain C++: the oracle, an opt-in last resort
   libavx/          the same vocabulary in x86 SIMD, dispatched by CPU feature: the production host
                    kernels, built on every x86-64 build
   libquant/        the built-in quantisers (§4.5), host C++ and trellis GPTQ on the card, a plugin
                    like any other
-  tools/           rad-convert, rad-kbench, rad-tune, rad-info, rad-schemas, rad-tokcheck,
-                   rad-chatparse, rad-gbnf-check
+  plugin/          first-party optional/specialized plugins (glm, spechub)
+  tools/           rad-convert, rad-sidecar, rad-kbench, rad-tune, rad-info, rad-schemas,
+                   rad-tokcheck, rad-yaml, rad-export, rad-pdf, rad-chatparse, rad-gbnf-check
+  dashboard/       React/Vite web UI, embedded into the server binary
+  integrations/    external client integrations (ComfyUI)
   tests/           the suite; runs in full on the host backend
   scripts/         shell harnesses for serving, tracing and profiling a running engine
-  data/            the conversion recipes, and recorded kernel references rad-kbench replays with
-                   no model present
-  docs/            the user guide, the tools reference, the op vocabulary, the plugin contract,
-                   the kernel report
-  deploy/          compose files and the Grafana dashboard
+  data/            the conversion recipes, codebooks, control vectors, and recorded kernel
+                   references rad-kbench replays with no model present
+  docs/            the user guide, the tools reference, the op vocabulary, the plugin contract
+  deploy/          compose files, chat templates and the Grafana dashboard
   docker/          the container image's build files
   cmake/           the find_package config and rad_add_plugin, shared with out-of-tree plugins
-  vendor/          llama.cpp lifts, tracked to an upstream commit, patched not edited
+  vendor/          llama.cpp and cpp-httplib lifts, tracked in vendor/UPSTREAM (chat/jinja
+                   maintained in place; remaining diffs in vendor/patches/)
 ```
 
 CMake, C++20, hipcc for device code. `RAD_WITH_HIP` (`ON | OFF | AUTO`, default `AUTO`) decides

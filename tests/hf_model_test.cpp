@@ -27,14 +27,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-/* An empty directory of its own under the test's temporary directory. */
-struct TempDir {
-    std::string path;
-    TempDir() : path(radtest::make_tmp_dir("dir")) {}
-    void touch(const std::string& name) const {
-        if (FILE* f = std::fopen((path + "/" + name).c_str(), "w")) std::fclose(f);
-    }
-};
+using TempDir = radtest::TempDir;
 
 }  /* namespace */
 
@@ -133,10 +126,45 @@ TEST(the_download_dir_defaults_to_the_xdg_cache) {
     const std::string saved = x ? x : "";
     setenv("XDG_CACHE_HOME", "/c", 1);
     CHECK_EQ(hf_default_download_dir(), std::string("/c/radiance/hf"));
+    setenv("XDG_CACHE_HOME", "/c/", 1);
+    CHECK_EQ(hf_default_download_dir(), std::string("/c/radiance/hf"));
     unsetenv("XDG_CACHE_HOME");
-    if (const char* h = std::getenv("HOME"); h && *h)
-        CHECK_EQ(hf_default_download_dir(), std::string(h) + "/.cache/radiance/hf");
+    if (const char* h = std::getenv("HOME"); h && *h) {
+        std::string expected(h);
+        while (expected.size() > 1 && expected.back() == '/') expected.pop_back();
+        if (expected == "/") expected.clear();
+        expected += "/.cache/radiance/hf";
+        if (::access(h, W_OK | X_OK) == 0)
+            CHECK_EQ(hf_default_download_dir(), expected);
+    }
     if (x) setenv("XDG_CACHE_HOME", saved.c_str(), 1);
+}
+
+TEST(unwritable_home_falls_back_to_tmpdir) {
+    if (::geteuid() == 0) return;  /* root bypasses directory mode bits in access(2) */
+    const char* x = std::getenv("XDG_CACHE_HOME");
+    const char* h = std::getenv("HOME");
+    const char* t = std::getenv("TMPDIR");
+    const std::string sx = x ? x : "", sh = h ? h : "", st = t ? t : "";
+
+    TempDir ro_home;
+    TempDir wr_tmp;
+    CHECK_EQ(::chmod(ro_home.path.c_str(), 0555), 0);
+    unsetenv("XDG_CACHE_HOME");
+    setenv("HOME", ro_home.path.c_str(), 1);
+    setenv("TMPDIR", wr_tmp.path.c_str(), 1);
+    CHECK_EQ(hf_default_download_dir(), wr_tmp.path + "/radiance/hf");
+
+    setenv("HOME", "/", 1);
+    CHECK_EQ(hf_default_download_dir(), wr_tmp.path + "/radiance/hf");
+
+    ::chmod(ro_home.path.c_str(), 0755);
+    if (x) setenv("XDG_CACHE_HOME", sx.c_str(), 1);
+    else unsetenv("XDG_CACHE_HOME");
+    if (h) setenv("HOME", sh.c_str(), 1);
+    else unsetenv("HOME");
+    if (t) setenv("TMPDIR", st.c_str(), 1);
+    else unsetenv("TMPDIR");
 }
 
 /* ================================================================== a restart with the hub out of reach */

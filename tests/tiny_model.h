@@ -21,6 +21,12 @@
  * host backend; the tensor names are the ones the Hugging Face release uses.
  */
 #pragma once
+#if defined(__APPLE__)
+extern "C" char*** _NSGetEnviron(void);  // declared here: the SDK header clashes on re-include
+#define RAD_TEST_ENVIRON (*_NSGetEnviron())
+#else
+#define RAD_TEST_ENVIRON environ
+#endif
 #include "rad_plugin.h"
 #include "rad_test.h"
 
@@ -51,22 +57,9 @@ namespace tiny {
 
 /* ------------------------------------------------------------------ files */
 
-/* A new directory under the test's temporary directory (radtest::tmpdir()), which the harness
- * removes when the binary passes. A kept one is made beside that directory instead, so it outlives
- * the run, for a person or a script to read. */
-struct TempDir {
-    std::string path;
-    explicit TempDir(const char* tag = "tiny", bool keep = false) {
-        const std::string base = keep
-            ? std::filesystem::path(radtest::tmpdir()).parent_path().string()
-            : radtest::tmpdir();
-        std::string tmpl = base + "/radiance_" + tag + ".XXXXXX";
-        if (mkdtemp(tmpl.data())) path = tmpl;
-    }
-    TempDir(const TempDir&) = delete;
-    TempDir& operator=(const TempDir&) = delete;
-    bool ok() const { return !path.empty(); }
-    std::string operator/(const std::string& name) const { return path + "/" + name; }
+struct TempDir : radtest::TempDir {
+    explicit TempDir(const char* tag = "tiny", bool keep = false)
+        : radtest::TempDir(tag, keep, false) {}
 };
 
 inline bool write_text(const std::string& path, const std::string& body) {
@@ -128,8 +121,10 @@ inline Tensor linear(const std::string& name, int64_t n_out, int64_t n_in, Rng& 
 }
 
 /* One safetensors file holding `ts` in order, with the header padded to 8 bytes. */
-inline bool write_safetensors(const std::string& path, const std::vector<Tensor>& ts) {
+inline bool write_safetensors(const std::string& path, const std::vector<Tensor>& ts,
+                              const Json* metadata = nullptr) {
     Json h = Json::object();
+    if (metadata && !metadata->empty()) h["__metadata__"] = *metadata;
     uint64_t off = 0;
     for (const Tensor& t : ts) {
         h[t.name] = { { "dtype", t.dtype }, { "shape", t.shape },
@@ -250,7 +245,14 @@ struct Qwen35 {
     double  rotary = 0.5;                       /* partial_rotary_factor */
     int64_t lin_k_heads = 2, lin_v_heads = 4, lin_k_dim = 16, lin_v_dim = 16, conv = 4;
     float    branch = 0.5f, head = 2.0f;        /* see Gains */
+    /* The delta net's decay, exp(-exp(A_log) * softplus(a + dt_bias)) a token: the centres of
+     * A_log (spread +-1) and dt_bias (spread +-0.5). The defaults forget within a few tokens; a
+     * trained model's slow heads keep their state for hundreds (a_log -1, dt_bias -4 does). */
+    float    a_log = 1.0f, dt_bias = 1.0f;
     uint64_t seed = 1;
+    /* At 0 or more, Matilda Quokka 1's form (`quokka`): the bare text model's names
+     * (`model.layers.*`) and an f32 relay W x + b on the residual stream after this layer. */
+    int64_t relay_after = -1;
 };
 
 inline bool write_qwen35(const std::string& dir, const Qwen35& s) {
@@ -259,8 +261,10 @@ inline bool write_qwen35(const std::string& dir, const Qwen35& s) {
     for (int64_t l = 0; l < s.layers; ++l)
         types.push_back((l + 1) % s.interval == 0 ? "full_attention" : "linear_attention");
     Json c;
-    c["architectures"] = { "Qwen3_5ForConditionalGeneration" };
-    c["model_type"] = "qwen3_5";
+    const bool quokka = s.relay_after >= 0;
+    c["architectures"] = { quokka ? "QuokkaForCausalLM" : "Qwen3_5ForConditionalGeneration" };
+    c["model_type"] = quokka ? "quokka" : "qwen3_5";
+    if (quokka) c["relay_after_layer"] = s.relay_after;
     c["vocab_size"] = s.vocab;
     c["hidden_size"] = s.hidden;
     c["intermediate_size"] = s.ffn;
@@ -285,7 +289,7 @@ inline bool write_qwen35(const std::string& dir, const Qwen35& s) {
     const int64_t H = s.hidden, q = s.heads * s.head_dim, kv = s.kv_heads * s.head_dim;
     const int64_t kdim = s.lin_k_heads * s.lin_k_dim, vdim = s.lin_v_heads * s.lin_v_dim;
     const int64_t conv_dim = 2 * kdim + vdim;
-    const std::string m = "model.language_model.";
+    const std::string m = quokka ? "model." : "model.language_model.";
     std::vector<Tensor> ts;
     ts.push_back(noise(m + "embed_tokens.weight", { s.vocab, H }, r, 1.0f));
     for (int64_t l = 0; l < s.layers; ++l) {
@@ -306,9 +310,11 @@ inline bool write_qwen35(const std::string& dir, const Qwen35& s) {
             ts.push_back(linear(p + "linear_attn.in_proj_a.weight", s.lin_v_heads, H, r));
             ts.push_back(linear(p + "linear_attn.in_proj_b.weight", s.lin_v_heads, H, r));
             ts.push_back(noise(p + "linear_attn.conv1d.weight", { conv_dim, 1, s.conv }, r, 0.5f));
-            /* A_log = log(A) with A in [1, 8]; dt_bias around 1. */
-            ts.push_back(noise(p + "linear_attn.A_log", { s.lin_v_heads }, r, 1.0f, 1.0f, "F32"));
-            ts.push_back(noise(p + "linear_attn.dt_bias", { s.lin_v_heads }, r, 0.5f, 1.0f, "F32"));
+            /* A_log = log(A), A in [1, 8] and dt_bias around 1 by default (Qwen35::a_log). */
+            ts.push_back(noise(p + "linear_attn.A_log", { s.lin_v_heads }, r, 1.0f, s.a_log,
+                               "F32"));
+            ts.push_back(noise(p + "linear_attn.dt_bias", { s.lin_v_heads }, r, 0.5f, s.dt_bias,
+                               "F32"));
             /* A plain gated RMSNorm: the gain itself. */
             ts.push_back(noise(p + "linear_attn.norm.weight", { s.lin_v_dim }, r, 0.1f, 1.0f));
             ts.push_back(linear(p + "linear_attn.out_proj.weight", H, vdim, r, s.branch));
@@ -320,6 +326,11 @@ inline bool write_qwen35(const std::string& dir, const Qwen35& s) {
     }
     ts.push_back(noise(m + "norm.weight", { H }, r, 0.1f));
     ts.push_back(linear("lm_head.weight", s.vocab, H, r, s.head));
+    if (quokka) {
+        ts.push_back(noise(m + "relay.weight", { H, H }, r, std::sqrt(3.0f / (float)H), 0.0f,
+                           "F32"));
+        ts.push_back(noise(m + "relay.bias", { H }, r, 0.5f, 0.0f, "F32"));
+    }
     return write_checkpoint(dir, c, ts);
 }
 
@@ -1334,7 +1345,7 @@ inline const char* kLlamaI8HeadRule =
  * removes it, and a later entry for a name overrides an earlier one. */
 inline std::vector<std::string> environment(const std::vector<std::string>& set) {
     std::vector<std::string> env;
-    for (char** e = environ; *e; ++e) env.push_back(*e);
+    for (char** e = RAD_TEST_ENVIRON; *e; ++e) env.push_back(*e);
     for (const std::string& s : set) {
         const size_t eq = s.find('=');
         const std::string name = (eq == std::string::npos ? s : s.substr(0, eq)) + "=";

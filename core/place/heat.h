@@ -40,25 +40,24 @@ namespace rad {
 struct HeatParams {
     /* Applied to a layer's whole plane each time its histogram is credited. Every layer is
      * credited once a step, so planes decay in lockstep and heats stay comparable across layers,
-     * which the global ranking needs. 0.95 is a half-life of about 14 steps. In replay at 64 swaps
-     * a step, hit rate is flat from 0.8 to 0.95 and falls above it (77.1% at 0.98, 74.2% at 0.99):
-     * a longer memory ranks experts the conversation has moved past above the current ones. */
-    float decay = 0.95f;
+     * which the global ranking needs. 0.95 is a half-life of about 14 steps; 0.985 is ~46 steps,
+     * which cuts ERNIE-5.5 warm decode readmit thrash (67% -> 58%, -33% H2D/D2H) with no warm
+     * decode regression while staying responsive across prompts. */
+    float decay = 0.985f;
 
     /* Promote only when the candidate beats the victim by this ratio, so the two ends of the
      * ranking do not trade places on noise. */
-    float hysteresis = 1.25f;
+    float hysteresis = 1.50f;
 
     /* The additive half of the guard, in activations. It stops a swap against a zero-heat victim,
-     * where any ratio passes; right after warmup that is most of the resident set.
-     *
-     * Do not raise it to save link traffic: traffic is U-shaped in this threshold. A declined
-     * promotion comes back as a miss, streamed over the same link, so past the minimum a tighter
-     * bar loses hit rate and saves no bytes. A swap costs its promotion: the link is near full
-     * duplex (R9700: 28.5 GB/s up and 25.0 down at once, 28.8 up alone), so a demotion rides the
-     * idle direction while a promotion shares the upstream with every miss. At the default budget,
-     * lower values replay within 0.2 points of hit rate and promote a fifth more. */
-    float min_gain = 1.5f;
+     * where any ratio passes; right after warmup that is most of the resident set. */
+    float min_gain = 1.50f;
+
+    /* Per-layer minimum residency floor as a fraction of the class's mean resident units per
+     * active layer (`layer_floor_frac < 1.0`). Prevents skewed layers from stripping flatter
+     * layers down to stager-overflow levels while still leaving room to bias VRAM toward hot
+     * layers. */
+    float layer_floor_frac = 0.80f;
 
     /* Swaps step() may propose per slab class each step, after every layer is credited. The value
      * and its reason are at RAD_PLACE_MOVES_PER_STEP, which also sizes the free slots a swap lands
@@ -211,8 +210,14 @@ public:
      *
      * `weight` is how many of the layer's routing passes this histogram stands for (see
      * Ctx::last_histogram_reports): 1 for a non-speculative step, n_spec for a draft head. It
-     * scales the credit, not the decay, because every layer still decays exactly once a step. */
-    void observe(int32_t layer, const int32_t* counts, int32_t n_expert, float weight = 1.0f);
+     * scales the credit, not the decay, because every layer still decays exactly once a step.
+     *
+     * When `prefill` is true (a pure prefill pass) and the plan holds SSD/file-tier units, only
+     * routing telemetry is updated so bulk NVMe prefills do not wash out the decode hot set. When
+     * off-device experts live in host RAM, prefill credits heat normally so long prompts promote
+     * their active experts into VRAM. */
+    void observe(int32_t layer, const int32_t* counts, int32_t n_expert, float weight = 1.0f,
+                 bool prefill = false);
     /* The same, sparse: distinct expert ids and their counts. `counts` may be null for one each. */
     void observe_ids(int32_t layer, const int32_t* experts, const int32_t* counts, int32_t n);
     /* Starts fetching a histogram observe() will read. A row the card copied into host memory
@@ -270,6 +275,9 @@ public:
     int step(std::vector<Swap>* out);
     void abandon(const Swap& s);
 
+    /* True when `unit` is a non-busy, non-pinned VRAM resident whose layer is above
+     * `layer_floor_frac` -- used by Mover's near-middle eviction tie-break. */
+    bool can_demote_unit(int32_t unit) const;
     float heat(int32_t unit) const { return heat_[(size_t)pos_[(size_t)unit]]; }
     /* Resident units in this unit's layer: the tie-break every residency decision needs (see
      * `res_count_`). `pick` uses it on an exact heat tie, and so must anything else that chooses. */
@@ -288,6 +296,7 @@ public:
 private:
     HeatParams params_;
     bool       enabled_ = false;
+    bool       has_ssd_ = false;
     int32_t    n_layer_ = 0;
     HeatCounters stats_;
 
@@ -345,6 +354,21 @@ private:
      * would strip low-numbered layers first. Ties take the victim from the layer holding the most
      * and promote into the layer holding the fewest. */
     std::vector<int32_t> res_count_;
+    /* Per (class, layer) movable residents, busy residents (in-flight demotions), and class totals
+     * for `layer_floor_frac`. */
+    std::vector<int32_t> cls_layer_res_;
+    std::vector<int32_t> cls_layer_busy_res_;
+    std::vector<int32_t> cls_total_res_;
+    std::vector<int32_t> cls_active_layers_;
+    bool layer_can_demote(int32_t c, int32_t l) const {
+        if (c < 0 || l < 0 || l >= n_layer_ || params_.layer_floor_frac <= 0.0f) return true;
+        const int32_t active = cls_active_layers_[(size_t)c];
+        if (active < 2) return true;
+        const int32_t floor = (int32_t)((float)cls_total_res_[(size_t)c] *
+                                        params_.layer_floor_frac / (float)active);
+        const size_t idx = (size_t)c * (size_t)n_layer_ + (size_t)l;
+        return (cls_layer_res_[idx] - cls_layer_busy_res_[idx]) > floor;
+    }
     /* A swap stays inside one slab class: each half uses a slot of its own class, so a pair across
      * classes would drain one class's spare slots into the other's until promotions starve. A rank
      * has one expert class when every expert is the same size, two when it holds an uneven slice

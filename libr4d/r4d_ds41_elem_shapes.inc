@@ -189,6 +189,7 @@ extern "C" int r4d_shape_mhc_post_collapse_rmsnorm(const RadParam* p, int n_p, i
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
     if (M <= 0 || n <= 0 || hc < 2 || hc > 8) return RAD_E_UNSUPPORTED;
     const uint32_t D = dt_act(p, n_p, "dtype");
+    const int64_t mix = hc * (hc + 2);
     const RadOpdDesc l[] = {
         opd(D, M, n),                      /* x */
         opd(D, M, hc * n),                 /* h */
@@ -199,6 +200,12 @@ extern "C" int r4d_shape_mhc_post_collapse_rmsnorm(const RadParam* p, int n_p, i
         opd(D, M, n),                      /* xc */
         opd((uint32_t)RAD_F32, n),         /* w */
         opd(D, M, n),                      /* y */
+        opd((uint32_t)RAD_F32, M, hc),     /* pre_mix (slice 138) */
+        opd((uint32_t)RAD_F32, M, hc),     /* post_mix */
+        opd((uint32_t)RAD_F32, M, hc * hc), /* comb_mix */
+        opd((uint32_t)RAD_F32, mix, hc * n), /* fn */
+        opd((uint32_t)RAD_F32, 3),         /* scale */
+        opd((uint32_t)RAD_F32, mix),       /* base */
     };
     R4D_PICK(l);
 }
@@ -206,7 +213,7 @@ extern "C" int r4d_shape_mhc_post_collapse_rmsnorm(const RadParam* p, int n_p, i
 extern "C" int r4d_shape_ar_mhc_post_collapse_rmsnorm(const RadParam* p, int n_p, int operand,
                                                       RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M", 1), n = pi(p, n_p, "n"), ws = pi(p, n_p, "world_size", 4);
-    if (ws != 4 || M <= 0 || M > 32 || n <= 0 || n > 16384 || (n % 16) != 0)
+    if ((ws != 3 && ws != 4 && ws != 6) || M <= 0 || M > 32 || n <= 0 || n > 16384 || (n % 16) != 0)
         return RAD_E_UNSUPPORTED;
     return r4d_shape_mhc_post_collapse_rmsnorm(p, n_p, operand, out);
 }

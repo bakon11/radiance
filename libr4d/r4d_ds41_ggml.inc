@@ -13,28 +13,6 @@
  * sources (R4D_HAVE_GGML), which the layout needs. */
 #if defined(R4D_DS41_SPECS)
 
-static const RadParamSpec pDs41GemmGgml[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_STR("type"),
-    P_STR("dtype") };
-static const RadOperandSpec oDs41GemmGgml[] = {
-    { "a", RAD_OPD_IN, 0 }, { "w", RAD_OPD_WEIGHT, 0 }, { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pDs41MoeGemmGgml[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_INT("n_expert"),
-    P_INT("top_k"), P_STR("a_order"), P_STR("type"), P_STR("dtype") };
-static const RadOperandSpec oDs41MoeGemmGgml[] = {
-    { "a", RAD_OPD_IN, 0 }, { "w", RAD_OPD_WTAB, 0 }, { "sorted_tok", RAD_OPD_IN, 0 },
-    { "expert_offset", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pDs41LogitsGgml[] = { P_INT("M"), P_INT("n_vocab"), P_INT("n_embd"),
-    P_STR("type"), P_STR("dtype") };
-static const RadOperandSpec oDs41LogitsGgml[] = {
-    { "x", RAD_OPD_IN, 0 }, { "lm_head", RAD_OPD_WEIGHT, 0 }, { "logits", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pDs41EmbedGgml[] = { P_INT("M"), P_INT("n_embd"), P_INT("n_vocab"),
-    P_STR("type"), P_STR("dtype"), P_INTO("vocab_offset"), P_F64O("mult") };
-static const RadOperandSpec oDs41EmbedGgml[] = {
-    { "tokens", RAD_OPD_IN, 0 }, { "wte", RAD_OPD_WEIGHT, 0 }, { "x", RAD_OPD_OUT, 0 },
-};
-
 #define R4D_DS41_GG_T256 "q5_K q6_K iq2_xxs iq1_s iq3_xxs"
 #define R4D_DS41_GG_T32  "q8_0 iq4_nl"
 /* The decode band: up to 16 activation rows (two passes of eight over the streamed weight). */
@@ -64,6 +42,19 @@ static const RadConstraint cDs41GgMoeGemv32[] = {
     C_GE("M", 1), C_LE("M", 16), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
     C_GE("n_expert", 1), C_LE("n_expert", 1024), C_GE("top_k", 1), C_IN("a_order", "token sorted"),
     C_IN("type", R4D_DS41_GG_T32), C_IN("dtype", "bf16"),
+};
+/* Slice 109/113/116: Metal decode-band MoE row (moe_gemm_ggml_dec256): iq2/iq3,
+ * M<=6 tokens; slice 116 dispatches the sparse band (T < 4*n_expert) to the slot GEMV. */
+static const RadConstraint cDs41GgMoeDec256[] = {
+    C_GE("M", 1), C_LE("M", 6), C_GE("N", 3072), C_GE("K", 256), C_DIV("K", 256),
+    C_GE("n_expert", 1), C_LE("n_expert", 1024), C_GE("top_k", 1), C_IN("a_order", "token sorted"),
+    C_IN("type", "iq2_xxs iq3_xxs"), C_IN("dtype", "bf16"),
+};
+/* Slice 120: the gated gate_up (moe_gemm_ggml_gated), Metal sparse decode band only. */
+static const RadConstraint cDs41GgMoeGated256[] = {
+    C_GE("M", 1), C_LE("M", 6), C_GE("N", 1), C_DIV("N", 2), C_GE("K", 256), C_DIV("K", 256),
+    C_GE("n_expert", 1), C_LE("n_expert", 1024), C_GE("top_k", 1), C_IN("a_order", "token"),
+    C_IN("type", "iq2_xxs iq3_xxs"), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cDs41GgMoeTiled256[] = {
     C_GE("M", 1), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
@@ -101,26 +92,6 @@ static const RadConstraint cDs41GgEmbed32[] = {
 };
 #undef R4D_DS41_GG_T256
 #undef R4D_DS41_GG_T32
-
-#elif defined(R4D_DS41_SCHEMAS)
-
-SCHEMA("gemm_nt_ggml", pDs41GemmGgml, oDs41GemmGgml,
-       "y = a . w^T with w llama.cpp's own blocks of GGUF type `type` (\"iq1_s\", \"q6_K\", ...), "
-       "relayouted from the type's planes at load: each row dequantised as llama.cpp does, f32 dot in "
-       "index order, rounded once to dtype. A float [N, K] w is the logical form."),
-SCHEMA("moe_gemm_ggml", pDs41MoeGemmGgml, oDs41MoeGemmGgml,
-       "moe_gemm with each expert's weight in llama.cpp's blocks of GGUF type `type`: y[i] = a[row(i)] . "
-       "w[e]^T in sorted order, row(i) per `a_order` as moe_gemm, a dropped slot a row of zeros. `w` is a "
-       "WEIGHT TABLE of n_expert entries, each read as gemm_nt_ggml reads its weight (native blocks, or "
-       "the float [N, K] logical form), so each output row equals gemm_nt_ggml's for its row and "
-       "expert."),
-SCHEMA("logits_gemm_ggml", pDs41LogitsGgml, oDs41LogitsGgml,
-       "logits_gemm with lm_head in llama.cpp's blocks of GGUF type `type`, read as gemm_nt_ggml reads its "
-       "weight: logits[M, n_vocab] (f32) = x[M, n_embd] . lm_head^T."),
-SCHEMA("embed_lookup_ggml", pDs41EmbedGgml, oDs41EmbedGgml,
-       "embed_lookup from a table in llama.cpp's blocks of GGUF type `type`: the id's row dequantised as "
-       "llama.cpp does, times `mult` when given, rounded once. Padding, bounds and vocab_offset behave as "
-       "embed_lookup's. A float [n_vocab, n_embd] wte is the logical form."),
 
 #elif defined(R4D_DS41_ROWS)
 #if defined(R4D_HAVE_GGML)
@@ -176,6 +147,28 @@ SCHEMA("embed_lookup_ggml", pDs41EmbedGgml, oDs41EmbedGgml,
   "iq1_s experts (or the f32 logical form), i32 routing",
   RAD_DOMAIN_DEVICE, 30, ROW(cDs41GgMoeTiled256), NOTUNE,
   nullptr, nullptr, r4d_rad_moe_gemm_ggml_tiled, nullptr, R4D_DS41_GG_HOOKS(r4d_shape_moe_gemm_ggml) },
+#if defined(RAD_WITH_METAL) && RAD_WITH_METAL
+{ "moe_gemm_ggml_dec256", "moe_gemm_ggml", "moe",
+  "the grouped GEMM's sparse decode band on the Metal path (slice 116): TensorFold-style slot "
+  "GEMV - 16 output rows per 32-lane simdgroup (2 lanes a row), KS=8/6 in-threadgroup split-K "
+  "over 128-col chunks, runtime m1/m2/m23/multi cnt templates; each expert slot's iq2/iq3 "
+  "weight is decoded once and shared by its routed rows; sparse decode band only (M<=6, "
+  "T <= 6*top_k, T < 4*n_expert); dense routing keeps the slice-109 tensor path",
+  "M 1..6 tokens, N >= 3072, K a multiple of 256", "bf16 a and y; iq2_xxs or iq3_xxs "
+  "experts (table or stacked), i32 routing",
+  RAD_DOMAIN_DEVICE, 59, ROW(cDs41GgMoeDec256), NOTUNE,
+  nullptr, nullptr, r4d_rad_moe_gemm_ggml_gemv, nullptr, R4D_DS41_GG_HOOKS(r4d_shape_moe_gemm_ggml) },
+{ "moe_gemm_ggml_gated_dec256", "moe_gemm_ggml_gated", "moe",
+  "the ggml gate_up's sparse decode band with the clamped SwiGLU in the slot GEMV's epilogue (slice "
+  "120): the same slot kernel (16 output rows/1-sg, 2 lanes a row, KS=8/6 in-TG split-K, cnt "
+  "templates) reads the gate rows and the up rows n + N/2, rounds both to bf16 and writes the "
+  "gated product the down GEMM reads, bit for bit as moe_gemm_ggml then swiglu_clamped",
+  "M 1..6 tokens, N even, K a multiple of 256", "bf16 a and y (half width); iq2_xxs or iq3_xxs "
+  "experts (table or stacked), i32 routing, f32 limit",
+  RAD_DOMAIN_DEVICE, 59, ROW(cDs41GgMoeGated256), NOTUNE,
+  nullptr, nullptr, r4d_rad_moe_gemm_ggml_gated, nullptr,
+  R4D_DS41_GG_HOOKS(r4d_shape_moe_gemm_ggml_gated) },
+#endif
 { "moe_gemm_ggml_qk32_tiled", "moe_gemm_ggml", "moe",
   "moe_gemm_ggml_qk256_tiled over the 32-value block types",
   "any M, any N, K a multiple of 32, up to 1024 experts",

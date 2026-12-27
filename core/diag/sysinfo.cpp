@@ -35,19 +35,13 @@ std::string slurp(const std::string& path) {
     return s;
 }
 
-std::string trim(std::string s) {
-    while (!s.empty() && (s.back() == '\n' || s.back() == ' ' || s.back() == '\t' || s.back() == '\r'))
-        s.pop_back();
-    size_t i = 0;
-    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
-    return s.substr(i);
-}
+std::string trim(std::string_view s) { return std::string(trim_ws(s)); }
 
 /* The first line of a sysfs attribute, trimmed; "" when it cannot be read. */
 std::string line(const std::string& path) {
     const std::string s = slurp(path);
     const size_t nl = s.find('\n');
-    return trim(nl == std::string::npos ? s : s.substr(0, nl));
+    return trim(nl == std::string::npos ? std::string_view(s) : std::string_view(s).substr(0, nl));
 }
 
 int64_t num(const std::string& path, int64_t dflt = -1) {
@@ -370,6 +364,17 @@ void read_host(const std::string& root, HostFacts* h) {
         h->ttm_pages_limit = lim;
     }
     h->cwsr_enable = (int)num(root + "/sys/module/amdgpu/parameters/cwsr_enable", -1);
+    {
+        const std::vector<std::string> nodes = list(root + "/sys/devices/system/node");
+        if (!nodes.empty()) {
+            int count = 0;
+            for (const std::string& n : nodes)
+                if (n.size() > 4 && n.starts_with("node") && std::isdigit((unsigned char)n[4]))
+                    ++count;
+            h->numa_nodes = count > 0 ? count : -1;
+        }
+    }
+    h->zone_reclaim_mode = (int)num(root + "/proc/sys/vm/zone_reclaim_mode", -1);
     {
         const int64_t d = num(root + "/proc/sys/kernel/io_uring_disabled", -1);
         h->io_uring = d == 0 ? "available" : d == 1 ? "restricted to a group (io_uring_disabled 1)"

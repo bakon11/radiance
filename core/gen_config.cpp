@@ -5,6 +5,10 @@
 
 #include "util/json.h"
 
+#include <algorithm>
+#include <cerrno>
+#include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +31,25 @@ void take_i(const char* what, const char* src, int64_t v, int64_t lo, int64_t hi
     if (v >= lo && v <= hi) { *dst = (int)v; return; }
     RAD_WARN("%s states %s %lld, which is outside [%lld, %lld]; ignoring it",
              src, what, (long long)v, (long long)lo, (long long)hi);
+}
+
+/* Names the fields of `fields` that `read` does not hold, so a setting the sampler does not apply
+ * (a repetition_penalty, say) is not dropped unseen: one warning for those, one info line for the
+ * fields generation_config.json carries for other readers (eos_token_id is the stop set). */
+void note_unread(const std::vector<std::string>& fields, const char* const* read, size_t n_read,
+                 const char* src) {
+    static const char* const kOther[] = { "bos_token_id", "eos_token_id", "pad_token_id",
+                                          "decoder_start_token_id", "transformers_version",
+                                          "_from_model_config", "use_cache" };
+    std::string unread, other;
+    for (const std::string& f : fields) {
+        if (std::find(read, read + n_read, f) != read + n_read) continue;
+        const bool known = std::find(std::begin(kOther), std::end(kOther), f) != std::end(kOther);
+        std::string& to = known ? other : unread;
+        to += (to.empty() ? "" : ", ") + log_sanitize(f);
+    }
+    if (!unread.empty()) RAD_WARN("%s: not read, so not applied: %s", src, unread.c_str());
+    if (!other.empty()) RAD_INFO("%s: not sampler fields: %s", src, other.c_str());
 }
 
 }  /* namespace */
@@ -105,6 +128,15 @@ bool gen_sampling_parse(const std::string& json_text, const char* src, GenSampli
     if (j.is_discarded()) { RAD_WARN("%s: not valid JSON; ignoring it", src); return false; }
     if (!j.is_object()) { RAD_WARN("%s: not a JSON object; ignoring it", src); return false; }
 
+    static const char* const kRead[] = { "do_sample", "temperature", "top_p", "min_p", "top_k",
+                                         "no_repeat_ngram_size", "ngram_ban_n",
+                                         "no_repeat_ngram_window_size", "ngram_window",
+                                         "no_repeat_ngram_whitelist", "ngram_whitelist",
+                                         "suppress_tokens" };
+    std::vector<std::string> fields;
+    for (auto f = j.begin(); f != j.end(); ++f) fields.push_back(f.key());
+    note_unread(fields, kRead, std::size(kRead), src);
+
     /* `do_sample: false` means greedy, and transformers then ignores every other sampler field,
      * so take nothing else. */
     auto it = j.find("do_sample");
@@ -118,10 +150,15 @@ bool gen_sampling_parse(const std::string& json_text, const char* src, GenSampli
     if (it != j.end() && it->is_number()) take("min_p", src, it->get<double>(), 0.0, 1.0, false, &out->min_p);
     it = j.find("top_k");
     if (it != j.end() && it->is_number_integer()) {
-        const int64_t v = it->get<int64_t>();
-        /* -1 is transformers' "no top_k", this sampler's 0; below -1 is invalid. */
-        if (v >= -1) out->top_k = (int)(v < 0 ? 0 : v);
-        else RAD_WARN("%s states top_k %lld, which is not a count; ignoring it", src, (long long)v);
+        if (it->is_number_unsigned() && it->get<uint64_t>() > (uint64_t)INT32_MAX) {
+            RAD_WARN("%s states top_k %llu, which exceeds the supported range; ignoring it",
+                     src, (unsigned long long)it->get<uint64_t>());
+        } else {
+            const int64_t v = it->get<int64_t>();
+            /* -1 is transformers' "no top_k", this sampler's 0; below -1 is invalid. */
+            if (v >= -1 && v <= (int64_t)INT32_MAX) out->top_k = (int)(v < 0 ? 0 : v);
+            else RAD_WARN("%s states top_k %lld, which is not a count; ignoring it", src, (long long)v);
+        }
     }
 
     /* The windowed no-repeat-n-gram ban. Its checkpoint name in transformers is
@@ -198,13 +235,16 @@ bool gen_sampling_from_file(const std::string& path, bool required, GenSampling*
     return gen_sampling_parse(text, path.c_str(), out);
 }
 
-bool gen_sampling_from_kv(const std::function<const char*(const char*)>& get, GenSampling* out) {
+bool gen_sampling_from_kv(const std::function<const char*(const char*)>& get, GenSampling* out,
+                          const std::vector<std::string>* fields) {
     /* Rebuilt as JSON and passed to gen_sampling_parse, so container metadata and the original
      * file share one set of range checks and one reading of `do_sample`. */
     Json j = Json::object();
     static const char* const kFields[] = { "do_sample", "temperature", "top_p", "min_p", "top_k",
                                            "no_repeat_ngram_size", "no_repeat_ngram_window_size",
                                            "no_repeat_ngram_whitelist", "suppress_tokens" };
+    if (fields)
+        note_unread(*fields, kFields, std::size(kFields), "the container's generation metadata");
     for (const char* k : kFields) {
         const char* v = get(k);
         if (!v || !*v) continue;
@@ -241,15 +281,27 @@ bool gen_sampling_from_kv(const std::function<const char*(const char*)>& get, Ge
             continue;
         }
         char* end = nullptr;
-        const double d = std::strtod(v, &end);
-        if (end == v) {
-            RAD_WARN("the container states generation.%s as \"%s\", which is not a number; "
-                     "ignoring it", k, v);
-            continue;
+        const bool is_int = std::strcmp(k, "top_k") == 0 ||
+                            std::strncmp(k, "no_repeat_ngram", 15) == 0;
+        if (is_int) {
+            errno = 0;
+            const long long iv = std::strtoll(v, &end, 10);
+            if (end == v || *end != '\0' || errno == ERANGE) {
+                RAD_WARN("the container states generation.%s as \"%s\", which is not an integer; "
+                         "ignoring it", k, v);
+                continue;
+            }
+            j[k] = (int64_t)iv;
+        } else {
+            errno = 0;
+            const double d = std::strtod(v, &end);
+            if (end == v || *end != '\0' || errno == ERANGE || !std::isfinite(d)) {
+                RAD_WARN("the container states generation.%s as \"%s\", which is not a number; "
+                         "ignoring it", k, v);
+                continue;
+            }
+            j[k] = d;
         }
-        if (std::strcmp(k, "top_k") == 0) j[k] = (int64_t)d;
-        else if (std::strncmp(k, "no_repeat_ngram", 15) == 0) j[k] = (int64_t)d;
-        else                              j[k] = d;
     }
     if (j.empty()) return false;
     return gen_sampling_parse(j.dump(), "the container's generation metadata", out);

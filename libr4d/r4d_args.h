@@ -205,16 +205,18 @@ static inline int r4d_refused(int code, const char* file, int line) {
  * (seven explicit peers). */
 enum { R4D_MAX_RANKS = 8, R4D_MAX_PEERS = 7 };
 
-/* libr4d's all-reduce dtype code: 0 bf16, 1 fp16, 2 fp32. Returns -1 for anything else. */
+/* libr4d's all-reduce/all-gather dtype code: 0 bf16, 1 fp16, 2 fp32, 3 1-byte (i8/u8/fp8_e4m3).
+ * Returns -1 for anything else. */
 static inline int r4d_ar_dtype_code(const char* s) {
     if (!s) return -1;
     if (!std::strcmp(s, "bf16")) return 0;
     if (!std::strcmp(s, "fp16") || !std::strcmp(s, "f16")) return 1;
     if (!std::strcmp(s, "fp32") || !std::strcmp(s, "f32")) return 2;
+    if (!std::strcmp(s, "i8") || !std::strcmp(s, "u8") || !std::strcmp(s, "fp8_e4m3")) return 3;
     return -1;
 }
 
-static inline int r4d_ar_esize(int code) { return code == 2 ? 4 : 2; }
+static inline int r4d_ar_esize(int code) { return code == 2 ? 4 : code == 3 ? 1 : 2; }
 
 
 /* ================================================================== weight layout constants
@@ -442,13 +444,31 @@ long r4d_cfg_ar_ts_min(const RadArgs*);
 int  r4d_cfg_prefetch_nb(const RadArgs*);
 void r4d_cfg_topk   (const RadArgs*, struct R4dTopkCfg*);
 void r4d_cfg_mv     (const RadArgs*, struct R4dMvCfg*);
-/* rmsnorm_quant_i8's decode form: 1 the row's operands in registers before the reductions, 0 the
- * pass-per-read kernel; the row's `reg` axis. */
-int  r4d_cfg_rmsq8_reg(const RadArgs*);
+/* Non-AR rmsnorm_quant_i8{,g} live in libgeneric/gen_rmsnorm_quant_i8.hip. */
 /* The bf16x12 GEMM's activation loads: 0 with the weight's where a block covers two row tiles or
  * fewer, else per block; 1 per block; 2 with the weight's (the row's `form` axis). */
 int  r4d_cfg_bf16x12_form(const RadArgs*);
 
 }  /* extern "C" */
+
+
+static inline bool r4d_i32_ok(long long v) {
+    return v >= (long long)INT32_MIN && v <= (long long)INT32_MAX;
+}
+static inline bool r4d_mul_ok(long long a, long long b, long long* out) {
+    return a >= 0 && b >= 0 && !__builtin_mul_overflow(a, b, out);
+}
+
+
+static inline bool r4d_u32_ok(long long v) {
+    return v >= 0 && v <= (long long)UINT32_MAX;
+}
+static inline bool r4d_add_ok(long long a, long long b, long long* out) {
+    return a >= 0 && b >= 0 && !__builtin_add_overflow(a, b, out);
+}
+static inline bool r4d_mul3_ok(long long a, long long b, long long c, long long* out) {
+    long long ab = 0;
+    return r4d_mul_ok(a, b, &ab) && r4d_mul_ok(ab, c, out);
+}
 
 #endif  /* R4D_ARGS_H */

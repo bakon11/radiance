@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_gemm_bf16_nt_m64.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_gemm_bf16_nt_m64.hip - halo_gemm_bf16_nt_m64: skinny bf16 GEMM at any M, gfx1151.
 //
 // C[M,N] = A[M,K] @ W[N,K]^T, bf16 in and out, fp32 accumulate.
@@ -57,10 +55,14 @@ __device__ __forceinline__ v16bf fragU(halo_gu4 p, int u) {
 // More amortises each weight fragment, fewer puts more blocks on the machine, so MT is tunable.
 // CHAIN brackets the body with the chained launch's wait and add (halo_chain.h); no block returns
 // early. halo_gemm_bf16_nt_m64_kernel and halo_r4dchain_gemm_bf16_nt_m64 below wrap it.
-template <int MT, bool CHAIN>
+// CT is the output element: __hip_bfloat16 by default (the m64/tiled/bf16x12 rows), float for the
+// logits_gemm_bf16_wmma row's f32-logits form (libr4d's r4d_gemm_bf16_nt_m64_body<MT, false,
+// float>). The store below is the one place CT is used; the default keeps every existing
+// instantiation byte-identical.
+template <int MT, bool CHAIN, typename CT = __hip_bfloat16>
 __device__ __forceinline__ void halo_gemm_bf16_nt_m64_body(
     const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
-    __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK) {
+    CT* __restrict__ C, int M, int K, int N, int WV, int SK) {
   if (CHAIN) halo_chain_wait();
   HALO_DYN_LDS(float, red);              // WV*SK*256 floats: one 16x16 tile per (column, split)
   const int tid = threadIdx.x, wave = tid / WAVE32, lane = tid % WAVE32;
@@ -168,9 +170,9 @@ __device__ __forceinline__ void halo_gemm_bf16_nt_m64_body(
       const int l = off & 31;
       const int n = (blockIdx.x * WV + col) * 16 + (l & 15);
       const int m = (mt0 + i) * 16 + accRow(l, off >> 5);   // gfx11 D mapping (halo_gdn_wmma.h)
-      // The language's float-to-bf16 conversion on purpose; the header's f2bf rounds half away
-      // from zero.
-      if (n < N && m < M) C[(size_t)m * N + n] = (__hip_bfloat16)v;
+      // The language's float-to-bf16 conversion on purpose for the default CT; the header's f2bf
+      // rounds half away from zero. CT = float (the logits row) stores the f32 sum unchanged.
+      if (n < N && m < M) C[(size_t)m * N + n] = (CT)v;
     }
   }
   if (CHAIN) halo_chain_done();
@@ -189,6 +191,18 @@ __global__ __launch_bounds__(1024) void halo_r4dchain_gemm_bf16_nt_m64(
   halo_gemm_bf16_nt_m64_body<MT, true>(A, W, C, M, K, N, WV, SK);
 }
 
+// logits_gemm_bf16_wmma (libr4d's r4d_logits_wmma_kernel): the same body with an f32 store. A wave
+// owns a 16-column tile, the weight fragment is reused over the MT row tiles, SK = 1 so there is no
+// split reduction. The summation order differs from the scalar logits kernel (not byte-identical),
+// so the row is opt-in by priority -- R3D_PRIO_LOGITS_WMMA sits below the scalar row's
+// R3D_PRIO_VOCAB_M1, mirroring libr4d's R4D_PRIO_LOGITS_WMMA.
+template <int MT>
+__global__ __launch_bounds__(1024) void halo_logits_gemm_bf16_wmma_kernel(
+    const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
+    float* __restrict__ C, int M, int K, int N, int WV, int SK) {
+  halo_gemm_bf16_nt_m64_body<MT, false, float>(A, W, C, M, K, N, WV, SK);
+}
+
 // grid = ceil(ceil(N/16)/WV) x ceil(ceil(M/16)/MB) blocks; block = WV*SK waves. MT = MB is
 // compile-time so the accumulators are sized exactly.
 static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, int WV, int SK,
@@ -200,11 +214,11 @@ void halo_gemm_bf16_nt_m64(long a, long w, long c, int M, int K, int N, int WV, 
 /* `chain`: the chained form (halo_rad_gemm_bf16_m64 passes the row's parameter; M <= 64 always). */
 static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, int WV, int SK,
                                  int MB, long stream, bool chain) {
-  if (M < 1 || M > HALO_GEMM64_MAX_M) throw std::runtime_error("r4d gemm_bf16_nt_m64: M out of range");
-  if (K % (SK * 16)) throw std::runtime_error("r4d gemm_bf16_nt_m64: K must be divisible by SK*16");
-  if (WV * SK * WAVE32 > 1024) throw std::runtime_error("r4d gemm_bf16_nt_m64: threads/block > 1024");
+  if (M < 1 || M > HALO_GEMM64_MAX_M) throw std::runtime_error("halo gemm_bf16_nt_m64: M out of range");
+  if (K % (SK * 16)) throw std::runtime_error("halo gemm_bf16_nt_m64: K must be divisible by SK*16");
+  if (WV * SK * WAVE32 > 1024) throw std::runtime_error("halo gemm_bf16_nt_m64: threads/block > 1024");
   const int ntiles = (N + 15) / 16, mtiles = (M + 15) / 16;
-  if (MB < 1 || MB > 4) throw std::runtime_error("r4d gemm_bf16_nt_m64: MB must be 1..4");
+  if (MB < 1 || MB > 4) throw std::runtime_error("halo gemm_bf16_nt_m64: MB must be 1..4");
   dim3 grid((ntiles + WV - 1) / WV, (mtiles + MB - 1) / MB), block(WV * SK * WAVE32);
   size_t smem = (size_t)WV * SK * 256 * sizeof(float);
   auto Ap = (const unsigned short*)a; auto Wp = (const unsigned short*)w;
@@ -218,7 +232,7 @@ static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, in
     case 2: LAUNCH(2); break;
     case 3: LAUNCH(3); break;
     case 4: LAUNCH(4); break;
-    default: throw std::runtime_error("r4d gemm_bf16_nt_m64: MB unsupported");
+    default: throw std::runtime_error("halo gemm_bf16_nt_m64: MB unsupported");
   }
 #undef LAUNCH
 }
@@ -247,6 +261,63 @@ extern "C" int halo_rad_gemm_bf16_m64(const RadArgs* a, RadStream s) {
         gemm_bf16_m64_launch(halo_addr(g.a), halo_addr(g.b), halo_addr(g.y),
                              (int)g.M, (int)g.K, (int)g.N, c.wv, c.sk, c.mb,
                              (long)(uintptr_t)s, halo_geti_or(a, "chain", 0) != 0));
-    return RAD_OK;
+    return hipGetLastError() == hipSuccess ? RAD_OK : HALO_NO(RAD_E_DEVICE);
+}
+
+// ---- logits_gemm_bf16_wmma: the f32-logits WMMA form of the lm_head projection (17 <= M <= 64) ----
+// Raw launcher (libr4d's r4d_logits_gemm_bf16_wmma): the band and dense-row checks, then the
+// WV = 8 / SK = 1 launch. The fragment loader's weight offset is 32-bit unsigned, so a head above
+// 2^32-1 elements is refused here and the row falls through.
+extern "C" int halo_logits_gemm_bf16_wmma(long a, long w, long c, int M, int K, int N, int a_ld,
+                                         int c_ld, long stream) {
+  if (!a || !w || !c) return -1;
+  if (M < 17 || M > 64 || K <= 0 || N <= 0) return -2;
+  if (K % 16) return -3;
+  if ((long)N * K > 0xFFFFFFFFL) return -3;
+  if ((a_ld && a_ld != K) || (c_ld && c_ld != N)) return -3;   // dense rows only
+  const int WV = 8, SK = 1, MT = (M + 15) / 16;
+  const int ntiles = (N + 15) / 16;
+  dim3 grid((ntiles + WV - 1) / WV, 1), block(WV * SK * WAVE32);
+  const size_t smem = (size_t)WV * SK * 256 * sizeof(float);
+  auto Ap = (const unsigned short*)a;
+  auto Wp = (const unsigned short*)w;
+  auto Cp = (float*)c;
+  hipStream_t st = (hipStream_t)stream;
+  switch (MT) {
+  case 2: hipLaunchKernelGGL(halo_logits_gemm_bf16_wmma_kernel<2>, grid, block, smem, st, Ap, Wp, Cp, M, K, N, WV, SK); break;
+  case 3: hipLaunchKernelGGL(halo_logits_gemm_bf16_wmma_kernel<3>, grid, block, smem, st, Ap, Wp, Cp, M, K, N, WV, SK); break;
+  default: hipLaunchKernelGGL(halo_logits_gemm_bf16_wmma_kernel<4>, grid, block, smem, st, Ap, Wp, Cp, M, K, N, WV, SK); break;
+  }
+  return hipGetLastError() == hipSuccess ? 0 : -4;
+}
+
+// The ABI entry (libr4d's r4d_rad_logits_gemm_wmma): the operand checks of halo_rad_logits_gemm
+// (libhalo/halo_model_bf16.hip), the band 17..64 and dense rows, then the f32-output WMMA form. The
+// lm_head is read as the container stores it -- bf16 rows in the order they are stored -- with no
+// layout hook, exactly as libr4d's row carries none; the body's rowGo/fragU reads the row-major
+// head in WMMA fragment order.
+extern "C" int halo_rad_logits_gemm_bf16_wmma(const RadArgs* a, RadStream s) {
+    const RadTensor* x = halo_opt(a, 0);
+    const RadTensor* w = halo_opt(a, 1);
+    const RadTensor* y = halo_opt(a, 2);
+    if (!x || !w || !y) return HALO_NO(RAD_E_INVAL);
+    if (x->dtype != RAD_BF16 || w->dtype != RAD_BF16) return HALO_NO(RAD_E_DTYPE);
+    if (y->dtype != RAD_F32) return HALO_NO(RAD_E_DTYPE);
+    if (!halo_contig(w)) return HALO_NO(RAD_E_STRIDE);
+    const long long n_vocab = halo_geti_or(a, "n_vocab", halo_dim(w, 0));
+    const long long n_embd  = halo_geti_or(a, "n_embd", halo_dim(w, 1));
+    if (n_vocab <= 0 || n_embd <= 0 || n_embd % 16) return HALO_NO(RAD_E_SHAPE);
+    if (w->rank != 2 || w->shape[0] != n_vocab || w->shape[1] != n_embd) return HALO_NO(RAD_E_SHAPE);
+    if (n_vocab * n_embd > 0xFFFFFFFFLL) return HALO_NO(RAD_E_SHAPE);
+    long long M = 0, My = 0;
+    const long long x_ld = halo_rows_pitch(x, n_embd, &M);
+    const long long y_ld = halo_rows_pitch(y, n_vocab, &My);
+    if (x_ld < 0 || y_ld < 0) return HALO_NO(RAD_E_STRIDE);
+    if (M < 17 || M > 64 || My < M) return HALO_NO(RAD_E_SHAPE);
+    if (x_ld != n_embd || y_ld != n_vocab) return HALO_NO(RAD_E_STRIDE);   // dense rows only
+    if (!halo_aligned(x->data, 16) || !halo_aligned(w->data, 16)) return HALO_NO(RAD_E_ALIGN);
+    return halo_logits_gemm_bf16_wmma(halo_addr(x), halo_addr(w), halo_addr(y), (int)M, (int)n_embd,
+                                     (int)n_vocab, 0, 0, (long)(uintptr_t)s) == 0 ? RAD_OK
+                                                                                  : RAD_E_DEVICE;
 }
 

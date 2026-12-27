@@ -6,6 +6,7 @@
 #include "kfixture.h"
 #include "opshapes.h"
 #include "format/encoding.h"
+#include "rad_host_common.h"
 #include "rad_plugin.h"
 #include "rad_sample.h"
 
@@ -13,6 +14,11 @@
 #include <cstring>
 #include <cmath>
 #include <algorithm>
+
+/* The fill laws on disk are OpdShape::Fill's values, which a recording copies across. */
+static_assert((int)rad::OpdShape::FillSampleParams == rad::KF_FILL_SAMPLE_PARAMS &&
+                  (int)rad::OpdShape::FillKvScales == rad::KF_FILL_KV_SCALES,
+              "KF_FILL_* must mirror OpdShape::Fill");
 
 namespace rad {
 namespace {
@@ -87,8 +93,13 @@ bool operand_valid(const KfOperand& o) {
         if (x <= 0 || x > KF_MAX_NUMEL || n > KF_MAX_NUMEL / x) return false;
         n *= x;
     }
-    if (o.fill < KF_FILL_NORMAL || o.fill > KF_FILL_SAMPLE_PARAMS) return false;
-    if (o.idx_max < 0 || o.fill_chunk < 0 || o.idx_const < -1) return false;
+    if (o.fill < KF_FILL_NORMAL || o.fill > KF_FILL_KV_SCALES) return false;
+    if (o.idx_max < 0 || o.idx_max > KF_MAX_NUMEL ||
+        o.fill_chunk < 0 || o.fill_chunk > KF_MAX_NUMEL || o.idx_const < -1)
+        return false;
+    constexpr int64_t kMaxIdxWork = (int64_t)1 << 28;
+    if ((o.idx_unique || o.idx_prefix) && o.idx_max > kMaxIdxWork) return false;
+    if (o.idx_unique && o.idx_max == 0 && n > kMaxIdxWork) return false;
     if (o.has_enc) {
         if (o.sel.empty() || o.sel.size() != o.sel_rows.size() ||
             o.sel.size() != o.sel_cols.size())
@@ -207,6 +218,8 @@ int Kfixture::load(const std::string& path) {
     const bool v4 = version == 4;
     /* The sampler laws are version 6's; an older file naming one is corrupt. */
     const bool sampler_laws = version >= 6;
+    /* And the cache-scale law version 7's. */
+    const bool kv_scale_law = version >= 7;
     source   = r.str();
     oracle   = r.str();
     recorded = r.str();
@@ -250,6 +263,7 @@ int Kfixture::load(const std::string& path) {
             /* A flag this reader does not know is a law it would draw as another. */
             if ((flags & ~0x1Fu) != 0) r.ok = false;
             if (!sampler_laws && (o.idx_history || o.fill == KF_FILL_SAMPLE_PARAMS)) r.ok = false;
+            if (!kv_scale_law && o.fill == KF_FILL_KV_SCALES) r.ok = false;
             o.idx_max    = r.i64();
             o.idx_const  = r.i64();
             o.fill_chunk = r.i64();
@@ -292,6 +306,48 @@ int Kfixture::load(const std::string& path) {
     const bool ok = r.ok;
     std::fclose(f);
     return ok ? RAD_OK : RAD_E_FORMAT;
+}
+
+std::vector<KfDerived> kf_derived_inputs(const RadOpSchema* schema,
+                                         const std::vector<KfOperand>& opd) {
+    std::vector<KfDerived> out;
+    if (!schema) return out;
+    auto at = [&](const char* name) -> int {
+        for (int j = 0; j < schema->n_operands && j < (int)opd.size(); ++j)
+            if (schema->operands[j].name && !std::strcmp(schema->operands[j].name, name))
+                return opd[(size_t)j].absent ? -1 : j;
+        return -1;
+    };
+    const int a = at("a"), a_sum = at("a_sum");
+    if (a >= 0 && a_sum >= 0) out.push_back({ (size_t)a_sum, (size_t)a });
+    return out;
+}
+
+bool kf_derive(const KfDerived& d, const std::vector<KfOperand>& opd, const Geometry& g,
+               const uint8_t* from, uint8_t* out) {
+    if (d.k >= opd.size() || d.from >= opd.size() || !from || !out) return false;
+    const KfOperand& a = opd[d.from];
+    const KfOperand& s = opd[d.k];
+    long long group = 0;
+    if (a.dtype != RAD_I8 || a.shape.size() != 2 || s.dtype != RAD_F32 || s.shape.size() != 2 ||
+        !g.get_i("group", &group))
+        return false;
+    return kf_a_sum_from_codes((const int8_t*)from, a.shape[0], a.shape[1], group,
+                               rad_host::i8_steps_dtype(g.get_s("dtype")), (float*)out,
+                               s.shape[0], s.shape[1]);
+}
+
+bool kf_a_sum_from_codes(const int8_t* a, int64_t m, int64_t k, int64_t group, bool steps,
+                         float* a_sum, int64_t n_groups, int64_t mpad) {
+    if (!a || !a_sum || m < 0 || group <= 0 || n_groups * group != k || mpad < m) return false;
+    for (int64_t gi = 0; gi < n_groups; ++gi)
+        for (int64_t r = 0; r < m; ++r) {
+            int64_t sum = 0;
+            for (int64_t c = gi * group; c < (gi + 1) * group; ++c)
+                sum += a[r * k + (steps ? rad_host::i8_step_pos(c) : c)];
+            a_sum[gi * mpad + r] = (float)sum;
+        }
+    return true;
 }
 
 void kf_reduce(const float* v, int64_t n, uint64_t seed, double* sumsq, int64_t* nonfinite,
@@ -629,7 +685,7 @@ void kf_draw(const std::vector<KfOperand>& opd, size_t k, int64_t M, int64_t voc
              * comparison would measure the condition number, not the kernel. */
             const int64_t ch = d.fill_chunk > 0 ? d.fill_chunk : 1;
             const int64_t heads = d.shape.size() >= 3 ? d.shape[1] : 1;
-            const int64_t rows = (heads * ch) != 0 ? n / (heads * ch) : n;
+            const int64_t rows = (ch <= n && heads > 0 && heads <= n / ch) ? n / (heads * ch) : 0;
             for (int64_t t = 0; t < rows; ++t)
                 for (int64_t h = 0; h < heads; ++h)
                     for (int64_t j = 0; j < ch; ++j) {
@@ -670,6 +726,11 @@ void kf_draw(const std::vector<KfOperand>& opd, size_t k, int64_t M, int64_t voc
         }
     }
     rad_narrow(tmp.data(), d.dtype, n, out->data());
+    /* The cache's codes are drawn as codes; each row's last four bytes are then its scales. */
+    if (d.fill == KF_FILL_KV_SCALES && !d.shape.empty() && rad_dtype_bytes(d.dtype, 1) == 1) {
+        const int64_t w = d.shape.back();
+        rad_fill_kv_scales(out->data(), n / w, w, seed);
+    }
 }
 
 uint64_t kf_weight_seed(const KfOperand& d, size_t k) {
@@ -678,7 +739,7 @@ uint64_t kf_weight_seed(const KfOperand& d, size_t k) {
     return rad_splitmix(s);
 }
 
-KfOperand kf_table_entry(const KfOperand& d) {
+static KfOperand kf_table_entry(const KfOperand& d) {
     KfOperand one = d;
     one.role = RAD_OPD_WEIGHT;
     if (!d.shape.empty()) one.shape.assign(d.shape.begin() + 1, d.shape.end());
@@ -797,6 +858,17 @@ void draw_plane(const RadEncoding& e, const RadEncPlane& p, int64_t rows, int64_
     const bool minifloat = p.dtype == RAD_FP4E2M1 || p.dtype == RAD_FP6E2M3 ||
                            p.dtype == RAD_FP6E3M2;
     if (ints || minifloat) {
+        if (!std::strcmp(p.role, "trellis.mad") && p.dtype == RAD_U32 && rows * cols >= 2) {
+            /* tcq_code=mad constants (A, B): odd 24-bit multiplier and 32-bit offset so the
+             * derived trellis table covers the full [-126, 126] range. */
+            for (int64_t r = 0; r < rows; ++r)
+                for (int64_t j = 0; j < cols; ++j) {
+                    uint32_t v = (uint32_t)rad_splitmix(s);
+                    if (r == 0 && j == 0) v |= 1u;
+                    std::memcpy(out + r * rb + j * 4, &v, 4);
+                }
+            return;
+        }
         /* Every bit pattern is a value, so draw uniformly over patterns, except codebook codes
          * (kept inside the codebook) and wide integers (capped at 12 bits so a reference's sums
          * stay exact in f32). The sub-byte floats have no infinity or NaN, so their patterns are
@@ -805,13 +877,17 @@ void draw_plane(const RadEncoding& e, const RadEncPlane& p, int64_t rows, int64_
         uint64_t range = bits >= 16 ? 1u << 12 : 1ull << bits;
         const int64_t entries = codes ? codebook_entries(e) : 0;
         if (entries > 0 && (uint64_t)entries < range) range = (uint64_t)entries;
+        /* IQR trellis and grid tables forbid int8_t(-128) (kernelcommon/rad_iqr_layout.h). */
+        const bool sym_i8 = p.dtype == RAD_I8 &&
+                            (!std::strcmp(p.role, "trellis") || !std::strcmp(p.role, "grid"));
         for (int64_t r = 0; r < rows; ++r)
             for (int64_t j = 0; j < cols; ++j) {
                 uint32_t c = (uint32_t)(rad_splitmix(s) % range);
                 if (pb || minifloat) { rad_store_bits(out + r * rb, bits, j, c); continue; }
                 const bool neg = (p.dtype == RAD_I8 || p.dtype == RAD_I16 || p.dtype == RAD_I32);
-                const float v = neg ? (float)((int64_t)c - (int64_t)(range / 2)) : (float)c;
-                rad_store_f32(out + r * rb, p.dtype, j, v);
+                int64_t iv = neg ? (int64_t)c - (int64_t)(range / 2) : (int64_t)c;
+                if (sym_i8 && iv < -127) iv = -127;
+                rad_store_f32(out + r * rb, p.dtype, j, (float)iv);
             }
         return;
     }
@@ -843,6 +919,7 @@ void draw_plane(const RadEncoding& e, const RadEncPlane& p, int64_t rows, int64_
 
 void kf_draw_planes(const KfOperand& d, uint64_t seed, std::vector<std::vector<uint8_t>>* out) {
     out->assign(d.sel.size(), {});
+    int trellis_idx = -1, mad_idx = -1;
     for (size_t k = 0; k < d.sel.size(); ++k) {
         const RadEncPlane& p = d.enc.plane[d.sel[k]];
         const int64_t rows = d.sel_rows[k], cols = d.sel_cols[k];
@@ -851,6 +928,31 @@ void kf_draw_planes(const KfOperand& d, uint64_t seed, std::vector<std::vector<u
         b.assign((size_t)(rows * rb), 0);
         uint64_t ps = seed ^ (0xA24BAED4963EE407ull * (uint64_t)(d.sel[k] + 1));
         draw_plane(d.enc, p, rows, cols, rb, rad_splitmix(ps), b.data());
+        if (!std::strcmp(p.role, "trellis")) trellis_idx = (int)k;
+        else if (!std::strcmp(p.role, "trellis.mad")) mad_idx = (int)k;
+    }
+    /* tcq_code=mad stores the trellis value table beside the two constants (A, B) that generate
+     * it, and IQR layout validation (kernelcommon/rad_iqr_layout.h) refuses any pair where
+     * trellis[st] != mad_value(st, A, B). Derive trellis from the drawn trellis.mad constants so
+     * synthetic fixtures pass layout validation and agree with the in-kernel MAD decode. */
+    if (trellis_idx >= 0 && mad_idx >= 0) {
+        const RadEncPlane& tp = d.enc.plane[d.sel[(size_t)trellis_idx]];
+        const RadEncPlane& mp = d.enc.plane[d.sel[(size_t)mad_idx]];
+        const int64_t n_st = d.sel_rows[(size_t)trellis_idx] * d.sel_cols[(size_t)trellis_idx];
+        const int64_t n_ab = d.sel_rows[(size_t)mad_idx] * d.sel_cols[(size_t)mad_idx];
+        if (tp.dtype == RAD_I8 && mp.dtype == RAD_U32 && n_ab >= 2 &&
+            (*out)[(size_t)mad_idx].size() >= 8 &&
+            (*out)[(size_t)trellis_idx].size() >= (size_t)n_st) {
+            uint32_t ab[2];
+            std::memcpy(ab, (*out)[(size_t)mad_idx].data(), 8);
+            int8_t* t = reinterpret_cast<int8_t*>((*out)[(size_t)trellis_idx].data());
+            for (int64_t st = 0; st < n_st; ++st) {
+                const uint32_t h =
+                    (((uint32_t)st & 0xFFFFFFu) * (ab[0] & 0xFFFFFFu) + ab[1]) & 0x3F3F3F3Fu;
+                t[st] = (int8_t)((int)((h & 0xFFu) + ((h >> 8) & 0xFFu) + ((h >> 16) & 0xFFu) +
+                                       (h >> 24)) - 126);
+            }
+        }
     }
 }
 

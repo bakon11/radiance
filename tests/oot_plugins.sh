@@ -19,8 +19,8 @@
 #      replay proves the installed tools serve from the out-of-tree home, so three cheap ops that
 #      every host library implements (a norm, the fp8 activation quantiser, a gated activation)
 #      are enough;
-#   5. with HIP_COMPILER given, the device libraries the tree built (libr4d, and exl3r4d and
-#      plugin/exl3i on a gfx1201 build) are built out of tree too, for HIP_TARGETS and at the
+#   5. with HIP_COMPILER given, the device libraries the tree built (libr4d, libr3d, libhalo)
+#      are built out of tree too, for HIP_TARGETS and at the
 #      tree's RAD_HIP_VOPD_REPEATABLE (VOPD_REPEATABLE, default OFF; on LLVM 24 it decides whether
 #      VOPD pairs, so it changes the code), and compile to the tree's device code. A replay of a
 #      device library needs a card, and this test must not touch one a server is using; the same
@@ -38,7 +38,9 @@ CCXX=""
 # code compiled at other flags.
 [ -n "$BT" ] && CCXX="$CCXX -DCMAKE_BUILD_TYPE=$BT"
 GEN=${CMAKE_GENERATOR:-Ninja}
-J=${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc 2>/dev/null || echo 4)}
+# Not plain nproc: GNU nproc honours OMP_NUM_THREADS and OMP_THREAD_LIMIT, which the test's own
+# environment sets (4, RAD_TEST_OMP_ENV), and that would build every library four jobs wide.
+J=${CMAKE_BUILD_PARALLEL_LEVEL:-$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc 2>/dev/null || echo 4)}
 
 rm -rf "$W"
 mkdir -p "$W/b" "$W/logs"
@@ -62,15 +64,15 @@ dirs="libref libquant"
 [ -d "$S/libavx" ] && [ -f "$B/radiance_home/kernels/libavx.so" ] && dirs="$dirs libavx"
 # The device libraries: built out of tree only with the tree's HIP compiler, and left out of every
 # comparison below without it. Each declares the family it serves, so a tree built for one family
-# produces one of them: libr3d returns without a target when RAD_GPU_TARGETS holds no gfx11, exl3r4d
-# and plugin/exl3i without a gfx1201, and the checks below compare the two builds of the same list,
-# not a fixed list.
+# produces one of them: libr3d returns without a target when RAD_GPU_TARGETS holds no gfx11,
+# libcdna without gfx908, and the checks below compare the two builds of the same list, not a fixed
+# list.
 # A device library by name; dir_of gives its directory under the source and build trees.
 dir_of() {
-  case "$1" in exl3r4d) echo exl3/kernels/exl3r4d ;; exl3i) echo plugin/exl3i ;; *) echo "$1" ;; esac
+  echo "$1"
 }
 devlibs=""
-for d in libr4d libr3d exl3r4d exl3i; do
+for d in libr4d libr3d libr2d libhalo libcdna libv20 libgeneric; do
   [ -f "$S/$(dir_of $d)/CMakeLists.txt" ] && [ -f "$B/radiance_home/kernels/$d.so" ] && devlibs="$devlibs $d"
 done
 devdirs=""
@@ -84,10 +86,6 @@ in_tree_home() {   # in_tree_home NAME -- the tree's build made plugin NAME, of 
 }
 
 small=""
-# radiance-exl3's host plugins (exl3/): the reference kernels and the quantiser.
-for d in exl3/kernels/exl3ref exl3/quantizers/exl3; do
-  [ -f "$S/$d/CMakeLists.txt" ] && dirs="$dirs $d"
-done
 for d in "$S"/arch/*/ "$S"/plugin/*/; do
   [ -f "$d/CMakeLists.txt" ] || continue
   # A plugin under plugin/ that the tree's build does not make (a source drop, built by hand) is
@@ -139,26 +137,30 @@ for d in $dirs; do
 done
 
 # OOT_JOBS of the small ones at a time (default half the build's width, at most 16: a plugin's
-# compile holds about half a GiB), two compile jobs each; installed one after another, in order.
+# compile holds about half a GiB), two compile jobs each. A rolling pool: the next starts as soon as
+# any finishes, so one slow plugin does not idle the others' slots. Each build leaves a .done
+# marker (and a .built one if it succeeded); POSIX sh has no `wait -n`, so the pool counts markers.
+# They are installed one after another, in order, once all are built.
 PJ=${OOT_JOBS:-$((J / 2))}
 [ "$PJ" -gt 16 ] && PJ=16
 [ "$PJ" -lt 1 ] && PJ=1
 # shellcheck disable=SC2086
 set -- $small
 say "building $# architectures and bundled plugins against the installed package, $PJ at a time"
-while [ $# -gt 0 ]; do
-  batch=""; nb=0
-  while [ $# -gt 0 ] && [ "$nb" -lt "$PJ" ]; do
-    batch="$batch $1"; nb=$((nb + 1))
-    ( build_one "$1" 2 && : > "$W/logs/$(basename "$1").built" ) &
-    shift
-  done
-  wait
-  for d in $batch; do
-    [ -f "$W/logs/$(basename "$d").built" ] ||
-      fail "$d did not build out of tree (logs: $W/logs/$(basename "$d").*.log)"
-    install_one "$d"
-  done
+done_count() { ls "$W/logs" | grep -c '\.done$' || true; }
+started=0
+for d in "$@"; do
+  while [ $((started - $(done_count))) -ge "$PJ" ]; do sleep 1; done
+  n=$(basename "$d")
+  # The trap marks it done however it ends: run's fail exits the subshell.
+  ( trap ': > "$W/logs/$n.done"' EXIT; build_one "$d" 2 && : > "$W/logs/$n.built" ) &
+  started=$((started + 1))
+done
+wait
+for d in "$@"; do
+  [ -f "$W/logs/$(basename "$d").built" ] ||
+    fail "$d did not build out of tree (logs: $W/logs/$(basename "$d").*.log)"
+  install_one "$d"
 done
 
 for d in $devdirs; do
@@ -291,19 +293,27 @@ if [ -n "$HIPC" ]; then
   for lib in $devlibs; do
     td="$B/$(dir_of $lib)/CMakeFiles/$lib.dir"
     od="$W/b/$lib/CMakeFiles/$lib.dir"
-    [ "$(ls "$td"/*.hip.o | wc -l)" = "$(ls "$od"/*.hip.o | wc -l)" ] ||
+    [ "$(find "$td" -name '*.hip.o' | wc -l)" = "$(find "$od" -name '*.hip.o' | wc -l)" ] ||
       fail "$lib compiles a different set of HIP sources out of tree"
     n=0
-    for o in "$td"/*.hip.o; do
+    for o in $(find "$td" -name '*.hip.o' | sort); do
+      rel="${o#$td/}"
       f=$(basename "$o")
-      [ -f "$od/$f" ] || fail "$lib's $f has no out-of-tree twin"
+      # In the tree, a source outside the library's own directory (libr3d's
+      # ../libhalo/halo_ar_entry.hip) makes an object under "__/", CMake's "..". Out of tree the
+      # library is a project of its own, and CMake names that object by the source's absolute path.
+      tw="$od/$rel"
+      case $rel in
+        __/*) [ -f "$tw" ] || tw=$(find "$od" -path "*/${rel#__/}" | head -n 1) ;;
+      esac
+      [ -n "$tw" ] && [ -f "$tw" ] || fail "$lib's $rel has no out-of-tree twin"
       if ! fatbin "$o"; then
-        if fatbin "$od/$f"; then fail "$lib's $f has device code out of tree only"; fi
+        if fatbin "$tw"; then fail "$lib's $rel has device code out of tree only"; fi
         continue
       fi
       for t in $("$L/clang-offload-bundler" --type=o --input="$W/co/fb" --list | grep -v '^host-'); do
-        [ "$(code "$o" "$t")" = "$(code "$od/$f" "$t")" ] ||
-          fail "$lib's $f compiles to different device code for $t out of tree"
+        [ "$(code "$o" "$t")" = "$(code "$tw" "$t")" ] ||
+          fail "$lib's $rel compiles to different device code for $t out of tree"
         n=$((n + 1))
       done
     done

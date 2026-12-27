@@ -1,16 +1,13 @@
 #include "sink.h"
+#include "rad_internal.h"
 
 #include <algorithm>
-#include <chrono>
 #include <thread>
 
 namespace rad {
 namespace server {
 
-static int64_t now_ns() {
-    using namespace std::chrono;
-    return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
-}
+static int64_t now_ns() { return (int64_t)rad_mono_ns(); }
 
 int64_t sink_now_ns() { return now_ns(); }
 
@@ -86,6 +83,12 @@ bool Sink::push(int32_t token, const TokenLogprobs* lp, int64_t now) {
     const int64_t t_now = (now >= 0 ? now : now_ns()) - t_start_ns_;
     if (h == 0) t_first_.store(t_now, std::memory_order_release);
     t_last_.store(t_now, std::memory_order_release);
+    /* After t_last_, so a reader that sees the preemption also sees the token that bounds it. */
+    if (preempt_owed_ > 0) {
+        n_preempt_.store(n_preempt_.load(std::memory_order_relaxed) + preempt_owed_,
+                         std::memory_order_release);
+        preempt_owed_ = 0;
+    }
 
     /* A wake only while the consumer is asleep (asleep_): at hundreds of streams a wake per
      * token per stream, for consumers already awake draining, is a syscall each on the
@@ -116,6 +119,11 @@ void Sink::fail(int rad_status, const char* why) {
 }
 
 void Sink::set_prompt_stats(int32_t n_prompt, int32_t n_cached) {
+    /* The first placement wins. A request preempted after it re-places its prompt on recompute,
+     * often with a different prefix hit, and prompt_ms times the first prefill only: taking the
+     * recompute's counts paired one prefill's tokens with another's time (82,727 tokens "in"
+     * 3.6 s, 22.7k tok/s). */
+    if (n_prompt_.load(std::memory_order_relaxed) > 0) return;
     n_prompt_.store(n_prompt, std::memory_order_release);
     n_cached_.store(n_cached, std::memory_order_release);
 }
@@ -130,6 +138,16 @@ void Sink::set_prompt_progress(int32_t processed, int32_t total, int32_t cached)
 void Sink::mark_admitted() {
     if (t_admit_.load(std::memory_order_relaxed) < 0)
         t_admit_.store(now_ns() - t_start_ns_, std::memory_order_release);
+    if (t_preempt_ >= 0) {
+        preempt_owed_ += now_ns() - t_start_ns_ - t_preempt_;
+        t_preempt_ = -1;
+    }
+}
+
+/* A preemption before the first token is prompt time, which prompt_ms already covers. */
+void Sink::mark_preempted() {
+    if (head_.load(std::memory_order_relaxed) == 0 || t_preempt_ >= 0) return;
+    t_preempt_ = now_ns() - t_start_ns_;
 }
 
 /* One producer, so a load and a store suffice. */
@@ -168,6 +186,18 @@ bool Sink::wait(int timeout_ms) {
     cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), ready);
     asleep_.store(false, std::memory_order_relaxed);
     return ready();
+}
+
+bool Sink::wait_done(int timeout_ms) {
+    auto finished = [&] {
+        return finish_.load(std::memory_order_acquire) != (int)Finish::None;
+    };
+    if (finished()) return true;
+    std::unique_lock<std::mutex> lk(m_);
+    asleep_.store(true, std::memory_order_seq_cst);
+    cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), finished);
+    asleep_.store(false, std::memory_order_relaxed);
+    return finished();
 }
 
 void Sink::request_cancel() {

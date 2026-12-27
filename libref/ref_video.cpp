@@ -81,19 +81,10 @@ bool split_tiles_axis(int64_t len, int64_t tile, int64_t overlap, std::vector<in
 
 }  /* namespace */
 
-/* ------------------------------------------------------------------ patch_unfold */
-/* A video latent's patch rows unfolded to voxel rows and denormalised. x [F Hp Wp, C pt ph pw]
- * holds patch (f, i, j), frame-major then row-major, its column (c, a, b, d) at
- * c pt ph pw + a ph pw + b pw + d; y [(F pt) (Hp ph) (Wp pw), C] holds voxel (t, yy, xx)
- * row-major:
- *
- *   y[(t, yy, xx), c] = f32(f32(x[(t / pt, yy / ph, xx / pw), (c, t % pt, yy % ph, xx % pw)]
- *                               * mul[c]) + add[c])
- *
- * `geom` is (F, Hp, Wp), the request's latent grid in patches. `mul` and `add` are C values each,
- * kept in f32 (the reference denormalises f32 latents with an f32 deviation and mean). y holds at
- * least the voxels' rows; rows past them are not written. */
-int ref_patch_unfold(const RadArgs* a, RadStream) {
+/* ------------------------------------------------------------------ patch_unfold / patch_fold */
+/* Shared setup and transform between patch rows [F Hp Wp, C pt ph pw] and voxel rows
+ * [(F pt) (Hp ph) (Wp pw), C] with per-channel affine `mul[c] * v + add[c]`. */
+static int patch_transform(const RadArgs* a, bool fold) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *geom = &a->t[1], *y = &a->t[2];
     const int64_t C = p_int(a, "C", 0), pt = p_int(a, "pt", 0);
@@ -104,48 +95,29 @@ int ref_patch_unfold(const RadArgs* a, RadStream) {
         return RAD_E_SHAPE;
     const int64_t F = ldi(geom, 0), Hp = ldi(geom, 1), Wp = ldi(geom, 2);
     if (F <= 0 || Hp <= 0 || Wp <= 0) return RAD_E_SHAPE;
-    const int64_t Hv = Hp * ph, Wv = Wp * pw, K = C * pt * ph * pw, rows = F * pt * Hv * Wv;
-    if (rows_of(y, C) < rows || rows_of(x, K) < F * Hp * Wp) return RAD_E_SHAPE;
-    REF_PAR_FOR(rows * C)
-    for (int64_t r = 0; r < rows; ++r) {
-        const int64_t t = r / (Hv * Wv), yy = (r / Wv) % Hv, xx = r % Wv;
-        const int64_t patch = ((t / pt) * Hp + yy / ph) * Wp + xx / pw;
-        const int64_t sub = ((t % pt) * ph + yy % ph) * pw + xx % pw;
-        const int64_t xb = rowoff(x, patch, K), xs = laststride(x);
-        const int64_t yb = rowoff(y, r, C), ys = laststride(y);
-        for (int64_t c = 0; c < C; ++c)
-            stt(y, yb + c * ys,
-                ldt(x, xb + (c * pt * ph * pw + sub) * xs) * mul[(size_t)c] + add[(size_t)c]);
+    const int64_t vol = pt * ph * pw, Hv = Hp * ph, Wv = Wp * pw, K = C * vol;
+    const int64_t npatch = F * Hp * Wp, nvox = F * pt * Hv * Wv;
+    if (fold ? (rows_of(y, K) < npatch || rows_of(x, C) < nvox)
+             : (rows_of(y, C) < nvox || rows_of(x, K) < npatch))
+        return RAD_E_SHAPE;
+    const int64_t xs = laststride(x), ys = laststride(y);
+    if (!fold) {
+        REF_PAR_FOR(nvox * C)
+        for (int64_t r = 0; r < nvox; ++r) {
+            const int64_t t = r / (Hv * Wv), yy = (r / Wv) % Hv, xx = r % Wv;
+            const int64_t patch = ((t / pt) * Hp + yy / ph) * Wp + xx / pw;
+            const int64_t sub = ((t % pt) * ph + yy % ph) * pw + xx % pw;
+            const int64_t xb = rowoff(x, patch, K), yb = rowoff(y, r, C);
+            for (int64_t c = 0; c < C; ++c)
+                stt(y, yb + c * ys,
+                    ldt(x, xb + (c * vol + sub) * xs) * mul[(size_t)c] + add[(size_t)c]);
+        }
+        return RAD_OK;
     }
-    return RAD_OK;
-}
-
-/* ------------------------------------------------------------------ patch_fold */
-/* patch_unfold's inverse, normalising instead of denormalising: voxel rows
- * x [(F pt) (Hp ph) (Wp pw), C] folded into patch rows y [F Hp Wp, C pt ph pw], column
- * (c, a, b, d) of patch (f, i, j) at c pt ph pw + a ph pw + b pw + d:
- *
- *   y[(f, i, j), (c, a, b, d)] = f32(f32(x[(f pt + a, i ph + b, j pw + d), c] * mul[c]) + add[c])
- *
- * `geom` is (F, Hp, Wp); `mul` and `add` are C values each, kept in f32. y holds at least the
- * patches' rows; rows past them are not written. */
-int ref_patch_fold(const RadArgs* a, RadStream) {
-    if (!have(a, 3)) return RAD_E_INVAL;
-    const RadTensor *x = &a->t[0], *geom = &a->t[1], *y = &a->t[2];
-    const int64_t C = p_int(a, "C", 0), pt = p_int(a, "pt", 0);
-    const int64_t ph = p_int(a, "ph", 0), pw = p_int(a, "pw", 0);
-    std::vector<float> mul, add;
-    if (C <= 0 || pt <= 0 || ph <= 0 || pw <= 0 || parse_f32_list(p_str(a, "mul", ""), &mul) != C ||
-        parse_f32_list(p_str(a, "add", ""), &add) != C || numel(geom) < 3)
-        return RAD_E_SHAPE;
-    const int64_t F = ldi(geom, 0), Hp = ldi(geom, 1), Wp = ldi(geom, 2);
-    if (F <= 0 || Hp <= 0 || Wp <= 0) return RAD_E_SHAPE;
-    const int64_t vol = pt * ph * pw, Hv = Hp * ph, Wv = Wp * pw, K = C * vol, rows = F * Hp * Wp;
-    if (rows_of(y, K) < rows || rows_of(x, C) < F * pt * Hv * Wv) return RAD_E_SHAPE;
-    REF_PAR_FOR(rows * K)
-    for (int64_t r = 0; r < rows; ++r) {
+    REF_PAR_FOR(npatch * K)
+    for (int64_t r = 0; r < npatch; ++r) {
         const int64_t f = r / (Hp * Wp), i = (r / Wp) % Hp, j = r % Wp;
-        const int64_t yb = rowoff(y, r, K), ys = laststride(y), xs = laststride(x);
+        const int64_t yb = rowoff(y, r, K);
         for (int64_t sub = 0; sub < vol; ++sub) {
             const int64_t ta = sub / (ph * pw), tb = (sub / pw) % ph, td = sub % pw;
             const int64_t vox = ((f * pt + ta) * Hv + i * ph + tb) * Wv + j * pw + td;
@@ -157,6 +129,9 @@ int ref_patch_fold(const RadArgs* a, RadStream) {
     }
     return RAD_OK;
 }
+
+int ref_patch_unfold(const RadArgs* a, RadStream) { return patch_transform(a, false); }
+int ref_patch_fold(const RadArgs* a, RadStream)   { return patch_transform(a, true); }
 
 /* ------------------------------------------------------------------ grid_pos3 */
 /* A video decoder's rotary positions over consecutive tiles: row m is token k = m % period of its
@@ -544,6 +519,64 @@ int ref_group_norm(const RadArgs* a, RadStream) {
             }
             if (act) v = v / (1.0f + ref_exp(-v));
             stt(y, yb + c * ys, v);
+        }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ seg_groupnorm */
+/* One group over the whole segment: a clip-wide GroupNorm whose statistics leave the masked rows
+ * out, which is what an alignment head's norm does over a clip padded to whole rows. For every
+ * cu_seqlens segment (rows cu[s], cu[s+1)) and every row of it whose `mask` is not zero, the mean
+ * and biased variance of every channel of every kept row, in f64 in row-major order (two passes);
+ * then v = (x - mean) rstd w[c] + b[c] as group_norm's, rounded once into y. A masked row's output
+ * is zero, and a segment with no kept row leaves its rows zero. y may be x. */
+int ref_seg_groupnorm(const RadArgs* a, RadStream) {
+    if (a->n_t < 6 || !have(a, 3) || !t_in(a, 3) || !t_in(a, 5)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *w = &a->t[1], *b = &a->t[2], *cu = &a->t[3];
+    const RadTensor *mask = t_in(a, 4), *y = &a->t[5];
+    const int64_t n = p_int(a, "n", 0);
+    const float eps = p_f32(a, "eps", 1e-5f);
+    if (n <= 0 || numel(w) < n || numel(b) < n) return RAD_E_SHAPE;
+    const int64_t S = numel(cu) - 1;
+    if (S <= 0) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(y, n);
+    if (rows <= 0 || rows_of(x, n) < rows) return RAD_E_SHAPE;
+    const int64_t xs = laststride(x), ys = laststride(y);
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t r0 = cu_at(cu, s), r1 = cu_at(cu, s + 1);
+        if (r1 < r0 || r1 > rows) return RAD_E_SHAPE;
+        int64_t kept = 0;
+        for (int64_t r = r0; r < r1; ++r)
+            if (!mask || ld_int(mask->dtype, mask->data, offlin(mask, r)) != 0) ++kept;
+        double mu = 0.0, q = 0.0;
+        if (kept > 0) {
+            const double cnt = (double)kept * (double)n;
+            double sum = 0.0;
+            for (int64_t r = r0; r < r1; ++r) {
+                if (mask && ld_int(mask->dtype, mask->data, offlin(mask, r)) == 0) continue;
+                const int64_t xb = rowoff(x, r, n);
+                for (int64_t c = 0; c < n; ++c) sum += (double)ldt(x, xb + c * xs);
+            }
+            mu = sum / cnt;
+            for (int64_t r = r0; r < r1; ++r) {
+                if (mask && ld_int(mask->dtype, mask->data, offlin(mask, r)) == 0) continue;
+                const int64_t xb = rowoff(x, r, n);
+                for (int64_t c = 0; c < n; ++c) {
+                    const double d = (double)ldt(x, xb + c * xs) - mu;
+                    q += d * d;
+                }
+            }
+        }
+        const float mn = (float)mu, rs = kept > 0 ? 1.0f / std::sqrt((float)(q / (double)kept / (double)n) + eps) : 0.0f;
+        for (int64_t r = r0; r < r1; ++r) {
+            const int64_t xb = rowoff(x, r, n), yb = rowoff(y, r, n);
+            const bool on = !mask || ld_int(mask->dtype, mask->data, offlin(mask, r)) != 0;
+            for (int64_t c = 0; c < n; ++c) {
+                float v = 0.0f;
+                if (on && kept > 0) v = (ldt(x, xb + c * xs) - mn) * rs * ldt(w, c) + ldt(b, c);
+                stt(y, yb + c * ys, v);
+            }
         }
     }
     return RAD_OK;

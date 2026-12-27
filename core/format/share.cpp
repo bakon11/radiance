@@ -39,7 +39,27 @@ int weight_share(const WeightInfo& w, const RadEncoding& enc, uint32_t rank, con
     struct VRect { int64_t r0, r1, c0, c1; };
     std::vector<VRect> view;
     const bool span  = w.shard_hi > 0 || w.n_part_spans > 0;
-    if (whole) {
+    if (whole && !w.row_order.empty()) {
+        /* rad_weight_row_order: the entry's rows (a vector's elements) in the declared order, one
+         * rectangle a run of consecutive rows. Multi-plane block-quantized matrices (e.g. i8 +
+         * row-wise scales) use enc_plane_rect below on every plane. */
+        const bool vec = rank == 1;
+        const int64_t n = vec ? VC : VR;
+        if ((vec && !single) || (int64_t)w.row_order.size() > n || (vec && VR != 1))
+            return refuse(fmt("a row order of %zu rows over an entry of %lld rows%s",
+                              w.row_order.size(), (long long)n,
+                              (vec && !single) ? " on a multi-plane vector" : ""));
+        for (size_t i = 0; i < w.row_order.size();) {
+            const int64_t r0 = w.row_order[i];
+            size_t j = i + 1;
+            while (j < w.row_order.size() && w.row_order[j] == r0 + (int64_t)(j - i)) ++j;
+            const int64_t r1 = r0 + (int64_t)(j - i);
+            if (r0 < 0 || r1 > n) return refuse("a row order names a row outside the entry");
+            if (vec) view.push_back({ 0, 1, r0, r1 });
+            else     view.push_back({ r0, r1, 0, VC });
+            i = j;
+        }
+    } else if (whole) {
         view.push_back({ 0, VR, 0, VC });
     } else {
         /* A sharded weight must be a matrix; anything else is refused rather than guessing which

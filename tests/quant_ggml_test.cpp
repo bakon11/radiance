@@ -10,7 +10,6 @@
  * The error bounds carry margin and catch a wrong plane layout, which decodes to noise.
  */
 #include "quant_fixture.h"
-#include "format/ggml_planes.h"
 #include "lq_ggml_port.h"
 
 #include <cstdint>
@@ -134,34 +133,6 @@ TEST(ggml_writes_each_type_as_its_affine_planes) {
         CHECK_EQ(enc_name(e), std::string(t.enc));
         CHECK_EQ(q->row_block(o.data(), o.n(), &qw), (int64_t)1);
     }
-}
-
-/* The core cannot call libquant, so a GGUF is read through its own copy of the encodings
- * (core/format/ggml_planes.h); this holds every type of the copy to the quantiser's. */
-TEST(the_reader_names_the_planes_the_quantiser_writes) {
-    NEED_LIBQUANT();
-    const RadQuantizerInfo* q = quantizer("ggml");
-    REQUIRE(q != nullptr);
-    for (const ggml_planes::Type& t : ggml_planes::kTypes) {
-        Opts o;
-        o.s("type", gguf_dtype(t.ggml)->name);
-        const RadQuantWeight qw = weight_of("w", 4, 512, nullptr);
-        RadEncoding written, read;
-        REQUIRE_EQ(q->encoding(o.data(), o.n(), &qw, &written), RAD_OK);
-        REQUIRE(ggml_plane_encoding(t.ggml, &read));
-        CHECK_EQ(enc_name(read), enc_name(written));
-        CHECK(rad_enc_equal(&read, &written));
-    }
-}
-
-/* The core's two IQ2_XXS table copies hold the same bytes libquant's hold. */
-TEST(the_reader_holds_the_iq2_xxs_tables_the_quantiser_holds) {
-    NEED_LIBQUANT();
-    CHECK_EQ(std::memcmp(ggml_planes::kSignsIq2xs, lq::ggml::ksigns_iq2xs,
-                         sizeof lq::ggml::ksigns_iq2xs), 0);
-    CHECK_EQ(std::memcmp(ggml_planes::kIq2xxsGrid, lq::ggml::iq2xxs_grid,
-                         sizeof lq::ggml::iq2xxs_grid),
-            0);
 }
 
 TEST(every_type_decodes_within_its_bound) {
@@ -331,6 +302,59 @@ TEST(the_shared_planes_hold_llama_cpps_tables) {
     std::memcpy(&k3, x3.planes[5].data(), 4);
     CHECK_EQ(k2, 0.125f);
     CHECK_EQ(k3, 0.25f);
+}
+
+TEST(an_exact_negative_zero_keeps_its_sign) {
+    NEED_LIBQUANT();
+    /* An FP4 release is about 12 % exact zeros, half of them -0 (DeepSeek-V4.1-Flash-1214's
+     * experts). The sign grids have no zero level, so a zero decodes to +-grid_min*scale, and
+     * llama.cpp's `x >= 0` gave every one +grid_min: a constant offset in each row, which drove
+     * that model's residual along all-ones into junk tokens. The port reads the sign bit, so -0
+     * and +0 cancel. iq2_s and iq3_s store every sign: each zero decodes on its own side. The
+     * parity types flip the least important value of an odd group of eight, a zero where the
+     * group has one, so there only the mean is pinned (`x >= 0` leaves it at about +0.34 of the
+     * zeros' mean |q|: the first zero of half the groups goes negative, the rest stay positive). */
+    const int64_t R = 16, C = 512;
+    static const float kMag[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
+    uint64_t z = 0x1214;
+    const auto pick = [&](int n) {   /* splitmix64, as quant_fixture.h's draw */
+        z += 0x9E3779B97F4A7C15ull;
+        uint64_t x = z;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+        return (int)((x ^ (x >> 31)) % (uint64_t)n);
+    };
+    std::vector<float> w((size_t)(R * C));
+    for (int64_t g = 0; g < R * C / 32; ++g) {   /* e2m1 codes times an e8m0 scale a group of 32 */
+        const float scale = std::ldexp(1.0f, -6 - pick(4));
+        for (int i = 0; i < 32; ++i) {
+            const int c = pick(16);
+            const float m = kMag[c & 7] * scale;
+            w[(size_t)(g * 32 + i)] = (c & 8) ? -m : m;   /* code 8 is -0 */
+        }
+    }
+    const std::vector<float> imp = importance(C, 0x1215);
+    for (const char* t : { "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s" }) {
+        Quantised q = quantise_ggml(t, R, C, w, imp.data());
+        REQUIRE_EQ(q.status, RAD_OK);
+        const std::vector<float> d = decode(q, R, C);
+        REQUIRE_EQ(d.size(), w.size());
+        double sum = 0, sum_abs = 0;
+        int n = 0, neg = 0, other_side = 0;
+        for (size_t i = 0; i < w.size(); ++i) {
+            if (w[i] != 0.0f) continue;
+            ++n;
+            neg += std::signbit(w[i]);
+            sum += d[i];
+            sum_abs += std::fabs(d[i]);
+            if (std::signbit(w[i]) ? d[i] > 0 : d[i] < 0) ++other_side;
+        }
+        std::fprintf(stderr, "    %-8s %d zeros (%d -0): mean q %+.4f of mean |q| %.4f, %d decode "
+                     "on the other side\n", t, n, neg, sum / n, sum_abs / n, other_side);
+        REQUIRE(n > 700 && neg > n / 3 && neg < 2 * n / 3);
+        CHECK(std::fabs(sum) < 0.12 * sum_abs);
+        if (!std::strcmp(t, "iq2_s") || !std::strcmp(t, "iq3_s")) CHECK_EQ(other_side, 0);
+    }
 }
 
 TEST(a_weight_the_type_cannot_tile_is_declined) {

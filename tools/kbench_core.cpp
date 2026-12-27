@@ -11,9 +11,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
-#include <elf.h>
 #include <fcntl.h>
+#if defined(__linux__)
+#include <elf.h>
 #include <link.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -117,6 +119,13 @@ const std::vector<TolRow> g_tol = {
      * exp() over the vocabulary, which a different order moves in the last bits. */
     { "sample_logprobs", "*",     1e-5 },
     { "sample_",      "*",        1e-6 },
+    /* Hyper-connection read: two chained GEMMs (W_up @ silu(W_down @ N / hc)) feeding sigmoid
+     * gates over HN = hc * n. A 1-ULP bf16 rounding difference in N (deferred-scale form S) or in
+     * unrounded E4M3 mixing weights vs a bf16-decoded recording amplifies through the two products
+     * and nonlinearities to ~3-5% rel_l2 on synthetic unit-variance draws, while a real bug lands
+     * near 1.0. */
+    { "hc_read",       "bf16",    5e-2 },
+    { "hc_write_read", "bf16",    5e-2 },
     /* Collectives. */
     { "all_reduce",   "f32",      1e-6 },
     { "all_reduce",   "*",        4e-3 },
@@ -134,14 +143,16 @@ const std::vector<TolRow> g_tol = {
  * wrong values or with the wrong rotation lands near 1. */
 struct OpdTol { const char* op; const char* operand; double rel_l2; };
 const OpdTol g_opd_tol[] = {
-    { "hc_read", "q",  3e-2 },
-    { "hc_read", "rq", 3e-2 },
+    { "hc_read", "q",  6e-2 },
+    { "hc_read", "rq", 6e-2 },
+    { "hc_write_read", "q",  6e-2 },
+    { "hc_write_read", "rq", 6e-2 },
 };
 
 }  /* namespace */
 
 
-const char* activation_dtype(const Geometry& g) {
+static const char* activation_dtype(const Geometry& g) {
     for (const char* k : { "dtype", "q_dtype", "kv_dtype" })
         if (const char* v = g.get_s(k)) return v;
     return nullptr;
@@ -253,16 +264,29 @@ constexpr double kTieNormTol = 1e-3;
 
 }  /* namespace */
 
+int64_t defined_extent(const std::string& op, const Geometry& g, const char* operand) {
+    if (!operand) return -1;
+    if (op == "group_norm" && std::strcmp(operand, "stats") == 0) {
+        long long groups = 0;
+        g.get_i("groups", &groups);
+        return groups > 0 ? 2 * groups : -1;
+    }
+    return -1;
+}
+
 OpdVerdict judge_operand(const KfOperand& rec, const Digest& mine, uint64_t pos_seed, double tol,
-                         bool exact, const TieView* tie) {
+                         bool exact, const TieView* tie, int64_t defined) {
     OpdVerdict v;
     v.index = is_index_dtype(rec.dtype);
+    v.partial = defined >= 0 && defined < rec.ref_n;
     std::vector<int64_t> pos;
-    if (v.index) kf_sample_positions(pos_seed, rec.ref_n, &pos);
+    if (v.index || v.partial) kf_sample_positions(pos_seed, rec.ref_n, &pos);
 
     double num = 0, den = 0;
     const size_t ns = std::min(mine.sample.size(), rec.sample.size());
     for (size_t i = 0; i < ns; ++i) {
+        if (v.partial && !(i < pos.size() && pos[i] < defined)) continue;
+        ++v.judged;
         const float a = mine.sample[i], b = rec.sample[i];
         const bool fa = std::isfinite(a), fb = std::isfinite(b);
         if (fa != fb) { ++v.nonfinite_gap; continue; }
@@ -286,6 +310,12 @@ OpdVerdict judge_operand(const KfOperand& rec, const Digest& mine, uint64_t pos_
     }
     if (mine.sample.size() != rec.sample.size()) v.nonfinite_gap += 1;
     v.sample_rel = den > 0 ? std::sqrt(num / den) : (num > 0 ? 1.0 : 0.0);
+    if (v.partial) {
+        /* The norm, the sketch and the non-finite count cover the scratch too. */
+        v.rel = v.sample_rel;
+        v.bad = !(v.rel >= 0 && v.rel <= (exact ? 0.0 : tol)) || v.nonfinite_gap != 0;
+        return v;
+    }
     v.norm_rel = rec.ref_sumsq > 0
                      ? std::fabs(std::sqrt(mine.sumsq) - std::sqrt(rec.ref_sumsq)) /
                            std::sqrt(rec.ref_sumsq)
@@ -782,7 +812,7 @@ uint64_t hash_combine(uint64_t h, uint64_t v) {
     return hash64(&v, sizeof v, h ^ 0x9E3779B97F4A7C15ull);
 }
 
-uint64_t hash_str(uint64_t h, const std::string& s) {
+static uint64_t hash_str(uint64_t h, const std::string& s) {
     return hash_combine(hash64(s.data(), s.size(), h), s.size());
 }
 
@@ -802,6 +832,15 @@ uint64_t fingerprint(const void* p, size_t n) {
 
 namespace {
 
+std::string real_path(const std::string& p) {
+    char buf[4096];
+    if (::realpath(p.c_str(), buf)) return buf;
+    return p;
+}
+
+struct Loaded { std::string path, build_id; };
+
+#if defined(__linux__)
 /* The NT_GNU_BUILD_ID descriptor of one loaded object, from its PT_NOTE segments in memory. */
 std::string build_id_in(const dl_phdr_info* info) {
     for (int i = 0; i < info->dlpi_phnum; ++i) {
@@ -828,14 +867,6 @@ std::string build_id_in(const dl_phdr_info* info) {
     return std::string();
 }
 
-std::string real_path(const std::string& p) {
-    char buf[4096];
-    if (::realpath(p.c_str(), buf)) return buf;
-    return p;
-}
-
-struct Loaded { std::string path, build_id; };
-
 std::vector<Loaded> loaded_objects() {
     std::vector<Loaded> v;
     dl_iterate_phdr([](dl_phdr_info* info, size_t, void* data) -> int {
@@ -847,6 +878,12 @@ std::vector<Loaded> loaded_objects() {
     }, &v);
     return v;
 }
+#else
+/* shortcut: Mach-O has no ELF build-id and no PT_NOTE build-id descriptor; no loaded objects are
+ * named, so the kbench reference cache stays off on Darwin until a Mach-O identity is written. */
+std::string build_id_in(const void*) { return std::string(); }
+std::vector<Loaded> loaded_objects() { return {}; }
+#endif
 
 /* The CPU's model name and feature flags: libm resolves FMA or non-FMA implementations of exp, log
  * and pow at load from them, and those differ in the last bit. */
@@ -988,7 +1025,7 @@ bool RefCache::get(uint64_t key, std::vector<Digest>* outs) const {
     size_t o = 0;
     auto take = [&](void* dst, size_t n) {
         if (o + n > body) return false;
-        std::memcpy(dst, b.data() + o, n);
+        if (n > 0) std::memcpy(dst, b.data() + o, n);
         o += n;
         return true;
     };
@@ -1197,24 +1234,41 @@ int write_skeleton(const std::string& src, const std::string& dst, std::string* 
     struct stat st{};
     if (::fstat(in, &st) != 0) { ::close(in); return fail(RAD_E_IO, std::strerror(errno)); }
     const int64_t size = (int64_t)st.st_size;
+    if (size < (int64_t)sizeof h) { ::close(in); return fail(RAD_E_FORMAT, src + ": truncated header"); }
+    {
+        struct stat so{};
+        if (::stat(dst.c_str(), &so) == 0 && so.st_dev == st.st_dev && so.st_ino == st.st_ino) {
+            ::close(in);
+            return fail(RAD_E_INVAL, dst + ": output resolves to source container");
+        }
+    }
 
     /* The header and every table. The blob and anything between tables stay a hole. */
     struct Span { uint64_t off, bytes; };
-    const Span spans[] = {
-        { 0, sizeof h },
-        { h.str_off,   h.str_bytes },
-        { h.meta_off,  h.meta_count * sizeof(RadFileKV) },
-        { h.dir_off,   h.dir_count * sizeof(RadFileEntry) },
-        { h.plane_off, h.plane_count * sizeof(RadFilePlane) },
-        { h.enc_off,   h.enc_count * sizeof(RadEncoding) },
-        { h.vocab_off, h.vocab_bytes },
-        { h.prof_off,  h.prof_count * sizeof(RadFileProfile) },
+    auto checked_span = [&](uint64_t off, uint64_t count, size_t esz, Span* out_sp) -> bool {
+        if (count == 0) { *out_sp = { off, 0 }; return true; }
+        if (off > (uint64_t)size || count > ((uint64_t)size - off) / esz) return false;
+        *out_sp = { off, count * esz };
+        return true;
     };
+    Span spans[9]{};
+    bool ok_spans = true;
+    spans[0] = { 0, sizeof h };
+    spans[1] = { h.str_off, h.str_bytes };
+    ok_spans &= checked_span(h.meta_off,  h.meta_count,  sizeof(RadFileKV),      &spans[2]);
+    ok_spans &= checked_span(h.dir_off,   h.dir_count,   sizeof(RadFileEntry),   &spans[3]);
+    ok_spans &= checked_span(h.plane_off, h.plane_count, sizeof(RadFilePlane),   &spans[4]);
+    ok_spans &= checked_span(h.enc_off,   h.enc_count,   sizeof(RadEncoding),    &spans[5]);
+    spans[6] = { h.vocab_off, h.vocab_bytes };
+    spans[7] = { h.aux_vocab_off, h.aux_vocab_bytes };
+    ok_spans &= checked_span(h.prof_off,  h.prof_count,  sizeof(RadFileProfile), &spans[8]);
     for (const Span& s : spans)
-        if (s.bytes && (s.off > (uint64_t)size || s.bytes > (uint64_t)size - s.off)) {
-            ::close(in);
-            return fail(RAD_E_FORMAT, src + ": a table lies outside the file");
-        }
+        if (s.bytes && (s.off > (uint64_t)size || s.bytes > (uint64_t)size - s.off))
+            ok_spans = false;
+    if (!ok_spans) {
+        ::close(in);
+        return fail(RAD_E_FORMAT, src + ": a table lies outside the file");
+    }
 
     const int out = ::open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (out < 0) { ::close(in); return fail(RAD_E_IO, dst + ": " + std::strerror(errno)); }

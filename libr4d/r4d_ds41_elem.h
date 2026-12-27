@@ -19,8 +19,10 @@ int r4d_rad_ds41_vit_rope2d(const RadArgs* a, RadStream stream);
 int r4d_rad_ds41_pack3x3(const RadArgs* a, RadStream stream);
 int r4d_rad_ds41_span_rows(const RadArgs* a, RadStream stream);
 int r4d_rad_embed_lookup_planes(const RadArgs* a, RadStream stream);
+int r4d_rad_swiglu_clamped(const RadArgs* a, RadStream stream);
 /* The fused chains (one launch each, byte-identical to the chain r4d_fuse.cpp declares). */
 int r4d_rad_rmsnorm_rope_roundtrip(const RadArgs* a, RadStream stream);
+int r4d_rad_rmsnorm_rope_roundtrip_store(const RadArgs* a, RadStream stream);  /* Metal alone (slice 122) */
 int r4d_rad_rope_rows_roundtrip(const RadArgs* a, RadStream stream);
 int r4d_rad_mhc_collapse_rmsnorm(const RadArgs* a, RadStream stream);
 int r4d_rad_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream stream);

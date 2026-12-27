@@ -252,7 +252,8 @@ TEST(architecture_plugins_are_identified_and_deduplicated) {
     const Plugin* a = r.plugin("radtest_arch");
     REQUIRE(a != nullptr);
     CHECK_EQ((int)a->kind, RAD_PLUGIN_ARCH);
-    CHECK_EQ(a->arch_id, "radtest.v1");
+    REQUIRE(!a->arch_claims.empty());
+    CHECK_EQ(a->arch_claims[0].arch_id, "radtest.v1");
     CHECK(a->arch_declare != nullptr);
     CHECK(a->arch_step != nullptr);
     CHECK_EQ(a->n_kernels, 0);     /* it exports no kernel symbols, and that is not an error */
@@ -611,6 +612,37 @@ TEST(bands_carry_the_derived_value_into_every_band) {
     CHECK(b[0].dom[RAD_DOMAIN_DEVICE].geom.get_i("block_size", &bs));
     CHECK_EQ(bs, 16);
     CHECK(!b[1].dom[RAD_DOMAIN_DEVICE]);
+}
+
+/* A boundary from a plugin that wins no band must not cut the bands of the plugin that does. The
+ * cut would move the geometry every band above it resolves at, and that geometry is the tune
+ * key, so a loaded but unreachable plugin would invalidate tuned rows it cannot serve.
+ * radtest_extra's t_gemm_behind (M >= 4097) sits behind radtest_base's unconstrained t_gemm_any
+ * and can never win; its boundary at 4096 must not appear. */
+TEST(bands_ignore_a_plugin_that_wins_no_band) {
+    Registry r;
+    REQUIRE_EQ(r.load_dirs({ kernels_dir(), home() + "/testkernels/extra" },
+                           { "radtest_base", "radtest_extra" }), RAD_OK);
+    REQUIRE(r.plugin("radtest_extra") != nullptr);
+    Geometry base;
+    base.set_i("N", 4096);
+    base.set_i("K", 4096);
+    base.set_s("dtype", "bf16");
+
+    /* The unreachable row is loaded and loses where its own band would start. */
+    Geometry at_bound = base;
+    at_bound.set_i("M", 4096);
+    CHECK_EQ(picked(r.select("t_gemm", at_bound, RAD_DOMAIN_DEVICE)), "t_gemm_any");
+
+    std::vector<Band> b = r.build_bands("t_gemm", "M", 1, 8192, base);
+    REQUIRE_EQ(b.size(), (size_t)3);
+    CHECK_EQ(b[0].hi, 16);
+    CHECK_EQ(b[1].hi, 64);
+    CHECK_EQ(b[2].hi, 8192);
+    CHECK_EQ(picked(b[2].dom[RAD_DOMAIN_DEVICE].row), "t_gemm_any");
+    long long m = 0;
+    CHECK(b[2].dom[RAD_DOMAIN_DEVICE].geom.get_i("M", &m));
+    CHECK_EQ(m, 8192);
 }
 
 /* §7.2: the block size comes from the resolved attention kernel's constraints, not a core
@@ -1051,6 +1083,35 @@ TEST(libr4d_resolves_the_fused_all_reduce_junction_at_two_and_four_ranks) {
     CHECK_EQ(band_names(bands(4)), "4:ar_rmsnorm_quant_i8_4rank_host ");
 }
 
+/* The fused all-reduce + mHC post, collapse and norm resolves at three ranks on the exact wire
+ * only (its host-mailbox twin without peer access): a three-rank ask for the lossy wire has no
+ * row, so its caller keeps the pair. Four ranks keep their own row. */
+TEST(libr4d_resolves_the_fused_mhc_collapse_at_three_ranks_on_the_exact_wire_only) {
+    const std::string so = libr4d();
+    if (so.empty()) return;
+    Registry r;
+    CHECK(r.load_plugin(so, 0) >= 0);
+    auto bands = [&](int world, int wire) {
+        Geometry g;
+        g.set_i("n", 4096);
+        g.set_i("hc", 4);
+        g.set_f("eps", 1e-6);
+        g.set_i("world_size", world);
+        g.set_s("dtype", "bf16");
+        g.set_i("wire", wire);
+        return r.build_bands("ar_mhc_post_collapse_rmsnorm", "M", 1, 32, g);
+    };
+    r.set_device_fact(RAD_FACT_P2P, 1);
+    CHECK_EQ(band_names(bands(3, 0)), "32:ar_mhc_post_collapse_rmsnorm_3rank ");
+    CHECK_EQ(band_names(bands(6, 0)), "32:ar_mhc_post_collapse_rmsnorm_6rank ");
+    for (const Band& b : bands(6, 6)) CHECK(!b.dom[RAD_DOMAIN_DEVICE]);
+    CHECK(band_names(bands(4, 0)).find("3rank") == std::string::npos);
+    CHECK(band_names(bands(4, 0)).find("ar_mhc_post_collapse_rmsnorm_4rank") != std::string::npos);
+    for (const Band& b : bands(3, 6)) CHECK(!b.dom[RAD_DOMAIN_DEVICE]);
+    r.set_device_fact(RAD_FACT_P2P, 0);
+    CHECK_EQ(band_names(bands(3, 0)), "32:ar_mhc_post_collapse_rmsnorm_3rank_host ");
+}
+
 /* The vision tower's attention resolves as rad_block_vit.h declares it: head_dim 72, no
  * `window`. `window` is optional in attn_dense's schema and a constraint on an absent key does
  * not hold, so a row constraining it is unreachable for a caller that omits it. rad-kbench cannot
@@ -1069,6 +1130,49 @@ TEST(libr4d_resolves_the_vision_attention_without_a_window) {
     const std::vector<Band> b = r.build_bands("attn_dense", "M", 1, 16384, g);
     CHECK(!b.empty());
     for (const Band& x : b) CHECK_EQ(picked(x.dom[RAD_DOMAIN_DEVICE].row), "attn_vit_h72_bf16");
+}
+
+/* Inkling's ragged verify passes the band's q_len alongside the actual row count. A prefill-sized
+ * bound sends eight sequences of eight rows to the unsplit decode kernel. */
+TEST(libr4d_keeps_ragged_relative_attention_in_short_bands) {
+    const std::string so = libr4d();
+    if (so.empty()) return;
+    Registry r;
+    CHECK(r.load_plugin(so, 0) >= 0);
+    Geometry g = attn_geom_pinned(16);
+    g.set_i("gqa", 3);
+    g.set_i("n_head", 24);
+    g.set_i("d_rel", 16);
+    g.set_i("extent", 1024);
+    g.set_s("q_dtype", "bf16");
+    for (const char* kv : { "bf16", "i8" }) {
+        g.set_s("kv_dtype", kv);
+        const auto bands = r.build_bands("attn_paged_rel", "q_len", 1, 2048, g);
+        const std::string kvn = std::string(kv) + "kv";
+        CHECK_EQ(band_names(bands),
+                 "8:attn_rel_h128_gqa3_" + kvn + "_short 2048:attn_rel_h128_gqa3_" + kvn + " ");
+        for (const Band& b : bands) {
+            const Resolved& dev = b.dom[RAD_DOMAIN_DEVICE];
+            long long q_len = 0;
+            CHECK(dev.geom.get_i("q_len", &q_len));
+            CHECK_EQ(q_len, b.hi);
+            /* Inkling chains its decode and verify launches; a row missing from rad_kernel_chain
+             * would run them all unchained. */
+            CHECK(dev.row && dev.row->chain);
+        }
+    }
+}
+
+TEST(libr4d_declares_relative_attention_live_prefill_splits) {
+    const std::string so = libr4d();
+    if (so.empty()) return;
+    Registry r;
+    CHECK(r.load_plugin(so, 0) >= 0);
+    const auto* rows = r.rows_for("attn_paged_rel");
+    CHECK(rows && !rows->empty());
+    if (rows)
+        for (const KernelRow* row : *rows)
+            CHECK(row->info->capabilities & RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT);
 }
 
 /* GLM-5.3-Flash's MLA at eight heads a rank: the matrix row ranks above the wave row and serves
@@ -1108,20 +1212,23 @@ TEST(glm_i8_latent_selection_obeys_the_real_plugin_hierarchy) {
         REQUIRE(r.load_plugin(glm_first ? glm : r4d, 0) >= 0);
         REQUIRE(r.load_plugin(glm_first ? r4d : glm, 1) >= 0);
         REQUIRE_EQ(r.check_complete(), RAD_OK); // MLA's schema comes from libr4d, possibly later.
-        bool glm_device = false, i8_reader = false, r4d_device = false;
+        bool glm_device = false, i8_reader = false, i6r_reader = false, r4d_device = false;
         for (const KernelRow& row : r.rows()) {
             if (!row.info || row.info->domain != RAD_DOMAIN_DEVICE) continue;
             glm_device |= row.plugin == "glm";
             i8_reader |= row.plugin == "glm" &&
                          std::string(row.info->name) == "glm_mla_attn_i8kv";
+            i6r_reader |= row.plugin == "glm" &&
+                          std::string(row.info->name) == "glm_mla_attn_i6rkv";
             r4d_device |= row.plugin == "libr4d" &&
                           std::string(row.info->name) == "mla_attn_bf16";
         }
         if (!glm_device) SKIP("glm.so has no selectable device rows (host-only build or code unavailable)");
         if (!r4d_device) SKIP("libr4d.so has no selectable MLA device rows on this build/target");
-        REQUIRE(i8_reader); // A device build with stale/missing MLA registration must fail.
+        REQUIRE(i8_reader);  // A device build with stale/missing MLA registration must fail.
+        REQUIRE(i6r_reader); // The rotated int6 cache's MLA row registers with the same build.
         for (const int heads : { 1, 8, 16, 64 }) {
-            for (const char* kv : { "", "fp8_e4m3", "i8" }) {
+            for (const char* kv : { "", "fp8_e4m3", "i8", "i6r" }) {
                 Geometry g;
                 g.set_i("latent_dim", 512);
                 g.set_i("heads", heads);
@@ -1130,13 +1237,17 @@ TEST(glm_i8_latent_selection_obeys_the_real_plugin_hierarchy) {
                 g.set_f("scale", 0.0625);
                 g.set_s("dtype", "bf16");
                 if (*kv) g.set_s("kv_dtype", kv);
-                const bool i8 = std::string(kv) == "i8";
+                const std::string kvs(kv);
+                const bool i8 = kvs == "i8", i6r = kvs == "i6r";
                 const std::string tile = heads == 64 ? "rows_" : heads == 1 ? "" : "matrix_";
-                const std::string want = i8 && glm_first ? "glm_mla_attn_i8kv"
-                    : "mla_attn_" + tile + (std::string(kv) == "fp8_e4m3" ? "fp8kv" : "bf16");
+                const std::string want =
+                    (i8 || i6r) && glm_first
+                        ? (i8 ? "glm_mla_attn_i8kv" : "glm_mla_attn_i6rkv")
+                        : "mla_attn_" + tile + (kvs == "fp8_e4m3" ? "fp8kv" : "bf16");
                 // Reversed hierarchy intentionally records the current hazard: libr4d's BF16
-                // rows omit kv_dtype and win for i8 too, regardless of glm's row priority.
-                // Those rows reject i8 tensors at launch; this test never launches them.
+                // rows omit kv_dtype and win for i8 and i6r too, regardless of glm's row
+                // priority. Those rows reject the cache's tensors at launch; this test never
+                // launches them.
                 CHECK_EQ(band_names(r.build_bands("mla_attn", "M", 1, 2048, g)),
                          std::string("2048:") + want + " ");
             }
@@ -1148,6 +1259,85 @@ TEST(glm_i8_latent_selection_obeys_the_real_plugin_hierarchy) {
         ff.set_s("dtype", "bf16");
         CHECK_EQ(band_names(r.build_bands("swiglu_clamped_had_quant_i8g", "M", 1, 2048, ff)),
                  std::string("2048:glm_swiglu_clamped_had_quant_i8g "));
+    }
+}
+
+/* The rotated int6 cache's rows, from the real tables: the latent is two 256-wide halves at 6 bits
+ * (abi/rad_kv_i4r.h), so a token's row in one head is 388 bytes, not the latent's 512 -- a shape
+ * hook that said 512 would size a cold call's cache 124 bytes short a token and let the store run
+ * past it. libr4d's shape describes the selected row's cache, and its kv_store row is picked on
+ * kv_dtype i6r; the int4 cache has no device MLA row, so the same hook declines it. */
+TEST(libr4d_describes_the_rotated_int6_rows) {
+    const std::string so = libr4d();
+    if (so.empty()) return;
+    Registry r;
+    CHECK(r.load_plugin(so, 0) >= 0);
+    auto mla = [](const char* kv) {
+        Geometry g;
+        g.set_i("M", 3);
+        g.set_i("latent_dim", 512);
+        g.set_i("heads", 8);
+        g.set_i("blocks", 2);
+        g.set_i("block_size", 4);
+        g.set_f("scale", 0.0625);
+        g.set_s("dtype", "bf16");
+        g.set_s("kv_dtype", kv);
+        return g;
+    };
+    for (const char* kv : { "bf16", "i6r" }) {
+        const Geometry g = mla(kv);
+        const KernelRow* row = r.select_in("libr4d", "mla_attn", g, RAD_DOMAIN_DEVICE);
+        REQUIRE(row != nullptr);
+        REQUIRE(row->info->opd_shape != nullptr);
+        RadOpdDesc cache{};
+        CHECK_EQ(row->info->opd_shape(g.params(), g.n_params(), 1, &cache), RAD_OK);
+        CHECK_EQ(cache.dtype, (uint32_t)(std::string(kv) == "i6r" ? RAD_I6R : RAD_BF16));
+        CHECK_EQ(cache.shape[3], std::string(kv) == "i6r" ? 388LL : 512LL);
+    }
+    {
+        const Geometry g = mla("i4r");
+        const KernelRow* row = r.select_in("libr4d", "mla_attn", g, RAD_DOMAIN_DEVICE);
+        REQUIRE(row != nullptr);
+        REQUIRE(row->info->opd_shape != nullptr);
+        RadOpdDesc cache{};
+        CHECK_EQ(row->info->opd_shape(g.params(), g.n_params(), 1, &cache), RAD_E_UNSUPPORTED);
+    }
+    auto store_geom = [](const char* kv) {
+        Geometry g;
+        g.set_i("M", 3);
+        g.set_i("head_dim", 256);
+        g.set_i("n_head_kv", 1);
+        g.set_i("block_size", 4);
+        g.set_s("kv_dtype", kv);
+        return g;
+    };
+    const auto by_name = [&](const char* name) {
+        for (const KernelRow& x : r.rows())
+            if (x.plugin == "libr4d" && std::string(x.info->name) == name) return &x;
+        return (const KernelRow*)nullptr;
+    };
+    for (const bool streamed : { false, true }) {
+        const Geometry g = store_geom("i6r");
+        const KernelRow* row = r.select_in("libr4d",
+                                           streamed ? "kv_store_streamed" : "kv_store", g,
+                                           RAD_DOMAIN_DEVICE);
+        REQUIRE(row != nullptr);
+        CHECK_EQ(std::string(row->info->name),
+                 std::string(streamed ? "kv_store_streamed_i6r" : "kv_store_i6r"));
+        /* The dtype-less description the tools read is kv_store's, and it must follow the cache. */
+        const KernelRow* shape_row =
+            by_name(streamed ? "kv_store_streamed_fp8" : "kv_store_fp8");
+        REQUIRE(shape_row != nullptr);
+        REQUIRE(shape_row->info->opd_shape != nullptr);
+        RadOpdDesc ring{}, mirror{};
+        CHECK_EQ(shape_row->info->opd_shape(g.params(), g.n_params(), 3, &ring), RAD_OK);
+        CHECK_EQ(ring.dtype, (uint32_t)RAD_I6R);
+        CHECK_EQ(ring.shape[3], 388LL);
+        if (streamed) {
+            CHECK_EQ(shape_row->info->opd_shape(g.params(), g.n_params(), 5, &mirror), RAD_OK);
+            CHECK_EQ(mirror.dtype, (uint32_t)RAD_U8);
+            CHECK_EQ(mirror.shape[1], 4 * 388LL);   /* one block of one head */
+        }
     }
 }
 
@@ -1255,11 +1445,7 @@ const Band* band_at(const std::vector<Band>& b, int64_t v) {
     return nullptr;
 }
 
-/* An empty directory of its own under the test's temporary directory. */
-struct TempDir {
-    std::string path;
-    TempDir() : path(radtest::make_tmp_dir("dir")) {}
-};
+using TempDir = radtest::TempDir;
 }  /* namespace */
 
 /* Bands are resolved at their upper bound, so a row whose constraint on the ranged parameter is not
@@ -1468,6 +1654,51 @@ TEST(a_library_that_declines_the_machine_registers_nothing_and_takes_no_place) {
     CHECK_EQ(r2.load_plugin(decline_dir() + "/radtest_decline.so", 0), 1);
     CHECK(r2.plugins().empty());
     CHECK(r2.load_errors().empty());
+}
+
+/* Regression for 09812fa9: Registry::close() must reset tp_group_, ar_windowed_, options_,
+ * plugins, and rows so a reused Registry starts completely clean. */
+TEST(registry_close_resets_state_for_clean_reuse) {
+    Registry r;
+    r.set_tp_group(42);
+    r.set_ar_windowed(1);
+    CHECK_OK(r.load_dir(kernels_dir(), { "radtest_base" }));
+    REQUIRE(r.plugin("radtest_base") != nullptr);
+    CHECK(!r.rows().empty());
+
+    r.close();
+    CHECK(r.plugins().empty());
+    CHECK(r.rows().empty());
+    CHECK(r.plugin("radtest_base") == nullptr);
+
+    /* Reloading on the closed Registry must succeed cleanly with fresh ordering. */
+    CHECK_OK(r.load_dir(kernels_dir(), { "radtest_over" }));
+    const Plugin* over = r.plugin("radtest_over");
+    REQUIRE(over != nullptr);
+    CHECK_EQ(over->order, 0);
+    CHECK(r.plugin("radtest_base") == nullptr);
+}
+
+TEST(registry_share_preserves_multi_device_code_filter) {
+    Registry base;
+    base.set_device_code_probe([](const Plugin&, int dev, std::string* why) {
+        if (dev == 1) {
+            if (why) *why = "missing gfx1201 on device 1";
+            return false;
+        }
+        return true;
+    });
+    CHECK_OK(base.load_dir(kernels_dir(), { "radtest_base" }));
+    base.set_code_devices({ 0, 1 });
+    REQUIRE(!base.plugins().empty());
+    CHECK(!base.plugin_runs_on_device(0));
+
+    auto shared = base.share();
+    CHECK(!shared->plugin_runs_on_device(0));
+
+    base.close();
+    CHECK_OK(base.load_dir(kernels_dir(), { "radtest_base" }));
+    CHECK(base.plugin_runs_on_device(0));
 }
 
 RAD_TEST_MAIN()

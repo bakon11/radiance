@@ -93,6 +93,9 @@ struct WeightSource {
     RadEncoding enc{};
     uint32_t    rank = 0;
     int64_t     shape[RAD_MAX_RANK] = {0};
+    /* Optional immutable single plane, valid for the duration of declare. */
+    const uint8_t* data = nullptr;
+    uint64_t       bytes = 0;
 };
 using WeightSourceFn = std::function<int(const std::string& name, const Program& prog,
                                          WeightSource* out)>;
@@ -109,6 +112,9 @@ public:
 
     /* The C surface, one method per rad_builder.h entry point. */
     rad_weight  decl_weight  (const char* name, const RadWeightDecl* d);
+    rad_weight  weight_alias (rad_weight base, const char* name, const RadWeightDecl* d,
+                              int64_t row_off);
+    bool        same_bf16_matrix(const char* a, const char* b, int64_t rows, int64_t cols);
     int         weight_encoding(const char* source, RadEncoding* out, int64_t* shape,
                                 uint32_t* rank);
     rad_buf     decl_buffer  (const char* name, const RadBufDecl* d);
@@ -117,7 +123,7 @@ public:
     int64_t     kv_layer_bytes(rad_kvgroup g);
     int         bind_layer_kv(int layer, rad_kvgroup g);
     rad_op      decl_op      (const char* op, const RadParam* p, int n_p,
-                              const rad_weight* w, int n_w);
+                              const rad_weight* w, int n_w, bool optional = false);
     int         op_resolved  (rad_op h) const;
     int         op_declared  (const char* op) const;
     int         decl_name_map(const RadNameMap* m);
@@ -137,9 +143,16 @@ public:
     int         route_table(rad_buf table);
     int         declare_encoder(const RadEncoderDecl* d);
     int         declare_generator(const RadGeneratorDecl* d);
+    int         declare_restoration(const RadRestorationDecl* d);
     int         declare_audio_generator(const RadAudioGenDecl* d);
+    int         audio_kind(int32_t kind);
+    int         audio_voices(const char* const* voices, int32_t n_voices, int32_t voice_free);
     int         declare_video_generator(const RadVideoGenDecl* d);
+    int         video_long(int64_t max_long_chunks, int32_t long_overlap_chunks,
+                           int32_t keyframes_with_refs);
+    int         gen_recommend(int64_t min_steps, int64_t max_steps, double min_cfg, double max_cfg);
     int         declare_shape_generator(const RadShapeGenDecl* d);
+    int         declare_image_filter(const RadImageFilterDecl* d);
     void        note_v       (const char* f, va_list ap);
 
     /* An op's buffer operands (rad_op_reads/rad_op_writes in rad_builder.h), which give the
@@ -152,9 +165,15 @@ public:
     int weight_shard_span(rad_weight w, int64_t lo, int64_t hi);
     int weight_shard_span_parts(rad_weight w, const int64_t* lo, const int64_t* hi,
                                 const int64_t* total, int n);
+    int weight_row_order(rad_weight w, const int32_t* order, int64_t n);
+    int expert_profile(int layer, float* share, int64_t n) const;
+    /* --expert-profile's entries (layer, model-wide expert, share), which rad_expert_profile hands
+     * the plugin. Set before the plugin declares; the caller keeps them alive. Null: none. */
+    void set_expert_profile(const RadFileProfile* p, int64_t n) { profile_ = p; n_profile_ = n; }
     int kv_group_zero(rad_kvgroup g);
     int kv_group_dense_read(rad_kvgroup g);
     int kv_group_replicated(rad_kvgroup g);
+    int kv_group_head_span(rad_kvgroup g, int64_t head_off, int64_t n_head_all);
 
     /* Finalise: weight first/last use, KV group geometry, buffer liveness and packing. Returns
      * RAD_OK, or the first structural error class. Resolution misses are not errors here: an
@@ -174,6 +193,9 @@ public:
      * (a ring, a peer's buffers), and libavx's n-gram gather refuses a process that cannot create
      * an io_uring ring, which must not stop a sandboxed conversion. */
     void set_instances(bool on) { instances_ = on; }
+    /* Synthetic declare tests that supply encodings from recipes without a checkpoint file set
+     * rank == 0 on WeightSource so decl_weight() takes the declared logical shape. Off in serving. */
+    void set_allow_unsized_sources(bool on) { allow_unsized_sources_ = on; }
 
     /* Runtime LoRA (core/lora/): the HF module leaves an adapter may target. Set before the plugin
      * declares, so a fused GEMM over a targeted weight (the gated gate_up fold), which leaves no
@@ -199,6 +221,11 @@ private:
      * `return err(...)` and yield a null handle. */
     uint32_t err(int code, const char* f, ...) __attribute__((format(printf, 3, 4)));
     std::string scoped(const char* name) const;
+    int  check_program_kind(const char* fn, const char* nm, int self, bool dup_ok = false);
+    bool check_buf(const char* fn, const char* nm, rad_buf h, const char* what,
+                   uint32_t dtype, int64_t min_numel);
+    bool check_descending_01(const char* fn, const char* nm, const double* vals, int n,
+                             const char* what);
 
     void resolve_bands(OpInfo& oi);
     void record_tune_request(const Resolved& r);
@@ -216,6 +243,7 @@ private:
     Program prog_;
     const Program* ref_ = nullptr;
     bool instances_ = true;
+    bool allow_unsized_sources_ = false;
 
     std::vector<std::string> errors_;
     int  status_ = RAD_OK;
@@ -254,6 +282,8 @@ private:
     /* The model's answers, cached per source: a routed model declares each expert's codes and
      * scales as two weights over one source, and a checkpoint lookup walks the name map. */
     WeightSourceFn sources_;
+    const RadFileProfile* profile_ = nullptr;
+    int64_t n_profile_ = 0;
     std::unordered_map<std::string, std::pair<int, WeightSource>> source_cache_;
     int lookup_source(const std::string& name, WeightSource* out);
 
@@ -272,5 +302,10 @@ std::string dump_graph_str(const Program& p, const std::vector<std::string>* err
 /* `reg` is the registry the program was selected through (an engine's share), null for the process
  * registry; the dump replays selections against its device facts. */
 std::string dump_graph_json(const Program& p, Registry* reg = nullptr);
+
+/* While `into` is set, every free-form metadata key a rad_meta_get* lookup finds is added to it:
+ * rad-convert names the GGUF keys neither the reader nor the plugin read. One caller at a time;
+ * null stops. */
+void meta_record_reads(std::set<std::string>* into);
 
 }  /* namespace rad */

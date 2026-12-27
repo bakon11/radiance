@@ -108,6 +108,9 @@ public:
         /* Tokens one entry covers (the cache's block size), for the report and the warning when
          * the tier cannot hold a conversation. */
         int64_t block_tokens    = 0;
+        /* True when host_cap_bytes was zeroed specifically because the device has unified memory
+         * and neither --prefix-cache-save nor --handoff-pool-mib requested a host arena. */
+        bool    unified_off     = false;
     };
 
     int  configure(const Config& c);
@@ -252,6 +255,9 @@ public:
      * in slices and yields between them (YieldingMutex), so rows may describe moments a few
      * microseconds apart. */
     std::vector<SessionInfo> sessions(Occupancy* occ = nullptr) const;
+    /* Cheap counts for PrefixCache::expire(keep_last): rows stored, and rows at one root. */
+    int64_t session_count() const;
+    int64_t sessions_at_root(const BlockHash& root) const;
 
     /* ---------------- a release names a session ----------------
      *
@@ -268,6 +274,12 @@ public:
      * served); a release by label means all of them. */
     void find_sessions(const std::string& label, uint64_t id,
                        std::vector<SessionChain>* out) const;
+    /* Distinct session root hashes currently stored, for incremental root-group sweeps. */
+    void session_roots(std::vector<BlockHash>* out) const;
+    /* Calls `f` with every row sharing `root` under the tiers' lock, copying nothing. */
+    void for_each_session_with_root(
+        const BlockHash& root,
+        const std::function<void(uint64_t, const std::vector<BlockHash>&)>& f) const;
     /* How many blocks at the start of `chain` another stored session walks too: the longest
      * common prefix with any row at the same root whose id is not in `except`. Those blocks
      * belong to the other conversation as much as to this one. */
@@ -301,6 +313,9 @@ public:
     int64_t      entry_bytes() const { return cfg_.entry_bytes; }
 
 private:
+    /* save() and load() (prefix_file.cpp) read and rebuild the records and rows directly. */
+    friend class PrefixCache;
+
     /* The host list's order, least valuable first: least recently used, and among entries used
      * at the same moment (a chain is stamped with one clock) the deepest. */
     struct LruKey {
@@ -323,10 +338,15 @@ private:
         int32_t  host_slot = -1;
         bool     pending = false;
         bool     doomed  = false;   /* forget() arrived while pending */
+        bool     reborn  = false;   /* note_used() arrived while pending && doomed */
         bool     queued  = false;   /* in wb_q_: waiting for a copy */
         bool     clean_q = false;   /* in clean_q_: a drop the cache has not been asked about */
         bool     listed  = false;   /* on host_lru_; `it` is valid */
+        uint8_t  wb_fails = 0;      /* consecutive WriteBack failures (capped to avoid spin-storm) */
         std::vector<int32_t> blocks;
+        std::vector<int32_t> reborn_blocks;
+        uint64_t reborn_ns = 0;
+        int64_t  reborn_depth = 0;
         /* ---- the linear half ----
          * Snapshot store slot and token position, for the session view. `ck_slot` is -1 for most
          * records: one block in (interval / block_size) is a checkpoint position. */

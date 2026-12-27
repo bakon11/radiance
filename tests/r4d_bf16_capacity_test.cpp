@@ -6,49 +6,15 @@
 #include "device/device.h"
 #include "plugin/registry.h"
 #include "rad_plugin.h"
-#include <dlfcn.h>
+#include "plugin_loader.h"
+#include "rad_dev_buf.h"
 #include <array>
 #include <climits>
+#include <cmath>
 
 namespace {
-bool device() {
-    RadDeviceProps p{};
-    return rad_dev_props(0, &p) == RAD_OK && !p.is_host_backend && rad_dev_set(0) == RAD_OK;
-}
-struct Library {
-    void* h;
-    Library() {
-        const char* home = std::getenv("RADIANCE_HOME");
-        h = dlopen((std::string(home ? home : "") + "/kernels/libr4d.so").c_str(),
-                   RTLD_NOW | RTLD_LOCAL);
-        if (!h) throw std::runtime_error(dlerror());
-    }
-    ~Library() { dlclose(h); }
-    const RadKernelInfo* row(const char* name) {
-        auto count = (int (*)())dlsym(h, "rad_kernel_count");
-        auto at = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
-        for (int i = 0; i < count(); ++i)
-            if (!std::strcmp(at(i)->name, name)) return at(i);
-        throw std::runtime_error(name);
-    }
-};
-RadTensor tensor(void* p, int64_t rows, int64_t cols) {
-    RadTensor t{};
-    t.data = p;
-    t.dtype = RAD_BF16;
-    t.rank = 2;
-    t.shape[0] = rows;
-    t.shape[1] = cols;
-    t.stride[0] = cols;
-    t.stride[1] = 1;
-    return t;
-}
-RadParam param(const char* k, int v) {
-    RadParam p{};
-    p.key = k;
-    p.kind = RAD_P_INT;
-    p.ival = v;
-    return p;
+inline RadTensor tensor(void* p, int64_t rows, int64_t cols) {
+    return rad_tensor_2d(p, RAD_BF16, rows, cols);
 }
 float av(int64_t r, int j) {
     return (float)((r * (j + 1) + 3 * j) % 29 - 14) / 16;
@@ -57,9 +23,9 @@ float wv(int n, int j) {
     return (float)((n * (j + 2) + j) % 17 - 8) / 8;
 }
 void run(int M, int N, int K, const std::vector<std::array<int, 4>>& configs) {
-    Library lib;
-    RadStream s = nullptr;
-    REQUIRE_EQ(rad_stream_create(&s, 0), RAD_OK);
+    KernelPlugin lib;
+    lib.open_named_or_throw("libr4d", false);
+    RadStreamGuard s;
     const size_t abytes = (size_t)M * K * 2, ybytes = (size_t)M * N * 2;
     void* ap = rad_dev_alloc(abytes + 256, RAD_MEM_DEVICE);
     void* wp = rad_dev_alloc((size_t)N * K * 2, RAD_MEM_DEVICE);
@@ -101,9 +67,9 @@ void run(int M, int N, int K, const std::vector<std::array<int, 4>>& configs) {
                      tensor((uint8_t*)yp + 128, M, N)};
     for (auto c : configs) {
         // c = tiled variant (0 for skinny), split count, row tiles, column waves.
-        const auto* k = lib.row(c[0] ? "gemm_bf16_nt_tiled" : "gemm_bf16_nt_m64");
-        RadParam p[] = {param("sk", c[1]), param("mb", c[2]), param("wv", c[3]),
-                        param("tile", c[0])};
+        const auto* k = lib.row_or_throw(c[0] ? "gemm_bf16_nt_tiled" : "gemm_bf16_nt_m64");
+        RadParam p[] = {RAD_INT("sk", c[1]), RAD_INT("mb", c[2]), RAD_INT("wv", c[3]),
+                        RAD_INT("tile", c[0])};
         RadArgs args{};
         args.t = t;
         args.n_t = 3;
@@ -133,11 +99,10 @@ void run(int M, int N, int K, const std::vector<std::array<int, 4>>& configs) {
     rad_dev_free(ap, RAD_MEM_DEVICE);
     rad_dev_free(wp, RAD_MEM_DEVICE);
     rad_dev_free(yp, RAD_MEM_DEVICE);
-    rad_stream_destroy(s);
 }
 }
 TEST(bf16_capacity_preserves_existing_kernel_selection) {
-    if (!device()) SKIP("requires real device");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     rad::Registry r;
     REQUIRE_EQ(r.load_dir(home() + "/kernels", {"libr4d", "libref"}), RAD_OK);
     // Nomic/Qwen projection widths, a narrow output, and a vision-style K tail. Enlarging
@@ -166,23 +131,24 @@ TEST(bf16_capacity_preserves_existing_kernel_selection) {
     }
 }
 TEST(bf16_capacity_old_boundary_and_ragged_tails) {
-    if (!device()) SKIP("requires real device");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     for (int m : {65536, 65537, 131073})
         run(m, 129, 64, {{0, 1, 1, 1}, {0, 4, 3, 2}, {1, 1, 1, 1}, {2, 4, 1, 1}});
 }
 TEST(bf16_capacity_grid_row_rebase) {
-    if (!device()) SKIP("requires real device");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     run(65535 * 16 + 1, 17, 64, {{0, 1, 1, 1}});
 }
 TEST(bf16_capacity_unsigned_activation_offset_rebase) {
-    if (!device()) SKIP("requires real device");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     // >2^32 BF16 elements (~8 GiB). Host staging stays bounded at 8 MiB.
     run(65539, 129, 65536, {{0, 4, 1, 1}, {1, 4, 1, 1}, {2, 1, 1, 1}});
 }
 TEST(bf16_capacity_preserves_chained_decode_dependencies) {
-    if (!device()) SKIP("requires real device");
-    Library lib;
-    const auto* k = lib.row("gemm_bf16_nt_m64");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
+    KernelPlugin lib;
+    lib.open_named_or_throw("libr4d", false);
+    const auto* k = lib.row_or_throw("gemm_bf16_nt_m64");
     constexpr int m = 17, n = 64;
     std::vector<uint16_t> x(m * n), w(n * n, 0), got(m * n);
     for (int i = 0; i < m * n; ++i)
@@ -194,11 +160,10 @@ TEST(bf16_capacity_preserves_chained_decode_dependencies) {
     void* yp = rad_dev_alloc(x.size() * 2, RAD_MEM_DEVICE);
     void* zp = rad_dev_alloc(x.size() * 2, RAD_MEM_DEVICE);
     REQUIRE(xp && wp && yp && zp);
-    RadStream stream = nullptr;
-    REQUIRE_EQ(rad_stream_create(&stream, 0), RAD_OK);
+    RadStreamGuard stream;
     REQUIRE_EQ(rad_memcpy_async(xp, x.data(), x.size() * 2, stream), RAD_OK);
     REQUIRE_EQ(rad_memcpy_async(wp, w.data(), w.size() * 2, stream), RAD_OK);
-    RadParam p[] = {param("chain", 1), param("mb", 1), param("sk", 4), param("wv", 1)};
+    RadParam p[] = {RAD_INT("chain", 1), RAD_INT("mb", 1), RAD_INT("sk", 4), RAD_INT("wv", 1)};
     RadTensor first[] = {tensor(xp, m, n), tensor(wp, n, n), tensor(yp, m, n)};
     RadTensor second[] = {tensor(yp, m, n), tensor(wp, n, n), tensor(zp, m, n)};
     RadArgs a{};
@@ -221,27 +186,101 @@ TEST(bf16_capacity_preserves_chained_decode_dependencies) {
         CHECK_EQ(got[i], rad_f32_to_bf16(4 * rad_bf16_to_f32(x[i])));
     for (void* v : {xp, wp, yp, zp})
         rad_dev_free(v, RAD_MEM_DEVICE);
-    rad_stream_destroy(stream);
 }
 TEST(bf16_capacity_invalid_and_multilaunch_chain_fail_before_issue) {
-    if (!device()) SKIP("requires real device");
-    Library lib;
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
+    KernelPlugin lib;
+    lib.open_named_or_throw("libr4d", false);
     RadTensor t[] = {tensor((void*)0x1000, 65539, 65536), tensor((void*)0x2000, 129, 65536),
                      tensor((void*)0x3000, 65539, 129)};
-    RadParam p[] = {param("chain", 1), param("mb", 1), param("sk", 1), param("wv", 1)};
+    RadParam p[] = {RAD_INT("chain", 1), RAD_INT("mb", 1), RAD_INT("sk", 1), RAD_INT("wv", 1)};
     RadArgs a{};
     a.t = t;
     a.n_t = 3;
     a.p = p;
     a.n_p = 4;
-    CHECK_EQ(lib.row("gemm_bf16_nt_m64")->launch(&a, nullptr), RAD_E_UNSUPPORTED);
+    CHECK_EQ(lib.row_or_throw("gemm_bf16_nt_m64")->launch(&a, nullptr), RAD_E_UNSUPPORTED);
     p[0].ival = 0;
     t[0].shape[0] = t[2].shape[0] = (int64_t)INT_MAX + 1;
-    CHECK_EQ(lib.row("gemm_bf16_nt_m64")->launch(&a, nullptr), RAD_E_SHAPE);
-    CHECK_EQ(lib.row("gemm_bf16_nt_tiled")->launch(&a, nullptr), RAD_E_SHAPE);
+    CHECK_EQ(lib.row_or_throw("gemm_bf16_nt_m64")->launch(&a, nullptr), RAD_E_SHAPE);
+    CHECK_EQ(lib.row_or_throw("gemm_bf16_nt_tiled")->launch(&a, nullptr), RAD_E_SHAPE);
     t[0] = tensor((void*)0x1000, 65, 65536);
     t[2] = tensor((void*)0x3000, 65, 65536);
-    CHECK_EQ(lib.row("gemm_bf16_nt_m64")->launch(&a, nullptr), RAD_E_SHAPE); // W span exceeds u32
-    CHECK_EQ(lib.row("gemm_bf16_nt_tiled")->launch(&a, nullptr), RAD_E_SHAPE);
+    CHECK_EQ(lib.row_or_throw("gemm_bf16_nt_m64")->launch(&a, nullptr), RAD_E_SHAPE); // W span exceeds u32
+    CHECK_EQ(lib.row_or_throw("gemm_bf16_nt_tiled")->launch(&a, nullptr), RAD_E_SHAPE);
+}
+/* DeepSeek V4.1 issues its index key projection over the rows that hold work, so the launch's row
+ * count follows the step. A row's bytes must not follow it: at every band (m16 to 16 rows, m64 to
+ * 64, tiled above) the rows are held to the tiled row's launch over the whole matrix, at dense
+ * inputs whose sums round. The shapes are that projection (128 x 512 over 12K rows) and the
+ * ratio-1 compressor's (512 x 5120). The last launch names another split count and must differ:
+ * equal bytes above are then the kernels' order, not sums that happen to be exact. */
+TEST(bf16_gemm_rows_keep_their_bytes_at_every_row_count_and_in_every_band) {
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
+    KernelPlugin lib;
+    lib.open_named_or_throw("libr4d", false);
+    RadStreamGuard s;
+    struct Shape { int M, N, K; };
+    for (const Shape sh : {Shape{12296, 128, 512}, Shape{2100, 512, 5120}}) {
+        const int M = sh.M, N = sh.N, K = sh.K;
+        std::vector<uint16_t> a((size_t)M * K), w((size_t)N * K);
+        uint32_t seed = 0x9e3779b9u ^ (uint32_t)(N * 131 + K);
+        const auto val = [&seed] {
+            seed = seed * 1664525u + 1013904223u;
+            const uint32_t r = seed >> 8;
+            const float v = std::ldexp(1.0f + (float)(r & 0xffff) / 65536.0f, (int)((r >> 16) % 10) - 6);
+            return rad_f32_to_bf16((r >> 23) & 1 ? -v : v);
+        };
+        for (auto& v : a) v = val();
+        for (auto& v : w) v = val();
+        void* ap = rad_dev_alloc(a.size() * 2, RAD_MEM_DEVICE);
+        void* wp = rad_dev_alloc(w.size() * 2, RAD_MEM_DEVICE);
+        void* yp = rad_dev_alloc((size_t)M * N * 2, RAD_MEM_DEVICE);
+        REQUIRE(ap && wp && yp);
+        REQUIRE_EQ(rad_memcpy_async(ap, a.data(), a.size() * 2, s), RAD_OK);
+        REQUIRE_EQ(rad_memcpy_async(wp, w.data(), w.size() * 2, s), RAD_OK);
+        REQUIRE_EQ(rad_stream_sync(s), RAD_OK);
+        std::vector<uint16_t> ref((size_t)M * N), got(ref.size());
+        const std::vector<uint16_t> poison(ref.size(), 0x7fc1);
+        /* One launch of `row` over the first m rows into a poisoned plane; `sk` 0 is the row's own split. */
+        const auto launch = [&](const char* row, int m, int sk, std::vector<uint16_t>& out) {
+            RadTensor t[] = {tensor(ap, m, K), tensor(wp, N, K), tensor(yp, m, N)};
+            RadParam p[] = {RAD_INT("sk", sk)};
+            RadArgs args{};
+            args.t = t;
+            args.n_t = 3;
+            args.p = p;
+            args.n_p = 1;
+            if (rad_memcpy_async(yp, poison.data(), (size_t)m * N * 2, s) != RAD_OK) return false;
+            if (lib.row_or_throw(row)->launch(&args, s) != RAD_OK) return false;
+            if (rad_memcpy_async(out.data(), yp, (size_t)m * N * 2, s) != RAD_OK) return false;
+            return rad_stream_sync(s) == RAD_OK;
+        };
+        const auto differing = [&](int m) {
+            size_t bad = 0;
+            for (size_t i = 0; i < (size_t)m * N; ++i) bad += got[i] != ref[i];
+            return bad;
+        };
+        REQUIRE(launch("gemm_bf16_nt_tiled", M, 0, ref));
+        CHECK(ref != poison);
+        for (const int m : {1, 2, 3, 15, 16, 17, 33, 64, 65, 129, 1537}) {
+            const char* row = m <= 16   ? "gemm_bf16_nt_m16"
+                              : m <= 64 ? "gemm_bf16_nt_m64"
+                                        : "gemm_bf16_nt_tiled";
+            REQUIRE(launch(row, m, 0, got));
+            const size_t bad = differing(m);
+            fprintf(stderr, "    %s M=%d of %d N=%d K=%d differing=%zu/%zu\n", row, m, M, N, K, bad,
+                    (size_t)m * N);
+            CHECK_EQ(bad, (size_t)0);
+        }
+        REQUIRE(launch("gemm_bf16_nt_m64", 64, 1, got));
+        const size_t moved = differing(64);
+        fprintf(stderr, "    gemm_bf16_nt_m64 M=64 N=%d K=%d sk=1 differing=%zu/%zu\n", N, K, moved,
+                (size_t)64 * N);
+        CHECK(moved > 0);
+        rad_dev_free(ap, RAD_MEM_DEVICE);
+        rad_dev_free(wp, RAD_MEM_DEVICE);
+        rad_dev_free(yp, RAD_MEM_DEVICE);
+    }
 }
 RAD_TEST_MAIN()

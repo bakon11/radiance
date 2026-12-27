@@ -3,6 +3,8 @@
 
 /* Lifted headers: only this file, chatfmt.cpp and chatparse.cpp include them (see chat.h). */
 #include "llama/common/chat.h"
+/* autoparser::generation_params, the input of a direct template render. */
+#include "llama/common/chat-auto-parser.h"
 /* For jinja::enable_debug (RADIANCE_DEBUG_JINJA). */
 #include "llama/common/jinja/runtime.h"
 #include "shim/log.h"
@@ -12,16 +14,75 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 
 namespace rad {
 
 using ojson = Json;
+
+/* The 1214 contract's spellings, as bytes rather than literals: the image marker's vertical bar
+ * is U+FF5C, which the model API this repo is developed against rejects in message text. */
+static const std::string& img_marker() {
+    static const std::string s = "<\xEF\xBD\x9C" "deepseek_image" "\xEF\xBD\x9C>";
+    return s;
+}
+/* The server's own picture marker (`RAD_MEDIA_MARKER`, core/server/iface.h); the media path
+ * splits the prompt on it, so a 1214 render is handed over in its spelling. */
+static const std::string& media_marker() {
+    static const std::string s = "<__media__>";
+    return s;
+}
+/* «IMG»: how the sanitized reference copies spell the marker, and so how a template derived from
+ * them does. A template carrying it is loaded with the real bytes. */
+static const std::string& img_marker_alias() {
+    static const std::string s = "\xC2\xAB" "IMG" "\xC2\xBB";
+    return s;
+}
+
+/* Whether a template is 1214's: it works on content blocks, writes the numeric reasoning effort,
+ * and names the spaced DSML call block. */
+static bool is_v41_1214(const std::string& src) {
+    return src.find("content_blocks") != std::string::npos &&
+           src.find("Reasoning Effort: ") != std::string::npos &&
+           src.find("<\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C" " calls>") != std::string::npos;
+}
+
+/* Our jinja has no `**` unpacking. 1214's render_tools merges one dynamic key into a tool's
+ * schema with it, so that loop is rewritten to collect pairs and hand them to dict() -- the one
+ * supported way to build a mapping from computed keys. Keyed on the template's only `**`; a
+ * template without one is returned as it came. */
+static std::string adapt_v41_template(std::string src) {
+    if (src.find("**{") == std::string::npos) return src;
+    static const struct { const char* from; const char* to; } kRewrites[] = {
+        { "namespace(d={})", "namespace(d={}, p=[])" },
+        { "{%- for k, v in fn.items() if k != \"namespace\" -%}"
+          "{%- set schema.d = dict(schema.d, **{k: v}) -%}{%- endfor -%}",
+          "{%- for k, v in fn.items() -%}{%- if k != \"namespace\" -%}"
+          "{%- set schema.p = schema.p + [[k, v]] -%}{%- endif -%}{%- endfor -%}"
+          "{%- set schema.d = dict(schema.p) -%}" },
+    };
+    for (const auto& r : kRewrites) {
+        const size_t at = src.find(r.from);
+        if (at == std::string::npos) continue;
+        src.replace(at, std::strlen(r.from), r.to);
+    }
+    if (src.find("**{") != std::string::npos)
+        RAD_WARN("chat: the template still carries a `**` this engine's jinja cannot parse");
+    return src;
+}
 
 struct ChatTemplate::Impl {
     common_chat_templates_ptr tmpls;
     ChatCaps                  caps;
     std::string               src;
     bool                      add_bos = false, add_eos = false;
+    /* A 1214-contract template, rendered through the raw message JSON (see apply()). */
+    bool                      v41 = false;
+    /* The vocabulary's control and user-defined token spellings (UNKNOWN included): what a render
+     * may place as a control token. Filled by load_from_vocab; empty on a bare load(). */
+    std::vector<std::string>  ctrl;
+    /* The template compiled for the contract render, which needs the source itself. */
+    std::unique_ptr<common_chat_template> tpl;
 };
 
 /* The template's own words: the lifted autoparser wraps whatever the render threw in a sentence
@@ -69,20 +130,47 @@ int ChatTemplate::load(const std::string& jinja_source, const std::string& bos,
         RAD_WARN("chat: the model declares no chat template; falling back to ChatML. "
                  "If the model was not trained on ChatML its replies will be subtly wrong.");
     }
-    const std::string src = fallback ? std::string(chatml_source()) : jinja_source;
+    std::string src = fallback ? std::string(chatml_source()) : jinja_source;
+
+    /* The sanitized reference copies spell the picture marker «IMG» so the model API this repo is
+     * developed against can carry them. A template built from them is loaded with the marker's
+     * real bytes, so the prompt is the model's own and nothing has to be rewritten afterwards. */
+    if (const size_t al = img_marker_alias().size(); src.find(img_marker_alias()) != std::string::npos) {
+        std::string fixed;
+        fixed.reserve(src.size());
+        for (size_t p = 0;;) {
+            const size_t at = src.find(img_marker_alias(), p);
+            if (at == std::string::npos) {
+                fixed.append(src, p, std::string::npos);
+                break;
+            }
+            fixed.append(src, p, at - p);
+            fixed += img_marker();
+            p = at + al;
+        }
+        src = std::move(fixed);
+    }
 
     try {
         /* model = nullptr: what would be read off a llama_model is passed in as overrides
-         * (vendor/shim/llama.h). */
+         * (vendor/shim/llama.h). A second compile of the same source is for the 1214 contract
+         * render, which hands the template the message JSON itself (direct_apply). */
+        const bool v41 = is_v41_1214(src);
+        if (v41) {
+            src = adapt_v41_template(std::move(src));
+            impl_->tpl = std::make_unique<common_chat_template>(src, bos, eos);
+        }
         impl_->tmpls = common_chat_templates_init(nullptr, src, bos, eos);
     } catch (const std::exception& e) {
         RAD_ERR("chat: template did not compile: %s", e.what());
         impl_->tmpls.reset();
+        impl_->tpl.reset();
         return RAD_E_FORMAT;
     }
     if (!impl_->tmpls) return RAD_E_FORMAT;
 
-    impl_->src = src;
+    impl_->v41 = impl_->tpl != nullptr;
+    impl_->src = std::move(src);
     impl_->add_bos = add_bos;
     impl_->add_eos = add_eos;
 
@@ -119,10 +207,10 @@ int ChatTemplate::load(const std::string& jinja_source, const std::string& bos,
         impl_->tmpls.reset();
         return RAD_E_FORMAT;
     }
-    RAD_INFO("chat: template loaded (%zu bytes)%s; tools=%d tool_calls=%d system=%d thinking=%d",
-             src.size(), fallback ? " [ChatML fallback]" : "",
+    RAD_INFO("chat: template loaded (%zu bytes)%s; tools=%d tool_calls=%d system=%d thinking=%d%s",
+             impl_->src.size(), fallback ? " [ChatML fallback]" : "",
              (int)impl_->caps.tools, (int)impl_->caps.tool_calls,
-             (int)impl_->caps.system_role, (int)thinking);
+             (int)impl_->caps.system_role, (int)thinking, impl_->v41 ? " [1214 contract]" : "");
     return RAD_OK;
 }
 
@@ -131,6 +219,14 @@ int ChatTemplate::load_from_vocab(const Vocab& v) {
      * literal spelling. */
     const std::string bos = v.bos() >= 0 ? v.text(v.bos()) : std::string();
     const std::string eos = v.eos() >= 0 ? v.text(v.eos()) : std::string();
+    /* The spellings a render may carry as control tokens: the vocabulary's control type, the
+     * user-defined added tokens (1214's turn markers are typed that way), and UNKNOWN. */
+    impl_->ctrl.clear();
+    for (int32_t id = 0; id < v.n_tokens(); ++id) {
+        const uint8_t t = v.type(id);
+        if (t == RAD_TT_CONTROL || t == RAD_TT_USER_DEFINED || t == RAD_TT_UNKNOWN)
+            impl_->ctrl.push_back(v.text(id));
+    }
     return load(v.chat_template(), bos, eos, v.add_bos(), v.add_eos());
 }
 
@@ -398,42 +494,760 @@ static std::string bad_arguments(const ojson& messages) {
  * block of its own (an empty side none) and the marker gets `<header>MARKER<|end_message|>`, whose
  * <|content_image|> the processor's run supplies (llama.cpp's inkling_split_media, the same cut).
  * The marker's spelling is the server's RAD_MEDIA_MARKER. Returns whether anything moved. */
-static bool split_inkling_media(std::string* prompt) {
+static bool split_inkling_media(std::string* prompt,
+                                std::vector<std::pair<size_t, size_t>>* spans = nullptr) {
     static const std::string kText = "<|content_text|>", kEnd = "<|end_message|>",
                              kHead = "<|message_", kMarker = "<__media__>";
+    /* Normalize spans to sorted, disjoint, non-empty intervals so binary search is exact and
+     * O(log |spans|). */
+    if (spans && !spans->empty()) {
+        std::sort(spans->begin(), spans->end());
+        size_t w = 0;
+        for (const auto& s : *spans) {
+            if (s.first >= s.second) continue;
+            if (w > 0 && s.first <= (*spans)[w - 1].second)
+                (*spans)[w - 1].second = std::max((*spans)[w - 1].second, s.second);
+            else
+                (*spans)[w++] = s;
+        }
+        spans->resize(w);
+    }
+    /* Returns pointer to a span overlapping [off, off + len), or nullptr if none. */
+    auto overlapping_span = [&](size_t off, size_t len) -> const std::pair<size_t, size_t>* {
+        if (!spans || spans->empty() || len == 0) return nullptr;
+        const size_t end = off + len;
+        auto it = std::lower_bound(
+            spans->begin(), spans->end(), end,
+            [](const std::pair<size_t, size_t>& s, size_t v) { return s.first < v; });
+        if (it != spans->begin()) {
+            --it;
+            if (it->second > off) return &*it;
+        }
+        return nullptr;
+    };
+    auto find_outside = [&](const std::string& needle, size_t from) -> size_t {
+        size_t cur = from;
+        for (;;) {
+            const size_t p = prompt->find(needle, cur);
+            if (p == std::string::npos) return std::string::npos;
+            const auto* hit = overlapping_span(p, needle.size());
+            if (!hit) return p;
+            cur = std::max(p + 1, hit->second);
+        }
+    };
+    auto rfind_outside = [&](const std::string& needle, size_t from) -> size_t {
+        size_t cur = from;
+        for (;;) {
+            const size_t p = prompt->rfind(needle, cur);
+            if (p == std::string::npos) return std::string::npos;
+            const auto* hit = overlapping_span(p, needle.size());
+            if (!hit) return p;
+            const size_t next = std::min(p, hit->first);
+            if (next == 0) return std::string::npos;
+            cur = next - 1;
+        }
+    };
     bool moved = false;
     size_t pos = 0;
     for (;;) {
         const size_t m = prompt->find(kMarker, pos);
         if (m == std::string::npos) break;
-        const size_t t = prompt->rfind(kText, m);
-        const size_t e = prompt->find(kEnd, m);
-        const size_t h = t == std::string::npos ? t : prompt->rfind(kHead, t);
-        const size_t prev_end = prompt->rfind(kEnd, m);
-        /* Only a marker inside one text block: its header, its text opener, no close between. */
+        const size_t t = rfind_outside(kText, m);
+        const size_t e = find_outside(kEnd, m + kMarker.size());
+        const size_t h = t == std::string::npos ? t : rfind_outside(kHead, t);
+        const size_t prev_end = rfind_outside(kEnd, m);
+        /* Only a marker inside one text block: its template header, its text opener, no close
+         * between. Delimiters inside caller-supplied input_spans are ignored so user text cannot
+         * forge a block boundary and drop trailing spans. */
         if (t == std::string::npos || e == std::string::npos || h == std::string::npos ||
-            (prev_end != std::string::npos && prev_end > h) ||
-            prompt->find(kEnd, h) < t) {
+            (prev_end != std::string::npos && prev_end > h)) {
             pos = m + kMarker.size();
             continue;
         }
+        const size_t old_end = e + kEnd.size();
+        const size_t body_off = t + kText.size();
         const std::string header = prompt->substr(h, t - h);
-        const std::string body = prompt->substr(t + kText.size(), e - t - kText.size());
+        const std::string body = prompt->substr(body_off, e - body_off);
         std::string out;
+        std::vector<std::pair<size_t, size_t>> piece_spans;
+        auto map_spans = [&](size_t orig_lo, size_t orig_hi, size_t out_lo) {
+            if (!spans || spans->empty() || orig_lo >= orig_hi) return;
+            auto it = std::lower_bound(
+                spans->begin(), spans->end(), orig_lo,
+                [](const std::pair<size_t, size_t>& s, size_t v) { return s.second <= v; });
+            for (; it != spans->end() && it->first < orig_hi; ++it) {
+                if (it->second <= orig_lo) continue;
+                const size_t a = std::max(it->first, orig_lo);
+                const size_t z = std::min(it->second, orig_hi);
+                if (a < z) piece_spans.emplace_back(out_lo + (a - orig_lo), out_lo + (z - orig_lo));
+            }
+        };
         size_t b = 0;
         for (;;) {
             const size_t k = body.find(kMarker, b);
             const std::string text = body.substr(b, k == std::string::npos ? std::string::npos : k - b);
-            if (!text.empty()) out += header + kText + text + kEnd;
+            if (!text.empty()) {
+                const size_t hdr_lo = h + out.size();
+                out += header;
+                map_spans(h, t, hdr_lo);
+                out += kText;
+                const size_t lo = h + out.size();
+                out += text;
+                map_spans(body_off + b, body_off + b + text.size(), lo);
+                out += kEnd;
+            }
             if (k == std::string::npos) break;
-            out += header + kMarker + kEnd;
+            const size_t hdr_lo = h + out.size();
+            out += header;
+            map_spans(h, t, hdr_lo);
+            out += kMarker + kEnd;
             b = k + kMarker.size();
         }
-        prompt->replace(h, e + kEnd.size() - h, out);
+        prompt->replace(h, old_end - h, out);
+        if (spans && !spans->empty()) {
+            const std::ptrdiff_t delta = (std::ptrdiff_t)out.size() - (std::ptrdiff_t)(old_end - h);
+            std::vector<std::pair<size_t, size_t>> next;
+            next.reserve(spans->size() + piece_spans.size());
+            bool inserted = false;
+            for (const auto& s : *spans) {
+                if (s.second <= h) {
+                    next.push_back(s);
+                } else if (s.first >= old_end) {
+                    if (!inserted) {
+                        next.insert(next.end(), piece_spans.begin(), piece_spans.end());
+                        inserted = true;
+                    }
+                    next.emplace_back((size_t)((std::ptrdiff_t)s.first + delta),
+                                      (size_t)((std::ptrdiff_t)s.second + delta));
+                } else {
+                    if (s.first < h) next.emplace_back(s.first, h);
+                    if (!inserted) {
+                        next.insert(next.end(), piece_spans.begin(), piece_spans.end());
+                        inserted = true;
+                    }
+                    if (s.second > old_end)
+                        next.emplace_back((size_t)((std::ptrdiff_t)old_end + delta),
+                                          (size_t)((std::ptrdiff_t)s.second + delta));
+                }
+            }
+            if (!inserted) next.insert(next.end(), piece_spans.begin(), piece_spans.end());
+            *spans = std::move(next);
+        }
         pos = h + out.size();
         moved = true;
     }
     return moved;
+}
+
+/* ================================================================== the 1214 contract
+ *
+ * DeepSeek-V4.1-Flash-1214's encoding (encoding/encoding.py) is not what the common_chat_msg
+ * round-trip can carry: it merges a tool result into the user turn as a tool_result *content
+ * block*, renders non-user content_blocks as joined text blocks, reads a task token, per-message
+ * tools and wo_eos off the message, and rejects a picture placeholder inside text. The message
+ * JSON is therefore handed to the template as it came, with those shapes made, and the render's
+ * control-token boundaries are recorded so the tokeniser can keep user text literal. */
+
+/* The eight markers the model generates as grounding spans. Control only inside assistant
+ * content, reasoning and tool-call arguments (encoding._assistant_content); a user who types one
+ * gets text. */
+static const std::string* grounding_tokens(size_t* n) {
+    static const std::string t[] = {
+        "<\xEF\xBD\x9C" "/polygon" "\xEF\xBD\x9C>", "<\xEF\xBD\x9C" "polygon" "\xEF\xBD\x9C>",
+        "<\xEF\xBD\x9C" "/point" "\xEF\xBD\x9C>",   "<\xEF\xBD\x9C" "point" "\xEF\xBD\x9C>",
+        "<\xEF\xBD\x9C" "/box" "\xEF\xBD\x9C>",     "<\xEF\xBD\x9C" "box" "\xEF\xBD\x9C>",
+        "<\xEF\xBD\x9C" "/ref" "\xEF\xBD\x9C>",     "<\xEF\xBD\x9C" "ref" "\xEF\xBD\x9C>",
+    };
+    *n = sizeof t / sizeof t[0];
+    return t;
+}
+
+static bool spans_hold(const std::vector<std::pair<size_t, size_t>>& spans, size_t pos,
+                       size_t len) {
+    auto it = std::lower_bound(spans.begin(), spans.end(), pos + len,
+                               [](const std::pair<size_t, size_t>& s, size_t v) {
+                                   return s.first < v;
+                               });
+    if (it == spans.begin()) return false;
+    --it;
+    return it->first <= pos && it->second >= pos + len;
+}
+
+/* One block list in 1214's shapes (encoding._process_image_blocks): a picture becomes an image
+ * block, a text block is checked for the picture marker, a tool_result's own block list recurses.
+ * Anything else is left for the template, which writes it as unsupported. */
+static int v41_blocks(const ojson& blocks, ojson* out, std::string* why) {
+    if (!blocks.is_array()) {
+        *why = "content_blocks must be an array";
+        return RAD_E_INVAL;
+    }
+    for (const ojson& b : blocks) {
+        if (!b.is_object()) {
+            *why = "a content block must be an object";
+            return RAD_E_INVAL;
+        }
+        const std::string type = b.value("type", "");
+        if (type == "text") {
+            const auto t = b.find("text");
+            const std::string text = t != b.end() && t->is_string() ? t->get<std::string>() : "";
+            if (text.find(img_marker()) != std::string::npos) {
+                *why = "a text block contains the image placeholder; pictures are image blocks";
+                return RAD_E_INVAL;
+            }
+            out->push_back(ojson{ { "type", "text" }, { "text", text } });
+        } else if (type == "image" || type == "image_url" || type == "media_marker") {
+            const auto t = b.find("text");
+            const std::string url = t != b.end() && t->is_string() ? t->get<std::string>() : "";
+            out->push_back(ojson{ { "type", "image_url" },
+                                  { "image_url", ojson{ { "url", url } } } });
+        } else if (type == "tool_result") {
+            ojson block = b;
+            const auto c = b.find("content");
+            if (c != b.end() && c->is_array()) {
+                ojson sub = ojson::array();
+                if (int r = v41_blocks(*c, &sub, why); r < 0) return r;
+                block["content"] = std::move(sub);
+            }
+            out->push_back(std::move(block));
+        } else {
+            out->push_back(b);
+        }
+    }
+    return RAD_OK;
+}
+
+/* What one message's `content` is, once its block shapes are made. A user message always becomes
+ * a block list, preferring its own content_blocks over a string content (encoding.
+ * merge_tool_messages), so adjacent user messages can extend one another without a type test. A
+ * tool message keeps the reference's choice: content_blocks only when content is not a string. */
+static int v41_content(const ojson& m, const std::string& role, ojson* out, std::string* why) {
+    const auto blocks = m.find("content_blocks");
+    const auto content = m.find("content");
+    const bool has_blocks = blocks != m.end() && !blocks->is_null();
+    const bool blocks_truthy =
+        has_blocks && !(blocks->is_array() && blocks->empty()) &&
+        !(blocks->is_object() && blocks->empty());
+
+    if (role == "user") {
+        if (has_blocks) {
+            ojson made = ojson::array();
+            if (int r = v41_blocks(*blocks, &made, why); r < 0) return r;
+            *out = std::move(made);
+            return RAD_OK;
+        }
+        if (content == m.end() || content->is_null()) {
+            *out = ojson::array();
+            return RAD_OK;
+        }
+        if (content->is_string()) {
+            const std::string& s = content->get_ref<const std::string&>();
+            if (s.find(img_marker()) != std::string::npos) {
+                *why = "message content contains the image placeholder; pictures are image blocks";
+                return RAD_E_INVAL;
+            }
+            *out = ojson::array({ ojson{ { "type", "text" }, { "text", s } } });
+            return RAD_OK;
+        }
+        if (content->is_array()) {
+            ojson made = ojson::array();
+            if (int r = v41_blocks(*content, &made, why); r < 0) return r;
+            *out = std::move(made);
+            return RAD_OK;
+        }
+        *why = "content must be a string or an array of content blocks";
+        return RAD_E_INVAL;
+    }
+
+    /* tool: encoding.merge_tool_messages reads content_blocks only when content is not a string. */
+    if (blocks_truthy && !(content != m.end() && content->is_string())) {
+        if (!blocks->is_array()) {
+            *why = "content_blocks must be an array";
+            return RAD_E_INVAL;
+        }
+        ojson made = ojson::array();
+        if (int r = v41_blocks(*blocks, &made, why); r < 0) return r;
+        *out = std::move(made);
+        return RAD_OK;
+    }
+    if (content == m.end() || content->is_null()) {
+        *out = "";
+        return RAD_OK;
+    }
+    if (content->is_string()) {
+        const std::string& s = content->get_ref<const std::string&>();
+        if (s.find(img_marker()) != std::string::npos) {
+            *why = "message content contains the image placeholder; pictures are image blocks";
+            return RAD_E_INVAL;
+        }
+        *out = *content;
+        return RAD_OK;
+    }
+    if (content->is_array()) {
+        ojson made = ojson::array();
+        if (int r = v41_blocks(*content, &made, why); r < 0) return r;
+        *out = std::move(made);
+        return RAD_OK;
+    }
+    *why = "content must be a string or an array of content blocks";
+    return RAD_E_INVAL;
+}
+
+/* OpenAI histories replay a call's arguments as a JSON string, while the 1214 template requires
+ * the parsed value. The non-v41 path gets this from the common-chat round-trip
+ * (func_args_not_string); render_v41 calls direct_apply with this shaped copy instead. Parse the
+ * strings here with the same bounds func_args_not_string uses -- bad_arguments has already
+ * probed them with those bounds for shape_v41. */
+static void v41_args_to_objects(ojson& m) {
+    const auto tcs = m.find("tool_calls");
+    if (tcs == m.end() || !tcs->is_array()) return;
+    for (ojson& tc : *tcs) {
+        if (!tc.is_object()) continue;
+        const auto fn = tc.find("function");
+        if (fn == tc.end() || !fn->is_object()) continue;
+        const auto args = fn->find("arguments");
+        if (args == fn->end() || !args->is_string()) continue;
+        bool over = false, deep = false;
+        ojson parsed = ojson::parse_bounded(args->get_ref<const std::string&>(),
+                                           kArgumentsValueBudget, kArgumentsMaxDepth,
+                                           &over, &deep);
+        if (!parsed.is_discarded() && !over && !deep) *args = std::move(parsed);
+    }
+}
+
+/* encoding.merge_tool_messages + sort_tool_results_by_call_order over the raw JSON. Everything
+ * the common_chat_msg round-trip would drop (content_blocks, task, per-message tools, wo_eos,
+ * mask) rides along on the copy. */
+static int shape_v41(const ojson& messages, ojson* out, std::string* why) {
+    if (!messages.is_array()) {
+        *why = "messages must be an array";
+        return RAD_E_INVAL;
+    }
+    if (const std::string bad = bad_arguments(messages); !bad.empty()) {
+        *why = bad;
+        return RAD_E_INVAL;
+    }
+    out->clear();
+    for (const ojson& m : messages) {
+        if (!m.is_object()) {
+            *why = "a message must be an object";
+            return RAD_E_INVAL;
+        }
+        /* The marker is refused wherever a message keeps one as text, before merging can move it. */
+        if (const auto rc = m.find("reasoning_content");
+            rc != m.end() && rc->is_string() &&
+            rc->get_ref<const std::string&>().find(img_marker()) != std::string::npos) {
+            *why = "reasoning_content contains the image placeholder";
+            return RAD_E_INVAL;
+        }
+        std::string role = m.value("role", "");
+        if (role == "developer") role = "system";
+        if (role != "user" && role != "tool") {
+            ojson copy = m;
+            copy["role"] = role;
+            v41_args_to_objects(copy);
+            out->push_back(std::move(copy));
+            continue;
+        }
+        ojson content;
+        if (int r = v41_content(m, role, &content, why); r < 0) return r;
+        const auto prev = out->empty() ? out->end() : out->end() - 1;
+        if (role == "tool") {
+            ojson block{ { "type", "tool_result" },
+                         { "tool_use_id", m.value("tool_call_id", "") },
+                         { "content", std::move(content) } };
+            if (!out->empty() && (*prev).value("role", "") == "user" &&
+                (*prev).contains("content_blocks")) {
+                (*prev)["content_blocks"].push_back(std::move(block));
+            } else {
+                out->push_back(ojson{ { "role", "user" },
+                                      { "content_blocks", ojson::array({ std::move(block) }) } });
+            }
+        } else if (!out->empty() && (*prev).value("role", "") == "user" &&
+                   (*prev).contains("content_blocks") && !(*prev).contains("task")) {
+            for (ojson& b : content) (*prev)["content_blocks"].push_back(std::move(b));
+        } else {
+            ojson copy = m;
+            copy["role"] = role;
+            copy["content_blocks"] = std::move(content);
+            out->push_back(std::move(copy));
+        }
+    }
+
+    /* A call's results come back in the order the calls were written, whatever order the client
+     * sent them in; only a run of several results can be out of order. */
+    std::map<std::string, size_t> order;
+    for (ojson& m : *out) {
+        const std::string role = m.value("role", "");
+        if (role == "assistant" && m.contains("tool_calls") && m["tool_calls"].is_array()) {
+            order.clear();
+            size_t idx = 0;
+            for (const ojson& tc : m["tool_calls"]) {
+                const auto id = tc.find("id");
+                if (id != tc.end() && id->is_string() && !id->get_ref<const std::string&>().empty())
+                    order.emplace(id->get_ref<const std::string&>(), idx);
+                ++idx;
+            }
+        } else if (role == "user" && m.contains("content_blocks")) {
+            ojson& blocks = m["content_blocks"];
+            size_t n_results = 0;
+            for (const ojson& b : blocks) n_results += b.value("type", "") == "tool_result";
+            if (n_results < 2 || order.empty()) continue;
+            std::vector<ojson> sorted;
+            for (const ojson& b : blocks)
+                if (b.value("type", "") == "tool_result") sorted.push_back(b);
+            std::stable_sort(sorted.begin(), sorted.end(), [&](const ojson& a, const ojson& b) {
+                const auto ia = order.find(a.value("tool_use_id", ""));
+                const auto ib = order.find(b.value("tool_use_id", ""));
+                return (ia == order.end() ? 0 : ia->second) < (ib == order.end() ? 0 : ib->second);
+            });
+            size_t next = 0;
+            for (ojson& b : blocks)
+                if (b.value("type", "") == "tool_result") b = sorted[next++];
+        }
+    }
+    return RAD_OK;
+}
+
+/* The shaped conversation with every block list joined, for the lifted parser analysis: it reads
+ * neither blocks nor the keys above, and only admits text/media_marker parts. Pictures stay
+ * markers so the analysis sees one. */
+static ojson flatten_v41(const ojson& shaped) {
+    ojson out = ojson::array();
+    for (const ojson& m : shaped) {
+        ojson copy = m;
+        const auto blocks = m.find("content_blocks");
+        if (blocks != m.end() && blocks->is_array()) {
+            ojson parts = ojson::array();
+            for (const ojson& b : *blocks) {
+                const std::string type = b.value("type", "");
+                if (type == "text") {
+                    parts.push_back(ojson{ { "type", "text" }, { "text", b.value("text", "") } });
+                } else if (type == "image" || type == "image_url") {
+                    parts.push_back(ojson{ { "type", "media_marker" },
+                                           { "text", media_marker() } });
+                } else if (type == "tool_result") {
+                    std::string text = "<tool_result>";
+                    const auto c = b.find("content");
+                    if (c != b.end() && c->is_array()) {
+                        bool first = true;
+                        for (const ojson& s : *c) {
+                            const std::string st = s.value("type", "");
+                            if (!first) text += "\n\n";
+                            first = false;
+                            if (st == "text") text += s.value("text", "");
+                            else if (st == "image" || st == "image_url") text += img_marker();
+                            else text += "[Unsupported " + st + "]";
+                        }
+                    } else {
+                        text += b.value("content", "");
+                    }
+                    text += "</tool_result>";
+                    parts.push_back(ojson{ { "type", "text" }, { "text", std::move(text) } });
+                } else {
+                    parts.push_back(ojson{ { "type", "text" },
+                                           { "text", "[Unsupported " + type + "]" } });
+                }
+            }
+            copy["content"] = parts.empty() ? ojson("") : std::move(parts);
+            copy.erase("content_blocks");
+        }
+        out.push_back(std::move(copy));
+    }
+    return out;
+}
+
+/* How the 1214 template writes one non-assistant message: joined_text (text/image blocks, blank
+ * line between) or a plain string. Grounding markers must be searched from the end of the
+ * messages before the assistant's, or an earlier user's identical text wins. */
+static std::string v41_joined_text(const ojson& blocks) {
+    std::string out;
+    bool first = true;
+    auto sep = [&] {
+        if (!first) out += "\n\n";
+        first = false;
+    };
+    for (const ojson& b : blocks) {
+        if (!b.is_object()) continue;
+        const std::string type = b.value("type", "");
+        if (type == "text") {
+            sep();
+            out += b.value("text", "");
+        } else if (type == "image" || type == "image_url") {
+            sep();
+            out += img_marker();
+        }
+    }
+    return out;
+}
+
+/* The user template's tool_result content: a string as is, a block list joined like the user
+ * parts themselves, anything else as the template's unsupported marker. */
+static std::string v41_tool_text(const ojson& content) {
+    if (content.is_string()) return content.get<std::string>();
+    if (!content.is_array()) return "";
+    std::string out;
+    bool first = true;
+    for (const ojson& b : content) {
+        if (!first) out += "\n\n";
+        first = false;
+        if (!b.is_object()) {
+            out += "[Unsupported ]";
+            continue;
+        }
+        const std::string type = b.value("type", "");
+        if (type == "text") out += b.value("text", "");
+        else if (type == "image" || type == "image_url") out += img_marker();
+        else out += "[Unsupported " + type + "]";
+    }
+    return out;
+}
+
+/* The text a single shaped message writes before the next one. Assistant turns are consumed
+ * field by field by mark(); this is for moving the cursor past everything else. */
+static std::string v41_message_text(const ojson& m) {
+    const std::string role = m.value("role", "");
+    const auto content = m.find("content");
+    const auto blocks = m.find("content_blocks");
+    if (role == "user") {
+        std::string out;
+        bool first = true;
+        auto sep = [&] {
+            if (!first) out += "\n\n";
+            first = false;
+        };
+        if (blocks != m.end() && blocks->is_array()) {
+            for (const ojson& b : *blocks) {
+                if (!b.is_object()) continue;
+                const std::string type = b.value("type", "");
+                if (type == "text") {
+                    sep();
+                    out += b.value("text", "");
+                } else if (type == "image" || type == "image_url") {
+                    sep();
+                    out += img_marker();
+                } else if (type == "tool_result") {
+                    sep();
+                    out += "<tool_result>";
+                    const auto c = b.find("content");
+                    if (c != b.end()) out += v41_tool_text(*c);
+                    out += "</tool_result>";
+                } else {
+                    sep();
+                    out += "[Unsupported " + type + "]";
+                }
+            }
+        }
+        return out;
+    }
+    /* A non-user message: the template keeps a string content; otherwise it joins content_blocks
+     * (or a content array) as text/image. */
+    if (content != m.end() && content->is_string()) return *content;
+    if (content != m.end() && content->is_array()) return v41_joined_text(*content);
+    if (blocks != m.end() && blocks->is_array()) return v41_joined_text(*blocks);
+    return "";
+}
+
+/* The control-token boundaries of a 1214 render: every span the template wrote outside caller
+ * content, plus the grounding markers the assistant's own text carries. Everything else in the
+ * prompt is literal (Tokenizer::encode_prompt). */
+static void v41_special_spans(const ojson& shaped, const std::vector<std::string>& ctrl,
+                              const std::string& src, const std::string& prompt,
+                              std::vector<std::pair<size_t, size_t>>* input_spans,
+                              std::vector<std::pair<size_t, size_t>>* out) {
+    auto& spans = *input_spans;
+    std::sort(spans.begin(), spans.end());
+    size_t w = 0;
+    for (const auto& s : spans) {
+        if (s.second <= s.first) continue;
+        if (w > 0 && s.first <= spans[w - 1].second)
+            spans[w - 1].second = std::max(spans[w - 1].second, s.second);
+        else
+            spans[w++] = s;
+    }
+    spans.resize(w);
+
+    /* Grounding markers, in the assistant turn, its reasoning and its argument values. Messages
+     * render in order: every earlier message's text moves the cursor first, so an identical
+     * string in a user turn is consumed before the assistant's own copy is searched for. A find
+     * that is not inside caller input (a template literal) is retried, not accepted. */
+    size_t n_ground = 0;
+    const std::string* ground = grounding_tokens(&n_ground);
+    size_t cursor = 0;
+    auto advance = [&](const std::string& text) {
+        if (text.empty()) return;
+        const size_t at = prompt.find(text, cursor);
+        if (at != std::string::npos) cursor = at + text.size();
+    };
+    auto mark = [&](const std::string& text) {
+        if (text.empty()) return;
+        for (size_t at = prompt.find(text, cursor); at != std::string::npos;
+             at = prompt.find(text, at + 1)) {
+            if (!spans_hold(spans, at, text.size())) continue;
+            for (size_t g = 0; g < n_ground; ++g)
+                for (size_t p = text.find(ground[g]); p != std::string::npos;
+                     p = text.find(ground[g], p + ground[g].size()))
+                    if (spans_hold(spans, at + p, ground[g].size()))
+                        out->emplace_back(at + p, at + p + ground[g].size());
+            cursor = at + text.size();
+            return;
+        }
+    };
+    for (const ojson& m : shaped) {
+        if (m.value("role", "") != "assistant") {
+            advance(v41_message_text(m));
+            continue;
+        }
+        if (const auto rc = m.find("reasoning_content"); rc != m.end() && rc->is_string())
+            mark(rc->get_ref<const std::string&>());
+        const auto content = m.find("content");
+        if (content != m.end() && content->is_string()) {
+            mark(content->get_ref<const std::string&>());
+        } else if (const auto blocks = m.find("content_blocks");
+                   blocks != m.end() && blocks->is_array()) {
+            /* The template's joined_text writes text blocks in order, separated by blank lines. */
+            for (const ojson& b : *blocks)
+                if (b.value("type", "") == "text") mark(b.value("text", ""));
+        }
+        const auto calls = m.find("tool_calls");
+        if (calls == m.end() || !calls->is_array()) continue;
+        for (const ojson& tc : *calls) {
+            const auto fn = tc.is_object() ? tc.find("function") : tc.end();
+            if (!tc.is_object() || fn == tc.end() || !fn->is_object()) continue;
+            const auto args = fn->find("arguments");
+            if (args == fn->end() || !args->is_object()) continue;
+            for (const auto& [key, value] : args->items()) {
+                mark(key);
+                if (value.is_string()) mark(value.get_ref<const std::string&>());
+            }
+        }
+    }
+
+    /* Every control token the template can write: the vocabulary's control and user-defined
+     * spellings, narrowed to the ones its own source contains (a template literal is the only way
+     * one gets outside caller content). The picture marker is left unmarked: by the time a prompt
+     * is tokenised, v41_to_media_markers has replaced it with the server's marker, which the
+     * media path splits on rather than tokens. */
+    for (const std::string& t : ctrl) {
+        if (t.empty() || t == img_marker()) continue;
+        if (src.find(t) == std::string::npos) continue;
+        for (size_t p = prompt.find(t); p != std::string::npos; p = prompt.find(t, p + t.size()))
+            if (!spans_hold(spans, p, t.size())) out->emplace_back(p, p + t.size());
+    }
+
+    std::sort(out->begin(), out->end());
+    w = 0;
+    for (const auto& s : *out) {
+        if (s.second <= s.first) continue;
+        if (w > 0 && s.first < (*out)[w - 1].second)
+            (*out)[w - 1].second = std::max((*out)[w - 1].second, s.second);
+        else
+            (*out)[w++] = s;
+    }
+    out->resize(w);
+}
+
+/* The prompt's pictures in the server's own marker spelling, with every span moved with them.
+ * tokenize_with_media splits the prompt on that marker; the 1214 spelling never reaches it. */
+static void v41_to_media_markers(std::string* prompt,
+                                 std::vector<std::pair<size_t, size_t>>* input_spans,
+                                 std::vector<std::pair<size_t, size_t>>* special_spans) {
+    const std::string& img = img_marker();
+    std::vector<size_t> at;
+    for (size_t p = prompt->find(img); p != std::string::npos; p = prompt->find(img, p + img.size()))
+        at.push_back(p);
+    if (at.empty()) return;
+    std::string out;
+    out.reserve(prompt->size());
+    size_t from = 0;
+    for (size_t p : at) {
+        out.append(*prompt, from, p - from);
+        out += media_marker();
+        from = p + img.size();
+    }
+    out.append(*prompt, from, std::string::npos);
+    const size_t shorter = img.size() - media_marker().size();
+    for (auto* spans : { input_spans, special_spans }) {
+        for (auto& s : *spans) {
+            auto moved = [&](size_t off) {
+                size_t removed = 0;
+                for (size_t p : at) {
+                    if (p + img.size() <= off) removed += shorter;
+                    else break;
+                }
+                return off - removed;
+            };
+            s.first = moved(s.first);
+            s.second = moved(s.second);
+        }
+    }
+    *prompt = std::move(out);
+}
+
+/* The 1214 render itself: the template sees the shaped message JSON, so its content blocks, task
+ * tokens, per-message tools and wo_eos survive. Everything the reply side needs (format, grammar,
+ * parser, stops, generation prompt) still comes from the analysis path; only the prompt is this
+ * render's. */
+static int render_v41(const common_chat_template& tpl, const std::vector<std::string>& ctrl,
+                      const std::string& src, const ojson& shaped, const ojson& tools,
+                      const ChatOptions& opt, const common_chat_templates_inputs& in,
+                      ChatPrompt* out) {
+    autoparser::generation_params gp;
+    /* The template reads response_format off a system message; direct_apply ignores
+     * gp.json_schema. Put the request schema on the leading system turn, or make an empty one to
+     * carry it. gp.json_schema still feeds the auto-parser's grammar. */
+    ojson rendered = shaped;
+    if (!opt.json_schema.empty()) {
+        const ojson schema = ojson::parse(opt.json_schema, nullptr, false);
+        if (!schema.is_discarded()) {
+            auto sys = std::find_if(rendered.begin(), rendered.end(),
+                                    [](const ojson& m) { return m.value("role", "") == "system"; });
+            if (sys != rendered.end()) {
+                (*sys)["response_format"] = schema;
+            } else {
+                ojson with = ojson::array();
+                with.push_back(ojson{ { "role", "system" },
+                                      { "content", "" },
+                                      { "response_format", schema } });
+                for (const ojson& m : rendered) with.push_back(m);
+                rendered = std::move(with);
+            }
+        }
+    }
+    gp.messages              = std::move(rendered);
+    if (tools.is_array()) gp.tools = tools;
+    gp.tool_choice           = in.tool_choice;
+    gp.reasoning_format      = in.reasoning_format;
+    gp.enable_thinking       = in.enable_thinking;
+    gp.add_generation_prompt = in.add_generation_prompt;
+    gp.add_bos               = in.add_bos;
+    gp.add_eos               = in.add_eos;
+    gp.parallel_tool_calls   = in.parallel_tool_calls;
+    if (!opt.json_schema.empty()) gp.json_schema = ojson::parse(opt.json_schema);
+    if (!opt.template_kwargs.empty()) {
+        gp.extra_context = ojson::object();
+        for (const auto& [key, value] : opt.template_kwargs)
+            gp.extra_context[key] = ojson::parse(value, nullptr, false);
+    }
+
+    std::vector<std::pair<size_t, size_t>> in_spans;
+    try {
+        out->prompt = common_chat_template_direct_apply(tpl, gp, &in_spans);
+    } catch (const std::exception& e) {
+        if (const std::string bad = bad_arguments(shaped); !bad.empty()) {
+            if (!opt.quiet) RAD_WARN("chat: request did not parse: %s", bad.c_str());
+            out->error = bad;
+            return RAD_E_INVAL;
+        }
+        const std::string w = template_words(e.what());
+        if (!opt.quiet)
+            RAD_WARN("chat: the model's chat template refused the request: %s", w.c_str());
+        out->error = "the model's chat template refused this conversation: " + w;
+        return RAD_E_INVAL;
+    }
+    v41_special_spans(shaped, ctrl, src, out->prompt, &in_spans, &out->special_spans);
+    v41_to_media_markers(&out->prompt, &in_spans, &out->special_spans);
+    out->input_spans = std::move(in_spans);
+    return RAD_OK;
 }
 
 int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOptions& opt,
@@ -443,14 +1257,36 @@ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOpt
         return RAD_E_STATE;
     }
     if (!out) return RAD_E_INVAL;
+    out->special_spans.clear();
 
     /* Checked before either schema reaches the converter. A response format that does not parse
      * is left for the template to refuse. */
     {
-        const ojson schema = opt.json_schema.empty()
-                           ? ojson()
-                           : ojson::parse(opt.json_schema, nullptr, /*allow_exceptions=*/false);
-        if (json_depth(tools) > kMaxSchemaDepth || json_depth(schema) > kMaxSchemaDepth) {
+        constexpr int64_t kMaxSchemaValues = 1LL << 20;
+        constexpr size_t  kMaxSchemaBytes  = 16ULL << 20;
+        if (!opt.json_schema.empty()) {
+            if (opt.json_schema.size() > kMaxSchemaBytes) {
+                out->error = "a response schema exceeds the maximum size";
+                RAD_WARN("chat: %s", out->error.c_str());
+                return RAD_E_INVAL;
+            }
+            bool over = false, deep = false;
+            const ojson schema = ojson::parse_bounded(
+                opt.json_schema, kMaxSchemaValues, (int)kMaxSchemaDepth, &over, &deep);
+            if (deep || json_depth(schema) > kMaxSchemaDepth) {
+                out->error = "a tool or response schema nests more than " +
+                             std::to_string(kMaxSchemaDepth) + " levels deep";
+                RAD_WARN("chat: %s", out->error.c_str());
+                return RAD_E_INVAL;
+            }
+            if (over) {
+                out->error = "a response schema carries more than " +
+                             std::to_string(kMaxSchemaValues) + " values";
+                RAD_WARN("chat: %s", out->error.c_str());
+                return RAD_E_INVAL;
+            }
+        }
+        if (json_depth(tools) > kMaxSchemaDepth) {
             out->error = "a tool or response schema nests more than " +
                          std::to_string(kMaxSchemaDepth) + " levels deep";
             RAD_WARN("chat: %s", out->error.c_str());
@@ -461,9 +1297,52 @@ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOpt
     ojson aliased;
     const ojson& msgs = alias_reasoning(messages, &aliased) ? aliased : messages;
 
+    /* A 1214 template renders the message JSON itself: the round-trip below cannot carry a
+     * content block, a task, per-message tools or wo_eos. A continuation is left to the old path,
+     * which truncates and appends the final message itself. */
+    const bool v41 = impl_->v41 && opt.continue_final.empty();
+    ojson shaped, flat;
+    if (v41) {
+        if (const int r = shape_v41(msgs, &shaped, &out->error); r < 0) {
+            RAD_WARN("chat: request did not parse: %s", out->error.c_str());
+            return r;
+        }
+        flat = flatten_v41(shaped);
+    }
+
     common_chat_templates_inputs in;
+    auto parse_messages = [&](const ojson& input) {
+        auto parsed = common_chat_msgs_parse_oaicompat(input);
+        // The DeepSeek template reserves IMG for structured image blocks.
+        // Preserve quoted diagnostics in history without creating media slots.
+        static const std::string marker = "<｜deepseek_image｜>";
+        if (impl_->src.find(marker) != std::string::npos &&
+            impl_->src.find("Message content contains image special token") != std::string::npos) {
+            auto escape = [](std::string& text) {
+                auto pos = text.find(marker);
+                if (pos == std::string::npos) return;
+                std::string out;
+                size_t start = 0;
+                do {
+                    out.append(text, start, pos - start);
+                    out += R"(\u003c)";
+                    start = pos + 1;
+                    pos = text.find(marker, start);
+                } while (pos != std::string::npos);
+                out.append(text, start);
+                text.swap(out);
+            };
+            for (auto& msg : parsed) {
+                escape(msg.content);
+                escape(msg.reasoning_content);
+                for (auto& part : msg.content_parts)
+                    if (part.type == "text") escape(part.text);
+            }
+        }
+        return parsed;
+    };
     try {
-        in.messages = common_chat_msgs_parse_oaicompat(msgs);
+        in.messages = parse_messages(v41 ? flat : msgs);
         if (tools.is_array() && !tools.empty())
             in.tools = common_chat_tools_parse_oaicompat(tools);
         in.tool_choice = common_chat_tool_choice_parse_oaicompat(opt.tool_choice);
@@ -509,7 +1388,7 @@ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOpt
         bool served = false;
         if (lead_system(msgs, &merged)) {
             try {
-                in.messages = common_chat_msgs_parse_oaicompat(merged);
+                in.messages = parse_messages(merged);
                 p = common_chat_templates_apply(impl_->tmpls.get(), in);
                 served = true;
                 static std::atomic<bool> said{ false };
@@ -535,10 +1414,17 @@ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOpt
         }
     }
 
-    out->prompt            = std::move(p.prompt);
-    if (impl_->src.find("<|message_user|>") != std::string::npos &&
-        impl_->src.find("<|content_image|>") != std::string::npos)
-        split_inkling_media(&out->prompt);
+    if (v41) {
+        const int rs = render_v41(*impl_->tpl, impl_->ctrl, impl_->src, shaped, tools, opt, in, out);
+        if (rs < 0) return rs;
+    } else {
+        out->prompt      = std::move(p.prompt);
+        out->input_spans = std::move(p.input_spans);
+        if (opt.split_media &&
+            impl_->src.find("<|message_user|>") != std::string::npos &&
+            impl_->src.find("<|content_image|>") != std::string::npos)
+            split_inkling_media(&out->prompt, &out->input_spans);
+    }
     out->generation_prompt = std::move(p.generation_prompt);
     out->grammar           = std::move(p.grammar);
     out->grammar_lazy      = p.grammar_lazy;

@@ -53,8 +53,11 @@
 #include "front.h"
 #include "server.h"
 #include "loras.h"
+#include "text/tokenizer.h"
+#include "media_req.h"
 #include "oai.h"
 
+#include "gen/restoration_driver.h"
 #include "gen/video.h"
 #include "mm/imaging.h"
 #include "mm/media.h"
@@ -91,6 +94,9 @@ struct Server::VideoJob {
      * ns, which the per-step log line measures its rate from. */
     int         steps_done = 0, steps_total = 0;
     int64_t     step_ns0 = 0;
+    /* What an in-progress job is doing: "sampling" its steps, "decoding" the frames after the
+     * last (each is encoded as it arrives), or "encoding" the file once all are in. */
+    std::string phase;
     int64_t     completed_at = 0, expires_at = 0;
     bool        failed = false;
     std::string err_code, err_message;
@@ -122,28 +128,14 @@ struct Server::VideoJob {
 
 namespace {
 
+/* The frames a clip of `chunks` chunks holds: the length check and the card count the same way. */
+int64_t frame_count(const VideoGenInfo& info, int64_t chunks) {
+    return chunks * info.frames_per_chunk + info.frames_tail;
+}
+
 /* The largest picture `input_reference` may decode to, which bounds the memory a request can make
  * the server allocate before the resize. */
 constexpr int64_t kMaxRefPixels = (int64_t)1 << 26;
-
-std::string new_video_id() {
-    static const char* hex = "0123456789abcdef";
-    std::random_device rd;
-    std::string id = "video_";
-    for (int i = 0; i < 32; ++i) id.push_back(hex[rd() & 15]);
-    return id;
-}
-
-/* "1344x768" -> (1344, 768); false for anything else. */
-bool parse_size(const std::string& s, int64_t* w, int64_t* h) {
-    const size_t x = s.find_first_of("xX");
-    if (x == std::string::npos || x == 0 || x + 1 >= s.size()) return false;
-    char* e = nullptr;
-    *w = std::strtoll(s.c_str(), &e, 10);
-    if (e != s.c_str() + x) return false;
-    *h = std::strtoll(s.c_str() + x + 1, &e, 10);
-    return *e == '\0' && *w > 0 && *h > 0;
-}
 
 /* "16:9" -> 16/9 as two positives; false for anything else. */
 bool parse_ratio(const std::string& s, double* a, double* b) {
@@ -153,7 +145,7 @@ bool parse_ratio(const std::string& s, double* a, double* b) {
     *a = std::strtod(s.c_str(), &e);
     if (e != s.c_str() + c) return false;
     *b = std::strtod(s.c_str() + c + 1, &e);
-    return *e == '\0' && *a > 0 && *b > 0;
+    return *e == '\0' && std::isfinite(*a) && std::isfinite(*b) && *a > 0 && *b > 0;
 }
 
 /* The model's canvas for a ratio: the short edge, the area capped, both sides rounded to the
@@ -265,20 +257,49 @@ int validate_refs(std::vector<gen::VideoRefMedia>& refs, const VideoGenInfo& inf
 }  /* namespace */
 
 /* A video model's capabilities on /v1/models and /server_info: the counts validate_refs applies,
- * whether it takes a song guide, the samplers and the model's shifts. */
+ * its frame limits, cadence and default size, image and keyframe inputs, whether it takes a song
+ * guide, the steps num_inference_steps takes and the recommended ones, a latent upscaler's largest
+ * factor and its default refine steps, the samplers and the shifts. */
 void Server::video_caps(json& caps, const IVideoGen* gen) {
     const VideoGenInfo& info = gen->info();
+    const int64_t max_frames = frame_count(info, info.max_chunks);
+    caps["video_min_frames"]     = frame_count(info, info.min_chunks);
+    caps["video_max_frames"]     = max_frames;
+    if (info.max_long_chunks > info.max_chunks) {
+        const int64_t max_long = frame_count(info, info.max_long_chunks);
+        if (max_long > max_frames) caps["video_max_long_frames"] = max_long;
+    }
+    caps["video_frame_step"]     = info.frames_per_chunk;
+    caps["video_fps_num"]        = info.fps_num;
+    caps["video_fps_den"]        = info.fps_den;
+    caps["video_default_size"]   = std::to_string(info.default_width) + "x" +
+                                   std::to_string(info.default_height);
     caps["video_max_text"]       = info.max_text;
+    caps["video_image_cond"]     = info.image_cond;
+    caps["video_keyframes"]      = info.max_enc_side > 0;
+    if (info.keyframes_with_refs) caps["video_keyframes_with_refs"] = true;
     caps["video_max_ref_images"] = std::min(kMaxRefImages, (int32_t)info.max_ref_images);
     caps["video_max_ref_videos"] = std::min(kMaxRefVideos, (int32_t)info.max_ref_videos);
     caps["video_max_ref_audios"] = std::min(kMaxRefAudios, (int32_t)info.max_ref_audios);
     caps["video_guide_audio"]    = info.max_enc_samples > 0;
+    if (info.fixed_steps) {
+        caps["video_fixed_steps"] = info.max_steps;
+    } else {
+        caps["video_default_steps"] = info.default_steps;
+        caps["video_max_steps"] = info.max_steps;
+    }
+    recommended_caps(caps, "video", info.recommended);
+    if (info.upscale_max > 0.0) {
+        caps["video_latent_upscale_max"] = info.upscale_max;
+        caps["video_upscale_refine_steps"] = info.upscale_refine;
+    }
     caps["video_samplers"] = info.unipc_only ? json::array({"unipc"}) : json::array({ "euler", "res_multistep" });
     caps["video_shift"]       = info.shift_video;
     if (info.channels > 0) caps["video_audio_shift"] = info.shift_audio;
 }
 
 HttpResponse Server::handle_video_create(const HttpRequest& req) {
+    if (deps_.restoration) return handle_restoration_video(req);
     if (!deps_.videos || !deps_.tok)
         return error_response(err_not_implemented(
             "/v1/videos requires a video generation model; this one does not make video"),
@@ -346,16 +367,13 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
                 refs.push_back(std::move(m));
                 continue;
             }
+            if (utf8_valid_prefix(p.data) != p.data.size())
+                return error_response(err_bad(p.name, "expected valid UTF-8"), req.peer);
             json v = p.data;
             if (p.name == "target" || p.name == "conditions" ||
                 ((p.name == "loras" || p.name == "lora") && !p.data.empty() &&
                  (p.data[0] == '[' || p.data[0] == '{'))) {
-                /* Bounded like every other untrusted parse: a form field under the body cap can
-                 * be brackets alone, and the deep tree's teardown would take the process with
-                 * it. Over-budget or over-deep reads as a bad parse. */
-                bool over = false, deep = false;
-                v = parse_json_bounded(p.data, 0, &over, &deep);
-                if (v.is_discarded() || over || deep)
+                if (!parse_form_json(p.data, &v))
                     return error_response(err_bad(p.name, "expected JSON"), req.peer);
             }
             body[p.name] = v;
@@ -365,33 +383,18 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
         if (parse_request_object(req.body, lim_, &body, &err) < 0)
             return error_response(err, req.peer);
     }
-    static const char* kKnown[] = {
-        "model", "prompt", "seconds", "size", "input_reference", "seed", "num_inference_steps",
-        "task", "target", "conditions", "user", "latent_upscale", "upscale_refine_steps",
-        "sampler", "shift", "audio_shift", "first_frame_mode",
-        "negative_prompt", "decoder", "loras", "lora", "guide_frame",
-        /* RadVideoGenBatch::guidance_h's order */
-        "guidance_scale", "stg_scale", "modality_scale", "guidance_rescale",
-        "audio_guidance_scale", "audio_stg_scale", "audio_modality_scale", "audio_guidance_rescale",
-    };
-    for (auto it = body.begin(); it != body.end(); ++it) {
-        bool known = false;
-        for (const char* k : kKnown) known = known || it.key() == k;
-        if (!known)
-            return error_response(err_bad(it.key(), "'" + it.key() + "' is not a field of "
-                                                     "/v1/videos"), req.peer);
-    }
+    if (ApiError verr; !vet_known_fields(body, {
+            "model", "prompt", "seconds", "size", "input_reference", "seed", "num_inference_steps",
+            "task", "target", "conditions", "user", "latent_upscale", "upscale_refine_steps",
+            "sampler", "shift", "audio_shift", "first_frame_mode",
+            "negative_prompt", "decoder", "loras", "lora", "guide_frame",
+            "guidance_scale", "stg_scale", "modality_scale", "guidance_rescale",
+            "audio_guidance_scale", "audio_stg_scale", "audio_modality_scale",
+            "audio_guidance_rescale", "priority" }, "/v1/videos", &verr))
+        return error_response(verr, req.peer);
     auto bad = [&](const char* k, const std::string& why) { return error_response(err_bad(k, why), req.peer); };
-    auto has = [&](const json& o, const char* k) { return o.contains(k) && !o[k].is_null(); };
-    /* A number, or a string holding one (a form's fields are strings). */
-    auto number = [&](const json& v, double* out) {
-        if (v.is_number()) { *out = v.get<double>(); return true; }
-        if (!v.is_string()) return false;
-        const std::string s = v.get<std::string>();
-        char* e = nullptr;
-        *out = std::strtod(s.c_str(), &e);
-        return !s.empty() && *e == '\0';
-    };
+    auto has = [](const json& o, const char* k) { return has_nonnull(o, k); };
+    auto number = [](const json& v, double* out) { return json_or_str_num(v, out); };
 
     if (!has(body, "prompt") || !body["prompt"].is_string() ||
         body["prompt"].get<std::string>().find_first_not_of(" \t\r\n") == std::string::npos)
@@ -409,15 +412,8 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
     }
     if (has(body, "input_reference")) {
         /* JSON: a data URL, as a string or an image_url object. */
-        const json& v = body["input_reference"];
         std::string u;
-        if (v.is_string()) u = v.get<std::string>();
-        else if (v.is_object() && v.contains("image_url") && v["image_url"].is_string())
-            u = v["image_url"].get<std::string>();
-        else if (v.is_object() && v.contains("image_url") && v["image_url"].is_object() &&
-                 v["image_url"].contains("url") && v["image_url"]["url"].is_string())
-            u = v["image_url"]["url"].get<std::string>();
-        else
+        if (!extract_image_url(body["input_reference"], &u))
             return bad("input_reference", "a picture is a file, a data: URL, or an object with an "
                                           "image_url");
         ApiError err;
@@ -479,22 +475,28 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
         ApiError e;
         if (validate_refs(refs, info, &e) < 0) return error_response(e, req.peer);
     }
-    /* At most one keyframe of each, not with reference media, and only with a video encoder. */
+    /* At most one keyframe of each, only with a video encoder, and with reference media only when
+     * the model advertises keyframes_with_refs. */
     {
         int n_first = 0, n_last = 0;
         for (const gen::VideoRefMedia& m : keys)
             if (m.kind == gen::VideoRefMedia::FIRST_FRAME) ++n_first; else ++n_last;
         if (n_first > 1) return bad("first_frame", "at most one first_frame part");
         if (n_last > 1) return bad("last_frame", "at most one last_frame part");
-        /* A keyframe's <Picture N> counts the pictures present, as ComfyUI numbers them: a last
-         * frame alone is <Picture 1>. */
+        /* A keyframe's <Picture N> continues after any ref_image_1..M parts so user prompt
+         * references to <Picture 1..M> stay bound to ref_image_1..M, and first_frame / last_frame
+         * take <Picture M+1> / <Picture M+2> (or <Picture 1> / <Picture 2> when no ref_image_N
+         * is present, with a last frame alone taking <Picture 1>). */
+        int32_t n_ref_images = 0;
+        for (const gen::VideoRefMedia& m : refs)
+            if (m.kind == gen::VideoRefMedia::IMAGE) ++n_ref_images;
         for (gen::VideoRefMedia& m : keys)
-            m.index = m.kind == gen::VideoRefMedia::LAST_FRAME && n_first ? 2 : 1;
+            m.index = n_ref_images + (m.kind == gen::VideoRefMedia::LAST_FRAME && n_first ? 2 : 1);
         if (!keys.empty()) {
             if (info.max_enc_side <= 0)
                 return bad("first_frame", "this model has no video encoder, so it cannot pin a "
                                           "keyframe");
-            if (!refs.empty())
+            if (!refs.empty() && !info.keyframes_with_refs)
                 return bad("first_frame", "a keyframe completion conditions on its pinned frames, "
                                           "not on reference media: give first_frame/last_frame or "
                                           "the ref_* parts, not both");
@@ -571,7 +573,7 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
              * cast defined. */
             se = (int64_t)std::min(v, 1e15);
         }
-        if (std::max(rw, rh) > (double)info.max_aspect * std::min(rw, rh))
+        if (!(std::max(rw, rh) <= (double)info.max_aspect * std::min(rw, rh)))
             return bad("target", "the aspect ratio may be at most " +
                                      std::to_string(info.max_aspect) + ":1 either way");
         canvas_for(rw, rh, se, info.max_area, info.size_multiple, &W, &H);
@@ -591,8 +593,9 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
 
     /* ---- the length, in whole chunks */
     const double fps = (double)info.fps_num / (double)info.fps_den;
-    const double min_s = (double)(info.frames_per_chunk * info.min_chunks + info.frames_tail) / fps;
-    const double max_s = (double)(info.frames_per_chunk * info.max_chunks + info.frames_tail) / fps;
+    const int64_t max_chunks = std::max(info.max_chunks, info.max_long_chunks);
+    const double min_s = (double)frame_count(info, info.min_chunks) / fps;
+    const double max_s = (double)frame_count(info, max_chunks) / fps;
     int64_t chunks = info.default_chunks;
     const bool has_sec = has(body, "seconds"), has_dur = has(target, "duration_seconds");
     if (has_sec && has_dur)
@@ -612,14 +615,14 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
         chunks = std::max<int64_t>(info.min_chunks,
                                    (want - info.frames_tail + info.frames_per_chunk - 1) /
                                        info.frames_per_chunk);
-        if (chunks > info.max_chunks)
+        if (chunks > max_chunks)
             return bad(has_sec ? "seconds" : "target",
                        "this model makes " + rad::fmt("%.2f", min_s) + " to " +
                            rad::fmt("%.2f", max_s) + " seconds");
     }
     /* The length the job reports until the model has chosen one. */
     const int64_t frames =
-        info.frames_per_chunk * (chunks > 0 ? chunks : info.default_chunks) + info.frames_tail;
+        frame_count(info, chunks > 0 ? chunks : info.default_chunks);
     /* The song guide's first frame, a negative one counted from the end, as ComfyUI's frame_idx. */
     if (!guides.empty() && has(body, "guide_frame")) {
         double v = 0;
@@ -781,6 +784,12 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
         std::random_device rd;
         r->seed = (((uint64_t)rd() << 32) ^ rd()) & (((uint64_t)1 << 53) - 1);
     }
+    if (has(body, "priority")) {
+        double v = 0;
+        if (!number(body["priority"], &v) || v != std::floor(v) || v < INT32_MIN || v > INT32_MAX)
+            return bad("priority", "expected a 32-bit signed integer");
+        r->priority = (int32_t)v;
+    }
     r->refs = std::move(refs);
     /* The keyframes after the references, the first before the last. */
     std::stable_sort(keys.begin(), keys.end(), [](const gen::VideoRefMedia& a,
@@ -862,11 +871,17 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
             put(out, t.substr(p + kSlot.size()), true);
         };
         if ((ref2va || has_keys) && deps_.mm && deps_.mm->accepts(MediaKind::Image)) {
-            /* Every picture is processed before any token is laid down. ComfyUI also shows the text
-             * encoder a video's frames at 2 fps, which this does not. */
+            /* Every picture (and every reference video when the tower accepts video, at 2 fps
+             * with `<T.T seconds>` timestamps as ComfyUI does) is processed before any token is
+             * laid down. */
             std::vector<std::shared_ptr<mm::Item>> pics;
+            std::vector<std::shared_ptr<mm::Item>> vids;
             MediaOpts mo;
             mo.max_pixels = (int64_t)W * (int64_t)H;   /* scaled to the video's area */
+            MediaOpts mo_vid;
+            mo_vid.max_pixels = info.max_enc_side > 0
+                                    ? (int64_t)info.max_enc_side * (int64_t)info.max_enc_side
+                                    : (int64_t)W * (int64_t)H;
             /* A keyframe is shown to the tower as well as pinned, as its canvas frame. */
             auto anchor = [](const gen::VideoRefMedia& m) {
                 return m.kind == gen::VideoRefMedia::IMAGE ||
@@ -877,21 +892,31 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
                 return m.kind == gen::VideoRefMedia::FIRST_FRAME ||
                        m.kind == gen::VideoRefMedia::LAST_FRAME;
             };
+            const bool want_vids = ref2va && deps_.mm->accepts(MediaKind::Video);
             for (size_t i = 0; i < r->refs.size(); ++i) {
                 const gen::VideoRefMedia& m = r->refs[i];
-                if (!anchor(m)) continue;
-                std::shared_ptr<mm::Item> it;
-                std::string why;
-                int rc;
-                if (keyframe(m) && !canvas.empty() && canvas[i].w > 0)
-                    rc = deps_.mm->prepare_frame(canvas[i], &it, &why);
-                else {
+                if (anchor(m)) {
+                    std::shared_ptr<mm::Item> it;
+                    std::string why;
+                    int rc;
+                    if (keyframe(m) && !canvas.empty() && canvas[i].w > 0)
+                        rc = deps_.mm->prepare_frame(canvas[i], &it, &why);
+                    else {
+                        const std::vector<uint8_t> bytes(m.data.begin(), m.data.end());
+                        rc = deps_.mm->prepare(MediaKind::Image, bytes, mo, &it, &why);
+                    }
+                    if (rc < 0 || !it)
+                        return bad(m.name.c_str(), "'" + m.name + "' could not be used: " + why);
+                    pics.push_back(std::move(it));
+                } else if (want_vids && m.kind == gen::VideoRefMedia::VIDEO) {
+                    std::shared_ptr<mm::Item> it;
+                    std::string why;
                     const std::vector<uint8_t> bytes(m.data.begin(), m.data.end());
-                    rc = deps_.mm->prepare(MediaKind::Image, bytes, mo, &it, &why);
+                    const int rc = deps_.mm->prepare(MediaKind::Video, bytes, mo_vid, &it, &why);
+                    if (rc < 0 || !it)
+                        return bad(m.name.c_str(), "'" + m.name + "' could not be used: " + why);
+                    vids.push_back(std::move(it));
                 }
-                if (rc < 0 || !it)
-                    return bad(m.name.c_str(), "'" + m.name + "' could not be used: " + why);
-                pics.push_back(std::move(it));
             }
             auto has_soundtrack = [&](int32_t idx) {
                 for (const gen::VideoRefMedia& m : r->refs)
@@ -900,7 +925,7 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
             };
             put(&r->tokens, t.substr(0, p), true);
             std::shared_ptr<mm::PromptMedia> media;
-            if (!pics.empty()) media = std::make_shared<mm::PromptMedia>();
+            if (!pics.empty() || !vids.empty()) media = std::make_shared<mm::PromptMedia>();
             size_t i = 0;
             for (const gen::VideoRefMedia& m : r->refs) {
                 if (!anchor(m)) continue;
@@ -913,11 +938,20 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
                 media->items.push_back(std::move(pl));
             }
             int audio_ord = 0;
+            size_t vi = 0;
             for (const gen::VideoRefMedia& m : r->refs) {
                 if (m.kind != gen::VideoRefMedia::VIDEO) continue;
                 if (has_soundtrack(m.index))
                     put(&r->tokens, "<Audio " + std::to_string(++audio_ord) + ">: ", false);
                 put(&r->tokens, "<Video " + std::to_string(m.index) + ">: ", false);
+                if (vi < vids.size()) {
+                    mm::Placed pl;
+                    pl.item = vids[vi++];
+                    pl.tok = (int32_t)r->tokens.size();
+                    r->tokens.insert(r->tokens.end(), pl.item->expand.begin(),
+                                     pl.item->expand.end());
+                    media->items.push_back(std::move(pl));
+                }
             }
             for (const gen::VideoRefMedia& m : r->refs) {
                 if (m.kind != gen::VideoRefMedia::AUDIO) continue;
@@ -996,20 +1030,30 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
             int st = 0;
             if (m.kind == gen::VideoRefMedia::FIRST_FRAME || m.kind == gen::VideoRefMedia::LAST_FRAME)
                 continue;
+            const int32_t enc_align = (int32_t)std::max(info.enc_ratio, info.size_multiple);
             if (m.kind == gen::VideoRefMedia::IMAGE)
-                st = deps_.mm->encoder_image(p, n, (int32_t)info.enc_ratio,
+                st = deps_.mm->encoder_image(p, n, enc_align,
                                              (int32_t)info.max_enc_side, &fr[0], &why);
             else if (m.kind == gen::VideoRefMedia::VIDEO)
-                st = deps_.mm->encoder_video(p, n, (int32_t)info.enc_ratio,
+                st = deps_.mm->encoder_video(p, n, enc_align,
                                              (int32_t)info.max_enc_side,
                                              (int32_t)info.max_enc_frames, &fr, &why);
             else {
                 const int32_t ch = (int32_t)info.channels;
                 const int32_t got =
                     m.kind == gen::VideoRefMedia::GUIDE_AUDIO ? std::max(ch, 1) : 1;
+                int64_t max_samples = info.max_enc_samples;
+                if (m.kind == gen::VideoRefMedia::GUIDE_AUDIO &&
+                    info.max_long_chunks > info.max_chunks &&
+                    info.fps_num > 0 && info.sample_rate > 0) {
+                    const int64_t need =
+                        ((int64_t)frames * info.fps_den * info.sample_rate + info.fps_num - 1) /
+                        info.fps_num;
+                    if (need > max_samples) max_samples = need;
+                }
                 std::vector<float> s;
                 if (deps_.mm->encoder_audio(p, n, (int32_t)info.sample_rate, got,
-                                            info.max_enc_samples, &s, &why) < 0 || s.empty())
+                                            max_samples, &s, &why) < 0 || s.empty())
                     return bad(m.name.c_str(), "'" + m.name + "' could not be decoded: " + why);
                 m.enc_channels = ch;
                 m.enc_n = (int64_t)s.size() / got;
@@ -1025,16 +1069,20 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
     }
 
     /* ---- admitted and queued: the job holds its place until its file is written */
-    if (!loras.empty()) {
+    if (!loras.empty() || opt_.gen_lora_merge) {
         std::string why, note;
-        const int s = opt_.gen_lora_acquire(loras, &r->lora_slot, &r->lora_hold, &note, &why);
+        int s;
+        /* --lora-merge: the weights may hold another combination until its requests finish. */
+        while ((s = opt_.gen_lora_acquire(loras, &r->lora_slot, &r->lora_hold, &note, &why)) == RAD_E_FULL &&
+               opt_.gen_lora_merge && !req.peer_gone() && !stopping_.load())
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
         if (s < 0) {
             return error_response(err_lora_acquire(s, why), req.peer);
         }
     }
     if (auto no = admit(1, req.peer)) return *no;
     auto j = std::make_shared<VideoJob>();
-    j->id = new_video_id();
+    j->id = random_id("video_");
     j->model = opt_.model_id;
     j->prompt = prompt;
     j->seconds = auto_len ? std::string("auto") : rad::fmt("%.2f", (double)frames / fps);
@@ -1076,20 +1124,31 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
         }
     }
     const gen::VideoTicket& tk = *j->ticket;
-    if (tk.refine > 0) {
+    const int32_t tk_refine = tk.refine.load(std::memory_order_acquire);
+    const int32_t tk_sw     = tk.small_width.load(std::memory_order_acquire);
+    const int32_t tk_sh     = tk.small_height.load(std::memory_order_acquire);
+    const int32_t tk_steps  = tk.steps.load(std::memory_order_acquire);
+    const int32_t tk_wins   = tk.windows.load(std::memory_order_acquire);
+    if (tk_refine > 0) {
         j->upscale = upscale;
-        j->refine = tk.refine;
-        j->upscale_from = std::to_string(tk.small_width) + "x" + std::to_string(tk.small_height);
+        j->refine = tk_refine;
+        j->upscale_from = std::to_string(tk_sw) + "x" + std::to_string(tk_sh);
     }
     RAD_INFO("video %s: %s, %s, %lld prompt tokens, %d steps%s%s, seed=%llu",
              j->id.c_str(), j->size.c_str(),
              auto_len ? "the length the model chooses"
                       : rad::fmt("%lld frames (%s s)", (long long)frames, j->seconds.c_str()).c_str(),
-             (long long)n_tok, steps > 0 ? steps : (int)tk.steps,
-             tk.refine > 0 ? rad::fmt(" (the first %d at %dx%d, upscaled for the last %d)",
-                                      (int)(tk.steps - tk.refine), (int)tk.small_width,
-                                      (int)tk.small_height, (int)tk.refine).c_str()
-                           : "",
+             (long long)n_tok, steps > 0 ? steps : (int)tk_steps,
+             tk_wins > 1
+                 ? rad::fmt(" over %d windows, %d in all%s", (int)tk_wins, (int)tk_steps,
+                            tk_refine > 0 ? rad::fmt(" (the first window upscaled from %dx%d for "
+                                                     "its last %d)", (int)tk_sw, (int)tk_sh,
+                                                     (int)tk_refine).c_str()
+                                          : "").c_str()
+             : tk_refine > 0 ? rad::fmt(" (the first %d at %dx%d, upscaled for the last %d)",
+                                        (int)(tk_steps - tk_refine), (int)tk_sw,
+                                        (int)tk_sh, (int)tk_refine).c_str()
+                             : "",
              j->refs.empty() ? "" : rad::fmt(", %zu reference parts", j->refs.size()).c_str(),
              (unsigned long long)j->seed);
     std::lock_guard<std::mutex> lk(videos_m_);
@@ -1139,11 +1198,16 @@ void Server::video_work(std::shared_ptr<VideoJob> j) {
         if (e.kind == gen::VideoEvent::STEP) {
             const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
+            const int32_t steps_total = t.steps.load(std::memory_order_acquire);
+            const int32_t frames_total = t.frames.load(std::memory_order_acquire);
             std::lock_guard<std::mutex> lk(videos_m_);
             j->status = "in_progress";
-            j->progress = t.steps > 0 ? (int)(90LL * e.steps_done / t.steps) : 0;
             j->steps_done = e.steps_done;
-            j->steps_total = t.steps;
+            j->steps_total = steps_total;
+            j->phase = e.steps_done < steps_total ? "sampling" : "decoding";
+            const int sp = steps_total > 0 ? (int)(90LL * e.steps_done / steps_total) : 0;
+            const int fp = frames_total > 0 ? (int)(10LL * frames / frames_total) : 0;
+            j->progress = std::min(99, sp + fp);
             if (!j->step_ns0) j->step_ns0 = now;
             /* A line a step, its rate the mean since the first step, so the eta of an upscaled
              * video, whose small steps are faster, is an estimate. */
@@ -1151,10 +1215,10 @@ void Server::video_work(std::shared_ptr<VideoJob> j) {
             const double per = e.steps_done > 1 ? el / (e.steps_done - 1) : 0.0;
             if (per > 0)
                 RAD_INFO("video %s: step %d/%d, %.2f s/step, eta %.0f s",
-                         j->id.c_str(), e.steps_done, t.steps, per,
-                         per * (double)(t.steps - e.steps_done));
+                         j->id.c_str(), e.steps_done, steps_total, per,
+                         per * (double)(steps_total - e.steps_done));
             else
-                RAD_INFO("video %s: step %d/%d", j->id.c_str(), e.steps_done, t.steps);
+                RAD_INFO("video %s: step %d/%d", j->id.c_str(), e.steps_done, steps_total);
         } else if (e.kind == gen::VideoEvent::LENGTH) {
             std::lock_guard<std::mutex> lk(videos_m_);
             j->seconds = rad::fmt("%.2f", (double)e.n * info.fps_den / info.fps_num);
@@ -1170,18 +1234,28 @@ void Server::video_work(std::shared_ptr<VideoJob> j) {
             }
             st = mp4.add_frames(e.rgb.data(), e.n, &why);
             frames += e.n;
+            const int32_t steps_total = t.steps.load(std::memory_order_acquire);
+            const int32_t frames_total = t.frames.load(std::memory_order_acquire);
             std::lock_guard<std::mutex> lk(videos_m_);
-            j->progress = 90 + (t.frames > 0 ? (int)(10LL * frames / t.frames) : 0);
+            const int sp = steps_total > 0 ? (int)(90LL * j->steps_done / steps_total) : 90;
+            const int fp = frames_total > 0 ? (int)(10LL * frames / frames_total) : 0;
+            j->progress = std::min(99, sp + fp);
         }
     }
     if (st < 0) t.cancel.store(true);
     std::string file;
-    if (st >= 0 && !aborted && t.status() >= 0 && frames == t.frames)
+    if (st >= 0 && !aborted && t.status() >= 0 && frames == t.frames) {
+        {
+            std::lock_guard<std::mutex> lk(videos_m_);
+            j->phase = "encoding";
+        }
         st = mp4.finish(&file, &why);
+    }
     release(1);
 
     std::lock_guard<std::mutex> lk(videos_m_);
     const int64_t now = unix_now();
+    j->phase.clear();
     if (st >= 0 && !aborted && t.status() >= 0 && frames == t.frames) {
         j->status = "completed";
         j->progress = 100;
@@ -1231,7 +1305,7 @@ void Server::video_work(std::shared_ptr<VideoJob> j) {
                 return HttpResponse::json_body(e.status, error_body(q.path, e.status, e.type.c_str(), e.message));
             }
             return HttpResponse::json_body(200, json_dump(video_json(*j)));
-        });
+        }, "/v1/videos/");
 }
 
 void Server::sweep_videos_locked(int64_t now) {
@@ -1270,14 +1344,18 @@ void Server::sweep_videos_locked(int64_t now) {
 
 void Server::stop_videos() {
     std::vector<std::shared_ptr<VideoJob>> all;
+    std::vector<std::thread> to_join;
     {
         std::lock_guard<std::mutex> lk(videos_m_);
         all = videos_;
         all.insert(all.end(), videos_gone_.begin(), videos_gone_.end());
+        for (auto& j : all) {
+            j->ticket->cancel.store(true);
+            if (j->worker.joinable()) to_join.push_back(std::move(j->worker));
+        }
     }
-    for (auto& j : all) j->ticket->cancel.store(true);
-    for (auto& j : all)
-        if (j->worker.joinable()) j->worker.join();
+    for (auto& th : to_join)
+        if (th.joinable()) th.join();
 }
 
 /* The video object, OpenAI's shape. */
@@ -1292,6 +1370,7 @@ json Server::video_json(const VideoJob& j) {
         o["steps_done"] = j.steps_done;
         o["steps_total"] = j.steps_total;
     }
+    if (!j.phase.empty()) o["phase"] = j.phase;
     o["created_at"] = j.created_at;
     o["completed_at"] = j.completed_at ? json(j.completed_at) : json(nullptr);
     o["expires_at"] = j.expires_at ? json(j.expires_at) : json(nullptr);
@@ -1340,7 +1419,7 @@ json Server::video_json(const VideoJob& j) {
 }
 
 HttpResponse Server::handle_video_get(const HttpRequest& req) {
-    if (!deps_.videos)
+    if (!deps_.videos && !deps_.restoration)
         return error_response(err_not_implemented("/v1/videos requires a video generation model"),
                               req.peer);
     const std::string id = req.param("id");
@@ -1348,14 +1427,19 @@ HttpResponse Server::handle_video_get(const HttpRequest& req) {
     for (const auto& j : videos_)
         if (j->id == id && !j->deleted.load())
             return HttpResponse::json_body(200, json_dump(video_json(*j)));
-    ApiError e = err_bad("id", "no video '" + id + "'; it may have expired");
-    e.status = 404;
-    e.type = "not_found_error";
-    return error_response(e, req.peer);
+    return error_response(err_not_found("id", "no video '" + id + "'; it may have expired"),
+                          req.peer);
+}
+
+bool Server::holds_video(const std::string& id) {
+    std::lock_guard<std::mutex> lk(videos_m_);
+    for (const auto& j : videos_)
+        if (j->id == id && !j->deleted.load()) return true;
+    return false;
 }
 
 HttpResponse Server::handle_video_list(const HttpRequest& req) {
-    if (!deps_.videos)
+    if (!deps_.videos && !deps_.restoration)
         return error_response(err_not_implemented("/v1/videos requires a video generation model"),
                               req.peer);
     int64_t limit = 20;
@@ -1394,23 +1478,20 @@ HttpResponse Server::handle_video_list(const HttpRequest& req) {
 }
 
 HttpResponse Server::handle_video_delete(const HttpRequest& req) {
-    if (!deps_.videos)
+    if (!deps_.videos && !deps_.restoration)
         return error_response(err_not_implemented("/v1/videos requires a video generation model"),
                               req.peer);
     const std::string id = req.param("id");
     std::lock_guard<std::mutex> lk(videos_m_);
     std::shared_ptr<VideoJob> j;
     for (size_t i = 0; i < videos_.size(); ++i)
-        if (videos_[i]->id == id) {
+        if (videos_[i]->id == id && !videos_[i]->deleted.load()) {
             j = videos_[i];
             videos_.erase(videos_.begin() + (std::ptrdiff_t)i);
             break;
         }
     if (!j) {
-        ApiError e = err_bad("id", "no video '" + id + "'");
-        e.status = 404;
-        e.type = "not_found_error";
-        return error_response(e, req.peer);
+        return error_response(err_not_found("id", "no video '" + id + "'"), req.peer);
     }
     /* A running job is cancelled, and its thread ends once the driver has seen that (at its next
      * pass, which may be seconds away); it is joined then. */
@@ -1463,7 +1544,7 @@ bool Server::video_content(const VideoJob& j, const HttpRequest& req, HttpRespon
 }
 
 HttpResponse Server::handle_video_content(const HttpRequest& req) {
-    if (!deps_.videos)
+    if (!deps_.videos && !deps_.restoration)
         return error_response(err_not_implemented("/v1/videos requires a video generation model"),
                               req.peer);
     const std::string id = req.param("id");
@@ -1474,10 +1555,207 @@ HttpResponse Server::handle_video_content(const HttpRequest& req) {
             ApiError e;
             return video_content(*j, req, &res, &e) ? res : error_response(e, req.peer);
         }
-    ApiError e = err_bad("id", "no video '" + id + "'; it may have expired");
-    e.status = 404;
-    e.type = "not_found_error";
-    return error_response(e, req.peer);
+    return error_response(err_not_found("id", "no video '" + id + "'; it may have expired"),
+                          req.peer);
+}
+
+/* POST /v1/videos on a restoration model that declares clips: the clip in `input_reference` (a
+ * constant-rate MP4 or MOV, a file part or a data: URL), upscaled by `scale` (1, 2 or 4, default
+ * 4) or to `size` (the clip's size times one of them), as a job the other video routes serve. Its
+ * AAC-LC soundtrack is copied. `seed` is the restoration noise's (absent or -1: one is picked); a
+ * prompt is accepted and ignored. A clip sent while the engine is busy is refused (429). */
+HttpResponse Server::handle_restoration_video(const HttpRequest& req) {
+    const RadRestorationDecl& info = deps_.restoration->info();
+    if (!mm::h264_roundtrip_available())
+        return error_response(err_not_implemented("this build cannot encode an H.264 video"), req.peer);
+    json body = json::object();
+    std::vector<uint8_t> clip_bytes;
+    if (!req.form.empty()) {
+        for (const FormPart& p : req.form) {
+            if (p.name == "input_reference") {
+                clip_bytes.assign(p.data.begin(), p.data.end());
+            } else {
+                if (utf8_valid_prefix(p.name) != p.name.size() ||
+                    utf8_valid_prefix(p.data) != p.data.size())
+                    return error_response(err_bad(p.name, "expected valid UTF-8 text"), req.peer);
+                body[p.name] = p.data;
+            }
+        }
+    } else {
+        ApiError err;
+        if (parse_request_object(req.body, lim_, &body, &err) < 0) return error_response(err, req.peer);
+        std::string u;
+        if (has_nonnull(body, "input_reference") &&
+            (!extract_image_url(body["input_reference"], &u) ||
+             decode_media_url(u, "input_reference", &clip_bytes, &err) < 0))
+            return error_response(err.message.empty() ? err_bad("input_reference", "expected a data: URL")
+                                                      : err, req.peer);
+    }
+    if (clip_bytes.empty())
+        return error_response(err_bad("input_reference", "an upscale takes one clip"), req.peer);
+    double scale_d = 0.0, seed_d = -1.0;
+    if (has_nonnull(body, "scale") && (!json_or_str_num(body["scale"], &scale_d) ||
+                                       (scale_d != 1.0 && scale_d != 2.0 && scale_d != 4.0)))
+        return error_response(err_bad("scale", "not a scale this model serves (1, 2, 4)"), req.peer);
+    if (has_nonnull(body, "outscale"))
+        return error_response(err_unsupported("outscale", "a clip is upscaled by `scale` only"), req.peer);
+    int64_t width = 0, height = 0;
+    if (has_nonnull(body, "size") && (!body["size"].is_string() ||
+                                      !parse_size(body["size"].get<std::string>(), &width, &height)))
+        return error_response(err_bad("size", "expected WIDTHxHEIGHT"), req.peer);
+    uint64_t seed = 0;
+    if (has_nonnull(body, "seed") && (!json_or_str_num(body["seed"], &seed_d) ||
+                                      seed_d != std::floor(seed_d) ||
+                                      !(seed_d >= -1.0 && seed_d < 18446744073709551616.0)))
+        return error_response(err_bad("seed", "expected an integer"), req.peer);
+    if (seed_d >= 0.0) {
+        seed = (uint64_t)seed_d;
+    } else {
+        /* 53 bits, as /v1/images: JavaScript reads JSON numbers as doubles. */
+        std::random_device rd;
+        seed = (((uint64_t)rd() << 32) ^ rd()) & (((uint64_t)1 << 53) - 1);
+    }
+
+    int scale = int(scale_d) ? int(scale_d) : 4;
+    gen::ClipRestorationRequest r;
+    std::shared_ptr<mm::AacTrack> audio;
+    int fps_num = 0, fps_den = 0;
+    std::string why;
+    /* Decoded within the largest side any scale allows; the scale is checked against it below. */
+    if (mm::decode_restoration_clip(clip_bytes.data(), clip_bytes.size(), gen::restoration_max_frames(info), info.tile_side,
+                                    gen::restoration_max_pixels, &r.frames, &fps_num, &fps_den, &why,
+                                    &audio) < 0)
+        return error_response(err_bad("input_reference", why), req.peer);
+    const int w = r.frames.front().w, h = r.frames.front().h;
+    if (width && !int(scale_d))
+        for (const int candidate : {1, 2, 4})
+            if (w * candidate == width && h * candidate == height) scale = candidate;
+    if ((width && (width != w * scale || height != h * scale)) || w * scale > info.tile_side ||
+        h * scale > info.tile_side || (w * scale) % info.latent_scale || (h * scale) % info.latent_scale)
+        return error_response(err_bad(width ? "size" : "scale",
+                                      "the upscaled clip must be the clip's size times 1, 2 or 4, at most " +
+                                          std::to_string(info.tile_side) + " pixels a side and a multiple of " +
+                                          std::to_string(info.latent_scale)), req.peer);
+    r.factor = scale;
+    r.seed = seed;
+    r.fps = double(fps_num) / fps_den;
+    r.ticket = std::make_shared<gen::VideoTicket>();
+
+    if (auto no = admit(1, req.peer)) return *no;
+    auto j = std::make_shared<VideoJob>();
+    j->id = random_id("video_");
+    j->model = opt_.model_id;
+    j->prompt = has_nonnull(body, "prompt") && body["prompt"].is_string() ? body["prompt"].get<std::string>() : "";
+    j->seconds = rad::fmt("%.2f", double(r.frames.size()) * fps_den / fps_num);
+    j->size = std::to_string(w * scale) + "x" + std::to_string(h * scale);
+    j->created_at = unix_now();
+    j->seed = seed;
+    j->ticket = r.ticket;
+    j->status = "in_progress";
+    auto model_lease = deps_.front ? deps_.front->hold_active_job(this) : nullptr;
+    if (const int s = deps_.restoration->submit(std::move(r), &why); s < 0) {
+        release(1);
+        return error_response(s == RAD_E_FULL || s == RAD_E_STATE ? err_overloaded(why) : err_bad("input_reference", why), req.peer);
+    }
+    std::lock_guard<std::mutex> lk(videos_m_);
+    sweep_videos_locked(unix_now());
+    videos_.push_back(j);
+    if (deps_.background) deps_.background->fetch_add(1);
+    try {
+        j->worker = std::thread([this, j, fps_num, fps_den, audio = std::move(audio),
+                                 model_lease = std::move(model_lease)]() mutable {
+            restoration_video_work(j, fps_num, fps_den, std::move(audio));
+            if (deps_.background) deps_.background->fetch_sub(1);
+            model_lease.reset();
+        });
+    } catch (const std::exception& e) {
+        j->ticket->cancel.store(true);
+        videos_.pop_back();
+        if (deps_.background) deps_.background->fetch_sub(1);
+        release(1);
+        return error_response(err_overloaded(std::string("the job's thread could not be started: ") +
+                                             e.what()), req.peer);
+    }
+    return HttpResponse::json_body(200, json_dump(video_json(*j)));
+}
+
+void Server::restoration_video_work(std::shared_ptr<VideoJob> j, int fps_num, int fps_den,
+                                    std::shared_ptr<mm::AacTrack> audio) {
+    gen::VideoTicket& t = *j->ticket;
+    gen::VideoEvent e;
+    bool timed_out = false, got = false;
+    for (;;) {
+        got = t.next(&e, 500, &timed_out);
+        if (got && e.kind == gen::VideoEvent::STEP) {
+            std::lock_guard<std::mutex> lk(videos_m_);
+            j->progress = int(90LL * e.steps_done / t.steps);
+            j->steps_done = e.steps_done;
+            j->steps_total = t.steps;
+            j->phase = e.steps_done < t.steps ? "sampling" : "decoding";
+            continue;
+        }
+        if (got || !timed_out || stopping_.load()) break;
+    }
+    if (!got && timed_out) t.cancel.store(true);
+    std::string file, why;
+    int st = RAD_OK;
+    const bool whole = got && t.status() >= 0 && e.kind == gen::VideoEvent::FRAMES && e.first == 0 &&
+                       e.n == t.frames && e.rgb.size() == size_t(3) * t.width * t.height * t.frames;
+    if (whole) {
+        {
+            std::lock_guard<std::mutex> lk(videos_m_);
+            j->phase = "encoding";
+        }
+        mm::Mp4Writer mp4(std::move(audio));
+        st = mp4.open(t.width, t.height, fps_num, fps_den, 0, 0, &why);
+        if (st >= 0) st = mp4.add_frames(e.rgb.data(), e.n, &why);
+        if (st >= 0) st = mp4.finish(&file, &why);
+    }
+    release(1);
+
+    std::lock_guard<std::mutex> lk(videos_m_);
+    const int64_t now = unix_now();
+    j->completed_at = now;
+    j->phase.clear();
+    if (whole && st >= 0) {
+        j->status = "completed";
+        j->progress = 100;
+        j->expires_at = now + opt_.video_ttl_s;
+        j->mp4 = std::move(file);
+        j->first.assign(e.rgb.begin(), e.rgb.begin() + (size_t)t.width * t.height * 3);
+        j->w = t.width;
+        j->h = t.height;
+    } else {
+        j->status = "failed";
+        j->failed = true;
+        if (st < 0) {
+            j->err_code = "encoding_failed";
+            j->err_message = "the video could not be written: " + why;
+        } else if (t.status() == RAD_E_CANCELLED || !got) {
+            j->err_code = "cancelled";
+            j->err_message = "the upscale was cancelled";
+        } else {
+            j->err_code = "generation_failed";
+            j->err_message = t.why().empty() ? "the restoration engine returned an incomplete clip" : t.why();
+        }
+        RAD_WARN("video %s: failed: %s", j->id.c_str(), j->err_message.c_str());
+    }
+    j->worker_done = true;
+    if (deps_.front && !j->deleted.load())
+        deps_.front->keep_job(j->id, j->expires_at ? j->expires_at : now + opt_.video_ttl_s,
+                              opt_.max_videos, [j](const HttpRequest& q) -> HttpResponse {
+            if (q.method == "DELETE") {
+                j->deleted.store(true);
+                return video_deleted(j->id);
+            }
+            if (q.path.size() > 8 && q.path.compare(q.path.size() - 8, 8, "/content") == 0) {
+                HttpResponse res;
+                ApiError e;
+                if (video_content(*j, q, &res, &e)) return res;
+                return HttpResponse::json_body(e.status, error_body(q.path, e.status, e.type.c_str(), e.message));
+            }
+            return HttpResponse::json_body(200, json_dump(video_json(*j)));
+        }, "/v1/videos/");
 }
 
 }  /* namespace server */

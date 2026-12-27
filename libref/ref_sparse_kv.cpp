@@ -189,6 +189,12 @@ int ref_attn_sparse_sink(const RadArgs* a, RadStream) {
         return RAD_E_SHAPE;
     if (comp && lf && (cc->dtype != RAD_F8E4M3 || !rad_tensor_is_contiguous(cc)))
         return RAD_E_SHAPE;
+    const int64_t o_rot = p_int(a, "o_rope_rot", 0), o_off = p_int(a, "o_rope_off", 0);
+    const RadTensor* cs = a->n_t > 11 && a->t[11].data ? &a->t[11] : nullptr;
+    if (o_rot > 0 && (!cs || cs->rank != 2 || cs->shape[1] != o_rot || o_rot < 2 || (o_rot & 1) ||
+                      o_off < 0 || o_off + o_rot > D || p_int(a, "o_rope_block", 0) != 32 ||
+                      q.shape[0] > 8))
+        return RAD_E_SHAPE;
     const int64_t M = q.shape[0], S = numel(&cu) - 1, bs = wc.shape[2];
     const int64_t nkeys = win + (comp ? topk : 0);
 #pragma omp parallel for schedule(dynamic)
@@ -251,6 +257,24 @@ int ref_attn_sparse_sink(const RadArgs* a, RadStream) {
                 stt(&out, ob + d * laststride(&out), acc[(size_t)d] / den);
         }
     }
+    if (o_rot > 0) {
+        const RadParam rp[] = { RAD_INT("M", M), RAD_INT("n_head", H), RAD_INT("head_dim", D),
+                                RAD_INT("rot", o_rot), RAD_INT("off", o_off),
+                                RAD_STR("mode", "gptj"), RAD_INT("inverse", 1),
+                                RAD_STR("dtype", "bf16") };
+        const RadTensor rt[] = { out, *cs, (a->n_t > 12 && a->t[12].data) ? a->t[12] : pos };
+        RadArgs ra{};
+        ra.t = rt; ra.n_t = 3; ra.p = rp; ra.n_p = (int)(sizeof rp / sizeof rp[0]);
+        int rc = ref_rope_rows(&ra, nullptr);
+        if (rc < 0) return rc;
+        const RadParam qp[] = { RAD_INT("n", H * D), RAD_INT("block", 32),
+                                RAD_STR("format", "fp8_e4m3"), RAD_STR("scale", "ue8m0") };
+        const RadTensor qt[] = { out };
+        RadArgs qa{};
+        qa.t = qt; qa.n_t = 1; qa.p = qp; qa.n_p = (int)(sizeof qp / sizeof qp[0]);
+        rc = ref_quant_roundtrip(&qa, nullptr);
+        if (rc < 0) return rc;
+    }
     return RAD_OK;
 }
 
@@ -270,8 +294,9 @@ int ref_index_score(const RadArgs* a, RadStream) {
     if (!have(a, 7)) return RAD_E_INVAL;
     const RadTensor &q = a->t[0], &w = a->t[1], &kc = a->t[2], &bt = a->t[3];
     const RadTensor &pos = a->t[4], &cu = a->t[5], &sc = a->t[6];
+    const RadTensor* keep = (a->n_t > 7 && a->t[7].data) ? &a->t[7] : nullptr;
     const int64_t H = p_int(a, "heads", 0), Dm = p_int(a, "dim", 0), ratio = p_int(a, "ratio", 0);
-    const int64_t part = p_int(a, "row_part", -1);
+    const int64_t part = p_int(a, "row_part", -1), block = p_int(a, "block", 0);
     const float wscale = p_f32(a, "wscale", 0.0f);
     /* key_format: the index entries as bf16 values or block-scaled E4M3 (rad_kv_fp8.h), kslots
      * elements of the cache's dtype an entry */
@@ -289,6 +314,11 @@ int ref_index_score(const RadArgs* a, RadStream) {
     if (kf && (kc.dtype != RAD_F8E4M3 || !rad_tensor_is_contiguous(&kc))) return RAD_E_SHAPE;
     const int64_t Mq = q.shape[0], M = sc.shape[0], C = sc.shape[1], S = numel(&cu) - 1,
         cbs = kc.shape[2];
+    if (block > 0) {
+        const int64_t words = ((C + block - 1) / block + 31) / 32;
+        if (!keep || keep->dtype != RAD_I32 || keep->rank != 2 || keep->shape[0] < q.shape[0] ||
+            keep->shape[1] != words || laststride(keep) != 1) return RAD_E_SHAPE;
+    }
     const int64_t row0 = part > 0 ? part * M : 0;
     const uint32_t dt = q.dtype;
 #pragma omp parallel for schedule(dynamic)
@@ -302,9 +332,18 @@ int ref_index_score(const RadArgs* a, RadStream) {
         const int64_t s = seq_of_row(cu, S, m);
         const int64_t reach = (ld_int(pos.dtype, pos.data, offlin(&pos, m)) + 1) / ratio;
         const int64_t qb = rowoff(&q, m, H * Dm), qs = laststride(&q);
+        const int64_t kb = keep ? rowoff(keep, m, keep->shape[1]) : 0;
         for (int64_t j = 0; j < C; ++j) {
             float v = -INFINITY;
             const int64_t col = (j * ratio) / cbs;
+            if (block > 0 && j < reach) {
+                const int64_t b = j / block;
+                const int32_t kw = ld_int(keep->dtype, keep->data, kb + (b >> 5) * laststride(keep));
+                if ((((uint32_t)kw >> (b & 31)) & 1u) == 0u) {
+                    stt(&sc, rowoff(&sc, i, C) + j * laststride(&sc), -INFINITY);
+                    continue;
+                }
+            }
             if (j < reach && col < bt.shape[1]) {
                 const int64_t blk = ld_int(bt.dtype, bt.data,
                                            rowoff(&bt, s, bt.shape[1]) + col * laststride(&bt));

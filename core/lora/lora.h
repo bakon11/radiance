@@ -62,6 +62,11 @@ struct Site {
     int64_t K_r = 0, k_lo = 0, K_full = 0;      /* x columns on this rank; COL: A columns
                                                  * [k_lo, k_lo + K_r). K_full 0 = not recorded on
                                                  * the weight (a COL span): taken from lora_A. */
+    /* The weight is a column range of its checkpoint tensor (RAD_MAP_COLS), starting at column
+     * `col0`: the adapter's A, as wide as the whole tensor, is read from there. K_full and k_lo
+     * count within the range. */
+    bool    col_slice = false;
+    int64_t col0 = 0;
     int64_t N_r = 0;                            /* per-rank y width the gemm writes */
     int64_t R = 0;                              /* capacity: n_modules * max_rank */
     std::vector<SitePart> parts;                /* empty while !parts_resolved */
@@ -83,6 +88,10 @@ struct PackedSite {
     std::vector<uint16_t> a;       /* [R, K_r] bf16, zero rows past the module's rank in each block */
     std::vector<uint16_t> b;       /* [N_r, R] bf16, zero outside the module's rows / rank block */
     std::vector<float>    scale;   /* [N_r]: the module's alpha/r (alpha/sqrt(r) rsLoRA) on its rows */
+    std::vector<float>    r_scale; /* [R]: per-rank scale applied by lora_shrink (1.0f default) */
+    /* Optional per-rank adapter index [R] for scale-separable side-by-side generator stacks
+     * (0..M-1 for active ranks, -1 for unused). Empty when strengths are baked into `b`. */
+    std::vector<int16_t>  rank_adapter;
     int32_t pool = -1;
     bool    empty = true;          /* no module of this adapter lands in this pool */
     /* Packed compact (pack_modules): the ranks the modules take, from j = 0; R otherwise. */
@@ -150,7 +159,8 @@ bool source_targeted(const Program& prog, const TargetSet& targets, const std::s
  * gemm_nt and gemm_nt_bias without `act` read plain activations, including when the kernel's
  * layout presents transformed stored weights in the plain basis. gemm_nt_q without pb1/pb2,
  * with K == the weight's K, and gemm_nt_q_bias require an untransformed weight, except that a
- * generator's supported fwht128 INT8/asymmetric U4 path adapts in the rotated input basis. */
+ * supported fwht128 INT8 / IQR (i8a8h) or asymmetric U4 (w4a8i8_asym) path adapts in the rotated
+ * input basis, on a text model's token steps as on a generator's passes. */
 bool op_is_site(const Program& prog, const OpInfo& op, rad_weight* b_out, std::string* why);
 
 /* Every op that reads a targeted weight (any view of it) and is not a capable site over it. */
@@ -181,7 +191,23 @@ struct AdModule {
     int64_t         rank = 0;
     double          alpha = 0.0;
     float           scale = 0.0f;
+    /* Optional [rank] adapter index map for scale-separable side-by-side stacks. */
+    const std::vector<int16_t>* rank_adapter = nullptr;
 };
+
+/* Compute per-rank f32 scale vector `out` (same length as `rank_adapter`) from `rank_adapter`
+ * (-1 = unused -> 0.0f; 0..M-1 -> (float)weights[idx]). */
+void fill_r_scale(const std::vector<int16_t>& rank_adapter, const std::vector<double>& weights,
+                  std::vector<float>* out);
+
+/* Check whether a VRAM slot holding `slot_adapters` (ordered (name, version) pairs) is an exact
+ * match or superset of `req_adapters` (at `req_weights`). On match, fills `out_weights` (length
+ * `slot_adapters.size()`) with `0.0` for any adapter in the slot omitted from the request, and
+ * sets `*exact` to true iff the sets have the same size. */
+bool match_slot_adapters(const std::vector<std::pair<std::string, uint64_t>>& slot_adapters,
+                         const std::vector<std::pair<std::string, uint64_t>>& req_adapters,
+                         const std::vector<double>& req_weights,
+                         std::vector<double>* out_weights, bool* exact);
 
 /* load_adapter's second half, for any source of factors: `mods` (by name) packed into one
  * PackedSite per pool of `sites`, in the slot layout of the pool's sites. Fills info->modules and

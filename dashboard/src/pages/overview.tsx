@@ -29,6 +29,16 @@ export function Overview() {
   // overview counts and draws the models themselves.
   const f = { ...live, models: live.models.filter((m) => m.adapter !== true) }
   const hueOf = new Map(f.models.map((m, i) => [m.id, hue(i)]))
+  const groups = f.groups ?? []
+  const groupsOf = new Map<string, typeof groups>()
+  for (const g of groups) {
+    for (const member of g.members) {
+      const list = groupsOf.get(member)
+      if (list) list.push(g)
+      else groupsOf.set(member, [g])
+    }
+  }
+  const hasGroups = groups.length > 0
   const resident = f.models.filter((m) => m.state === "resident")
   const parked = f.models.filter((m) => m.state === "parked")
   const cold = f.models.filter((m) => m.state === "cold")
@@ -57,7 +67,7 @@ export function Overview() {
         </a>
       ))}
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
-        <Kpi label="VRAM in use" value={cv} unit={cu} detail={`${resident.length} of ${f.models.length} models · ${fBytes(vram)} in all`} />
+        <Kpi label="Model VRAM" value={cv} unit={cu} detail={`${resident.length} of ${f.models.length} models · ${fBytes(vram)} in all`} />
         <Kpi label="Active requests" value={fNum(flight)} detail={waiting ? `${waiting} waiting` : "being served now"} />
         <Kpi label="Parked" value={fNum(parked.length)} detail={parked.length ? parked.map((m) => m.id).join(", ") : "none"} />
         <Kpi label="Host memory in use" value={hv} unit={hu} detail={(fin(f.host?.budget_bytes) ? `of ${fBytes(f.host.budget_bytes)} allowed` : "") + (copies > 0 ? ` · ${fBytes(copies)} parked copies` : "")} />
@@ -79,6 +89,7 @@ export function Overview() {
             <TableRow className="hover:bg-transparent">
               <TableHead className="pl-4">Model</TableHead>
               <TableHead>State</TableHead>
+              {hasGroups && <TableHead>Groups</TableHead>}
               <TableHead className="text-right">Priority</TableHead>
               <TableHead>Accelerators</TableHead>
               <TableHead className="text-right">VRAM</TableHead>
@@ -100,6 +111,32 @@ export function Overview() {
                   <div className="mt-0.5 max-w-72 truncate pl-4 text-xs text-muted-foreground">{m.error ?? m.file}</div>
                 </TableCell>
                 <TableCell><StateBadge state={m.state} doing={m.doing} /></TableCell>
+                {hasGroups && (
+                  <TableCell onClick={(e) => e.stopPropagation()}>
+                    {(groupsOf.get(m.id)?.length ?? 0) > 0 ? (
+                      <div className="flex flex-wrap gap-1">
+                        {groupsOf.get(m.id)!.map((g) => {
+                          const tone = g.kind === "exclusive" ? "var(--warn)" : "var(--series-1)"
+                          const peers = g.members.filter((x) => x !== m.id)
+                          return (
+                            <Tooltip key={g.name}>
+                              <TooltipTrigger render={
+                                <span className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium whitespace-nowrap"
+                                  style={{ borderColor: `color-mix(in oklab, ${tone} 35%, transparent)`, background: `color-mix(in oklab, ${tone} 10%, transparent)` }}>
+                                  <span className="size-1.5 rounded-full" style={{ background: tone }} />
+                                  {g.name}
+                                </span>
+                              } />
+                              <TooltipContent>
+                                {g.kind === "exclusive" ? "Exclusive" : "Together"} group{peers.length ? ` · with ${peers.join(", ")}` : ""}
+                              </TooltipContent>
+                            </Tooltip>
+                          )
+                        })}
+                      </div>
+                    ) : <span className="text-muted-foreground">–</span>}
+                  </TableCell>
+                )}
                 <TableCell className="num text-right">{fNum(m.priority)}{m.pinned ? " · pinned" : ""}</TableCell>
                 <TableCell className="num text-muted-foreground">{m.cards?.length ? m.cards.join(", ") : "–"}</TableCell>
                 <TableCell className="num text-right">{held(m) > 0 ? fBytes(held(m)) : "–"}</TableCell>
@@ -119,19 +156,29 @@ export function Overview() {
 
 function CardPanel({ fleet: f, card, hueOf, data, version, range }: { fleet: Fleet; card: number; hueOf: Map<string, string>; data: Series; version: number; range: number }) {
   const c = f.cards.find((x) => x.card === card)!
-  const parts: Part[] = f.models.map((m) => ({ key: m.id, label: m.id, value: onCard(m, card), color: hueOf.get(m.id)!, text: fBytes(onCard(m, card)) }))
-  const used = (c.vram_bytes ?? 0) - (c.free_bytes ?? 0)
-  const named = parts.reduce((a, p) => a + p.value, 0)
-  // What no model's ledger names: the open hardware queues, by the server's count, and the
-  // rest, which is buffers the loaded models' kernels allocate themselves and the driver's own.
-  const queues = Math.max(Math.min(c.queue_bytes ?? 0, used - named), 0)
-  const rest = used - named - queues
-  if (queues > 0) parts.push({ key: "~queues", label: `Queues (${c.queues ?? 0} open)`, value: queues, color: "var(--idle)", text: fBytes(queues) })
-  if (rest > 64 << 20) parts.push({ key: "~other", label: "Model buffers and driver", value: rest, color: "var(--muted-foreground)", text: fBytes(rest) })
+  const parts: Part[] = []
+  let named = 0
+  for (const m of f.models) {
+    const value = onCard(m, card)
+    if (value > 0) parts.push({ key: m.id, label: m.id, value, color: hueOf.get(m.id)!, text: fBytes(value) })
+    named += value
+  }
+  // The ledger, KFD and DRM are sampled separately. Never charge a queue estimate to another
+  // process, or identify an unmeasured remainder as Radiance's.
+  const used = c.used_bytes ?? Math.max(0, (c.vram_bytes ?? 0) - (c.free_bytes ?? 0))
+  const free = fin(c.used_bytes) && fin(c.vram_bytes) ? Math.max(0, c.vram_bytes - used) : c.free_bytes
+  const accounted = Math.max(0, Math.min(c.process_bytes ?? used, used) - named)
+  const queues = Math.min(c.queue_bytes ?? 0, accounted)
+  const runtime = fin(c.process_bytes) ? accounted - queues : 0
+  const other = used - named - queues - runtime
+  if (queues > 0) parts.push({ key: "~queues", label: `Queues (${c.queues} open, est.)`, value: queues, color: "var(--idle)", text: fBytes(queues) })
+  if (runtime > 0) parts.push({ key: "~runtime", label: "Radiance runtime & buffers", value: runtime, color: "var(--warn)", text: fBytes(runtime) })
+  if (other > 0) parts.push({ key: "~other", label: fin(c.process_bytes) && fin(c.used_bytes) ? "Other apps & driver" : "Unattributed", value: other, color: "var(--muted-foreground)", text: fBytes(other) })
   const lines: Line[] = f.models.map((m, i) => ({ key: `c${card}:${m.id}`, label: m.id, color: i + 1 }))
+  if (data.col(`process${card}`)) lines.push({ key: `process${card}`, label: "Radiance total", dash: true })
   return (
     <Panel title={<span className="flex items-baseline gap-2">Accelerator {card}<span className="text-xs font-normal text-muted-foreground">{c.name}</span></span>}
-      action={<span className="num text-xs text-muted-foreground">{fBytes(c.free_bytes)} free of {fBytes(c.vram_bytes)}</span>}>
+      action={<span className="num text-xs text-muted-foreground">{fBytes(free)} free of {fBytes(c.vram_bytes)}</span>}>
       <div className="flex flex-col gap-3">
         <PartBar parts={parts} total={c.vram_bytes} className="h-3" />
         <PartLegend parts={parts} className="content-start xl:min-h-10" />

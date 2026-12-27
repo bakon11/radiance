@@ -13,8 +13,8 @@ docker compose -f tp2.yaml down       # stop
 
 | compose file | cards | models |
 |---|---|---|
-| `tp1.yaml` | one (`RADIANCE_GPU`) | Qwen3.8-Flash-Next, Qwen3.8-27B IQ4R-L, MiniCPM5-2B, EmbeddingGemma 2, Nemotron 3.5 Rerank 8B, Qwen3-ASR 1.7B, Breeze-TTS-2, d1-3B, Qwen-Image 2.1, MiniMax-Music3, Hunyuan3D-2 |
-| `tp2.yaml` | two | Qwen3.8-Flash-Next, Qwen3.8-27B IQ8R, MiniCPM5-2B, EmbeddingGemma 2, Nemotron 3.5 Rerank 8B, Qwen3-ASR 1.7B, Breeze-TTS-2, Qwen-Image 2.1, MiniMax-H3, MiniMax-Music3, Hunyuan3D-2 |
+| `tp1.yaml` | one (`RADIANCE_GPU`) | NemoChonk-Nano, Qwen3.8-Flash-Next, Qwen3.8-27B IQ4R-L, MiniCPM5-2B, EmbeddingGemma 2, Nemotron 3.5 Rerank 8B, Qwen3-ASR 1.7B, Breeze-TTS-2, d1-3B, Qwen-Image 2.1, MiniMax-Music3, Hunyuan3D-2 |
+| `tp2.yaml` | two | NemoChonk-Nano, Qwen3.8-Flash-Next, Qwen3.8-27B IQ8R, MiniCPM5-2B, EmbeddingGemma 2, Nemotron 3.5 Rerank 8B, Qwen3-ASR 1.7B, Breeze-TTS-2, Qwen-Image 2.1, MiniMax-H3, MiniMax-Music3, Hunyuan3D-2 |
 | `tp4.yaml` | four | GLM-5.3-Flash (`server.kernels` puts `glm` first) |
 
 Each compose file has its server's configuration beside it, `tp1.radiance.yaml`,
@@ -26,5 +26,5 @@ not have, and add any other model the README lists with its keys from there. The
 header says what the fleet needs of the host and what a model costs to bring back; its
 `server.port` (8000) is the port, which the compose file's health check asks as well.
 
-`seccomp-radiance.json` is the profile `RADIANCE_SECCOMP` may name; `gemma3.jinja` is the chat
+`seccomp-radiance.json` is the profile `RADIANCE_SECCOMP` may name; `../chat-templates/gemma3.jinja` is the chat
 template TranslateGemma is served with (`override-chat-template`).

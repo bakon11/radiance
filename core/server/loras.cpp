@@ -9,10 +9,7 @@
 namespace rad {
 namespace server {
 
-namespace {
-
-/* "name" or "name:strength" (the last ':' splits, so a name may hold one). */
-bool split_entry(const std::string& s, std::string* name, double* w) {
+bool split_lora(const std::string& s, std::string* name, double* w) {
     *w = 1.0;
     const size_t c = s.rfind(':');
     if (c != std::string::npos && c + 1 < s.size()) {
@@ -28,8 +25,6 @@ bool split_entry(const std::string& s, std::string* name, double* w) {
     return !name->empty();
 }
 
-}  /* namespace */
-
 int parse_loras(const Json& body, std::string* prompt,
                 std::vector<std::pair<std::string, double>>* out, std::string* field,
                 std::string* why) {
@@ -42,7 +37,7 @@ int parse_loras(const Json& body, std::string* prompt,
             std::string name;
             double w = 1.0;
             if (e.is_string()) {
-                if (!split_entry(e.get<std::string>(), &name, &w)) return false;
+                if (!split_lora(e.get<std::string>(), &name, &w)) return false;
             } else if (e.is_object()) {
                 if (!e.contains("name") || !e["name"].is_string()) return false;
                 name = e["name"].get<std::string>();
@@ -91,7 +86,7 @@ int parse_loras(const Json& body, std::string* prompt,
             if (close == std::string::npos) { p += prompt->substr(at); break; }
             std::string name;
             double w = 1.0;
-            if (!split_entry(prompt->substr(open + 6, close - open - 6), &name, &w)) {
+            if (!split_lora(prompt->substr(open + 6, close - open - 6), &name, &w)) {
                 *field = "prompt";
                 *why = "a <lora:...> tag names no adapter";
                 return RAD_E_INVAL;
@@ -101,17 +96,33 @@ int parse_loras(const Json& body, std::string* prompt,
             at = close + 1;
         }
         if (p.size() != prompt->size()) {
-            /* Tidy the gaps the tags leave: runs of spaces, and commas with nothing between. */
+            /* Tidy the gaps the tags leave in a single O(N) pass: collapse runs of spaces and
+             * empty comma separations (", ,", ",,"), then trim leading/trailing spaces/commas. */
             std::string t;
+            t.reserve(p.size());
             for (char c : p) {
-                if (c == ' ' && (t.empty() || t.back() == ' ')) continue;
-                t += c;
+                if (c == ' ') {
+                    if (t.empty() || t.back() == ' ') continue;
+                    t.push_back(' ');
+                } else if (c == ',') {
+                    if (t.size() >= 2 && t[t.size() - 2] == ',' && t.back() == ' ') {
+                        t.pop_back();
+                    } else if (!t.empty() && t.back() == ',') {
+                        continue;
+                    } else {
+                        t.push_back(',');
+                    }
+                } else {
+                    t.push_back(c);
+                }
             }
-            for (size_t k; (k = t.find(", ,")) != std::string::npos;) t.erase(k, 2);
-            for (size_t k; (k = t.find(",,")) != std::string::npos;) t.erase(k, 1);
-            while (!t.empty() && (t[0] == ' ' || t[0] == ',')) t.erase(0, 1);
-            while (!t.empty() && (t.back() == ' ' || t.back() == ',')) t.pop_back();
-            *prompt = t.empty() ? std::string(" ") : t;
+            const size_t lo = t.find_first_not_of(" ,");
+            if (lo == std::string::npos) {
+                *prompt = " ";
+            } else {
+                const size_t hi = t.find_last_not_of(" ,");
+                *prompt = t.substr(lo, hi - lo + 1);
+            }
         }
     }
     return RAD_OK;

@@ -18,7 +18,7 @@
 #include "gen/audio.h"
 #include "gen/gen.h"
 #include "mm/processor.h"
-#include "server/adapters.h"
+#include "server/bridges.h"
 #include "server/http.h"
 #include "server/json_partial.h"
 #include "server/oai.h"
@@ -33,6 +33,8 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -58,7 +60,7 @@ struct FakeDetok : IDetokenizer {
 };
 
 struct FakeTokenizer : ITokenizer {
-    mutable bool last_parse_special = false;
+    mutable std::atomic<bool> last_parse_special{false};
     /* A vocabulary with llama's three fill-in-the-middle markers as special tokens, for /infill.
      * With `repo` also the repository-level pair, `<REPO>` and `<filename>`. */
     bool fim = false;
@@ -113,6 +115,7 @@ struct FakeTokenizer : ITokenizer {
 
 struct FakeChatTemplate : IChatTemplate {
     bool tools_ok = true;
+    mutable std::mutex spy_mu;
     /* What the last render was asked for, so a test can assert a request's options reached the
      * template. */
     mutable ChatRenderOptions last_opt;
@@ -123,8 +126,11 @@ struct FakeChatTemplate : IChatTemplate {
 
     int apply(const json& messages, const json& tools, const ChatRenderOptions& opt,
               ChatRender* out, std::string* why) const override {
-        last_opt = opt;
-        last_n_tools = (int)tools.size();
+        {
+            std::lock_guard<std::mutex> lk(spy_mu);
+            last_opt = opt;
+            last_n_tools = (int)tools.size();
+        }
         /* A template that raises on one variable, as Qwen3.8's does on an effort it does not
          * know. */
         if (!refuse_kwarg.empty() && opt.template_kwargs.count(refuse_kwarg)) {
@@ -167,9 +173,14 @@ struct FakeChatTemplate : IChatTemplate {
             }
         }
         if (opt.add_generation_prompt) s += "<assistant>";
+        if (opt.add_generation_prompt && reports_generation_prompt)
+            out->generation_prompt = "<assistant>";
         out->prompt = s;
-        last_prompt = s;
-        last_tool_msgs = tool_msgs;
+        {
+            std::lock_guard<std::mutex> lk(spy_mu);
+            last_prompt = s;
+            last_tool_msgs = tool_msgs;
+        }
         /* A tool-calling template's grammar is lazy, and the laziness must survive the trip: a
          * non-lazy one would constrain the whole reply to be a call. */
         if (!tools.empty()) {
@@ -215,6 +226,8 @@ struct FakeChatTemplate : IChatTemplate {
     /* The format's end-of-turn markers, which join the caller's stop strings. */
     std::vector<std::string> additional_stops;
     bool        drop_after_first = false;
+    /* Report the assistant prefix as the render's generation prompt, as the real bridge does. */
+    bool        reports_generation_prompt = false;
 
     /* Reads "TOOL:<name>:<json...>": everything after the second colon is the arguments, however
      * incomplete, arriving a piece at a time, the shape the streaming path must handle. With calls
@@ -815,6 +828,15 @@ struct FakeScheduler : IScheduler {
     int refuse_status = RAD_E_INVAL;
     const char* refuse_why = "the scheduler refused the request";
     server::SchedMetrics m;
+    int64_t max_seqs_limit = 64;
+    std::atomic<int64_t> max_in_flight_val{64};
+
+    int64_t max_in_flight() const override { return max_in_flight_val.load(); }
+    int set_max_in_flight(int64_t n) override {
+        if (n < 1 || n > max_seqs_limit) return RAD_E_INVAL;
+        max_in_flight_val.store(n);
+        return RAD_OK;
+    }
 
     std::mutex mu;
     std::vector<uint64_t> submitted;
@@ -1057,6 +1079,74 @@ struct Fixture {
     HttpResponse get(const char* path) { return srv->router().call("GET", path); }
 };
 
+/* --control-vector-slots over a real slot table with no card: 4 layers of width 8, two slots
+ * holding "default" and "b". The admin dependencies record what the routes passed them and
+ * answer `rc`. */
+struct FakeCvecSlots {
+    CvecSlots   slots{ 2, "qwen4exp", 8, 4 };
+    std::atomic<bool> def{false};
+    int         rc = RAD_OK, claims = 0;
+    std::string called, name, path;
+    std::vector<uint8_t> bytes;
+    CvecTune    tune;
+
+    static ControlVector vector(int axis) {
+        ControlVector cv;
+        cv.n_embd = 8;
+        cv.n_layers = 4;
+        cv.first = 1;
+        cv.last = 3;
+        cv.dir.assign(32, 0.0f);
+        for (int l = 1; l < 4; ++l) cv.dir[(size_t)(l * 8 + axis)] = 1.0f;
+        cv.norms = { 0.0f, 1.0f, 1.0f, 1.0f };
+        cv.scales = cv.norms;
+        return cv;
+    }
+    FakeCvecSlots() {
+        std::string why;
+        slots.seed("default", vector(0), &why);
+        slots.seed("b", vector(1), &why);
+    }
+    void wire(Deps& d) {
+        auto& c = d.control_vector;
+        c.available   = [] { return true; };
+        c.get_default = [this] { return def.load(); };
+        c.set_default = [this](bool on) { def = on; };
+        c.json        = [] { return std::string("{\"available\":true}"); };
+        c.acquire = [this](const std::string& n, CvecSlots::Lease* out, std::string* why) {
+            ++claims;
+            return slots.acquire(n, out, why, std::chrono::milliseconds(20));
+        };
+        c.enable_default = [this](std::string* why) { return slots.enable_default(&def, why); };
+        c.list = [this] { return slots.json(); };
+        const auto answer = [this](const char* what, const std::string& n, std::string* why) {
+            called = what;
+            name = n;
+            if (rc != RAD_OK) *why = "injected reason";
+            return rc;
+        };
+        c.upload = [this, answer](const std::string& n, std::vector<uint8_t> b, const CvecTune& t,
+                                  std::string* why) {
+            bytes = std::move(b);
+            tune = t;
+            return answer("upload", n, why);
+        };
+        c.upload_path = [this, answer](const std::string& n, const std::string& p,
+                                       const CvecTune& t, std::string* why) {
+            path = p;
+            tune = t;
+            return answer("upload_path", n, why);
+        };
+        c.retune = [this, answer](const std::string& n, const CvecTune& t, std::string* why) {
+            tune = t;
+            return answer("retune", n, why);
+        };
+        c.remove = [this, answer](const std::string& n, std::string* why) {
+            return answer("remove", n, why);
+        };
+    }
+};
+
 /* Drain a streaming response the way the transport does. */
 inline std::string drain(HttpResponse& res, int max_chunks = 100000) {
     std::string all;
@@ -1105,3 +1195,61 @@ inline std::vector<json> sse_events(const std::string& body) {
     }
     return out;
 }
+
+/* In-process mock WebSocket connection for server_test and speech_stream_test. */
+struct FakeWsConn : WsConn {
+    std::mutex m;
+    std::condition_variable cv;
+    std::deque<std::pair<std::string, bool>> in;
+    bool hung_up    = false;
+    bool closed     = false;
+    int  close_code = 0;
+    bool hold       = false;
+    int  held       = 0;
+    std::vector<std::string>                 out;        /* text frames (server_test) */
+    std::vector<std::pair<std::string, bool>> out_frames; /* (payload, binary) */
+
+    bool read(std::string* msg, bool* binary) override {
+        std::unique_lock<std::mutex> lk(m);
+        cv.wait(lk, [&] { return !in.empty() || hung_up || closed; });
+        if (in.empty()) return false;
+        *msg    = std::move(in.front().first);
+        *binary = in.front().second;
+        in.pop_front();
+        return true;
+    }
+    bool put_frame(const std::string& t, bool binary) {
+        std::unique_lock<std::mutex> lk(m);
+        ++held;
+        cv.notify_all();
+        cv.wait(lk, [&] { return !hold || closed; });
+        --held;
+        if (!binary) out.push_back(t);
+        out_frames.emplace_back(t, binary);
+        cv.notify_all();
+        return !closed;
+    }
+    bool send(const std::string& t) override { return put_frame(t, false); }
+    bool send_binary(const std::string& b) override { return put_frame(b, true); }
+    void close(int code, const std::string&) override {
+        std::lock_guard<std::mutex> lk(m);
+        closed = true;
+        close_code = code;
+        cv.notify_all();
+    }
+    void client(const json& j) {
+        std::lock_guard<std::mutex> lk(m);
+        in.emplace_back(j.dump(), false);
+        cv.notify_all();
+    }
+    void client_binary(std::string bytes) {
+        std::lock_guard<std::mutex> lk(m);
+        in.emplace_back(std::move(bytes), true);
+        cv.notify_all();
+    }
+    void hangup() {
+        std::lock_guard<std::mutex> lk(m);
+        hung_up = true;
+        cv.notify_all();
+    }
+};

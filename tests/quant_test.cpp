@@ -369,8 +369,11 @@ TEST(every_shipped_recipe_compiles_and_its_grids_are_accepted) {
     const std::string saved = old ? old : "";
     const char* old_mtp = std::getenv("MTP_CALIB");
     const std::string saved_mtp = old_mtp ? old_mtp : "";
+    const char* old_exp = std::getenv("EXPCALIB");
+    const std::string saved_exp = old_exp ? old_exp : "";
     setenv("CALIB", calib.path.c_str(), 1);
     setenv("MTP_CALIB", calib.path.c_str(), 1);
+    setenv("EXPCALIB", calib.path.c_str(), 1);
 
     int files = 0, rules = 0;
     std::error_code ec;
@@ -425,6 +428,7 @@ TEST(every_shipped_recipe_compiles_and_its_grids_are_accepted) {
     std::filesystem::current_path(cwd, ec);
     if (old) setenv("CALIB", saved.c_str(), 1); else unsetenv("CALIB");
     if (old_mtp) setenv("MTP_CALIB", saved_mtp.c_str(), 1); else unsetenv("MTP_CALIB");
+    if (old_exp) setenv("EXPCALIB", saved_exp.c_str(), 1); else unsetenv("EXPCALIB");
 }
 
 /* ------------------------------------------------------------------ GPTQ against the textbook
@@ -1051,6 +1055,58 @@ TEST(a_trellis_grid_decodes_through_its_states_and_beats_the_scalar_grid) {
     Opts i;
     i.s("codes", "i2").i("tcq", 10).i("group", 128).s("scale", "bf16").s("transform", "fwht128");
     CHECK_EQ(quantise(quantizer("gptq"), i, "x", R, C, w).status, RAD_E_INVAL);
+}
+
+/* The trellis search's step has a baseline form, a generic one and hand AVX2 and AVX-512 forms; the
+ * same weights must give the same planes under every form the host has (RADIANCE_LQ_TCQ_ISA picks
+ * the highest allowed): codes, scales and tables byte for byte. Widths B = 2^k of 2 to 32 (the
+ * AVX2 form permutes for B < 8), a computed code with and without int8 row scales (the fused and
+ * the plain round), a table code and a seam-wrapping run of 8 rows. */
+TEST(trellis_search_planes_are_identical_under_every_instruction_set_form) {
+    NEED_LIBQUANT();
+    struct Cfg { const char* codes; int L; const char* extra; int rows; };
+    const Cfg cfgs[] = {
+        {"u2", 8, "", 256},                       /* B = 4: the permuted best */
+        {"u3", 9, "", 8},                         /* B = 8, a run of 8 rows: the seam window */
+        {"u4", 8, "tcq_code=mad tcq_rb=8", 256}, /* B = 16, the fused round */
+        {"u2", 9, "tcq_rb=8", 256},              /* the plain round */
+        {"u5", 8, "tcq_code=mad tcq_rb=16", 256}, /* B = 32 */
+    };
+    const int64_t R = 256, C = 128;
+    const std::vector<float> w = draw(R * C, 77, 6.0f);
+    const char* modes[] = {"scalar", "avx2", "auto"};
+    for (const Cfg& c : cfgs) {
+        std::vector<Quantised> out;
+        for (const char* m : modes) {
+            setenv("RADIANCE_LQ_TCQ_ISA", m, 1);
+            Opts o;
+            o.s("codes", c.codes).i("tcq", c.L).i("tcq_rows", c.rows).i("group", 128).s("scale", "bf16")
+                .s("transform", "fwht128");
+            std::string ex = c.extra;
+            size_t at = 0;
+            while (at < ex.size()) {
+                size_t sp = ex.find(' ', at);
+                if (sp == std::string::npos) sp = ex.size();
+                const std::string kv = ex.substr(at, sp - at), key = kv.substr(0, kv.find('='));
+                const std::string val = kv.substr(kv.find('=') + 1);
+                if (key == "tcq_rb") o.i(key.c_str(), std::atoi(val.c_str()));
+                else o.s(key.c_str(), val.c_str());
+                at = sp + 1;
+            }
+            out.push_back(quantise(quantizer("gptq"), o, "x", R, C, w));
+            if (out.back().status != RAD_OK)
+                std::fprintf(stderr, "    refused: %s L=%d rows=%d %s (%s)\n", c.codes, c.L, c.rows, c.extra, m);
+            REQUIRE_EQ(out.back().status, RAD_OK);
+        }
+        unsetenv("RADIANCE_LQ_TCQ_ISA");
+        for (size_t i = 1; i < out.size(); ++i) {
+            REQUIRE_EQ(out[i].planes.size(), out[0].planes.size());
+            for (size_t p = 0; p < out[0].planes.size(); ++p)
+                CHECK(out[i].planes[p] == out[0].planes[p]);
+        }
+        std::fprintf(stderr, "    %s L=%d %s: %zu planes equal under scalar, avx2, auto\n", c.codes, c.L,
+                     c.extra, out[0].planes.size());
+    }
 }
 
 TEST(nvfp4_is_two_scale_levels_the_second_a_tensor) {

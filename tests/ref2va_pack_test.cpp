@@ -15,6 +15,7 @@
 #include "util/json.h"
 
 #include <cmath>
+#include <algorithm>
 #include <fstream>
 #include <string>
 
@@ -167,6 +168,34 @@ TEST(pack_song_guide_sits_on_the_videos_clock) {
     /* The target soundtrack starts at the clock's origin, so the guide's first latent shares a
      * time with the target's at its frame. */
     CHECK_EQ(p.pos[(size_t)a0], (float)(text_len + 1.0 + 5.0));
+}
+
+TEST(pack_frame_zero_guide_with_character_photo) {
+    const Ref2VAGeom canvas{ 37, 26, 48, 207 };  /* 124 frames at 768 x 416 */
+    const int64_t video_rows = 37 * 13 * 24;
+    constexpr int text_rows = 512;
+    constexpr int photo_rows = 64;
+    Ref2VAPack pack;
+    REQUIRE_EQ(ref2va_build(text_rows, canvas, { { 0, 37, 0 } },
+                             { { kR2VRefImage, 16, 16, 1, 0 } }, &pack), 0);
+    REQUIRE_EQ(pack.segs.size(), 5u);
+    CHECK_EQ(pack.rows, text_rows + 2 * video_rows + photo_rows + 414);
+    const Ref2VASeg& guide = pack.segs[1];
+    const Ref2VASeg& photo = pack.segs[2];
+    const Ref2VASeg& output = pack.segs.back();
+    CHECK_EQ(guide.kind, kR2VCond);
+    CHECK_EQ(guide.update, 0);
+    CHECK_EQ(guide.end - guide.start, video_rows);
+    CHECK_EQ(photo.kind, kR2VRefImg);
+    CHECK_EQ(photo.end - photo.start, photo_rows);
+    CHECK_EQ(output.kind, kR2VVideo);
+    CHECK_EQ(output.update, 1);
+    CHECK_EQ(output.end - output.start, video_rows);
+    for (int axis = 0; axis < 3; ++axis) {
+        const auto start = pack.pos.begin() + axis * pack.rows;
+        CHECK(std::equal(start + guide.start, start + guide.end, start + output.start));
+    }
+    CHECK(pack.pos[photo.start] < pack.pos[guide.start]);
 }
 
 TEST(pack_rejects_negative_dims) {
@@ -450,6 +479,49 @@ TEST(pack_mod_groups_pad_tag_audio_reads_the_audio_projection) {
     CHECK(grp.md == std::vector<int>({ 2, 2, 0 }));
     CHECK(grp.r0 == std::vector<int64_t>({ 0, 16, 0 }));
     CHECK(grp.col == std::vector<int>({ 0, 1, 2 }));
+}
+
+TEST(pack_continuation_keyframe_with_last_frame_and_refs) {
+    /* Rolling-window continuation: a multi-frame paired video+audio keyframe at frame 0, a
+     * last_frame anchor at the end of the window, a reference photo, and prompt vision pads.
+     * Continuation video/audio rows must share exact rotary coordinates with the window's head,
+     * and distinct modulation cells must stay within the 5 cells H3's table holds. */
+    const Ref2VAGeom g{ 37, 16, 16, 207 };
+    const int64_t fpp = (g.latent_h / 2) * (g.latent_w / 2);
+    const int text_len = 24;
+    const std::vector<Ref2VAKeyframe> kfs = { { 0, 12, 65 }, { 123, 1, 0 } };
+    const std::vector<Ref2VARef> refs = { { kR2VRefImage, 16, 16, 1, 0 } };
+    Ref2VAPack p;
+    REQUIRE_EQ(ref2va_build(text_len, g, kfs, refs, &p), 0);
+    REQUIRE_EQ(p.segs.size(), 7u);
+    CHECK_EQ(p.segs[0].kind, kR2VText);
+    CHECK_EQ(p.segs[1].kind, kR2VCond);
+    CHECK_EQ(p.segs[1].end - p.segs[1].start, 12 * fpp);
+    CHECK_EQ(p.segs[2].kind, kR2VCondAudio);
+    CHECK_EQ(p.segs[2].end - p.segs[2].start, (int64_t)2 * 65);
+    CHECK_EQ(p.segs[3].kind, kR2VCond);
+    CHECK_EQ(p.segs[3].end - p.segs[3].start, fpp);
+    CHECK_EQ(p.segs[4].kind, kR2VRefImg);
+    CHECK_EQ(p.segs[5].kind, kR2VAudio);
+    CHECK_EQ(p.segs[6].kind, kR2VVideo);
+    for (int axis = 0; axis < 3; ++axis) {
+        const auto base = p.pos.begin() + axis * p.rows;
+        /* Continuation video rows align bit-for-bit with the first 12 target latent frames. */
+        CHECK(std::equal(base + p.segs[1].start, base + p.segs[1].end, base + p.segs[6].start));
+        /* Continuation audio rows align bit-for-bit with each channel's first 65 target latents. */
+        for (int ch = 0; ch < 2; ++ch) {
+            const int64_t c0 = p.segs[2].start + (int64_t)ch * 65;
+            const int64_t a0 = p.segs[5].start + (int64_t)ch * g.audio_t;
+            CHECK(std::equal(base + c0, base + c0 + 65, base + a0));
+        }
+    }
+    const int64_t S = 20;
+    Ref2VAModGroups grp;
+    ref2va_mod_groups(p, S, { Ref2VATagRun{ 2, 6, 0 }, Ref2VATagRun{ 10, 14, 0 } }, &grp);
+    CHECK_EQ(grp.md.size(), 5u);
+    CHECK_EQ(grp.bound.front(), 0);
+    CHECK_EQ(grp.bound.back(), p.rows);
+    CHECK(grp.col.size() == grp.bound.size() - 1);
 }
 
 RAD_TEST_MAIN()

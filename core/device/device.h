@@ -30,10 +30,14 @@ extern "C" int rad_event_create_local(RadEvent* out);
  * RAD_EVENT_HOST_WAIT records complete with an interrupt a host thread can block on; without it
  * records complete silently and only a stream can wait on them. rad_event_create is
  * RAD_EVENT_HOST_WAIT, rad_event_create_local is RAD_EVENT_LOCAL alone, and rad_event_sync refuses
- * an event made without RAD_EVENT_HOST_WAIT. */
+ * an event made without RAD_EVENT_HOST_WAIT. RAD_EVENT_ACQUIRE_SYSTEM makes every wait on the
+ * event acquire at system scope, for an event a DMA list completes (rad_event_dma): the engine
+ * writes past the L2, which may still hold the destination's previous bytes, and an agent-scope
+ * acquire would let the waiting stream read them. */
 enum : unsigned {
-    RAD_EVENT_LOCAL     = 1u,
-    RAD_EVENT_HOST_WAIT = 2u,
+    RAD_EVENT_LOCAL          = 1u,
+    RAD_EVENT_HOST_WAIT      = 2u,
+    RAD_EVENT_ACQUIRE_SYSTEM = 4u,
 };
 extern "C" int rad_event_create_as(RadEvent* out, unsigned flags);
 /* The host has just written memory that a kernel issued after this call reads, with no host wait
@@ -71,6 +75,21 @@ struct RadCopyRange {
 extern "C" int rad_memcpy_ranges_async(void* dst, const void* src, int64_t prefix,
                                        const RadCopyRange* ranges, int n, RadStream s);
 
+/* A pitched copy that converts every element on the way: `height` rows of `n` elements, read as
+ * `src_dtype` at `spitch` bytes a row and written as `dst_dtype` at `dpitch`. RAD_F32 to
+ * RAD_BF16 or RAD_F16 and back; equal dtypes are rad_memcpy_2d_async. The conversions are
+ * core/device/cvt.h's, the same bit for bit on every backend: widening is exact, narrowing rounds
+ * to nearest even, keeps subnormals and quiets NaN, and a finite value beyond f16's range
+ * saturates at +-65504.
+ *
+ * Either side may be pinned host memory: the card's kernel reads and writes it across the link in
+ * place, so a narrowing copy to the host moves the narrow bytes, not the wide ones. The card
+ * refuses a pageable address (RAD_E_UNSUPPORTED); every backend refuses a dtype pair not listed
+ * above. */
+extern "C" int rad_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* src,
+                                       int64_t spitch, int src_dtype, int64_t n, int64_t height,
+                                       RadStream s);
+
 /* One copy of a list: `bytes` from `src` to `dst`, both absolute addresses. */
 struct RadCopySeg {
     const void* src;
@@ -91,13 +110,29 @@ struct RadCopySeg {
  * while a stream of that card holds the link (rad_link_hold). */
 #define RAD_COPY_YIELD 1u
 extern "C" int rad_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream s);
+/* rad_memcpy_list_async ordered by events alone: the list runs behind the `n_after` events of
+ * `after` (each as recorded at the call) and records the `n_done` >= 1 events of `done` behind the
+ * copies. Nothing else orders it: neither what is already on `s` nor what follows, so whatever reads
+ * the copies or frees either end waits on an event of `done`. A stream sync of `s` does not cover it.
+ * `s` names the card. Nothing writes the card's L2 back for the list: where kernels behind an event
+ * of `after` wrote memory the list touches, that event must release at system scope (not
+ * RAD_EVENT_LOCAL). A backend with a DMA engine has the engine do the waiting, so no queue holds an
+ * unmet wait while the link is busy, which on RDNA4 slows the kernels of a queue sharing its pipe of
+ * the compute processor (aql.cpp). Elsewhere it is the waits, the list and the records on `s`, which
+ * orders more, never less. */
+extern "C" int rad_memcpy_list_event(const RadCopySeg* segs, int n, unsigned flags,
+                                     const RadEvent* after, int n_after, const RadEvent* done,
+                                     int n_done, RadStream s);
 
 /* Holds the card's link for the work `s` issues between two calls. `on` = 1 where step-critical
  * link traffic (a collective) starts, 0 where it ends, or 2 where the work in between released the
  * hold itself (rad_link_gate). RAD_COPY_YIELD lists for that card pause between pieces while held.
- * A card's holds alternate on/off in issue order across all its streams; they never nest or
- * overlap. Between the two calls the holding stream must not wait on anything behind a yielding
- * list, or the list and the hold deadlock. A backend without a DMA engine holds nothing.
+ * A stream's holds alternate on/off in issue order; they never nest. When a card is shared across
+ * multiple engines or another stream already holds the card's gate, `on = 1` returns a positive
+ * value (non-error, > 0) meaning the gate was not acquired by this stream and the launch must not
+ * be passed `rad_link_gate`. Between the two calls the holding stream must not wait on anything
+ * behind a yielding list, or the list and the hold deadlock. A backend without a DMA engine holds
+ * nothing.
  *
  * Why: collective peer bytes and stager copies share the inbound link, and the DMA engine takes
  * its share at full rate. A 4 MB all-reduce message takes 165 us alone and 301 us beside a layer's
@@ -140,12 +175,17 @@ extern "C" void* rad_link_gate(RadStream s);
  * (rad_dev_alloc_uncached): the engine writes it and kernels read it, so no cache may hold a
  * slot's previous contents. */
 /* An event a DMA list completes instead of a dispatch. `*word` is its completion word, for
- * rad_xp_list to write 0 to as the list's `done`; the caller arms it with a 1 in stream order (the
+ * rad_xp_list to write 0 to as the list's `done`. It starts at 1, so rad_event_query reports the
+ * event pending until the list has run; the caller still arms it with a 1 in stream order (the
  * weight table's patch dispatch). `rad_event_wait(s, ev)` then holds `s` on the device until the
  * copy has landed. The caller waits for the previous copy before arming the next, so an older 0
  * cannot release a later wait. RAD_E_STATE while a tape records: the caller re-runs it with the
  * tape paused (core/kvstream/stage.cpp). */
 extern "C" int     rad_event_dma(RadEvent ev, RadStream s, uint32_t** word);
+/* For a copy that went elsewhere after rad_event_dma (no list was given the word): completes the
+ * event in stream order on `s`, behind what `s` already holds, and lets its word return to the
+ * signal pool. RAD_E_STATE when no DMA word is outstanding. */
+extern "C" int     rad_event_dma_complete(RadEvent ev, RadStream s);
 extern "C" int     rad_xp_supported(int device);
 extern "C" int     rad_xp_stream_create(RadStream* out);
 extern "C" int     rad_ride(RadStream s, void** token);
@@ -154,10 +194,18 @@ extern "C" void    rad_ride_release(void* token, RadStream after, int64_t packet
 /* `flags` RAD_XP_NO_YIELD: the list does not yield the link to a hold by a stream of this card. A
  * copy the compute stream waits on must set it, since the hold's release is behind that wait. */
 #define RAD_XP_NO_YIELD 1u
+/* `flags` RAD_XP_NO_WAIT: RAD_E_FULL, with nothing written, when the ring has no room for the
+ * whole list now, instead of waiting on the host for the engine to make room. */
+#define RAD_XP_NO_WAIT  2u
 extern "C" int     rad_xp_list(int device, void* mark, int n, const uint64_t* src, const uint64_t* dst,
                                const uint64_t* bytes, uint32_t* done, uint32_t done_val,
                                unsigned flags);
 extern "C" int64_t rad_xp_behind(int device);
+/* The card's prefetch DMA queue runs the lists put on it after this call behind `ev`, as recorded
+ * now: the engine polls the event, so no compute queue waits. RAD_E_UNSUPPORTED, with nothing
+ * submitted, where the card has no prefetch queue or a tape records; the caller then orders the
+ * lists another way. */
+extern "C" int     rad_xp_after(int device, RadEvent ev);
 extern "C" void*   rad_dev_alloc_uncached(int64_t bytes);
 extern "C" void    rad_dev_free_uncached(void* p);
 
@@ -201,6 +249,9 @@ typedef void* RadTape;
  * no VRAM tier), the selector (only RAD_DOMAIN_HOST can run) and tests that skip device-only
  * assertions. */
 bool        device_is_host();
+/* 1 when the device's allocations are host-addressable shared memory (Metal, integrated GPU).
+ * Host kernels may then read and write device-arena buffers and weights directly. */
+bool        device_unified();
 const char* device_backend_name();      /* "host" or "aql" */
 
 /* ------------------------------------------------------------------ two contract notes
@@ -414,6 +465,27 @@ struct DeviceBackend {
      * packet. Null on a backend that keeps none. */
     void    (*stream_counts)(int device, int* open, int* idle);
     int     (*stream_trim)(int device, int keep);
+    /* ---- rad_memcpy_2d_cvt_async. Null on a backend that cannot convert on a copy; the call is
+     * then refused (RAD_E_UNSUPPORTED). */
+    int     (*memcpy_2d_cvt_async)(void* dst, int64_t dpitch, int dst_dtype, const void* src,
+                                   int64_t spitch, int src_dtype, int64_t n, int64_t height,
+                                   RadStream s);
+    /* ---- rad_memcpy_list_event. Null, or RAD_E_UNSUPPORTED with nothing submitted, where the
+     * stream has to do the waiting. */
+    int     (*memcpy_list_event)(const RadCopySeg* segs, int n, unsigned flags, const RadEvent* after,
+                                 int n_after, const RadEvent* done, int n_done, RadStream s);
+    /* ---- rad_xp_after. Null where xp_list is, or RAD_E_UNSUPPORTED with nothing submitted. */
+    int     (*xp_after)(int device, RadEvent ev);
+    /* ---- rad_event_dma_complete; null wherever event_dma is. */
+    int     (*event_dma_complete)(RadEvent e, RadStream s);
+    /* ---- the address a kernel reads when this host pointer is stored in a device buffer (a
+     * weight table). Metal's MTLBuffer contents are host addresses while its GPU address differs;
+     * null on a backend where the two coincide. */
+    void* (*stored_ptr)(void* p);
+    /* ---- dev_trim_idle. Null on a backend that keeps no idle card resources. */
+    bool    (*trim_idle)(int device);
+    /* Like vram_used, but only this process's allocations. Null without a process counter. */
+    int     (*process_vram)(int device, int64_t* out);
 };
 
 
@@ -437,6 +509,11 @@ int     dev_peer_access(int self, int peer);
 
 /* The current backend's DeviceBackend::vram_used. */
 int     dev_vram_used(int device, int64_t* out);
+int     dev_process_vram(int device, int64_t* out);
+
+/* The address a device kernel reads for host pointer `p` stored in a device buffer (a weight
+ * table): the backend's stored_ptr, or `p` where host and device addresses coincide. */
+void*   dev_stored_ptr(void* p);
 
 /* The current backend's DeviceBackend::code_mark and code_runs. Without them the mark is 0 and
  * every plugin runs (1). */
@@ -471,10 +548,21 @@ extern std::atomic<int64_t> dev_stuck_exit_ms;
  * disarms: the phase the flag exempts is only the engine's first. */
 extern std::atomic<bool> dev_engine_ready;
 
-/* The NUMA node GPU-accessible pinned host memory prefers, -1 for the node nearest each card.
- * Set from `memory.pinned-numa-node` before serving (the fleet validates the number); the AQL
- * backend reads it wherever it pins. A reload moves only what it pins after. */
+/* The NUMA node GPU-accessible pinned host memory prefers or binds to, -1 for the node nearest
+ * each card. Set from `memory.pinned-numa-node` and `memory.pinned-numa-policy` before serving;
+ * the AQL backend reads them wherever it pins. A reload moves only what it pins after. */
 extern std::atomic<int> dev_pinned_numa_node;
+extern std::atomic<bool> dev_pinned_numa_bind;
+
+/* Residency summary of pinned host ranges recorded by the device backend (0/empty on host). */
+struct PinnedNumaStats {
+    int     target_node   = -1;
+    int     spilled_node  = -1;
+    int64_t total_bytes   = 0;
+    int64_t spilled_bytes = 0;
+    int     mbind_errno   = 0;
+};
+PinnedNumaStats dev_pinned_numa_stats();
 
 /* Longest run of dispatches a played tape leaves unordered. Of any kTapeOverlapRun + 1
  * consecutive packets on a queue one carries the barrier bit, so a launched packet still proves
@@ -487,6 +575,9 @@ constexpr int kTapeOverlapRun = 6;
  * and the number of allocations since process start. It does not see a
  * kernel plugin that calls hipMalloc directly; see the ledger in dispatch.cpp. */
 void rad_dev_alloc_totals(int kind, int64_t* bytes, int64_t* count);
+/* Best-effort first GPU touch of every large device allocation after load (Metal: the driver's
+ * first-use setup of a multi-GiB shared buffer is paid on the host at first bind; no-op elsewhere). */
+void rad_dev_prefault_all(void);
 
 /* `fn` is called after every device-memory free (RAD_MEM_DEVICE) with the range freed: a kernel
  * library's rad_plugin_freed (abi/rad_abi.h), registered by the plugin loader. Registrations are
@@ -509,6 +600,8 @@ struct HostCopy {
     void*       host = nullptr;   /* pinned, `bytes` rounded up to the direct-I/O block */
     int64_t     bytes = 0;
     std::string file;             /* the disk tier's copy, when written */
+    uint64_t    file_dev = 0;     /* st_dev recorded at creation, checked on load */
+    uint64_t    file_ino = 0;     /* st_ino recorded at creation, checked on load */
     bool        on_disk = false;  /* `file` holds exactly what `host` holds (or held) */
 
     int64_t ram() const { return host ? bytes : 0; }
@@ -551,35 +644,13 @@ public:
     VMem(const VMem&) = delete;
     VMem& operator=(const VMem&) = delete;
     /* Movable, since owners live in vectors. The source is left empty so its destructor does not
-     * unmap the range the destination now owns. */
-    VMem(VMem&& o) noexcept
-        : base_(o.base_), size_(o.size_), committed_(o.committed_), ext_(std::move(o.ext_)),
-          device_(o.device_), copy_(std::move(o.copy_)), parked_(std::move(o.parked_)),
-          discarded_(o.discarded_) {
-        rekey(&o, this);
-        o.base_ = nullptr;
-        o.size_ = o.committed_ = 0;
-        o.ext_.clear();
-        o.copy_ = HostCopy{};
-        o.parked_.clear();
-    }
+     * unmap the range the destination now owns. Moves under g_page_mu so dev_fault_where() never
+     * observes a moved-from or partially moved ext_ vector. */
+    VMem(VMem&& o) noexcept { move_from(o); }
     VMem& operator=(VMem&& o) noexcept {
         if (this != &o) {
             release();
-            base_ = o.base_;
-            size_ = o.size_;
-            committed_ = o.committed_;
-            ext_ = std::move(o.ext_);
-            device_ = o.device_;
-            copy_ = std::move(o.copy_);
-            parked_ = std::move(o.parked_);
-            discarded_ = o.discarded_;
-            rekey(&o, this);
-            o.base_ = nullptr;
-            o.size_ = o.committed_ = 0;
-            o.ext_.clear();
-            o.copy_ = HostCopy{};
-            o.parked_.clear();
+            move_from(o);
         }
         return *this;
     }
@@ -639,6 +710,7 @@ private:
     /* The owner registry follows the object when it moves (reserve() files it under the thread's
      * engine owner). */
     static void rekey(VMem* from, VMem* to);
+    void move_from(VMem& o) noexcept;
     void*   base_ = nullptr;
     int64_t size_ = 0;
     int64_t committed_ = 0;
@@ -687,6 +759,12 @@ struct PageOut {
     std::string dir;
     /* The elastic ranges (the KV cache) are dropped, not copied. */
     bool        discard_elastic = false;
+    /* Host memory, within host_budget, that sealed chunks of an allocation its owner refills
+     * (dev_page_refilled) may take as host copies instead of leaving with an unmap: the restore
+     * then copies them back over the link and hands nothing to the owner, and the copy is kept
+     * for the next park, which leaves by a swap. A chunk past it, or whose host memory cannot be
+     * had, leaves with an unmap as before. 0, the default, copies none of them. */
+    int64_t     refill_budget = 0;
 };
 struct PageResult {
     std::map<int, int64_t> freed;   /* bytes unmapped on each card */
@@ -773,6 +851,9 @@ void    dev_stream_counts(int device, int* open, int* idle);
  * caller sees to it that nothing is launched on the card during the call: destroying a queue
  * beside a busy one can reset the card. */
 int     dev_stream_trim(int device, int keep);
+/* Release cached queues, mappings and kernel code. Only after the last engine (including
+ * parked engines) has left, with placement excluded. False if work still needs to drain. */
+bool    dev_trim_idle(int device);
 /* The device this thread last selected with rad_dev_set. */
 int     dev_current();
 /* The container at `path`, by an id for dev_page_source (the same path gives the same id). */
@@ -807,7 +888,9 @@ int dev_page_in_cleared(int owner);
  * mappings with nothing of the engine in flight (Engine::run_quiet). Returns the bytes moved, 0
  * when none is left, or an error (no device memory for them: the rest stays in host memory). */
 int64_t dev_page_promote(int owner, int64_t max_bytes,
-                         const std::function<int(const std::function<int()>&)>& quiet);
+                         const std::function<int(const std::function<int()>&)>& quiet,
+                         const std::function<int(const std::function<int()>&)>& pause = {},
+                         const std::function<int(const std::function<int()>&)>& copy_guard = {});
 /* Bytes of `owner`'s chunks served from host memory in place, on `device` (-1: all). */
 int64_t dev_page_live_bytes(int owner, int device = -1);
 /* Host memory all parked and kept copies hold (they are host-backed mappings, not pinned
@@ -815,6 +898,9 @@ int64_t dev_page_live_bytes(int owner, int device = -1);
 int64_t dev_page_host_bytes();
 /* Frees host copies of mapped sealed chunks (a file copy stays). The host bytes freed. */
 int64_t dev_page_drop_copies(int owner);
+/* Drops idle pinned staging and pageable scratch buffers cached by paging.cpp. Returns the pinned
+ * staging bytes freed. */
+int64_t dev_page_trim_scratch();
 /* Writes every host copy without a file copy to the disk tier; `gate` as HostCopy::spill. */
 int64_t dev_page_spill(int owner, const std::string& dir, const std::function<int()>& gate = {});
 /* Frees host copies that have a file copy. The host bytes freed. */
@@ -841,11 +927,18 @@ int64_t dev_page_fill_host(int owner, int64_t max_bytes);
  * rad_dev_alloc ledger, so without this the engine's accounting would miss the elastic pools. */
 int64_t rad_dev_vmem_committed(void);
 
+/* Write and close any buffered RADIANCE_AQL_STAMP timing rows -- the same work that backend's
+ * atexit handler does. std::_Exit() skips atexit handlers, so a process exiting that way calls
+ * this first when it may have stamped. No-op when nothing was stamped; safe twice. */
+void rad_dev_flush_stamps(void);
+
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
 /* Null when the build has HIP but the machine shows no device, so a machine with ROCm installed
  * but no card runs the host backend instead of failing at the first hipMalloc. Configure decides
  * which kernels are compiled; this decides whether there is a card to run them. */
 const DeviceBackend* hip_backend_if_present(void);
+/* Passive amdgpu counters, in bytes (DRM card total and KFD process allocation). */
+int     read_vram_counter(int fd, int64_t* out);
 /* The HIP backend with streams, events, copies and fills replaced by AQL packets the engine writes
  * itself (aql.cpp). Aborts with the reason on a machine it cannot run on. */
 const DeviceBackend* aql_backend_if_present(void);
@@ -853,8 +946,6 @@ const DeviceBackend* aql_backend_if_present(void);
  * host memory, the placement a card whose PCI BAR is smaller than its VRAM gets, so that path runs
  * on any card. Takes effect only before the backend starts; RAD_E_STATE after. */
 int     aql_force_host_kargs(void);
-/* Bytes copied to or from pageable host memory so far; each such copy is a host wait. */
-int64_t aql_pageable_bytes(void);
 /* Fat binaries registered so far, counted whichever backend runs: the registration hooks are this
  * build's exported symbols and see every dlopen'ed plugin's device code, card or not. Serves as
  * the host backend's code_mark in a HIP build. */

@@ -89,12 +89,18 @@ public:
      * IScheduler::cancel() also tells it; this is the cheap path with no lookup. */
     bool cancel_requested() const { return cancel_.load(std::memory_order_acquire); }
 
-    /* Admission accounting, set once by the scheduler when the prompt is placed. */
+    /* Admission accounting, from the first time the scheduler places the prompt; a recompute
+     * after preemption does not replace it. */
     void set_prompt_stats(int32_t n_prompt, int32_t n_cached);
 
     /* Marks the first step the scheduler gives this request, where its prompt phase starts, so
-     * queue time is not counted as prefill. A preempted request keeps its first mark. */
+     * queue time is not counted as prefill. A preempted request keeps its first mark; a later
+     * call ends the preemption mark_preempted() opened. */
     void mark_admitted();
+    /* The scheduler took this request out of the running batch. Only a preemption after the
+     * first token is timed, from here to the re-admission, and it counts once a token follows,
+     * so preempted_ns() lies inside [t_first_token_ns, t_last_token_ns]. */
+    void mark_preempted();
     /* One verify step: `n` draft tokens proposed, `accepted` taken. Summed per request for
      * /metrics' draft counters. */
     void add_drafts(int32_t n, int32_t accepted);
@@ -105,6 +111,11 @@ public:
     int32_t progress_processed() const { return prog_done_.load(std::memory_order_acquire); }
     int32_t progress_total() const    { return prog_total_.load(std::memory_order_acquire); }
     int32_t progress_cached() const   { return prog_cached_.load(std::memory_order_acquire); }
+    /* Prompt tokens the prefix cache served, for a request's closing log: the placed prompt's
+     * count, or the admission's last progress one where the request was aborted before its
+     * prompt ever placed (no first token). `n_prompt() > 0` is the placed test: n_cached() may
+     * legitimately be 0 on a placed prompt, whose later recompute's hit must not be reported. */
+    int32_t cached_tokens() const { return n_prompt() > 0 ? n_cached() : progress_cached(); }
 
     /* ------------------------------------------------------------------ consumer: HTTP */
 
@@ -115,6 +126,9 @@ public:
     /* Sleeps until there is something to read, the request is terminal, or `timeout_ms` elapses.
      * Returns true if there is now something to look at. */
     bool wait(int timeout_ms = RAD_SINK_POLL_MS);
+    /* Sleeps until the request is terminal (`done()`) or `timeout_ms` elapses, ignoring cancel_
+     * so callers waiting for producer teardown after request_cancel() do not busy-spin. */
+    bool wait_done(int timeout_ms = RAD_SINK_POLL_MS);
 
     bool   done() const { return finish_.load(std::memory_order_acquire) != (int)Finish::None; }
     Finish finish_reason() const { return (Finish)finish_.load(std::memory_order_acquire); }
@@ -130,6 +144,8 @@ public:
     int64_t t_first_token_ns() const { return t_first_.load(std::memory_order_acquire); }
     int64_t t_last_token_ns() const  { return t_last_.load(std::memory_order_acquire); }
     int64_t t_admitted_ns() const    { return t_admit_.load(std::memory_order_acquire); }
+    /* Time spent preempted between the first token and the last: a duration, not a time. */
+    int64_t preempted_ns() const     { return n_preempt_.load(std::memory_order_acquire); }
     int64_t age_ns() const;
     /* The steady clock at construction, which the times above count from; puts two sinks'
      * times on one axis. */
@@ -176,6 +192,9 @@ private:
     std::atomic<int64_t>  t_first_{-1};
     std::atomic<int64_t>  t_last_{-1};
     std::atomic<int64_t>  t_admit_{-1};
+    std::atomic<int64_t>  n_preempt_{0};
+    int64_t               t_preempt_ = -1;      /* producer only: the open preemption's start */
+    int64_t               preempt_owed_ = 0;    /* producer only: ended, no token after it yet */
     std::atomic<int64_t>  n_draft_{0};
     std::atomic<int64_t>  n_draft_acc_{0};
     int64_t               t_start_ns_ = 0;
@@ -216,6 +235,9 @@ inline void sink_prompt_stats(void* s, int32_t n_prompt, int32_t n_cached) {
 }
 inline void sink_admitted(void* s) {
     if (s) static_cast<Sink*>(s)->mark_admitted();
+}
+inline void sink_preempted(void* s) {
+    if (s) static_cast<Sink*>(s)->mark_preempted();
 }
 inline void sink_prompt_progress(void* s, int32_t processed, int32_t total, int32_t cached) {
     if (s) static_cast<Sink*>(s)->set_prompt_progress(processed, total, cached);

@@ -23,8 +23,7 @@
 #include "ref_ops.h"
 
 #ifdef REF_HAVE_GGML
-#include "lq_ggml_dequant.h"
-#include "lq_ggml_planes.h"
+#include "lq_ggml_layout.h"
 
 #include <cstdio>
 #include <cstring>
@@ -34,121 +33,32 @@ using namespace ref;
 
 namespace {
 
-const lq::ggml::PlaneKind* kind_named(const char* s) {
-    if (!s) return nullptr;
-    for (uint32_t t = 0; t < 64; ++t) {
-        const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(t);
-        if (k && !std::strcmp(k->name, s) && lq::ggml::pack_of(t) && lq::ggml::dequant_of(t))
-            return k;
-    }
-    return nullptr;
-}
-
-int64_t pint(const RadParam* p, int n_p, const char* key) {
-    const RadParam* q = rad_param_find(p, n_p, key);
-    if (!q) return 0;
-    if (q->kind == RAD_P_RANGE) return (int64_t)q->ihi;
-    return q->kind == RAD_P_INT ? (int64_t)q->ival : 0;
-}
+const lq::ggml::PlaneKind* kind_named(const char* s) { return lq::ggml::ggml_kind_named(s); }
 
 const lq::ggml::PlaneKind* kind_of(const RadParam* p, int n_p) {
     const RadParam* t = rad_param_find(p, n_p, "type");
     return kind_named(t && t->kind == RAD_P_STR ? t->sval : nullptr);
 }
 
-/* The selection must be exactly the type's encoding, every plane in order. */
-int ggml_check(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
-               int n_planes, const lq::ggml::PlaneKind** out) {
-    const lq::ggml::PlaneKind* k = kind_of(p, n_p);
-    if (operand != 1 || !k || !enc || !sel) return RAD_E_DTYPE;
-    const RadEncoding want = lq::ggml::encoding_of(k->type);
-    if (!rad_enc_equal(enc, &want) || n_planes != want.n_planes) return RAD_E_DTYPE;
-    for (int i = 0; i < n_planes; ++i)
-        if (sel[i] != i) return RAD_E_SHAPE;
-    *out = k;
-    return RAD_OK;
-}
-
-/* Plane i's row r, or null for a TABLE or per-tensor plane (pack and unpack do not touch those). */
-uint8_t* plane_row(const RadEncoding* enc, const RadTensor* planes, int i, int64_t r) {
-    const RadEncPlane& pl = enc->plane[i];
-    if (pl.kind == RAD_PLANE_TABLE || (pl.block[0] == 0 && pl.block[1] == 0)) return nullptr;
-    const int64_t cols = planes[i].rank >= 2 ? planes[i].shape[1] : 0;
-    return (uint8_t*)planes[i].data + r * rad_enc_row_bytes(pl.dtype, cols);
-}
-
-int64_t logical_rows(const RadTensor* planes) {
-    return planes[0].rank >= 1 ? planes[0].shape[0] : 0;
-}
-
-/* The values a weight row holds: `K` for the GEMMs, `n_embd` for the vocabulary ops. */
-int64_t row_len(const RadParam* p, int n_p) {
-    const int64_t K = pint(p, n_p, "K");
-    return K > 0 ? K : pint(p, n_p, "n_embd");
-}
-
 }  // namespace
 
 extern "C" int ref_ggml_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                                const int* sel, const RadTensor* planes, int n_planes,
-                                   RadLayout* out) {
-    if (n_planes <= 1) return RAD_E_UNSUPPORTED;
-    const lq::ggml::PlaneKind* k = nullptr;
-    const int rc = ggml_check(p, n_p, operand, enc, sel, n_planes, &k);
-    if (rc < 0) return rc;
-    const int64_t K = row_len(p, n_p), rows = logical_rows(planes);
-    if (K <= 0 || K % k->block || rows <= 0) return RAD_E_SHAPE;
-    static thread_local char tag[32];
-    snprintf(tag, sizeof tag, "ggml_%s", k->name);
-    std::memset(out, 0, sizeof *out);
-    out->tag = tag;
-    out->dtype = RAD_U8;
-    out->rank = 2;
-    out->shape[0] = rows;
-    out->shape[1] = K / k->block * (int64_t)k->block_bytes;
-    out->align = 64;
-    out->bytes = out->shape[0] * out->shape[1];
-    return RAD_OK;
+                               RadLayout* out) {
+    return lq::ggml::lq_ggml_layout(p, n_p, operand, enc, sel, planes, n_planes, out);
 }
 
 extern "C" int ref_ggml_relayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                                  const int* sel, const RadTensor* planes, int n_planes, void* dst,
                                  int64_t dst_bytes) {
-    if (n_planes <= 1) return RAD_E_UNSUPPORTED;
-    const lq::ggml::PlaneKind* k = nullptr;
-    const int rc = ggml_check(p, n_p, operand, enc, sel, n_planes, &k);
-    if (rc < 0) return rc;
-    const int64_t K = row_len(p, n_p), rows = logical_rows(planes);
-    const int64_t nb = K / k->block, rb = nb * (int64_t)k->block_bytes;
-    if (K <= 0 || K % k->block || rows <= 0 || dst_bytes < rows * rb) return RAD_E_SHAPE;
-    const lq::ggml::PackFn pack = lq::ggml::pack_of(k->type);
-    std::vector<const uint8_t*> row((size_t)n_planes);
-    for (int64_t r = 0; r < rows; ++r) {
-        for (int i = 0; i < n_planes; ++i) row[(size_t)i] = plane_row(enc, planes, i, r);
-        pack(row.data(), nb, (uint8_t*)dst + r * rb);
-    }
-    return RAD_OK;
+    return lq::ggml::lq_ggml_relayout(p, n_p, operand, enc, sel, planes, n_planes, dst, dst_bytes);
 }
 
 extern "C" int ref_ggml_unrelayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                                    const int* sel, const void* src, int64_t src_bytes,
                                    const RadTensor* planes, int n_planes) {
-    if (n_planes <= 1) return RAD_E_UNSUPPORTED;
-    const lq::ggml::PlaneKind* k = nullptr;
-    const int rc = ggml_check(p, n_p, operand, enc, sel, n_planes, &k);
-    if (rc < 0) return rc;
-    const int64_t K = row_len(p, n_p), rows = logical_rows(planes);
-    const int64_t nb = K / k->block, rb = nb * (int64_t)k->block_bytes;
-    if (K <= 0 || K % k->block || rows <= 0 || src_bytes < rows * rb) return RAD_E_SHAPE;
-    std::vector<uint8_t*> row((size_t)n_planes);
-    std::vector<void*> all((size_t)n_planes);
-    for (int i = 0; i < n_planes; ++i) all[(size_t)i] = planes[i].data;
-    for (int64_t r = 0; r < rows; ++r) {
-        for (int i = 0; i < n_planes; ++i) row[(size_t)i] = plane_row(enc, planes, i, r);
-        k->unpack((const uint8_t*)src + r * rb, nb, row.data());
-    }
-    lq::ggml::write_shared(k->type, *enc, all.data());
-    return RAD_OK;
+    return lq::ggml::lq_ggml_unrelayout(p, n_p, operand, enc, sel, src, src_bytes, planes,
+                                        n_planes);
 }
 
 /* y[m, n] = sum_k a[m, k] w[n, k]: w native blocks dequantised a row at a time, or a plain float
@@ -159,12 +69,8 @@ extern "C" int ref_ggml_unrelayout(const RadParam* p, int n_p, int operand, cons
  * [N, K] (core/runtime/ctx.cpp: a re-laying kernel derives its own stride), so the row stride is
  * computed here, never read from the operand; [N, row bytes] (a tool holding the stored bytes) is
  * read the same way. */
-static int gemm_ggml_impl(const RadArgs* a, const char* nN, const char* nK) {
-    if (!have(a, 3)) return RAD_E_INVAL;
-    const RadTensor &x = a->t[0], &w = a->t[1], &y = a->t[2];
-    const lq::ggml::PlaneKind* k = kind_of(a->p, a->n_p);
-    const int64_t M = band_rows(x.rank >= 1 ? x.shape[0] : 0, p_int(a, "M", 0));
-    const int64_t N = p_int(a, nN, 0), K = p_int(a, nK, 0);
+static int gemm_ggml_one(const RadTensor& x, const RadTensor& w, const RadTensor& y,
+                         const lq::ggml::PlaneKind* k, int64_t M, int64_t N, int64_t K) {
     if (!k || M <= 0 || N <= 0 || K <= 0 || K % k->block || x.rank != 2 || x.shape[1] != K ||
         y.rank != 2 || y.shape[1] != N || y.shape[0] < M || w.rank != 2 || w.shape[0] != N)
         return RAD_E_SHAPE;
@@ -193,7 +99,93 @@ static int gemm_ggml_impl(const RadArgs* a, const char* nN, const char* nK) {
     return RAD_OK;
 }
 
+static int gemm_ggml_impl(const RadArgs* a, const char* nN, const char* nK) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor &x = a->t[0], &w = a->t[1], &y = a->t[2];
+    const int64_t M = band_rows(x.rank >= 1 ? x.shape[0] : 0, p_int(a, "M", 0));
+    return gemm_ggml_one(x, w, y, kind_of(a->p, a->n_p), M, p_int(a, nN, 0), p_int(a, nK, 0));
+}
+
 int ref_gemm_nt_ggml(const RadArgs* a, RadStream s) { (void)s; return gemm_ggml_impl(a, "N", "K"); }
+
+/* gemm_nt_ggml2: two gemm_nt_ggml of one M, K and type in one launch (operands a, b0, b1, y0, y1;
+ * N0 and N1 rows). Each slice is gemm_ggml_one, the row above's own dot. */
+int ref_gemm_nt_ggml2(const RadArgs* a, RadStream s) {
+    (void)s;
+    if (!have(a, 5)) return RAD_E_INVAL;
+    const RadTensor& x = a->t[0];
+    const int64_t M = band_rows(x.rank >= 1 ? x.shape[0] : 0, p_int(a, "M", 0));
+    const int64_t K = p_int(a, "K", 0);
+    const int64_t Ns[2] = { p_int(a, "N0", 0), p_int(a, "N1", 0) };
+    const lq::ggml::PlaneKind* k = kind_of(a->p, a->n_p);
+    for (int i = 0; i < 2; ++i) {
+        const int rc = gemm_ggml_one(x, a->t[1 + i], a->t[3 + i], k, M, Ns[i], K);
+        if (rc != RAD_OK) return rc;
+    }
+    return RAD_OK;
+}
+
+/* gemm_nt_ggml8: eight gemm_nt_ggml of one M, N, K and type in one launch (operands a0..a7,
+ * b0..b7, y0..y7; N rows a slice). */
+int ref_gemm_nt_ggml8(const RadArgs* a, RadStream s) {
+    (void)s;
+    if (!have(a, 24)) return RAD_E_INVAL;
+    const lq::ggml::PlaneKind* k = kind_of(a->p, a->n_p);
+    const int64_t N = p_int(a, "N", 0), K = p_int(a, "K", 0);
+    for (int i = 0; i < 8; ++i) {
+        const RadTensor& x = a->t[i];
+        const int64_t M = band_rows(x.rank >= 1 ? x.shape[0] : 0, p_int(a, "M", 0));
+        const int rc = gemm_ggml_one(x, a->t[8 + i], a->t[16 + i], k, M, N, K);
+        if (rc != RAD_OK) return rc;
+    }
+    return RAD_OK;
+}
+
+/* gemm_nt_ggml then gptj rope_rows (forward) on y, in one op: the calls the reference chain makes,
+ * in their order, so y is the unfused chain's. */
+int ref_gemm_nt_ggml_rope(const RadArgs* a, RadStream) {
+    if (!have(a, 5)) return RAD_E_INVAL;
+    const RadTensor &x = a->t[0], &w = a->t[1], &cs = a->t[2], &pos = a->t[3], &y = a->t[4];
+    const int64_t N = p_int(a, "N", 0), K = p_int(a, "K", 0);
+    const int64_t rot = p_int(a, "rot", 0), off = p_int(a, "off", 0), hd = p_int(a, "head_dim", 0);
+    const int64_t M = band_rows(x.rank >= 1 ? x.shape[0] : 0, p_int(a, "M", 0));
+    const lq::ggml::PlaneKind* k = kind_of(a->p, a->n_p);
+    if (rot < 2 || (rot & 1) || off < 0 || (off & 1) || off + rot > hd || hd <= 0 || N % hd)
+        return RAD_E_SHAPE;
+    int rc = gemm_ggml_one(x, w, y, k, M, N, K);
+    if (rc != RAD_OK) return rc;
+    const RadParam rp[] = { RAD_INT("M", M), RAD_INT("n_head", N / hd), RAD_INT("head_dim", hd),
+                            RAD_INT("rot", rot), RAD_INT("off", off), RAD_STR("mode", "gptj"),
+                            RAD_INT("inverse", 0), RAD_STR("dtype", "bf16") };
+    const RadTensor rt[] = { y, cs, pos };
+    RadArgs ra{};
+    ra.t = rt; ra.n_t = 3; ra.p = rp; ra.n_p = (int)(sizeof rp / sizeof rp[0]);
+    return ref_rope_rows(&ra, nullptr);
+}
+
+/* gemm_nt_ggml over a gate_up weight then swiglu_clamped, in one op: gemm_ggml_one into a bf16
+ * [M, N] stage, then ref_swiglu_clamped over its two halves. */
+int ref_gemm_nt_ggml_gated(const RadArgs* a, RadStream s) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor &x = a->t[0], &w = a->t[1], &y = a->t[2];
+    const int64_t N = p_int(a, "N", 0), K = p_int(a, "K", 0);
+    const float limit = p_f32(a, "limit", 0.0f);
+    const int64_t M = band_rows(x.rank >= 1 ? x.shape[0] : 0, p_int(a, "M", 0));
+    const lq::ggml::PlaneKind* k = kind_of(a->p, a->n_p);
+    if (N < 2 || (N & 1) || !std::isfinite(limit) || limit <= 0 || M < 1) return RAD_E_SHAPE;
+    std::vector<uint16_t> gu((size_t)(M * N));
+    RadTensor g{};
+    g.data = gu.data(); g.dtype = RAD_BF16; g.rank = 2;
+    g.shape[0] = M; g.shape[1] = N; g.stride[0] = N; g.stride[1] = 1;
+    int rc = gemm_ggml_one(x, w, g, k, M, N, K);
+    if (rc != RAD_OK) return rc;
+    const RadParam sp[] = { RAD_INT("n", N / 2), RAD_F64("limit", (double)limit),
+                            RAD_STR("dtype", "bf16") };
+    const RadTensor st[] = { g, y };
+    RadArgs sa{};
+    sa.t = st; sa.n_t = 2; sa.p = sp; sa.n_p = (int)(sizeof sp / sizeof sp[0]);
+    return ref_swiglu_clamped(&sa, s);
+}
 
 /* logits_gemm over a head in llama.cpp's blocks: gemm_nt_ggml's arithmetic with N and K spelled
  * n_vocab and n_embd, the logits f32 (the head is its own access class, so its own op). */

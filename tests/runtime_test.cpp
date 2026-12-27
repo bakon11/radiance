@@ -29,6 +29,11 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#if defined(__APPLE__)
+using rad_mincore_word = char;  /* Darwin's mincore takes char*, Linux's unsigned char* */
+#else
+using rad_mincore_word = unsigned char;
+#endif
 #include <unistd.h>
 
 #include <algorithm>
@@ -282,6 +287,28 @@ struct Fixture {
         g_body = nullptr;
         return s;
     }
+
+    struct XYW { rad_weight w; rad_buf x, y; };
+    XYW add_xyw(const char* wname = "blk.0.w", void* wptr = g_weight_bytes) {
+        return {
+            add_weight(wname, RAD_BF16, 8, 4, wptr),
+            add_buffer("x", RAD_BF16, 64, 4, 0),
+            add_buffer("y", RAD_BF16, 64, 8, 1024),
+        };
+    }
+
+    rad_op add_gemm(rad_weight w, RadLaunchFn fn = k_pre, const char* kname = "prefill",
+                    const RadOpSchema* schema = &g_gemm_schema) {
+        return add_op("gemm_nt", "M", { 8192 }, { fn }, { kname }, schema, { w });
+    }
+
+    int run_op(int n_tok, int step_no, rad_op op, rad_buf x, rad_weight w, rad_buf y,
+               int64_t n = RAD_N_BATCH) {
+        return step(n_tok, step_no, [&](Ctx& c) {
+            RadOperand opd[3] = { RAD_B(x), RAD_W(w), RAD_B(y) };
+            CHECK_OK(c.issue(op, opd, 3, n));
+        });
+    }
 };
 
 /* ================================================================== tests */
@@ -290,9 +317,7 @@ struct Fixture {
  * §2.2). Off by one here means a prefill kernel running at M=1, a loss invisible in the output. */
 TEST(bucket_table_indexes_at_band_boundaries) {
     Fixture f;
-    rad_weight w = f.add_weight("blk.0.w", RAD_BF16, 8, 4, g_weight_bytes);
-    rad_buf    x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
-    rad_buf    y = f.add_buffer("y", RAD_BF16, 64, 8, 1024);
+    auto [w, x, y] = f.add_xyw();
     rad_op op = f.add_op("gemm_nt", "M", { 16, 64, 8192 },
                          { k_m16, k_m64, k_pre }, { "m16", "m64", "prefill" },
                          &g_gemm_schema, { w });
@@ -319,10 +344,7 @@ TEST(bucket_table_indexes_at_band_boundaries) {
 
     /* RAD_N_BATCH means the batch's token count, which almost every op wants. */
     g_rec.clear();
-    CHECK_OK(f.step(40, 1, [&](Ctx& c) {
-        RadOperand opd[3] = { RAD_B(x), RAD_W(w), RAD_B(y) };
-        CHECK_OK(c.issue(op, opd, 3, RAD_N_BATCH));
-    }));
+    CHECK_OK(f.run_op(40, 1, op, x, w, y));
     REQUIRE_EQ(g_rec.size(), (size_t)1);
     CHECK_EQ(std::string(g_rec[0].kernel), std::string("m64"));
 
@@ -338,10 +360,8 @@ TEST(bucket_table_indexes_at_band_boundaries) {
  * arithmetic on top of it; nothing is allocated and no table is walked. */
 TEST(arena_offsets_and_operand_offsets) {
     Fixture f;
-    rad_weight w = f.add_weight("blk.0.w", RAD_BF16, 8, 4, g_weight_bytes);
-    rad_buf    x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
-    rad_buf    y = f.add_buffer("y", RAD_BF16, 64, 8, 1024);
-    rad_op op = f.add_op("gemm_nt", "M", { 8192 }, { k_pre }, { "prefill" }, &g_gemm_schema, { w });
+    auto [w, x, y] = f.add_xyw();
+    rad_op op = f.add_gemm(w);
     CHECK_OK(f.start());
 
     char* base = (char*)f.ctx.arena_base();
@@ -431,10 +451,8 @@ TEST(generator_replacement_slots_bind_without_changing_the_base_weight) {
  * which is why the ABI narrows dim 0 and nothing else. */
 TEST(rows_narrows_dim0_and_keeps_strides) {
     Fixture f;
-    rad_weight w = f.add_weight("blk.0.w", RAD_BF16, 8, 4, g_weight_bytes);
-    rad_buf    x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
-    rad_buf    y = f.add_buffer("y", RAD_BF16, 64, 8, 1024);
-    rad_op op = f.add_op("gemm_nt", "M", { 8192 }, { k_pre }, { "prefill" }, &g_gemm_schema, { w });
+    auto [w, x, y] = f.add_xyw();
+    rad_op op = f.add_gemm(w);
     CHECK_OK(f.start());
 
     g_rec.clear();
@@ -459,10 +477,8 @@ TEST(rows_narrows_dim0_and_keeps_strides) {
  * (spec §17). */
 TEST(negative_launch_aborts_the_step_by_name) {
     Fixture f;
-    rad_weight w = f.add_weight("blk.0.w", RAD_BF16, 8, 4, g_weight_bytes);
-    rad_buf    x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
-    rad_buf    y = f.add_buffer("y", RAD_BF16, 64, 8, 1024);
-    rad_op good = f.add_op("gemm_nt", "M", { 8192 }, { k_pre }, { "prefill" }, &g_gemm_schema, { w });
+    auto [w, x, y] = f.add_xyw();
+    rad_op good = f.add_gemm(w);
     rad_op bad  = f.add_op("gemm_nt", "M", { 8192 }, { k_bad }, { "wrongshape" }, &g_gemm_schema, { w });
     CHECK_OK(f.start());
 
@@ -492,10 +508,7 @@ TEST(negative_launch_aborts_the_step_by_name) {
 
     /* The next step starts clean: the failure is per step, not per Ctx. */
     g_rec.clear();
-    CHECK_OK(f.step(4, 1, [&](Ctx& c) {
-        RadOperand opd[3] = { RAD_B(x), RAD_W(w), RAD_B(y) };
-        CHECK_OK(c.issue(good, opd, 3, RAD_N_BATCH));
-    }));
+    CHECK_OK(f.run_op(4, 1, good, x, w, y));
     CHECK_EQ(g_rec.size(), (size_t)1);
 }
 
@@ -503,10 +516,8 @@ TEST(negative_launch_aborts_the_step_by_name) {
  * host never blocks. This lets placement be dynamic without serialising the step (spec §5.4). */
 TEST(pending_weight_waits_on_the_stream_not_the_host) {
     Fixture f;
-    rad_weight w = f.add_weight("blk.0.expert3.w", RAD_BF16, 8, 4, g_weight_bytes);
-    rad_buf    x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
-    rad_buf    y = f.add_buffer("y", RAD_BF16, 64, 8, 1024);
-    rad_op op = f.add_op("gemm_nt", "M", { 8192 }, { k_pre }, { "prefill" }, &g_gemm_schema, { w });
+    auto [w, x, y] = f.add_xyw("blk.0.expert3.w");
+    rad_op op = f.add_gemm(w);
 
     TableResidency res;
     res.slot.assign(f.P.weights.size(), rad::WeightSlot{});
@@ -542,20 +553,14 @@ TEST(pending_weight_waits_on_the_stream_not_the_host) {
 
     /* A new transfer into the slot bumps the generation, which re-arms the wait. */
     slot.generation = 2;
-    CHECK_OK(f.step(4, 1, [&](Ctx& c) {
-        RadOperand opd[3] = { RAD_B(x), RAD_W(w), RAD_B(y) };
-        CHECK_OK(c.issue(op, opd, 3, RAD_N_BATCH));
-    }));
+    CHECK_OK(f.run_op(4, 1, op, x, w, y));
     CHECK_EQ(f.ctx.stream_waits(), (int64_t)2);
 
     /* A settled weight (no event) costs no wait, the common case even under expert offload since
      * a hot expert stays put for many steps. */
     slot.ready = nullptr;
     slot.generation = 3;
-    CHECK_OK(f.step(4, 2, [&](Ctx& c) {
-        RadOperand opd[3] = { RAD_B(x), RAD_W(w), RAD_B(y) };
-        CHECK_OK(c.issue(op, opd, 3, RAD_N_BATCH));
-    }));
+    CHECK_OK(f.run_op(4, 2, op, x, w, y));
     CHECK_EQ(f.ctx.stream_waits(), (int64_t)2);
 
     f.ctx.shutdown();
@@ -567,10 +572,8 @@ TEST(pending_weight_waits_on_the_stream_not_the_host) {
  * copy. */
 TEST(a_pending_weight_is_waited_on_by_each_lane_that_reads_it) {
     Fixture f;
-    rad_weight w = f.add_weight("blk.0.dense.w", RAD_BF16, 8, 4, g_weight_bytes);
-    rad_buf    x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
-    rad_buf    y = f.add_buffer("y", RAD_BF16, 64, 8, 1024);
-    rad_op op = f.add_op("gemm_nt", "M", { 8192 }, { k_pre }, { "prefill" }, &g_gemm_schema, { w });
+    auto [w, x, y] = f.add_xyw("blk.0.dense.w");
+    rad_op op = f.add_gemm(w);
 
     TableResidency res;
     res.slot.assign(f.P.weights.size(), rad::WeightSlot{});
@@ -612,17 +615,12 @@ TEST(a_pending_weight_is_waited_on_by_each_lane_that_reads_it) {
  * the dynamic one. */
 TEST(all_in_vram_collapses_to_weightinfo_ptr) {
     Fixture f;
-    rad_weight w = f.add_weight("blk.0.w", RAD_BF16, 8, 4, g_weight_bytes);
-    rad_buf    x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
-    rad_buf    y = f.add_buffer("y", RAD_BF16, 64, 8, 1024);
-    rad_op op = f.add_op("gemm_nt", "M", { 8192 }, { k_pre }, { "prefill" }, &g_gemm_schema, { w });
+    auto [w, x, y] = f.add_xyw();
+    rad_op op = f.add_gemm(w);
     CHECK_OK(f.start(nullptr));
 
     g_rec.clear();
-    CHECK_OK(f.step(4, 0, [&](Ctx& c) {
-        RadOperand opd[3] = { RAD_B(x), RAD_W(w), RAD_B(y) };
-        CHECK_OK(c.issue(op, opd, 3, RAD_N_BATCH));
-    }));
+    CHECK_OK(f.run_op(4, 0, op, x, w, y));
     CHECK_EQ(f.ctx.stream_waits(), (int64_t)0);
     CHECK(g_rec[0].t[1].data == (void*)g_weight_bytes);
 }
@@ -1023,10 +1021,8 @@ TEST(shutdown_destroys_every_event_the_context_created) {
  * declaration, or start further in, and never reach past its end. */
 TEST(a_weight_slice_that_reaches_past_the_weight_is_refused) {
     Fixture f;
-    rad_weight w = f.add_weight("blk.0.w", RAD_BF16, 8, 4, g_weight_bytes);
-    rad_buf    x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
-    rad_buf    y = f.add_buffer("y", RAD_BF16, 64, 8, 1024);
-    rad_op op = f.add_op("gemm_nt", "M", { 8192 }, { k_pre }, { "prefill" }, &g_gemm_schema, { w });
+    auto [w, x, y] = f.add_xyw();
+    rad_op op = f.add_gemm(w);
     CHECK_OK(f.start());
 
     RadOperand half = RAD_W(w);
@@ -1245,7 +1241,7 @@ TEST(operand_arity_is_checked_against_the_schema) {
     Fixture f;
     rad_weight w = f.add_weight("blk.0.w", RAD_BF16, 8, 4, g_weight_bytes);
     rad_buf    x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
-    rad_op op = f.add_op("gemm_nt", "M", { 8192 }, { k_pre }, { "prefill" }, &g_gemm_schema, { w });
+    rad_op op = f.add_gemm(w);
     CHECK_OK(f.start());
 
     g_rec.clear();
@@ -1454,10 +1450,8 @@ TEST(a_band_with_a_hole_does_not_poison_its_neighbours) {
  * prefill). */
 TEST(profiling_is_opt_in_and_costs_a_synchronisation) {
     Fixture f;
-    rad_weight w = f.add_weight("blk.0.w", RAD_BF16, 8, 4, g_weight_bytes);
-    rad_buf    x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
-    rad_buf    y = f.add_buffer("y", RAD_BF16, 64, 8, 1024);
-    rad_op op = f.add_op("gemm_nt", "M", { 8192 }, { k_pre }, { "prefill" }, &g_gemm_schema, { w });
+    auto [w, x, y] = f.add_xyw();
+    rad_op op = f.add_gemm(w);
     CHECK_OK(f.start(nullptr, /*profile=*/true));
 
     CHECK_EQ(f.ctx.host_syncs(), (int64_t)0);   /* nothing yet: the cost lands at the step boundary */
@@ -1500,9 +1494,7 @@ TEST(rank_barrier_releases_all_ranks) {
  */
 TEST(per_issue_cost) {
     Fixture f;
-    rad_weight w = f.add_weight("blk.0.w", RAD_BF16, 8, 4, g_weight_bytes);
-    rad_buf    x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
-    rad_buf    y = f.add_buffer("y", RAD_BF16, 64, 8, 1024);
+    auto [w, x, y] = f.add_xyw();
     rad_op op = f.add_op("gemm_nt", "M", { 16, 64, 8192 },
                          { k_null, k_null, k_null }, { "a", "b", "c" }, &g_gemm_schema, { w });
     CHECK_OK(f.start());
@@ -2126,6 +2118,22 @@ TEST(the_stage_ranges_leave_out_blocks_no_table_of_the_step_names) {
     CHECK_EQ(h[0].bytes, 4000 * bb);
     CHECK_EQ(h[1].off, 30000 * bb);
     CHECK_EQ(h[1].bytes, 600 * bb);
+}
+
+/* When the run count exceeds kStageMaxRuns with tied gap lengths at the threshold, only the exact
+ * number of tied gaps needed to reach kStageMaxRuns are closed rather than collapsing all ties. */
+TEST(kvstream_runs_tie_cut_closes_only_needed_gaps) {
+    const int64_t bb = 1024;
+    const int n = rad::kStageMaxRuns + 1;   /* 257 isolated blocks, 256 equal gaps of 17 */
+    std::vector<int32_t> ids;
+    ids.reserve((size_t)n);
+    for (int i = 0; i < n; ++i) ids.push_back(i * (int)(rad::kStageGapBlocks + 2));
+    std::vector<rad::KVStageRun> r;
+    rad::kvstream_runs({ &ids }, bb, &r);
+    REQUIRE_EQ((int)r.size(), rad::kStageMaxRuns);
+    int64_t total_blocks = 0;
+    for (const auto& x : r) total_blocks += x.bytes / bb;
+    CHECK_EQ(total_blocks, (int64_t)(n + rad::kStageGapBlocks + 1));
 }
 
 /* A streamed group's prefill pool is ONE layer deep and every layer of the group addresses it.
@@ -2780,6 +2788,12 @@ TEST(the_prefill_geometry_key_reuses_equal_grids_and_separates_changed_grids) {
     rad_op op = loose_op(f);
     attach_host_row(f, op, k_host_read, "host_read");
     CHECK_OK(f.start(nullptr, false, false, test_prefill_geometry_key));
+    /* The pass key follows the context's own WGP count (32 on the host backend and RDNA4, fewer
+     * on a smaller card), so the expected splits are worked out for that count. */
+    const int wgps = rad_ctx_wgp_count((RadCtx*)&f.ctx);
+    auto split = [&](int used_ctx) {
+        return rad_prefill_splits_law(192, 48, 128, 128, 1, 4, used_ctx, wgps);
+    };
 
     RadKVGroupBatch kv{};
     kv.group = 3;
@@ -2788,22 +2802,30 @@ TEST(the_prefill_geometry_key_reuses_equal_grids_and_separates_changed_grids) {
     b.max_q_len = 128; b.max_ctx_len = 4096; b.n_kv_groups = 1; b.kv = &kv;
     int32_t used[1] = {2304};
     b.kv_used_max_h = used;
-    const int split6 = rad_prefill_splits_law(192, 48, 128, 128, 1, 4, used[0], 32);
-    const uint64_t k6 = f.ctx.pass_key(&b);
+    const int split_a = split(used[0]);
+    const uint64_t ka = f.ctx.pass_key(&b);
+    /* 2304 and 2305 are 48 and 49 tiles: one cap of 6, so the same split at any count. */
     used[0] = 2305;
-    const int same_split = rad_prefill_splits_law(192, 48, 128, 128, 1, 4, used[0], 32);
-    CHECK_EQ(split6, 6);
-    CHECK_EQ(same_split, 6);
-    CHECK_EQ(f.ctx.pass_key(&b), k6);
+    CHECK_EQ(split(used[0]), split_a);
+    CHECK_EQ(f.ctx.pass_key(&b), ka);
 
-    used[0] = 3072;
-    const int split8 = rad_prefill_splits_law(192, 48, 128, 128, 1, 4, used[0], 32);
-    const uint64_t k8 = f.ctx.pass_key(&b);
-    CHECK_EQ(split8, 8);
-    CHECK(k8 != k6);
-    CHECK_EQ(((128 + 192 - 1) / 192) * split6 * 768, 4608);
-    CHECK_EQ(((128 + 192 - 1) / 192) * split8 * 768, 6144);
-    CHECK_EQ(rad_ctx_wgp_count((RadCtx*)&f.ctx), 32);
+    /* A depth whose split differs. The cap binds only below the count's own bound, so on a small
+     * card that depth is shallower than 2304, not deeper; a card too small to split this grid at
+     * all has none, and its key rightly ignores the depth. */
+    int other = 0;
+    for (int u = 48; u <= 4096 && !other; u += 48)
+        if (split(u) != split_a) other = u;
+    if (!other) SKIP("no depth changes this grid's split at this WGP count");
+    used[0] = other;
+    CHECK(f.ctx.pass_key(&b) != ka);
+
+    /* The law's own values on the host backend's 32 WGPs. */
+    if (wgps == 32) {
+        CHECK_EQ(split_a, 6);
+        CHECK_EQ(split(3072), 8);
+        CHECK_EQ(((128 + 192 - 1) / 192) * split_a * 768, 4608);
+        CHECK_EQ(((128 + 192 - 1) / 192) * split(3072) * 768, 6144);
+    }
 }
 
 TEST(the_pass_key_changes_with_every_field_a_pass_depends_on) {
@@ -3033,20 +3055,21 @@ struct OracleRun {
  * device row `dev` (null for none) and a host row `host` from a library that is not the
  * reference. `lane` issues it on that lane. */
 OracleRun oracle_run(rad::Registry* reg, const char* env, RadLaunchFn dev, RadLaunchFn host,
-                     int lane = 0) {
+                     int lane = 0, const char* name = "add", bool cvec_slots = false) {
     OracleRun out;
     Fixture f;
     f.registry = reg;
+    f.P.cvec_slots = cvec_slots;
     rad_buf a = f.add_buffer("a", RAD_F32, 4, 8, 0);
     rad_buf b = f.add_buffer("b", RAD_F32, 4, 8, 256);
     rad_buf y = f.add_buffer("y", RAD_F32, 4, 8, 512);
     f.P.arena_bytes = 1024;
-    rad_op op = f.add_op("add", "M", { 8192 }, { dev }, { "add_device" }, nullptr, {});
+    rad_op op = f.add_op(name, "M", { 8192 }, { dev }, { "add_device" }, nullptr, {});
     rad::OpInfo& oi = f.P.ops[op];
     oi.base = rad::Geometry();
     oi.base.set_i("n", 8);
     oi.base.set_s("dtype", "f32");
-    if (reg) oi.schema = reg->schema("add");
+    if (reg) oi.schema = reg->schema(name);
     if (dev) {
         rad::Resolved& r = oi.bands[0].dom[RAD_DOMAIN_DEVICE];
         r.geom = oi.base;
@@ -3169,6 +3192,29 @@ TEST(repeat_mode_flags_a_kernel_that_is_not_a_function_of_its_inputs) {
     CHECK(has(good.log, "1 issue(s) run twice, 0 of them answered differently"));
 }
 
+/* With control-vector slots hc_project's switch reaches past its `v` operand, so the oracle,
+ * which hands the reference kernel a copy of the declared operands, leaves the op alone. Other
+ * ops, a deployment without slots, and repeat mode are as before. */
+TEST(the_op_oracle_leaves_hc_project_alone_with_control_vector_slots) {
+    if (!rad::device_is_host()) SKIP("%s", kOracleHostOnly);
+    const char* kSkip = "NOT CHECKED with --control-vector-slots";
+    const char* kEnv = "RADIANCE_OP_ORACLE=hc_project";
+    const OracleRun slots = oracle_run(nullptr, kEnv, k_add_f32<0>, nullptr, 0, "hc_project", true);
+    CHECK_OK(slots.status);
+    CHECK(has(slots.log, kSkip));
+    CHECK(!has(slots.log, "oracle #"));
+    const OracleRun plain = oracle_run(nullptr, kEnv, k_add_f32<0>, nullptr, 0, "hc_project");
+    CHECK_OK(plain.status);
+    CHECK(!has(plain.log, kSkip));
+    const OracleRun other = oracle_run(nullptr, "RADIANCE_OP_ORACLE=add", k_add_f32<0>, nullptr, 0,
+                                       "add", true);
+    CHECK(!has(other.log, kSkip));
+    const OracleRun twice = oracle_run(nullptr, "RADIANCE_OP_REPEAT=hc_project", k_add_f32<0>,
+                                       nullptr, 0, "hc_project", true);
+    CHECK_OK(twice.status);
+    CHECK(has(twice.log, "1 issue(s) run twice"));
+}
+
 /* ================================================================== row read-ahead
  * A host gather from a table on the mapped tier (--ngram-placement disk) has every page its rows
  * cover asked for before its kernel runs (runtime/rowprefetch.h), so the kernel's faults wait on
@@ -3257,6 +3303,55 @@ TEST(row_read_ahead_covers_each_rows_pages_and_nothing_else) {
     CHECK(!rad::row_gather_op("gemm_nt") && !rad::row_gather_op("gather_rows"));
 }
 
+/* A synchronous Engram gather may see a frequent n-gram again long after its page
+ * runs have been flushed. Remembering its id must neither drop a different row on a
+ * collision nor suppress any hints on the next call. */
+TEST(row_read_ahead_deduplicates_ids_across_flushes_within_one_gather) {
+    constexpr int64_t pg = 4096;
+    alignas(4096) static uint8_t tabs[192 * pg];
+    RadTensor t[2]{};
+    t[0].data = tabs;
+    t[1].data = tabs + 128 * pg;
+    rad::RowPrefetch rp;
+    rp.n = 2;
+    rp.opd[0] = 0; rp.row_bytes[0] = 16;
+    rp.opd[1] = 1; rp.row_bytes[1] = 8;
+    rp.rows = 32768;
+    rp.voff = 7;
+    rad::RowPrefetchScratch plain, recent;
+    plain.reserve(4);
+    recent.reserve(4, true);
+    auto walk = [&](rad::RowPrefetchScratch& s, std::vector<int32_t>& ids, int64_t* pages) {
+        RadTensor it{};
+        it.data = ids.data(); it.dtype = RAD_I32; it.rank = 1;
+        it.shape[0] = (int64_t)ids.size(); it.stride[0] = 1;
+        std::vector<rad::PageRun> runs;
+        *pages = rad::row_page_runs(rp, it, it.shape[0], t, pg, &s,
+                                    [&](const rad::PageRun& r) { runs.push_back(r); });
+        return run_pages(runs, (uintptr_t)tabs, pg);
+    };
+    std::vector<int32_t> repeated;
+    for (int i = 0; i < 3; ++i)
+        for (int id : { 7, 1031, 2055, 3079, 6, 32775 }) repeated.push_back(id);
+    int64_t pages = 0;
+    const auto wanted = walk(plain, repeated, &pages);
+    CHECK_EQ(pages, (int64_t)24);
+    for (int pass = 0; pass < 2; ++pass) {
+        CHECK(walk(recent, repeated, &pages) == wanted);
+        CHECK_EQ(pages, (int64_t)8);
+    }
+    /* Rows 0 and 10946 hash to the same slot. Their pages on both planes are distinct. */
+    std::vector<int32_t> collisions = { 7, 10953, 7, 10953 };
+    const auto both = walk(plain, collisions, &pages);
+    REQUIRE_EQ(both.size(), (size_t)4);
+    CHECK(walk(recent, collisions, &pages) == both);
+
+    /* More distinct rows than slots, scattered over both table planes. */
+    std::vector<int32_t> shuffled;
+    for (int i = 0; i < 32768; ++i) shuffled.push_back(7 + ((i * 3571) % 32768));
+    CHECK_EQ(walk(recent, shuffled, &pages).size(), (size_t)192);
+}
+
 namespace {
 
 /* A table file whose pages are out of the page cache, mapped read-only like the container. */
@@ -3278,7 +3373,9 @@ struct ColdTable {
         }
         if (::write(fd, buf.data(), (size_t)n) != (ssize_t)n) return;
         ::fsync(fd);
+#if !defined(__APPLE__)
         ::posix_fadvise(fd, 0, n, POSIX_FADV_DONTNEED);
+#endif
         void* m = ::mmap(nullptr, (size_t)n, PROT_READ, MAP_PRIVATE, fd, 0);
         if (m == MAP_FAILED) return;
         base = (uint8_t*)m;
@@ -3292,10 +3389,10 @@ struct ColdTable {
     int64_t resident_pages(int64_t off, int64_t len) const {
         const int64_t pg = rad::row_prefetch_page();
         const int64_t a = off / pg * pg, n = (off + len + pg - 1) / pg - off / pg;
-        std::vector<unsigned char> v((size_t)n);
+        std::vector<rad_mincore_word> v((size_t)n);
         if (::mincore(base + a, (size_t)(n * pg), v.data()) != 0) return -1;
         int64_t r = 0;
-        for (unsigned char c : v) r += c & 1;
+        for (rad_mincore_word c : v) r += c & 1;
         return r;
     }
 };
@@ -3315,7 +3412,7 @@ int k_cold_gather(const RadArgs* a, RadStream) {
     const auto t0 = std::chrono::steady_clock::now();
     const int64_t pg = rad::row_prefetch_page();
     const int64_t np = (g_cold_rows * g_cold_rb + pg - 1) / pg;
-    std::vector<unsigned char> v((size_t)np);
+    std::vector<rad_mincore_word> v((size_t)np);
     g_cold_rows_in = false;
     for (;;) {
         /* One mincore over the table, then the named rows' pages from it. */
@@ -3410,7 +3507,9 @@ TEST(a_host_gather_from_the_mapped_tier_reads_its_rows_ahead_of_its_kernel) {
     }
     {
         ColdTable ct(radtest::tmp_path("rowpf-b.bin"), rows * rb);
-        REQUIRE(ct.base && ct.cold);
+        if (!ct.base) SKIP("could not write and map a table under %s", radtest::tmpdir().c_str());
+        if (!ct.cold) SKIP("this filesystem keeps a file's pages cached after POSIX_FADV_DONTNEED "
+                           "(tmpfs?), so a read ahead cannot be told from none");
         const ColdRun r = cold_run(ct, rows, rb, ids, 4, 50.0, false, false);
         CHECK_OK(r.status);
         CHECK_EQ(r.calls, (int64_t)0);
@@ -3419,7 +3518,9 @@ TEST(a_host_gather_from_the_mapped_tier_reads_its_rows_ahead_of_its_kernel) {
     {
         /* A kernel that fetches its rows itself (rad_kernel_fetches_rows) is left alone. */
         ColdTable ct(radtest::tmp_path("rowpf-c.bin"), rows * rb);
-        REQUIRE(ct.base && ct.cold);
+        if (!ct.base) SKIP("could not write and map a table under %s", radtest::tmpdir().c_str());
+        if (!ct.cold) SKIP("this filesystem keeps a file's pages cached after POSIX_FADV_DONTNEED "
+                           "(tmpfs?), so a read ahead cannot be told from none");
         const ColdRun r = cold_run(ct, rows, rb, ids, 4, 50.0, true);
         CHECK_OK(r.status);
         CHECK_EQ(r.calls, (int64_t)0);
@@ -3462,9 +3563,14 @@ TEST(a_long_host_gather_reads_its_rows_ahead_beside_its_kernel_when_they_are_res
         CHECK_EQ(g_cold_other, (int64_t)0);
     }
     {
-        /* Warm, and the kernel returns at once: beside, and stopped and idle at the return. */
+        /* Warm, and the kernel returns at once: beside, and stopped and idle at the return. The
+         * cold-file prerequisite is the filesystem's, not the read ahead's: a filesystem that keeps
+         * a just-written file cached (a container build's overlay, tmpfs) cannot tell warm from
+         * cold, so this case skips there as the one above it does. */
         ColdTable ct(radtest::tmp_path("rowpf-e.bin"), rows * rb);
-        REQUIRE(ct.base && ct.cold);
+        if (!ct.base) SKIP("could not write and map a table under %s", radtest::tmpdir().c_str());
+        if (!ct.cold) SKIP("this filesystem keeps a file's pages cached after POSIX_FADV_DONTNEED "
+                           "(tmpfs?), so a read ahead cannot be told from none");
         warm(ct);
         const ColdRun r = cold_run(ct, rows, rb, ids.data(), n, 0.0);
         CHECK_OK(r.status);
@@ -3478,7 +3584,9 @@ TEST(a_long_host_gather_reads_its_rows_ahead_beside_its_kernel_when_they_are_res
         /* The sample itself: every sampled row in -> true; the first sampled row's page out
          * -> false; a cold table -> false. */
         ColdTable ct(radtest::tmp_path("rowpf-f.bin"), rows * rb);
-        REQUIRE(ct.base && ct.cold);
+        if (!ct.base) SKIP("could not write and map a table under %s", radtest::tmpdir().c_str());
+        if (!ct.cold) SKIP("this filesystem keeps a file's pages cached after POSIX_FADV_DONTNEED "
+                           "(tmpfs?), so a read ahead cannot be told from none");
         RadTensor t[2]{};
         t[0].data = ids.data(); t[0].dtype = RAD_I32; t[0].rank = 1; t[0].shape[0] = n; t[0].stride[0] = 1;
         t[1].data = ct.base;
@@ -3489,7 +3597,9 @@ TEST(a_long_host_gather_reads_its_rows_ahead_beside_its_kernel_when_they_are_res
         CHECK(rad::row_pages_resident(rp, t[0], n, t));
         const int64_t first = ids[(size_t)(n / (2 * rad::kRowAheadSample))];
         ::madvise(ct.base + first * rb, 4096, MADV_DONTNEED);
+#if !defined(__APPLE__)
         ::posix_fadvise(ct.fd, first * rb, 4096, POSIX_FADV_DONTNEED);
+#endif
         CHECK(!rad::row_pages_resident(rp, t[0], n, t));
     }
 }
@@ -3508,6 +3618,128 @@ TEST(the_loader_reads_which_kernels_fetch_their_own_rows) {
     }
     CHECK(q > 0);
     CHECK(plain > 0);
+}
+
+TEST(raw_operand_applies_element_offset_and_rejects_unaligned_subbyte_offset) {
+    Fixture f;
+    rad_op op = f.add_op("rope", "M", { 8192 }, { k_pre }, { "pre" }, nullptr, {});
+    CHECK_OK(f.start());
+
+    uint16_t raw_buf[16] = {};
+    g_rec.clear();
+    CHECK_OK(f.step(4, 0, [&](Ctx& c) {
+        const RadOperand o[1] = { { RAD_OPK_RAW, RAD_BF16, 0, raw_buf, /*offset=*/4, 8, 4 } };
+        CHECK_OK(c.issue(op, o, 1, RAD_N_BATCH));
+    }));
+    REQUIRE_EQ(g_rec.size(), 1u);
+    CHECK_EQ(g_rec[0].t[0].data, (void*)((char*)raw_buf + 8));
+
+    /* A 4-bit raw operand with an odd element offset is not byte-aligned and aborts with RAD_E_ALIGN. */
+    uint8_t packed[16] = {};
+    int rc = RAD_OK;
+    (void)f.step(4, 1, [&](Ctx& c) {
+        const RadOperand o[1] = { { RAD_OPK_RAW, RAD_I4, 0, packed, /*offset=*/1, 8, 4 } };
+        rc = c.issue(op, o, 1, RAD_N_BATCH);
+    });
+    CHECK_EQ(rc, RAD_E_ALIGN);
+    CHECK(std::string(f.ctx.step_error()).find("offset") != std::string::npos);
+}
+
+TEST(host_join_wait_drain_syncs_lane1_before_host_op_reads_device_buffer) {
+    ord_setup();
+    Fixture f;
+    f.P.scratch_regions = 2;
+    rad_buf db = f.add_buffer("dev_val", RAD_I32, 4, 1, 0);
+    rad_op wr = f.add_op("rope", "M", { 8192 }, { k_late_write }, { "late_write" }, nullptr, {});
+    rad_op hst = host_op(f, k_host_read, "host_read");
+    f.P.ops[wr].bands[0].dom[RAD_DOMAIN_DEVICE].scratch_bytes = 0;
+    CHECK_OK(f.start());
+    REQUIRE_EQ(f.ctx.set_op_domain(hst, RAD_DOMAIN_HOST), RAD_OK);
+
+    for (int round = 0; round < 3; ++round) {
+        *g_ord_value = 5000 + round;
+        dev_put(f, f.ctx.buf_ptr(db), -7);
+        g_ord_seen = -1;
+        CHECK_OK(f.step(4, round, [&](Ctx& c) {
+            const RadOperand o[1] = { RAD_B(db) };
+            CHECK_OK(c.set_lane(1));
+            CHECK_OK(c.issue(wr, o, 1, RAD_N_BATCH));
+            CHECK_OK(c.set_lane(0));
+            CHECK_OK(c.issue(hst, o, 1, RAD_N_BATCH));
+        }));
+        CHECK_EQ(g_ord_seen, 5000 + round);
+        CHECK_OK(rad_stream_sync(f.ctx.stream()));
+    }
+}
+
+TEST(recorded_pass_coalesces_clean_table_refreshes_and_replays_routing) {
+    static uint16_t home[4][8], moved[8];
+    Fixture f;
+    std::vector<rad_weight> w;
+    for (int e = 0; e < 4; ++e)
+        w.push_back(f.add_weight(("blk.0.e" + std::to_string(e)).c_str(), RAD_BF16, 8, 4, home[e]));
+    rad_buf x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
+    rad_buf y = f.add_buffer("y", RAD_BF16, 64, 8, 1024);
+    rad_buf ecnt = f.add_buffer("ecnt", RAD_I32, 4, 1, 2048);
+    rad_op op = f.add_op("moe_gemm", "M", { 8192 }, { k_pre }, { "decode" }, &g_moe_schema, w);
+    f.P.ops[op].weight_opd.assign(4, 1);
+
+    TableResidency res;
+    res.slot.assign(f.P.weights.size(), rad::WeightSlot{});
+    for (int e = 0; e < 4; ++e) res.slot[(size_t)w[(size_t)e]].ptr = home[e];
+    CHECK_OK(f.start(&res, /*profile=*/false, /*record=*/true));
+
+    int32_t init_counts[4] = { 3, 1, 4, 2 };
+    int32_t* dev_counts = (int32_t*)f.ctx.buf_ptr(ecnt);
+    REQUIRE(dev_counts != nullptr);
+    CHECK_OK(rad_memcpy_async(dev_counts, init_counts, sizeof init_counts, f.ctx.stream()));
+    CHECK_OK(rad_stream_sync(f.ctx.stream()));
+
+    RadRouting r{};
+    r.n_expert = 4;
+    r.top_k = 2;
+    r.expert_count = dev_counts;
+
+    void* dev_tab = nullptr;
+    auto run_round = [&](int step_no) {
+        g_rec.clear();
+        CHECK_OK(f.step(1, step_no, [&](Ctx& c) {
+            RadOperand opd[3] = { RAD_B(x), RAD_WTAB(w[0], 4), RAD_B(y) };
+            CHECK_OK(c.issue(op, opd, 3, RAD_N_BATCH));
+            CHECK_OK(c.route_report(0, &r));
+            CHECK_OK(c.issue(op, opd, 3, RAD_N_BATCH));
+            CHECK_OK(c.route_report(1, &r));
+        }));
+        if (!dev_tab && !g_rec.empty()) dev_tab = g_rec[0].t[1].data;
+    };
+
+    /* Step 0 settles runtime key flags, step 1 records, step 2 audits, steps 3..5 replay
+     * (step 4 after updating counts, step 5 after a mover relocation that must patch the device
+     * table before the second kernel). */
+    run_round(0);
+    run_round(1);
+    run_round(2);
+    run_round(3);
+    init_counts[0] = 7;
+    CHECK_OK(rad_memcpy_async(dev_counts, init_counts, sizeof init_counts, f.ctx.stream()));
+    CHECK_OK(rad_stream_sync(f.ctx.stream()));
+    run_round(4);
+    res.move(w[2], moved);
+    run_round(5);
+
+    if (dev_tab) {
+        void* got[4] = {};
+        CHECK_OK(rad_memcpy_async(got, dev_tab, sizeof got, f.ctx.stream()));
+        CHECK_OK(rad_stream_sync(f.ctx.stream()));
+        CHECK(got[0] == (void*)home[0]);
+        CHECK(got[2] == (void*)moved);
+    }
+    int b4 = -1;
+    while ((b4 = f.ctx.next_histogram(1, 3, 6)) < 0) std::this_thread::yield();
+    const int32_t* h = f.ctx.last_histogram(1, b4);
+    REQUIRE(h != nullptr);
+    CHECK_EQ(h[0], 7);
+    if (f.ctx.records_passes()) CHECK(f.ctx.pass_counts().played >= 2);
 }
 
 RAD_TEST_MAIN_HOST_KARGS()

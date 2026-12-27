@@ -14,6 +14,7 @@
 #include "../device/device.h"
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
@@ -43,7 +44,8 @@ std::string Program::Miss::line() const {
                why.c_str());
 }
 
-std::vector<const Program::Miss*> Program::device_holes(bool host_backend) const {
+std::vector<const Program::Miss*> Program::device_holes(bool host_backend,
+                                                         bool host_on_device) const {
     /* Per instance, like bands: two declarations of one op can differ in geometry and in whether
      * they carry a weight, which decides whether the planner can move the op to the host. */
     std::set<std::pair<int32_t, std::string>> no_host;
@@ -53,10 +55,13 @@ std::vector<const Program::Miss*> Program::device_holes(bool host_backend) const
     for (const Miss& m : misses) {
         if (m.domain == RAD_DOMAIN_HOST) continue;
         const bool host_kernel = no_host.count(std::make_pair(m.index, m.span)) == 0;
-        /* An instance with no weight has nothing the planner places, so nothing moves it. */
-        const bool weightless = m.index > 0 && (size_t)m.index < ops.size() &&
-                                ops[(size_t)m.index].weights.empty();
-        if (host_kernel && (host_backend || !weightless)) continue;
+        /* An instance with no weight has nothing the planner places, so nothing moves it; one
+         * whose buffers live in the card's arena stays on the card whatever its weights' site,
+         * since a host kernel cannot read them (the planner's resolve_sites, Ctx::bind_ops). */
+        const OpInfo* o = m.index > 0 && (size_t)m.index < ops.size() ? &ops[(size_t)m.index]
+                                                                       : nullptr;
+        const bool movable = !o || (!o->weights.empty() && !o->device_bufs);
+        if (host_kernel && (host_backend || host_on_device || movable)) continue;
         out.push_back(&m);
     }
     return out;
@@ -87,7 +92,7 @@ static int64_t decl_numel(uint32_t rank, const int64_t* shape) {
     int64_t n = 1;
     for (uint32_t i = 0; i < rank; ++i) {
         if (shape[i] <= 0) return 0;
-        n *= shape[i];
+        if (__builtin_mul_overflow(n, shape[i], &n)) return 0;
     }
     return n;
 }
@@ -142,8 +147,11 @@ rad_weight Builder::decl_weight(const char* name, const RadWeightDecl* d) {
 
     int64_t numel = decl_numel(d->rank, d->shape);
     if (numel == 0)
-        return err(RAD_E_SHAPE, "weight '%s': rank %u with a zero or negative extent",
+        return err(RAD_E_SHAPE, "weight '%s': rank %u with a zero, negative, or overflowing extent",
                    n.c_str(), d->rank);
+    if (d->n_row_parts < 0 || d->n_row_parts > RAD_MAX_ROW_PARTS)
+        return err(RAD_E_INVAL, "weight '%s': n_row_parts %d outside [0, %d]",
+                   n.c_str(), d->n_row_parts, RAD_MAX_ROW_PARTS);
 
     WeightInfo w;
     w.name = n;
@@ -204,7 +212,12 @@ rad_weight Builder::decl_weight(const char* name, const RadWeightDecl* d) {
                            (p0.dtype == RAD_BF16 || p0.dtype == RAD_F16);
         /* A bf16 readout head over an f32 checkpoint tensor: the loader rounds it to bf16. */
         const bool narrow = w.n_sel == 1 && d->dtype == RAD_BF16 && p0.dtype == RAD_F32;
-        if (!widen && !narrow) {
+        /* Optional load-time BF16 -> E4M3 quantisation for HC mixing matrices
+         * (RADIANCE_HC_QUANT_E4M3=1), performed by the kernel's hcrows_relayout hook. */
+        const char* hcq_env = std::getenv("RADIANCE_HC_QUANT_E4M3");
+        const bool hc_quant = w.n_sel == 1 && d->dtype == RAD_F8E4M3 && p0.dtype == RAD_BF16
+                              && hcq_env && hcq_env[0] == '1' && !hcq_env[1];
+        if (!widen && !narrow && !hc_quant) {
             char e[256];
             rad_enc_format(&w.enc, e, sizeof e);
             return err(RAD_E_DTYPE, "weight '%s' is declared %s, and '%s' holds %s as %s: only an "
@@ -216,15 +229,19 @@ rad_weight Builder::decl_weight(const char* name, const RadWeightDecl* d) {
         w.widen = widen;
         w.narrow = narrow;
     }
+    const bool unsized = allow_unsized_sources_ && ws.rank == 0;
     int64_t sr = 0, sc = 0;            /* the source's logical [rows, cols] */
-    if (w.enc_known) rad_enc_view(ws.rank, ws.shape, &sr, &sc);
+    if (w.enc_known) {
+        if (unsized) { sr = vr; sc = vc; }
+        else rad_enc_view(ws.rank, ws.shape, &sr, &sc);
+    }
     for (int k = 0; k < w.n_sel; ++k) {
         const RadEncPlane& pk = w.enc.plane[w.sel[k]];
         int64_t fr = vr, fc = vc;      /* the plane's whole extents */
         if (w.n_sel == 1) {
             w.sel_rows[k] = vr;
             w.sel_cols[k] = vc;
-            if (w.enc_known) rad_enc_plane_dims(&pk, sr, sc, &fr, &fc);
+            if (w.enc_known && !unsized) rad_enc_plane_dims(&pk, sr, sc, &fr, &fc);
         } else {
             rad_enc_plane_dims(&pk, vr, vc, &w.sel_rows[k], &w.sel_cols[k]);
             fr = sr; fc = sc;
@@ -239,7 +256,23 @@ rad_weight Builder::decl_weight(const char* name, const RadWeightDecl* d) {
         const bool reshape = w.n_sel == 1 && whole && pk.kind == RAD_PLANE_TILED &&
                              pk.block[0] == 1 && pk.block[1] == 1 &&
                              rad_dtype_bits(pk.dtype) >= 8 && fr * fc == vr * vc;
-        if (w.enc_known && whole && !reshape && (k == 0 || w.n_sel == 1) &&
+        /* A view of another weight (`source` set) declared with fewer whole rows: a row
+         * selection, which rad_weight_row_order names (finish refuses the view if it does not).
+         * One plane of byte-or-wider elements, or several whose blocks are each one row (codes
+         * and their per-row group scales), so every plane's row r is the weight's row r. A
+         * weight under its own name keeps the extent check. */
+        const bool view = d->source && *d->source && std::strcmp(d->source, n.c_str()) != 0;
+        bool row_planes = true;
+        for (int q = 0; q < w.n_sel; ++q) {
+            const RadEncPlane& pq = w.enc.plane[w.sel[q]];
+            row_planes = row_planes && pq.kind == RAD_PLANE_TILED && pq.block[0] == 1 &&
+                         rad_dtype_bits(pq.dtype) >= 8;
+        }
+        const int64_t lr = w.n_sel == 1 ? fr : sr, lc = w.n_sel == 1 ? fc : sc;
+        const bool select = view && w.enc_known && whole && !reshape && row_planes &&
+                            lc == vc && vr < lr;
+        if (select) w.select_of = lr;
+        if (w.enc_known && !unsized && whole && !reshape && !select && (k == 0 || w.n_sel == 1) &&
             (w.n_sel == 1 ? (fr != vr || fc != vc) : (sr != vr || sc != vc)))
             return err(RAD_E_SHAPE, "weight '%s' is declared [%lld, %lld], and %s of '%s' is "
                                     "[%lld, %lld]", n.c_str(), (long long)vr, (long long)vc,
@@ -266,6 +299,78 @@ rad_weight Builder::decl_weight(const char* name, const RadWeightDecl* d) {
     return h;
 }
 
+rad_weight Builder::weight_alias(rad_weight base, const char* name, const RadWeightDecl* d,
+                                 int64_t row_off) {
+    if (finished_) return err(RAD_E_STATE, "weight_alias('%s') after declare finished", name ? name : "");
+    if (!name || !*name || !d) return err(RAD_E_INVAL, "weight_alias: null name or declaration");
+    if (base == 0 || base >= prog_.weights.size())
+        return err(RAD_E_INVAL, "weight_alias('%s'): invalid base weight handle", name);
+    std::string n = scoped(name);
+    if (weight_by_name_.count(n))
+        return err(RAD_E_DUPLICATE, "weight '%s' declared twice", n.c_str());
+
+    const WeightInfo& bw = prog_.weights[base];
+    if (bw.alias_of != 0)
+        return err(RAD_E_INVAL, "weight '%s': cannot alias '%s', which is already an alias",
+                   n.c_str(), bw.name.c_str());
+    if (bw.decl.shard != RAD_SHARD_NONE || bw.decl.n_row_parts > 1)
+        return err(RAD_E_INVAL, "weight '%s': base '%s' must be whole (RAD_SHARD_NONE, single part)",
+                   n.c_str(), bw.name.c_str());
+    if (d->shard == RAD_SHARD_COL || d->n_row_parts > 1)
+        return err(RAD_E_INVAL, "weight '%s': alias cannot be column-sharded or multi-part",
+                   n.c_str());
+    if (d->rank == 0 || d->rank != bw.decl.rank || d->dtype != bw.decl.dtype)
+        return err(RAD_E_SHAPE, "weight '%s': rank/dtype mismatches base '%s'",
+                   n.c_str(), bw.name.c_str());
+    for (uint32_t k = 1; k < d->rank; ++k)
+        if (d->shape[k] != bw.decl.shape[k])
+            return err(RAD_E_SHAPE, "weight '%s': trailing extent %u mismatches base '%s'",
+                       n.c_str(), k, bw.name.c_str());
+    int64_t numel = decl_numel(d->rank, d->shape);
+    if (numel == 0 || row_off < 0 || row_off > bw.decl.shape[0] - d->shape[0])
+        return err(RAD_E_SHAPE, "weight '%s': row span [%lld, +%lld) outside base '%s' (%lld rows)",
+                   n.c_str(), (long long)row_off, (long long)d->shape[0], bw.name.c_str(),
+                   (long long)bw.decl.shape[0]);
+
+    WeightInfo w;
+    w.name = n;
+    w.decl = *d;
+    w.logical_bytes = rad_dtype_bytes(d->dtype, numel);
+    if (w.logical_bytes == 0 && d->dtype < RAD_DT_PLUGIN_BASE)
+        return err(RAD_E_DTYPE, "weight '%s': dtype %u is not one the core can size",
+                   n.c_str(), d->dtype);
+    w.source    = bw.source;
+    w.enc       = bw.enc;
+    w.enc_known = bw.enc_known;
+    w.n_sel     = bw.n_sel;
+    for (int k = 0; k < w.n_sel; ++k) w.sel[k] = bw.sel[k];
+    w.widen     = bw.widen;
+    w.narrow    = bw.narrow;
+    int64_t vr = 0, vc = 0;
+    rad_enc_view(d->rank, d->shape, &vr, &vc);
+    for (int k = 0; k < w.n_sel; ++k) {
+        if (w.n_sel == 1) { w.sel_rows[k] = vr; w.sel_cols[k] = vc; }
+        else rad_enc_plane_dims(&w.enc.plane[w.sel[k]], vr, vc, &w.sel_rows[k], &w.sel_cols[k]);
+    }
+    const RadEncPlane& p0 = w.enc.plane[w.sel[0]];
+    const bool converted = w.widen || w.narrow;
+    w.identity     = true;
+    w.stored_dtype = converted ? d->dtype : p0.dtype;
+    w.stored_bytes = converted ? rad_dtype_bytes(d->dtype, vr * vc)
+                               : vr * rad_enc_row_bytes(p0.dtype, vc);
+    w.stored_rank  = d->rank;
+    for (uint32_t i = 0; i < RAD_MAX_RANK; ++i)
+        w.stored_shape[i] = i < d->rank ? d->shape[i] : 0;
+    w.align         = bw.align;
+    w.alias_of      = base;
+    w.alias_row_off = row_off;
+
+    prog_.weights.push_back(std::move(w));
+    const rad_weight h = (rad_weight)(prog_.weights.size() - 1);
+    weight_by_name_.emplace(prog_.weights.back().name, h);
+    return h;
+}
+
 int Builder::lookup_source(const std::string& name, WeightSource* out) {
     if (!sources_) return RAD_E_NOTFOUND;
     auto it = source_cache_.find(name);
@@ -280,6 +385,20 @@ int Builder::lookup_source(const std::string& name, WeightSource* out) {
     if (st == RAD_OK) source_cache_.emplace(name, std::make_pair(st, ws));
     *out = ws;
     return st;
+}
+
+bool Builder::same_bf16_matrix(const char* a, const char* b, int64_t rows, int64_t cols) {
+    if (!a || !b || rows <= 0 || cols <= 0 || rows > INT64_MAX / 2 / cols ||
+        (lora_targets_ && !lora_targets_->empty())) return false;
+    const uint64_t bytes = (uint64_t)rows * cols * 2;
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    auto matrix = [&](const char* name, WeightSource& w) {
+        return lookup_source(scoped(name), &w) == RAD_OK && w.data && w.bytes == bytes &&
+               w.rank == 2 && w.shape[0] == rows && w.shape[1] == cols &&
+               rad_enc_equal(&w.enc, &plain);
+    };
+    WeightSource x, y;
+    return matrix(a, x) && matrix(b, y) && !std::memcmp(x.data, y.data, bytes);
 }
 
 int Builder::weight_encoding(const char* source, RadEncoding* out, int64_t* shape,
@@ -335,6 +454,10 @@ rad_kvgroup Builder::decl_kv_group(const char* name, const RadKVGroupDecl* d) {
     if (!name || !*name || !d) return err(RAD_E_INVAL, "decl_kv_group: null name or declaration");
     if (d->kind < RAD_KV_FULL || d->kind > RAD_KV_RING)
         return err(RAD_E_INVAL, "kv group '%s': unknown kind %d", name, d->kind);
+    /* rad_kv_cache_dtype's refusal (arch/common/rad_arch.h) arrives here as RAD_DT_INVALID. */
+    if (d->dtype == RAD_DT_INVALID)
+        return err(RAD_E_DTYPE, "kv group '%s': no dtype (a --kv-cache-dtype the plugin refused?)",
+                   name);
 
     std::string n = scoped(name);
     for (size_t i = 1; i < prog_.kv_groups.size(); ++i)
@@ -472,7 +595,7 @@ int64_t Builder::kv_layer_bytes(rad_kvgroup g) {
     if (bs <= 0) return 0;
     const int64_t nh = gi.decl.n_head_kv > 0 ? gi.decl.n_head_kv : 1;
     return rad_dtype_bytes(gi.decl.dtype,
-                           bs * nh * rad_kv_row_elems(gi.decl.dtype, gi.decl.head_dim));
+                           bs * nh * rad_kv_group_row_elems(&gi.decl));
 }
 
 /* ================================================================== ops */
@@ -558,16 +681,11 @@ void Builder::resolve_bands(OpInfo& oi) {
                 continue;
             }
 
-            /* Scratch sized at r.geom, the frozen geometry the band was selected at. RadArgs
-             * carries no tensors: a scratch hook depends only on geometry, so it can run at
-             * declare. */
+            /* Scratch sized at r.geom plus the plugin's resolved `option.<key>` parameters, the
+             * same options init_instance() delivers. RadArgs carries no tensors, so scratch can run
+             * at declare. */
             if (r.row->info && r.row->info->scratch) {
-                RadArgs a{};
-                a.p          = r.geom.params();
-                a.n_p        = r.geom.n_params();
-                a.rank       = prog_.ctx.rank;
-                a.world_size = prog_.ctx.world_size;
-                int64_t s = r.row->info->scratch(&a);
+                int64_t s = reg_.scratch_size(r, prog_.ctx.rank, prog_.ctx.world_size);
                 if (s < 0)
                     err(RAD_E_SCRATCH, "%s: kernel %s refused to size its scratch for %s: %s",
                         oi.op.c_str(), r.row->info->name, r.geom.str().c_str(),
@@ -602,6 +720,11 @@ void Builder::finish_instances() {
                 prog_.misses.push_back({ oi.op, display_geometry(oi, b).str(), b.span,
                                          b.miss[d], d, oi.index });
                 r = Resolved{};
+                /* Stop initialising further instances once one fails: declare() is already doomed,
+                 * and continuing across multi-rank collectives (e.g. after one rank hits OOM on
+                 * an all-reduce buffer) desynchronises the rendezvous and leaves peers waiting for
+                 * the 60 s barrier timeout on every remaining collective op. */
+                return;
             }
         }
     }
@@ -623,7 +746,7 @@ void Builder::fill_tune_instances() {
 }
 
 rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
-                        const rad_weight* w, int n_w) {
+                        const rad_weight* w, int n_w, bool optional) {
     if (finished_) return err(RAD_E_STATE, "decl_op('%s') after declare finished", opname ? opname : "");
     if (!opname || !*opname) return err(RAD_E_INVAL, "decl_op: null op name");
     if (n_p < 0 || n_w < 0) return err(RAD_E_INVAL, "decl_op('%s'): negative count", opname);
@@ -764,6 +887,9 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
         return RAD_NULL_HANDLE;
     }
 
+    const size_t misses_before = prog_.misses.size();
+    const size_t tune_before   = prog_.tune_requests.size();
+    const int64_t scratch_before = prog_.scratch_bytes;
     if (ref_) {
         const size_t at = prog_.ops.size();
         if (at >= ref_->ops.size() || ref_->ops[at].op != oi.op)
@@ -809,14 +935,40 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
                                     "kernel was chosen and runs with the real one", at, opname,
                        moved.c_str(), oi.base.str().c_str(), rb.str().c_str());
         oi.bands = ref_->ops[at].bands;
+        oi.optional_declined = ref_->ops[at].optional_declined;
     } else {
         resolve_bands(oi);
     }
 
     rad_op h = (rad_op)prog_.ops.size();
-    bool resolved = true;
+    bool resolved = !oi.optional_declined;
     for (const Band& b : oi.bands)
         if (!b.dom[RAD_DOMAIN_DEVICE] && !b.dom[RAD_DOMAIN_HOST]) resolved = false;
+    if (optional && resolved && !ref_ && !reg_.no_device_code()) {
+        /* On a device backend, an optional fusion probe (RAD_OP_OPT) must resolve to a real
+         * device kernel on every band; falling back to a host-only kernel would pull its shared
+         * weights onto the host/mapped tier (breaking widened/relaid weights and device ops). */
+        for (const Band& b : oi.bands) {
+            const bool dev_real = b.dom[RAD_DOMAIN_DEVICE] && b.dom[RAD_DOMAIN_DEVICE].row &&
+                                  !b.dom[RAD_DOMAIN_DEVICE].row->reference;
+            if (!dev_real) { resolved = false; break; }
+        }
+    }
+    if (optional && !resolved) {
+        prog_.misses.resize(misses_before);
+        for (size_t k = tune_before; k < prog_.tune_requests.size(); ++k) {
+            const Program::TuneRequest& tr = prog_.tune_requests[k];
+            tune_index_.erase(tr.kernel + std::string("\x1f") + tr.plugin + std::string("\x1f") +
+                              tr.geom_key);
+        }
+        prog_.tune_requests.resize(tune_before);
+        prog_.scratch_bytes = scratch_before;
+        for (Band& b : oi.bands)
+            for (int d = 0; d < RAD_N_DOMAINS; ++d) b.dom[d] = Resolved{};
+        oi.weights.clear();
+        oi.weight_opd.clear();
+        oi.optional_declined = true;
+    }
 
     prog_.ops.push_back(std::move(oi));
     op_bufs_.emplace_back();
@@ -829,7 +981,26 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
 
 int Builder::op_declared(const char* op) const {
     if (kvstream_op_gated(prog_.ctx, op)) return 0; /* kvstream_op_gated */
-    return op && reg_.schema(op) ? 1 : 0;
+    if (!op || !reg_.schema(op)) return 0;
+    /* A host-only engine drops device rows at load. A heterogeneous fleet filters them per
+     * engine. Both retain schemas, so an optional fusion needs a surviving row as well. */
+    if (reg_.no_device_code() || reg_.code_device() >= 0) {
+        const auto* rows = reg_.rows_for(op);
+        if (!rows || rows->empty()) return 0;
+        /* On a card, an optional fusion also needs a device row that runs there: a host-only row
+         * (libavx's) leaves the device bands unresolved, and those ops read or write the card's
+         * buffers, which a host kernel cannot reach. The unfused sequence serves instead. */
+        if (!reg_.no_device_code() && reg_.code_device() >= 0) {
+            bool dev = false;
+            for (const KernelRow* r : *rows)
+                if (r && r->info && r->info->domain == RAD_DOMAIN_DEVICE && reg_.row_runs_on_device(*r)) {
+                    dev = true;
+                    break;
+                }
+            if (!dev) return 0;
+        }
+    }
+    return 1;
 }
 
 int Builder::op_resolved(rad_op h) const {
@@ -934,7 +1105,8 @@ int Builder::weight_shard_span_parts(rad_weight h, const int64_t* lo, const int6
     if (h == 0 || h >= prog_.weights.size() || !lo || !hi || !total) return RAD_E_INVAL;
     WeightInfo& w = prog_.weights[h];
     const RadWeightDecl& d = w.decl;
-    if (d.shard != RAD_SHARD_ROW || d.n_row_parts < 2 || n != d.n_row_parts) {
+    if (d.shard != RAD_SHARD_ROW || d.n_row_parts < 2 || d.n_row_parts > RAD_MAX_ROW_PARTS ||
+        n != d.n_row_parts) {
         err(RAD_E_INVAL, "weight '%s': per-part spans need a row-sharded weight of %d stacked "
                          "parts, and %d span(s) were given", w.name.c_str(), d.n_row_parts, n);
         return RAD_E_INVAL;
@@ -960,6 +1132,61 @@ int Builder::weight_shard_span_parts(rad_weight h, const int64_t* lo, const int6
     w.shard_lo = 0;
     w.shard_hi = 0;
     return RAD_OK;
+}
+
+/* See rad_weight_row_order. The loader (format/share.cpp) holds the order to the entry's rows. */
+int Builder::weight_row_order(rad_weight h, const int32_t* order, int64_t n) {
+    if (finished_) { err(RAD_E_STATE, "weight_row_order after declare finished"); return RAD_E_STATE; }
+    if (h == 0 || h >= prog_.weights.size() || !order) return RAD_E_INVAL;
+    WeightInfo& w = prog_.weights[h];
+    const RadWeightDecl& d = w.decl;
+    /* A view of the whole matrix (IQ8R codes, or its scale planes) is the entry's rows too:
+     * the loader applies the order to every selected plane. A shard or stacked parts would be a
+     * different cut. */
+    if (d.shard != RAD_SHARD_NONE || d.n_row_parts > 1) {
+        err(RAD_E_INVAL, "weight '%s': a row order is for a whole weight "
+                         "(RAD_SHARD_NONE, no stacked parts)", w.name.c_str());
+        return RAD_E_INVAL;
+    }
+    if (d.rank < 1 || n != d.shape[0] || rad_dtype_bits(d.dtype) < 8) {
+        err(RAD_E_SHAPE, "weight '%s': a row order of %lld rows over a declared dim 0 of %lld (%s); "
+                         "it names every row once, of whole-byte elements", w.name.c_str(),
+            (long long)n, d.rank >= 1 ? (long long)d.shape[0] : 0LL, rad_dtype_name(d.dtype));
+        return RAD_E_SHAPE;
+    }
+    /* Each entry row at most once; the loader holds the names to the entry's extent (a selection
+     * of fewer rows than the entry holds is a gather of those rows). */
+    /* A permutation of the entry's rows, or for a view declared shorter (select_of) a selection
+     * among the plane's rows: each named at most once, inside the plane. */
+    const int64_t limit = w.select_of > 0 ? w.select_of : n;
+    std::vector<int32_t> sorted(order, order + n);
+    std::sort(sorted.begin(), sorted.end());
+    for (int64_t i = 0; i < n; ++i) {
+        if (sorted[i] < 0 || sorted[i] >= limit || (i && sorted[i] == sorted[i - 1])) {
+            err(RAD_E_INVAL, "weight '%s': the row order names row %d %s", w.name.c_str(),
+                (int)sorted[i], sorted[i] < 0 || sorted[i] >= limit ? "outside the entry"
+                                                                     : "twice");
+            return RAD_E_INVAL;
+        }
+    }
+    bool ident = w.select_of == 0;
+    for (int64_t i = 0; ident && i < n; ++i) ident = order[i] == i;
+    if (ident) w.row_order.clear();
+    else       w.row_order.assign(order, order + n);
+    return RAD_OK;
+}
+
+int Builder::expert_profile(int layer, float* share, int64_t n) const {
+    if (!share || n < 0) return RAD_E_INVAL;
+    for (int64_t e = 0; e < n; ++e) share[e] = 0.0f;
+    bool any = false;
+    for (int64_t i = 0; i < n_profile_; ++i) {
+        const RadFileProfile& p = profile_[i];
+        if (p.layer != layer || p.expert < 0 || p.expert >= n) continue;
+        share[p.expert] = p.share;
+        any = true;
+    }
+    return any ? RAD_OK : RAD_E_NOTFOUND;
 }
 
 int Builder::kv_group_zero(rad_kvgroup h) {
@@ -1025,6 +1252,27 @@ int Builder::kv_group_replicated(rad_kvgroup h) {
     return RAD_OK;
 }
 
+int Builder::kv_group_head_span(rad_kvgroup h, int64_t head_off, int64_t n_head_all) {
+    if (finished_) {
+        err(RAD_E_STATE, "kv_group_head_span after declare finished");
+        return RAD_E_STATE;
+    }
+    if (h == 0 || h >= prog_.kv_groups.size()) {
+        err(RAD_E_INVAL, "kv_group_head_span: %u is not a declared KV group", (unsigned)h);
+        return RAD_E_INVAL;
+    }
+    if (head_off < 0 || n_head_all <= 0 ||
+        head_off + prog_.kv_groups[h].decl.n_head_kv > n_head_all) {
+        err(RAD_E_INVAL, "kv group '%s': invalid head span [%lld, +%lld) / %lld",
+            prog_.kv_groups[h].name.c_str(), (long long)head_off,
+            (long long)prog_.kv_groups[h].decl.n_head_kv, (long long)n_head_all);
+        return RAD_E_INVAL;
+    }
+    prog_.kv_groups[h].head_off = head_off;
+    prog_.kv_groups[h].n_head_all = n_head_all;
+    return RAD_OK;
+}
+
 /* ================================================================== name map */
 int Builder::decl_name_map(const RadNameMap* m) {
     if (finished_) { err(RAD_E_STATE, "decl_name_map after declare finished"); return RAD_E_STATE; }
@@ -1035,7 +1283,8 @@ int Builder::decl_name_map(const RadNameMap* m) {
     }
     if (m->mode != RAD_MAP_COPY && m->mode != RAD_MAP_CONCAT && m->mode != RAD_MAP_WNORM &&
         m->mode != RAD_MAP_ROWS && m->mode != RAD_MAP_TRANSPOSE && m->mode != RAD_MAP_EMA &&
-        m->mode != RAD_MAP_TAP && m->mode != RAD_MAP_COLS && m->mode != RAD_MAP_MUL) {
+        m->mode != RAD_MAP_TAP && m->mode != RAD_MAP_COLS && m->mode != RAD_MAP_MUL &&
+        m->mode != RAD_MAP_PAD && m->mode != RAD_MAP_BN) {
         err(RAD_E_INVAL, "name map for '%s': unknown mode %d", m->declared, m->mode);
         return RAD_E_INVAL;
     }
@@ -1056,6 +1305,11 @@ int Builder::decl_name_map(const RadNameMap* m) {
         err(RAD_E_INVAL, "name map for '%s': a %s map names one source, not %d", m->declared,
             m->mode == RAD_MAP_TAP ? "tap" : m->mode == RAD_MAP_COLS ? "column" : "transpose",
             m->n_src);
+        return RAD_E_INVAL;
+    }
+    if (m->mode == RAD_MAP_PAD && (m->n_src < 1 || m->n_src > 2)) {
+        err(RAD_E_INVAL, "name map for '%s': a pad map names one or two sources, not %d",
+            m->declared, m->n_src);
         return RAD_E_INVAL;
     }
 
@@ -1088,6 +1342,18 @@ int Builder::decl_name_map(const RadNameMap* m) {
         err(RAD_E_INVAL, "name map for '%s': the column range starts at %d and holds %lld columns",
             m->declared, m->src_index[0], (long long)m->src_rows[0]);
         return RAD_E_INVAL;
+    }
+    if (m->mode == RAD_MAP_PAD) {
+        if (m->concat_dim < 0 || m->concat_dim >= RAD_MAX_RANK) {
+            err(RAD_E_INVAL, "name map for '%s': pad dimension %d is out of range",
+                m->declared, m->concat_dim);
+            return RAD_E_INVAL;
+        }
+        if (m->src_rows[0] <= 0) {
+            err(RAD_E_INVAL, "name map for '%s': pad target extent %lld must be positive",
+                m->declared, (long long)m->src_rows[0]);
+            return RAD_E_INVAL;
+        }
     }
 
     /* A CONCAT, ROWS or EMA map may be declared in pieces; any other repeat is an error.
@@ -1165,44 +1431,82 @@ int Builder::declare_scores(rad_buf hidden, rad_weight table) {
     return RAD_OK;
 }
 
+namespace {
+enum { kProgLogits = 0, kProgPooled = 1, kProgImage = 2, kProgAudio = 3, kProgVideo = 4, kProgShape = 5,
+       kProgFilter = 6, kProgRestoration = 7 };
+bool has_once(const char* t, const char* k) {
+    const char* a = t ? std::strstr(t, k) : nullptr;
+    return a && !std::strstr(a + 1, k);
+}
+}  /* namespace */
+
+int Builder::check_program_kind(const char* fn, const char* nm, int self, bool dup_ok) {
+    struct Slot { bool on; const char* label; const char* name; };
+    const Slot slots[] = {
+        { prog_.logits_buf != RAD_NULL_HANDLE, "logits",
+          prog_.logits_buf != RAD_NULL_HANDLE ? prog_.buffers[prog_.logits_buf].name.c_str() : "" },
+        { prog_.pooled_buf != RAD_NULL_HANDLE, "a pooled output",
+          prog_.pooled_buf != RAD_NULL_HANDLE ? prog_.buffers[prog_.pooled_buf].name.c_str() : "" },
+        { prog_.generator.layout != 0,  "an image generator", prog_.gen_str.name.c_str() },
+        { prog_.is_audio_generator(),   "an audio generator", prog_.agen_str.name.c_str() },
+        { prog_.is_video_generator(),   "a video generator",  prog_.vgen_str.name.c_str() },
+        { prog_.is_shape_generator(),   "a shape generator",  prog_.sgen_name.c_str() },
+        { prog_.is_image_filter(),      "an image filter",    prog_.filt_name.c_str() },
+        { prog_.is_restoration(),       "restoration",        "restoration" },
+    };
+    if (!dup_ok && slots[self].on) {
+        err(RAD_E_STATE, "%s: '%s' was already declared; '%s' is a second one",
+            fn, slots[self].name, nm);
+        return RAD_E_STATE;
+    }
+    for (int i = 0; i < (int)std::size(slots); ++i) {
+        if (i == self || !slots[i].on) continue;
+        err(RAD_E_STATE, "%s '%s': this program already declared %s ('%s'); a program generates "
+                         "text, embeds, makes images, audio, video or shapes, filters pictures or "
+                         "restores them -- one of the eight",
+            fn, nm, slots[i].label, slots[i].name);
+        return RAD_E_STATE;
+    }
+    return RAD_OK;
+}
+
+bool Builder::check_buf(const char* fn, const char* nm, rad_buf h, const char* what,
+                        uint32_t dtype, int64_t min_numel) {
+    if (h == RAD_NULL_HANDLE || (size_t)h >= prog_.buffers.size()) {
+        err(RAD_E_INVAL, "%s '%s': %s %u is not a declared buffer", fn, nm, what, (unsigned)h);
+        return false;
+    }
+    const RadBufDecl& ob = prog_.buffers[h].decl;
+    if (ob.dtype != dtype || ob.domain != RAD_DOMAIN_DEVICE ||
+        decl_numel(ob.rank, ob.shape) < min_numel) {
+        err(RAD_E_INVAL, "%s '%s': %s '%s' must be a device %s buffer of at least %lld elements",
+            fn, nm, what, prog_.buffers[h].name.c_str(), rad_dtype_name(dtype),
+            (long long)min_numel);
+        return false;
+    }
+    return true;
+}
+
+bool Builder::check_descending_01(const char* fn, const char* nm, const double* vals, int n,
+                                  const char* what) {
+    for (int i = 0; i < n; ++i)
+        if (!(vals[i] > 0.0 && vals[i] <= 1.0) || (i > 0 && !(vals[i] < vals[i - 1]))) {
+            err(RAD_E_INVAL, "%s '%s': %s %d (%g) is outside (0, 1] or not below the one before it",
+                fn, nm, what, i, vals[i]);
+            return false;
+        }
+    return true;
+}
+
 int Builder::declare_logits(rad_buf b) {
     if (finished_) { err(RAD_E_STATE, "declare_logits after declare finished"); return RAD_E_STATE; }
     if (b == RAD_NULL_HANDLE || (size_t)b >= prog_.buffers.size()) {
         err(RAD_E_INVAL, "declare_logits: %u is not a declared buffer", (unsigned)b);
         return RAD_E_INVAL;
     }
-    if (prog_.logits_buf != RAD_NULL_HANDLE && prog_.logits_buf != b) {
-        err(RAD_E_STATE, "declare_logits: '%s' was already named as the logits buffer; '%s' is a "
-                         "second one. A scoped sub-model's logits are its own, not the step's.",
-            prog_.buffers[prog_.logits_buf].name.c_str(), prog_.buffers[b].name.c_str());
-        return RAD_E_STATE;
-    }
-    if (prog_.pooled_buf != RAD_NULL_HANDLE) {
-        err(RAD_E_STATE, "declare_logits: this program already declared '%s' as its pooled "
-                         "output; a program generates or embeds, not both",
-            prog_.buffers[prog_.pooled_buf].name.c_str());
-        return RAD_E_STATE;
-    }
-    if (prog_.generator.layout != 0) {
-        err(RAD_E_STATE, "declare_logits: this program already declared the image generator '%s'",
-            prog_.gen_str.name.c_str());
-        return RAD_E_STATE;
-    }
-    if (prog_.is_audio_generator()) {
-        err(RAD_E_STATE, "declare_logits: this program already declared the audio generator '%s'",
-            prog_.agen_str.name.c_str());
-        return RAD_E_STATE;
-    }
-    if (prog_.is_video_generator()) {
-        err(RAD_E_STATE, "declare_logits: this program already declared the video generator '%s'",
-            prog_.vgen_str.name.c_str());
-        return RAD_E_STATE;
-    }
-    if (prog_.is_shape_generator()) {
-        err(RAD_E_STATE, "declare_logits: this program already declared the shape generator '%s'",
-            prog_.sgen_name.c_str());
-        return RAD_E_STATE;
-    }
+    const int rc = check_program_kind("declare_logits", prog_.buffers[b].name.c_str(),
+                                      kProgLogits, prog_.logits_buf == b);
+    if (rc != RAD_OK) return rc;
     prog_.logits_buf = b;
     return RAD_OK;
 }
@@ -1216,38 +1520,9 @@ int Builder::declare_pooled(rad_buf b) {
         err(RAD_E_INVAL, "declare_pooled: %u is not a declared buffer", (unsigned)b);
         return RAD_E_INVAL;
     }
-    if (prog_.pooled_buf != RAD_NULL_HANDLE && prog_.pooled_buf != b) {
-        err(RAD_E_STATE, "declare_pooled: '%s' was already named as the pooled output; '%s' is a "
-                         "second one", prog_.buffers[prog_.pooled_buf].name.c_str(),
-            prog_.buffers[b].name.c_str());
-        return RAD_E_STATE;
-    }
-    if (prog_.logits_buf != RAD_NULL_HANDLE) {
-        err(RAD_E_STATE, "declare_pooled: this program already declared '%s' as its logits; a "
-                         "program generates or embeds, not both",
-            prog_.buffers[prog_.logits_buf].name.c_str());
-        return RAD_E_STATE;
-    }
-    if (prog_.generator.layout != 0) {
-        err(RAD_E_STATE, "declare_pooled: this program already declared the image generator '%s'",
-            prog_.gen_str.name.c_str());
-        return RAD_E_STATE;
-    }
-    if (prog_.is_audio_generator()) {
-        err(RAD_E_STATE, "declare_pooled: this program already declared the audio generator '%s'",
-            prog_.agen_str.name.c_str());
-        return RAD_E_STATE;
-    }
-    if (prog_.is_video_generator()) {
-        err(RAD_E_STATE, "declare_pooled: this program already declared the video generator '%s'",
-            prog_.vgen_str.name.c_str());
-        return RAD_E_STATE;
-    }
-    if (prog_.is_shape_generator()) {
-        err(RAD_E_STATE, "declare_pooled: this program already declared the shape generator '%s'",
-            prog_.sgen_name.c_str());
-        return RAD_E_STATE;
-    }
+    const int rc = check_program_kind("declare_pooled", prog_.buffers[b].name.c_str(),
+                                      kProgPooled, prog_.pooled_buf == b);
+    if (rc != RAD_OK) return rc;
     const RadBufDecl& d = prog_.buffers[b].decl;
     if (d.dtype != RAD_F32 || d.domain != RAD_DOMAIN_DEVICE || d.rank != 2 ||
         d.shape[0] < prog_.ctx.max_seqs || d.shape[1] <= 0) {
@@ -1316,21 +1591,18 @@ int Builder::declare_encoder(const RadEncoderDecl* d) {
             (long long)want, (long long)d->merge);
         return RAD_E_INVAL;
     }
-    if (d->out == RAD_NULL_HANDLE || (size_t)d->out >= prog_.buffers.size()) {
-        err(RAD_E_INVAL, "declare_encoder '%s': out %u is not a declared buffer", nm,
-            (unsigned)d->out);
+    if (d->n_aux < 0 || d->n_aux > RAD_ENCODER_MAX_AUX ||
+        d->max_patches / d->merge > INT64_MAX / d->n_embd) {
+        err(RAD_E_INVAL, "declare_encoder '%s': invalid auxiliary count or output size", nm);
         return RAD_E_INVAL;
     }
-    const RadBufDecl& ob = prog_.buffers[d->out].decl;
-    const int64_t numel = decl_numel(ob.rank, ob.shape);
-    if (ob.dtype != RAD_BF16 || ob.domain != RAD_DOMAIN_DEVICE ||
-        numel < d->max_patches / d->merge * d->n_embd) {
-        err(RAD_E_INVAL, "declare_encoder '%s': out '%s' must be a device bf16 buffer of at least "
-                         "%lld x %lld elements -- one pass's rows", nm,
-            prog_.buffers[d->out].name.c_str(), (long long)(d->max_patches / d->merge),
-            (long long)d->n_embd);
-        return RAD_E_INVAL;
+    if (d->span_rows != 0 && d->n_aux > 0) {
+        err(RAD_E_UNSUPPORTED, "declare_encoder '%s': typed span_rows with auxiliary outputs is not supported", nm);
+        return RAD_E_UNSUPPORTED;
     }
+    const int64_t out_numel = d->max_patches / d->merge * d->n_embd;
+    if (!check_buf("declare_encoder", nm, d->out, "out", RAD_BF16, out_numel))
+        return RAD_E_INVAL;
     if (d->one_grid != 0 && d->one_grid != 1) {
         err(RAD_E_INVAL, "declare_encoder '%s': one_grid %d is neither 0 nor 1", nm,
             (int)d->one_grid);
@@ -1341,9 +1613,57 @@ int Builder::declare_encoder(const RadEncoderDecl* d) {
                          "encoder", nm, (int)d->bidirectional);
         return RAD_E_INVAL;
     }
+    for (int i = 0; i < d->n_aux; ++i)
+        if (!check_buf("declare_encoder", nm, d->aux_out[i], "aux_out", RAD_BF16, out_numel))
+            return RAD_E_INVAL;
+    if (d->cross != 0 && d->cross != 1) {
+        err(RAD_E_INVAL, "declare_encoder '%s': cross %d is neither 0 nor 1", nm, (int)d->cross);
+        return RAD_E_INVAL;
+    }
+    if ((d->align_dim == 0) != (d->bound_dim == 0) ||
+        (d->align_out == 0) != (d->bound_out == 0)) {
+        err(RAD_E_INVAL, "declare_encoder '%s': the alignment readback is half declared (align "
+                         "%lld x %lld, bound %lld x %lld)", nm, (long long)(d->align_out != 0),
+            (long long)d->align_dim, (long long)(d->bound_out != 0), (long long)d->bound_dim);
+        return RAD_E_INVAL;
+    }
+    if (d->align_dim > 0) {
+        const int64_t align_numel = d->max_patches / d->merge * d->align_dim;
+        if (!check_buf("declare_encoder", nm, d->align_out, "align_out", RAD_BF16, align_numel) ||
+            !check_buf("declare_encoder", nm, d->bound_out, "bound_out", RAD_BF16,
+                       d->max_patches * d->bound_dim))
+            return RAD_E_INVAL;
+    }
     slot = *d;
     slot_name = nm;
     slot.name = nullptr;   /* the plugin's storage; the name is the copy */
+    return RAD_OK;
+}
+
+int Builder::declare_restoration(const RadRestorationDecl* d) {
+    if (finished_) return err(RAD_E_STATE, "declare_restoration after declare finished");
+    const int rc = check_program_kind("declare_restoration", "restoration", kProgRestoration);
+    if (rc != RAD_OK) return rc;
+    if (!d || d->tile_side <= 0 || d->tile_side > 4096 || d->tile_side % 4 ||
+        d->latent_scale <= 0 || d->tile_side % d->latent_scale ||
+        !d->output || d->output >= prog_.buffers.size())
+        return err(RAD_E_INVAL, "invalid restoration tile geometry or output handle");
+    const RadBufDecl& px = prog_.buffers[d->output].decl;
+    if (px.dtype != RAD_BF16 || px.domain != RAD_DOMAIN_DEVICE || px.rank != 2 ||
+        px.shape[0] != int64_t(d->tile_side) * d->tile_side || px.shape[1] != 3)
+        return err(RAD_E_INVAL, "restoration output must be a device BF16 RGB tile");
+    if (d->clip_frames < 0 || (d->clip_frames == 0) != (d->clip_output == RAD_NULL_HANDLE) ||
+        d->clip_output >= prog_.buffers.size())
+        return err(RAD_E_INVAL, "a restoration clip needs both clip_frames and clip_output");
+    if (d->clip_history < 0 || d->clip_delay < 0 || (d->clip_history && !d->clip_frames))
+        return err(RAD_E_INVAL, "a streamed restoration clip needs clip_frames and a nonnegative delay");
+    if (d->clip_frames) {
+        const RadBufDecl& clip = prog_.buffers[d->clip_output].decl;
+        if (clip.dtype != RAD_U8 || clip.domain != RAD_DOMAIN_DEVICE || clip.rank != 2 || clip.shape[1] != 3 ||
+            clip.shape[0] < int64_t(d->clip_frames) * d->tile_side * d->tile_side)
+            return err(RAD_E_INVAL, "restoration clip_output must be a device U8 RGB buffer for clip_frames tiles");
+    }
+    prog_.restoration = *d;
     return RAD_OK;
 }
 
@@ -1354,21 +1674,8 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
     if (finished_) { err(RAD_E_STATE, "declare_generator after declare finished"); return RAD_E_STATE; }
     if (!d) { err(RAD_E_INVAL, "declare_generator: null declaration"); return RAD_E_INVAL; }
     const char* nm = d->name && *d->name ? d->name : "(unnamed)";
-    if (prog_.generator.layout != 0) {
-        err(RAD_E_STATE, "declare_generator: '%s' was already declared; '%s' is a second one",
-            prog_.gen_str.name.c_str(), nm);
-        return RAD_E_STATE;
-    }
-    if (prog_.logits_buf != RAD_NULL_HANDLE || prog_.pooled_buf != RAD_NULL_HANDLE ||
-        prog_.is_audio_generator() || prog_.is_video_generator() || prog_.is_shape_generator()) {
-        err(RAD_E_STATE, "declare_generator '%s': this program already declared %s; a program "
-                         "generates text, embeds, makes images, audio, video or shapes -- one of "
-                         "the six", nm, prog_.logits_buf != RAD_NULL_HANDLE ? "logits"
-                : prog_.pooled_buf != RAD_NULL_HANDLE ? "a pooled output"
-                : prog_.is_audio_generator() ? "an audio generator"
-                : prog_.is_video_generator() ? "a video generator" : "a shape generator");
-        return RAD_E_STATE;
-    }
+    const int krc = check_program_kind("declare_generator", nm, kProgImage);
+    if (krc != RAD_OK) return krc;
     if (d->layout != RAD_GEN_LAYOUT_JOINT_GRID && d->layout != RAD_GEN_LAYOUT_JOINT_STEP) {
         err(RAD_E_INVAL, "declare_generator '%s': layout %d is not one this engine builds", nm,
             (int)d->layout);
@@ -1384,7 +1691,9 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
                          "{image}, where the picture's tokens go", nm);
         return RAD_E_INVAL;
     }
-    if (joint && (d->cond_rows <= 0 || !(d->rope_hw_scale > 0) || d->pad_multiple < 0 ||
+    if (joint && (d->cond_rows <= 0 ||
+                  (d->rope_scheme == RAD_GEN_ROPE_GRID && !(d->rope_hw_scale > 0)) ||
+                  d->pad_multiple < 0 ||
                   (d->pad_multiple > 0 && d->pad_token < 0))) {
         err(RAD_E_INVAL, "declare_generator '%s': the joint layout needs cond_rows, a positive "
                          "rope_hw_scale and, with padding, a pad token (cond_rows %lld, scale %g, "
@@ -1392,10 +1701,15 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
             d->rope_hw_scale, (int)d->pad_token, (int)d->pad_multiple);
         return RAD_E_INVAL;
     }
+    if (!(d->rope_ref_t_stride >= 0) || d->max_text_tokens < 0) {
+        err(RAD_E_INVAL, "declare_generator '%s': rope_ref_t_stride %g and max_text_tokens %d "
+                         "must not be negative", nm, d->rope_ref_t_stride, (int)d->max_text_tokens);
+        return RAD_E_INVAL;
+    }
     if (d->latent_channels <= 0 || d->latent_scale <= 0 || d->size_multiple <= 0 ||
         d->size_multiple % d->latent_scale != 0 || d->pixel_channels <= 0 ||
         d->pixel_channels > 4 || d->slot_rows <= 0 || d->max_tokens <= 0 || d->max_refs < 0 ||
-        d->ref_area <= 0 || d->default_width <= 0 || d->default_height <= 0 ||
+        d->ref_area <= 0 || d->vit_ref_area < 0 || d->default_width <= 0 || d->default_height <= 0 ||
         d->default_width % d->size_multiple != 0 || d->default_height % d->size_multiple != 0 ||
         (d->default_width / d->latent_scale) * (d->default_height / d->latent_scale) > d->max_tokens ||
         d->max_lanes <= 0) {
@@ -1405,6 +1719,21 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
             (long long)d->latent_scale, (long long)d->size_multiple, (long long)d->pixel_channels,
             (long long)d->slot_rows, (long long)d->max_tokens, (long long)d->default_width,
             (long long)d->default_height, (long long)d->max_lanes);
+        return RAD_E_INVAL;
+    }
+    if (d->min_gen_area < 0 || (d->min_gen_area > 0 && (d->cond_opts & RAD_GEN_COND_INPAINT))) {
+        err(RAD_E_INVAL, "declare_generator '%s': min_gen_area %lld is negative or with masked "
+                         "edits, which a canvas does not serve", nm, (long long)d->min_gen_area);
+        return RAD_E_INVAL;
+    }
+    if (d->ref_short_min < 0 || d->ref_short_min > d->ref_short_max || d->vit_short_min < 0 ||
+        d->vit_short_min > d->vit_short_max || d->ref_crop_top_left < 0 ||
+        d->ref_crop_top_left > 1) {
+        err(RAD_E_INVAL, "declare_generator '%s': references' short edge %lld..%lld, the vision "
+                         "copy's %lld..%lld or ref_crop_top_left %d is out of range", nm,
+            (long long)d->ref_short_min, (long long)d->ref_short_max,
+            (long long)d->vit_short_min, (long long)d->vit_short_max,
+            (int)d->ref_crop_top_left);
         return RAD_E_INVAL;
     }
     if (d->train_steps < 0) {
@@ -1461,27 +1790,38 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
             (long long)d->cond_rows);
         return RAD_E_INVAL;
     }
-    for (int i = 0; i < d->n_sigmas; ++i)
-        if (!(d->sigmas[i] > 0.0 && d->sigmas[i] <= 1.0) ||
-            (i > 0 && !(d->sigmas[i] < d->sigmas[i - 1]))) {
-            err(RAD_E_INVAL, "declare_generator '%s': fixed sigma %d (%g) is not in (0, 1] below "
-                             "the one before it", nm, i, d->sigmas[i]);
-            return RAD_E_INVAL;
-        }
-    if (d->image_out == RAD_NULL_HANDLE || (size_t)d->image_out >= prog_.buffers.size()) {
-        err(RAD_E_INVAL, "declare_generator '%s': image_out %u is not a declared buffer", nm,
-            (unsigned)d->image_out);
+    if (!check_descending_01("declare_generator", nm, d->sigmas, d->n_sigmas, "fixed sigma"))
+        return RAD_E_INVAL;
+    /* ABI 50: the logit-normal schedule replaces a flow-matching linspace (no table, no fixed
+     * sigmas); Qwen-VL positions place pictures after the text only, never grounded in the
+     * prompt; a reference token's own scale is a whole number of image tokens. */
+    if (d->ln_std < 0 ||
+        (d->ln_std > 0 && (d->train_steps > 0 || d->n_sigmas > 0 || d->sigma_grid > 0 ||
+                           d->ln_base_px <= 0 || !(d->ln_logsnr_min < d->ln_logsnr_max) ||
+                           !std::isfinite(d->ln_mu) || !std::isfinite(d->ln_std) ||
+                           !std::isfinite(d->ln_alpha)))) {
+        err(RAD_E_INVAL, "declare_generator '%s': the logit-normal schedule (std %g, mean %g + "
+                         "%g ln(px / %lld), log-SNR %g..%g) needs a positive base area, a "
+                         "log-SNR range, and no fixed, grid or discrete schedule beside it", nm,
+            d->ln_std, d->ln_mu, d->ln_alpha, (long long)d->ln_base_px, d->ln_logsnr_min,
+            d->ln_logsnr_max);
         return RAD_E_INVAL;
     }
-    const RadBufDecl& ob = prog_.buffers[d->image_out].decl;
-    const int64_t numel = decl_numel(ob.rank, ob.shape);
+    if ((d->rope_scheme != RAD_GEN_ROPE_GRID && d->rope_scheme != RAD_GEN_ROPE_QWEN) ||
+        (d->rope_scheme == RAD_GEN_ROPE_QWEN &&
+         (!joint || (d->tmpl_image && d->tmpl_image[0]))) ||
+        d->rope_img_offset < 0 || d->ref_latent_scale < 0 ||
+        (d->ref_latent_scale > 0 && d->ref_latent_scale % d->latent_scale != 0)) {
+        err(RAD_E_INVAL, "declare_generator '%s': rope scheme %d (image offset %d) and reference "
+                         "tokens of %lld px: Qwen-VL positions need the joint layout with the "
+                         "pictures outside the prompt, and a reference token whole image tokens",
+            nm, (int)d->rope_scheme, (int)d->rope_img_offset, (long long)d->ref_latent_scale);
+        return RAD_E_INVAL;
+    }
     const int64_t px = d->max_tokens * d->latent_scale * d->latent_scale;
-    if (ob.dtype != RAD_U8 || ob.domain != RAD_DOMAIN_DEVICE || numel < px * d->pixel_channels) {
-        err(RAD_E_INVAL, "declare_generator '%s': image_out '%s' must be a device u8 buffer of at "
-                         "least %lld x %lld -- the largest image", nm,
-            prog_.buffers[d->image_out].name.c_str(), (long long)px, (long long)d->pixel_channels);
+    if (!check_buf("declare_generator", nm, d->image_out, "image_out", RAD_U8,
+                   px * d->pixel_channels))
         return RAD_E_INVAL;
-    }
     Program::GenStrings& g = prog_.gen_str;
     g.name             = nm;
     g.tmpl_text        = d->tmpl_text;
@@ -1489,6 +1829,7 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
     g.tmpl_image       = d->tmpl_image ? d->tmpl_image : "";
     g.tmpl_image_sep   = d->tmpl_image_sep ? d->tmpl_image_sep : "";
     g.drop_prefix      = d->drop_prefix ? d->drop_prefix : "";
+    g.drop_prefix_edit = d->drop_prefix_edit ? d->drop_prefix_edit : "";
     g.tmpl_transparent = d->tmpl_transparent ? d->tmpl_transparent : "";
     g.has_default_negative = d->default_negative != nullptr;
     g.default_negative = d->default_negative ? d->default_negative : "";
@@ -1498,7 +1839,7 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
      * decl's string fields are cleared; read them only through gen_str. */
     RadGeneratorDecl& c = prog_.generator;
     c.name = c.tmpl_text = c.tmpl_edit = c.tmpl_image = c.tmpl_image_sep = nullptr;
-    c.drop_prefix = c.tmpl_transparent = c.default_negative = nullptr;
+    c.drop_prefix = c.drop_prefix_edit = c.tmpl_transparent = c.default_negative = nullptr;
     c.sigmas = nullptr;
     return RAD_OK;
 }
@@ -1512,22 +1853,8 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
     }
     if (!d) { err(RAD_E_INVAL, "declare_audio_generator: null declaration"); return RAD_E_INVAL; }
     const char* nm = d->name && *d->name ? d->name : "(unnamed)";
-    if (prog_.is_audio_generator()) {
-        err(RAD_E_STATE, "declare_audio_generator: '%s' was already declared; '%s' is a second one",
-            prog_.agen_str.name.c_str(), nm);
-        return RAD_E_STATE;
-    }
-    if (prog_.logits_buf != RAD_NULL_HANDLE || prog_.pooled_buf != RAD_NULL_HANDLE ||
-        prog_.generator.layout != 0 || prog_.is_video_generator() || prog_.is_shape_generator()) {
-        err(RAD_E_STATE, "declare_audio_generator '%s': this program already declared %s; a "
-                         "program generates text, embeds, makes images, audio, video or shapes -- "
-                         "one of the six", nm,
-            prog_.logits_buf != RAD_NULL_HANDLE ? "logits"
-                : prog_.pooled_buf != RAD_NULL_HANDLE ? "a pooled output"
-                : prog_.generator.layout != 0 ? "an image generator"
-                : prog_.is_video_generator() ? "a video generator" : "a shape generator");
-        return RAD_E_STATE;
-    }
+    const int krc = check_program_kind("declare_audio_generator", nm, kProgAudio);
+    if (krc != RAD_OK) return krc;
     if (!d->tmpl && !d->tmpl_plain) {
         err(RAD_E_INVAL, "declare_audio_generator '%s': no prompt template (tmpl or tmpl_plain)",
             nm);
@@ -1546,44 +1873,75 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
     /* References: a template with both of its slots, an item with one transcript before its one
      * clip, and the clips' geometry. Two branches may repeat the same reference prompt at
      * guidance 1; reference CFG would need a separate unconditional frame map and is refused. */
+    if (d->split_words < 0 || d->split_words > 4096) {
+        err(RAD_E_INVAL, "declare_audio_generator '%s': split_words %d: 0 (the input whole) or the "
+                         "most words a piece, at most 4096", nm, (int)d->split_words);
+        return RAD_E_INVAL;
+    }
     if (d->tmpl_ref) {
-        auto once = [](const char* t, const char* k) {
-            const char* a = t ? std::strstr(t, k) : nullptr;
-            return a && !std::strstr(a + 1, k);
-        };
         const char* au = d->ref_item ? std::strstr(d->ref_item, "{audio}") : nullptr;
         const char* tx = d->ref_item ? std::strstr(d->ref_item, "{text}") : nullptr;
-        if (!once(d->tmpl_ref, "{references}") || !once(d->tmpl_ref, "{input}") ||
-            std::strstr(d->tmpl_ref, "{instructions}") || !once(d->ref_item, "{audio}") ||
-            !once(d->ref_item, "{text}") || !au || !tx || tx > au) {
-            err(RAD_E_INVAL, "declare_audio_generator '%s': tmpl_ref needs {references} and "
-                             "{input} once each, and ref_item {text} before its one {audio}", nm);
+        /* Or the transcripts and the clips apart: {ref_text} then {ref_audio}, no item. */
+        const char* rt = std::strstr(d->tmpl_ref, "{ref_text}");
+        const char* ra = std::strstr(d->tmpl_ref, "{ref_audio}");
+        const bool item = has_once(d->tmpl_ref, "{references}") && !rt && !ra &&
+                          has_once(d->ref_item, "{audio}") && has_once(d->ref_item, "{text}") &&
+                          au && tx && tx < au;
+        const bool apart = !std::strstr(d->tmpl_ref, "{references}") && !d->ref_item &&
+                           has_once(d->tmpl_ref, "{ref_text}") &&
+                           has_once(d->tmpl_ref, "{ref_audio}") && rt < ra;
+        if ((!item && !apart) || !has_once(d->tmpl_ref, "{input}") ||
+            std::strstr(d->tmpl_ref, "{instructions}")) {
+            err(RAD_E_INVAL, "declare_audio_generator '%s': tmpl_ref needs {input} once and "
+                             "either {references} once with ref_item's {text} before its one "
+                             "{audio}, or {ref_text} before {ref_audio}, once each, with no "
+                             "ref_item", nm);
             return RAD_E_INVAL;
         }
         if (!d->prompt_whole || d->ref_rate <= 0 || d->ref_hop <= 0 ||
             d->ref_max <= 0 || d->ref_max_samples < d->ref_hop ||
+            (d->ref_pad_left != 0 && d->ref_pad_left != 1) ||
             (d->branches != 1 && (!d->neg_tmpl || d->default_cfg != 1.0 ||
                                   std::strstr(d->neg_tmpl, "{references}")))) {
             err(RAD_E_INVAL, "declare_audio_generator '%s': references need whole prompts and "
                              "guidance 1 (two branches need a plain negative template); clips at "
                              "a rate (%lld Hz) in frames of "
-                             "%lld samples, at most %d of them and %lld samples a request", nm,
+                             "%lld samples, at most %d of them and %lld samples a request, "
+                             "ref_pad_left 0 or 1", nm,
                 (long long)d->ref_rate, (long long)d->ref_hop, (int)d->ref_max,
                 (long long)d->ref_max_samples);
             return RAD_E_INVAL;
         }
     }
     if (d->tmpl_ref_instruct || d->neg_tmpl_ref) {
-        auto once = [](const char* t, const char* key) {
-            const char* p = t ? std::strstr(t, key) : nullptr;
-            return p && !std::strstr(p + 1, key);
+        const auto slots_match = [&](const char* tmpl) {
+            if (!tmpl) return false;
+            if (d->ref_item)
+                return has_once(tmpl, "{references}") && !std::strstr(tmpl, "{ref_text}") &&
+                       !std::strstr(tmpl, "{ref_audio}");
+            const char* rt = std::strstr(tmpl, "{ref_text}");
+            const char* ra = std::strstr(tmpl, "{ref_audio}");
+            return !std::strstr(tmpl, "{references}") && has_once(tmpl, "{ref_text}") &&
+                   has_once(tmpl, "{ref_audio}") && rt < ra;
         };
-        if (!d->tmpl_ref || !d->tmpl_ref_instruct || !d->neg_tmpl_ref || d->branches == 1 ||
-            !once(d->tmpl_ref_instruct, "{references}") ||
-            !once(d->tmpl_ref_instruct, "{input}") ||
-            !once(d->tmpl_ref_instruct, "{instructions}") ||
-            !once(d->neg_tmpl_ref, "{references}") || !once(d->neg_tmpl_ref, "{input}") ||
-            std::strstr(d->neg_tmpl_ref, "{instructions}")) {
+        if (d->branches == 1) {
+            if (!d->tmpl_ref || !d->tmpl_ref_instruct || d->neg_tmpl_ref ||
+                !slots_match(d->tmpl_ref_instruct) ||
+                !has_once(d->tmpl_ref_instruct, "{input}") ||
+                !has_once(d->tmpl_ref_instruct, "{instructions}")) {
+                err(RAD_E_INVAL, "declare_audio_generator '%s': one-branch reference direction "
+                                 "needs tmpl_ref and tmpl_ref_instruct with matching reference "
+                                 "slots, {input} and {instructions} once each, and no neg_tmpl_ref",
+                    nm);
+                return RAD_E_INVAL;
+            }
+        } else if (!d->tmpl_ref || !d->tmpl_ref_instruct || !d->neg_tmpl_ref ||
+                   !has_once(d->tmpl_ref_instruct, "{references}") ||
+                   !has_once(d->tmpl_ref_instruct, "{input}") ||
+                   !has_once(d->tmpl_ref_instruct, "{instructions}") ||
+                   !has_once(d->neg_tmpl_ref, "{references}") ||
+                   !has_once(d->neg_tmpl_ref, "{input}") ||
+                   std::strstr(d->neg_tmpl_ref, "{instructions}")) {
             err(RAD_E_INVAL, "declare_audio_generator '%s': reference direction needs paired "
                              "conditional/reference-only templates with one references/input "
                              "slot each and instructions only in the conditional template", nm);
@@ -1595,11 +1953,12 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
                          "or 2 (0 means 2)", nm, (int)d->branches);
         return RAD_E_INVAL;
     }
-    /* One branch has no unconditional prompt to render and no guidance to apply. */
-    if (d->branches == 1 && (d->neg_tmpl || d->default_cfg != 1.0)) {
+    /* One branch has no unconditional prompt to render. Its guidance, if any (default_cfg > 1),
+     * is the plugin's own, applied inside the FRAME pass from RadAudioGenBatch::cfg. */
+    if (d->branches == 1 && (d->neg_tmpl || !(d->default_cfg >= 1.0))) {
         err(RAD_E_INVAL, "declare_audio_generator '%s': a model of one branch has no "
-                         "unconditional template and no guidance (default_cfg %g)", nm,
-            d->default_cfg);
+                         "unconditional template, and its guidance is at least 1 (default_cfg %g)",
+            nm, d->default_cfg);
         return RAD_E_INVAL;
     }
     if (d->neg_tmpl && !d->prompt_whole) {
@@ -1618,11 +1977,18 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
         return RAD_E_INVAL;
     }
     const bool chunked = d->voc_chunk > 0;
-    if (chunked && (d->voc_context < 0 || d->lat_num != 1 || d->lat_den != 1)) {
+    if (chunked && (d->voc_context < 0 || d->voc_lookahead < 0 || d->lat_num != 1 ||
+                    d->lat_den != 1)) {
         err(RAD_E_INVAL, "declare_audio_generator '%s': a vocoder that plays frames as they are "
-                         "made reads a frame as one latent (lat_num = lat_den = 1) and a context "
-                         "of >= 0 frames; got %lld/%lld and %lld", nm, (long long)d->lat_num,
-            (long long)d->lat_den, (long long)d->voc_context);
+                         "made reads a frame as one latent (lat_num = lat_den = 1), a context "
+                         "and a lookahead of >= 0 frames; got %lld/%lld, %lld and %lld", nm,
+            (long long)d->lat_num, (long long)d->lat_den, (long long)d->voc_context,
+            (long long)d->voc_lookahead);
+        return RAD_E_INVAL;
+    }
+    if (!chunked && d->voc_lookahead != 0) {
+        err(RAD_E_INVAL, "declare_audio_generator '%s': voc_lookahead %lld is a chunked "
+                         "vocoder's (voc_chunk > 0)", nm, (long long)d->voc_lookahead);
         return RAD_E_INVAL;
     }
     if (d->max_frames <= 0 || d->frame_rate_num <= 0 || d->frame_rate_den <= 0 ||
@@ -1656,27 +2022,12 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
                          "steps, guidance %g)", nm, (long long)d->default_steps, d->default_cfg);
         return RAD_E_INVAL;
     }
-    auto buf_ok = [&](rad_buf h, uint32_t dtype, int64_t numel, const char* what) {
-        if (h == RAD_NULL_HANDLE || (size_t)h >= prog_.buffers.size()) {
-            err(RAD_E_INVAL, "declare_audio_generator '%s': %s %u is not a declared buffer", nm,
-                what, (unsigned)h);
-            return false;
-        }
-        const RadBufDecl& ob = prog_.buffers[h].decl;
-        if (ob.dtype != dtype || ob.domain != RAD_DOMAIN_DEVICE ||
-            decl_numel(ob.rank, ob.shape) < numel) {
-            err(RAD_E_INVAL, "declare_audio_generator '%s': %s '%s' must be a device %s buffer of "
-                             "at least %lld elements", nm, what, prog_.buffers[h].name.c_str(),
-                dtype == RAD_I32 ? "i32" : "f32", (long long)numel);
-            return false;
-        }
-        return true;
-    };
     /* audio_out holds what one VOCODE pass plays: a window, or a chunk of frames. */
     const int64_t win_samples = (chunked ? d->voc_chunk : d->win_frames * d->lat_num / d->lat_den) *
                                 d->samples_per_latent;
-    if (!buf_ok(d->status, RAD_I32, d->max_lanes, "status") ||
-        !buf_ok(d->audio_out, RAD_F32, win_samples * d->channels, "audio_out"))
+    if (!check_buf("declare_audio_generator", nm, d->status, "status", RAD_I32, d->max_lanes) ||
+        !check_buf("declare_audio_generator", nm, d->audio_out, "audio_out", RAD_F32,
+                   win_samples * d->channels))
         return RAD_E_INVAL;
     prog_.agen_str.name = nm;
     prog_.agen_str.tmpl = d->tmpl ? d->tmpl : "";
@@ -1700,7 +2051,52 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
     if (!d->tmpl_ref) {
         prog_.audio_gen.ref_rate = prog_.audio_gen.ref_hop = prog_.audio_gen.ref_max_samples = 0;
         prog_.audio_gen.ref_max = 0;
+        prog_.audio_gen.ref_pad_left = 0;
     }
+    return RAD_OK;
+}
+
+int Builder::audio_kind(int32_t kind) {
+    if (finished_) { err(RAD_E_STATE, "audio_kind after declare finished"); return RAD_E_STATE; }
+    if (!prog_.is_audio_generator()) {
+        err(RAD_E_STATE, "audio_kind before an audio generator is declared");
+        return RAD_E_STATE;
+    }
+    if (kind != RAD_AUDIO_SPEECH && kind != RAD_AUDIO_MUSIC) {
+        err(RAD_E_INVAL, "audio_kind %d: RAD_AUDIO_SPEECH or RAD_AUDIO_MUSIC", (int)kind);
+        return RAD_E_INVAL;
+    }
+    prog_.audio_kind = kind;
+    return RAD_OK;
+}
+
+int Builder::audio_voices(const char* const* voices, int32_t n_voices, int32_t voice_free) {
+    if (finished_) { err(RAD_E_STATE, "audio_voices after declare finished"); return RAD_E_STATE; }
+    if (!prog_.is_audio_generator()) {
+        err(RAD_E_STATE, "audio_voices before an audio generator is declared");
+        return RAD_E_STATE;
+    }
+    /* A `voice` reaches the prompt only through a {voice} slot. */
+    const auto& s = prog_.agen_str;
+    bool voice_slot = false;
+    for (const std::string* t : { &s.tmpl, &s.tmpl_plain, &s.tmpl_ref, &s.tmpl_ref_instruct })
+        voice_slot = voice_slot || t->find("{voice}") != std::string::npos;
+    std::vector<std::string> names;
+    bool ok = n_voices >= 0 && (n_voices == 0 || voices) && (voice_free == 0 || voice_free == 1) &&
+              voice_slot;
+    for (int32_t i = 0; ok && i < n_voices; ++i) {
+        const char* v = voices[i];
+        ok = v && *v && std::find(names.begin(), names.end(), v) == names.end();
+        if (ok) names.emplace_back(v);
+    }
+    if (!ok) {
+        err(RAD_E_INVAL, "audio_voices (%d named, voice_free %d): needs a {voice} slot in a "
+                         "template, distinct non-empty names and voice_free 0 or 1",
+            (int)n_voices, (int)voice_free);
+        return RAD_E_INVAL;
+    }
+    prog_.agen_str.voices = std::move(names);
+    prog_.audio_voice_free = voice_free;
     return RAD_OK;
 }
 
@@ -1714,22 +2110,8 @@ int Builder::declare_video_generator(const RadVideoGenDecl* d) {
     }
     if (!d) { err(RAD_E_INVAL, "declare_video_generator: null declaration"); return RAD_E_INVAL; }
     const char* nm = d->name && *d->name ? d->name : "(unnamed)";
-    if (prog_.is_video_generator()) {
-        err(RAD_E_STATE, "declare_video_generator: '%s' was already declared; '%s' is a second one",
-            prog_.vgen_str.name.c_str(), nm);
-        return RAD_E_STATE;
-    }
-    if (prog_.logits_buf != RAD_NULL_HANDLE || prog_.pooled_buf != RAD_NULL_HANDLE ||
-        prog_.generator.layout != 0 || prog_.is_audio_generator() || prog_.is_shape_generator()) {
-        err(RAD_E_STATE, "declare_video_generator '%s': this program already declared %s; a "
-                         "program generates text, embeds, makes images, audio, video or shapes -- "
-                         "one of the six", nm,
-            prog_.logits_buf != RAD_NULL_HANDLE ? "logits"
-                : prog_.pooled_buf != RAD_NULL_HANDLE ? "a pooled output"
-                : prog_.generator.layout != 0 ? "an image generator"
-                : prog_.is_audio_generator() ? "an audio generator" : "a shape generator");
-        return RAD_E_STATE;
-    }
+    const int krc = check_program_kind("declare_video_generator", nm, kProgVideo);
+    if (krc != RAD_OK) return krc;
     if (!d->tmpl || !std::strstr(d->tmpl, "{prompt}") || d->max_text <= 0) {
         err(RAD_E_INVAL, "declare_video_generator '%s': tmpl needs {prompt} and max_text a "
                          "length (%lld)", nm, (long long)d->max_text);
@@ -1828,13 +2210,9 @@ int Builder::declare_video_generator(const RadVideoGenDecl* d) {
                          "form 1 and a latent upscaler", nm);
         return RAD_E_INVAL;
     }
-    for (int i = 0; i < d->n_refine_rungs; ++i)
-        if (!(d->refine_rungs[i] > 0.0 && d->refine_rungs[i] <= 1.0) ||
-            (i > 0 && !(d->refine_rungs[i] < d->refine_rungs[i - 1]))) {
-            err(RAD_E_INVAL, "declare_video_generator '%s': refinement rung %d (%g) is outside "
-                             "(0, 1] or not below the one before it", nm, i, d->refine_rungs[i]);
-            return RAD_E_INVAL;
-        }
+    if (!check_descending_01("declare_video_generator", nm, d->refine_rungs, d->n_refine_rungs,
+                             "refinement rung"))
+        return RAD_E_INVAL;
     if (d->step_text_rows < 0 || d->step_text_rows > d->max_text * 64 || d->image_crf < 0 ||
         d->image_crf > 51 || (d->image_cond != 0 && d->image_cond != 1) ||
         (d->guidance != 0 && d->guidance != RAD_VIDEO_GUIDANCE_FULL &&
@@ -1862,13 +2240,8 @@ int Builder::declare_video_generator(const RadVideoGenDecl* d) {
                                  "be finite and not negative", nm, i, d->guidance_default[i]);
                 return RAD_E_INVAL;
             }
-    for (int i = 0; i < d->n_rungs; ++i)
-        if (!(d->rungs[i] > 0.0 && d->rungs[i] <= 1.0) ||
-            (i > 0 && !(d->rungs[i] < d->rungs[i - 1]))) {
-            err(RAD_E_INVAL, "declare_video_generator '%s': rung %d (%g) is outside (0, 1] or not "
-                             "below the one before it", nm, i, d->rungs[i]);
-            return RAD_E_INVAL;
-        }
+    if (!check_descending_01("declare_video_generator", nm, d->rungs, d->n_rungs, "rung"))
+        return RAD_E_INVAL;
     /* An upscaler needs a schedule it can split: one evaluation at the small size at least, and
      * `upscale_refine` of them after it by default. */
     const int64_t def_evals = d->n_rungs > 0 ? d->n_rungs
@@ -1884,35 +2257,22 @@ int Builder::declare_video_generator(const RadVideoGenDecl* d) {
             (long long)def_evals, (long long)(def_evals - 1));
         return RAD_E_INVAL;
     }
-    auto buf_ok = [&](rad_buf h, uint32_t dtype, int64_t numel, const char* what) {
-        if (h == RAD_NULL_HANDLE || (size_t)h >= prog_.buffers.size()) {
-            err(RAD_E_INVAL, "declare_video_generator '%s': %s %u is not a declared buffer", nm,
-                what, (unsigned)h);
-            return false;
-        }
-        const RadBufDecl& ob = prog_.buffers[h].decl;
-        if (ob.dtype != dtype || ob.domain != RAD_DOMAIN_DEVICE ||
-            decl_numel(ob.rank, ob.shape) < numel) {
-            err(RAD_E_INVAL, "declare_video_generator '%s': %s '%s' must be a device %s buffer of "
-                             "at least %lld elements", nm, what, prog_.buffers[h].name.c_str(),
-                dtype == RAD_U8 ? "u8" : "f32", (long long)numel);
-            return false;
-        }
-        return true;
-    };
     /* frames_out holds the largest chunk at the largest area; audio_out the longest soundtrack. */
     const int64_t chunk_px = (d->frames_per_chunk + (d->max_chunks == 1 ? d->frames_tail : std::max<int64_t>(0, d->frames_tail))) * d->max_area * 3;
-    if (!buf_ok(d->frames_out, RAD_U8, chunk_px, "frames_out")) return RAD_E_INVAL;
+    if (!check_buf("declare_video_generator", nm, d->frames_out, "frames_out", RAD_U8, chunk_px))
+        return RAD_E_INVAL;
     if (has_audio) {
         const int64_t max_frames = d->frames_per_chunk * d->max_chunks + d->frames_tail;
         const int64_t max_lat = (max_frames * d->fps_den * d->audio_rate * 2 + d->fps_num) /
                                 (2 * d->fps_num) + 1;
         const int64_t max_samples = max_lat * (d->sample_rate / d->audio_rate);
-        if (!buf_ok(d->audio_out, RAD_F32, max_samples * d->audio_channels, "audio_out"))
+        if (!check_buf("declare_video_generator", nm, d->audio_out, "audio_out", RAD_F32,
+                       max_samples * d->audio_channels))
             return RAD_E_INVAL;
     }
     if (d->duration_out != RAD_NULL_HANDLE) {
-        if (!buf_ok(d->duration_out, RAD_F32, 1, "duration_out")) return RAD_E_INVAL;
+        if (!check_buf("declare_video_generator", nm, d->duration_out, "duration_out", RAD_F32, 1))
+            return RAD_E_INVAL;
         if (!(d->duration_min > 0.0 && d->duration_max > d->duration_min) ||
             !std::isfinite(d->duration_max) ||
             (d->duration_dtype != RAD_F32 && d->duration_dtype != RAD_BF16)) {
@@ -1970,22 +2330,8 @@ int Builder::declare_shape_generator(const RadShapeGenDecl* d) {
     }
     if (!d) { err(RAD_E_INVAL, "declare_shape_generator: null declaration"); return RAD_E_INVAL; }
     const char* nm = d->name && *d->name ? d->name : "(unnamed)";
-    if (prog_.is_shape_generator()) {
-        err(RAD_E_STATE, "declare_shape_generator: '%s' was already declared; '%s' is a second one",
-            prog_.sgen_name.c_str(), nm);
-        return RAD_E_STATE;
-    }
-    if (prog_.logits_buf != RAD_NULL_HANDLE || prog_.pooled_buf != RAD_NULL_HANDLE ||
-        prog_.generator.layout != 0 || prog_.is_audio_generator() || prog_.is_video_generator()) {
-        err(RAD_E_STATE, "declare_shape_generator '%s': this program already declared %s; a "
-                         "program generates text, embeds, makes images, audio, video or shapes -- "
-                         "one of the six", nm,
-            prog_.logits_buf != RAD_NULL_HANDLE ? "logits"
-                : prog_.pooled_buf != RAD_NULL_HANDLE ? "a pooled output"
-                : prog_.generator.layout != 0 ? "an image generator"
-                : prog_.is_audio_generator() ? "an audio generator" : "a video generator");
-        return RAD_E_STATE;
-    }
+    const int krc = check_program_kind("declare_shape_generator", nm, kProgShape);
+    if (krc != RAD_OK) return krc;
     if (d->canvas < 1 || d->canvas > 4096 || !(d->border_ratio >= 0.0 && d->border_ratio < 1.0) ||
         d->enc_patch < 1 || d->enc_size < d->enc_patch || d->enc_size > 4096 ||
         d->enc_size % d->enc_patch != 0) {
@@ -2040,25 +2386,112 @@ int Builder::declare_shape_generator(const RadShapeGenDecl* d) {
                          "largest is %lld", nm, (long long)prog_.ctx.max_tok, (long long)rows);
         return RAD_E_INVAL;
     }
-    const rad_buf h = d->field_out;
-    if (h == RAD_NULL_HANDLE || (size_t)h >= prog_.buffers.size()) {
-        err(RAD_E_INVAL, "declare_shape_generator '%s': field_out %u is not a declared buffer", nm,
-            (unsigned)h);
+    if (!check_buf("declare_shape_generator", nm, d->field_out, "field_out", RAD_F32, d->max_query))
         return RAD_E_INVAL;
-    }
-    const RadBufDecl& ob = prog_.buffers[h].decl;
-    if (ob.dtype != RAD_F32 || ob.domain != RAD_DOMAIN_DEVICE ||
-        decl_numel(ob.rank, ob.shape) < d->max_query) {
-        err(RAD_E_INVAL, "declare_shape_generator '%s': field_out '%s' must be a device f32 "
-                         "buffer of at least %lld elements", nm, prog_.buffers[h].name.c_str(),
-            (long long)d->max_query);
-        return RAD_E_INVAL;
-    }
     prog_.sgen_name = nm;
     prog_.shape_gen = *d;
     /* As for the other generators: the Program is moved after declare; the name lives in
      * sgen_name. */
     prog_.shape_gen.name = nullptr;
+    return RAD_OK;
+}
+
+/* The image filter (rad_declare_image_filter): checked here rather than at the first request. */
+int Builder::declare_image_filter(const RadImageFilterDecl* d) {
+    if (finished_) {
+        err(RAD_E_STATE, "declare_image_filter after declare finished");
+        return RAD_E_STATE;
+    }
+    if (!d) { err(RAD_E_INVAL, "declare_image_filter: null declaration"); return RAD_E_INVAL; }
+    const char* nm = d->name && *d->name ? d->name : "(unnamed)";
+    const int krc = check_program_kind("declare_image_filter", nm, kProgFilter);
+    if (krc < 0) return krc;
+    if (d->scale != 1 && d->scale != 2 && d->scale != 4 && d->scale != 8) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': scale %d; 1, 2, 4 or 8", nm, (int)d->scale);
+        return RAD_E_INVAL;
+    }
+    const uint32_t scales = d->scales ? d->scales : (1u << d->scale);
+    if ((scales & ~((1u << 1) | (1u << 2) | (1u << 4) | (1u << 8))) || !(scales & (1u << d->scale))) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': scales 0x%x; bits 1, 2, 4 and 8 only, and the "
+                         "default scale %d among them", nm, (unsigned)d->scales, (int)d->scale);
+        return RAD_E_INVAL;
+    }
+    int32_t smax = 1;
+    for (int32_t sc : { 1, 2, 4, 8 }) if (scales & (1u << sc)) smax = sc;
+    if (d->input != RAD_FILTER_INPUT_NATIVE && d->input != RAD_FILTER_INPUT_PRESCALED &&
+        d->input != RAD_FILTER_INPUT_RESIZE) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': input %d is not a RAD_FILTER_INPUT_*", nm,
+            (int)d->input);
+        return RAD_E_INVAL;
+    }
+    if (d->input == RAD_FILTER_INPUT_RESIZE && scales != (1u << 1)) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': a resized picture is served at scale 1 only",
+            nm);
+        return RAD_E_INVAL;
+    }
+    if (d->output != RAD_FILTER_OUTPUT_RGB && d->output != RAD_FILTER_OUTPUT_MASK &&
+        d->output != RAD_FILTER_OUTPUT_MASK_STRETCH) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': output %d is not a RAD_FILTER_OUTPUT_*", nm,
+            (int)d->output);
+        return RAD_E_INVAL;
+    }
+    if (d->output != RAD_FILTER_OUTPUT_RGB && d->input != RAD_FILTER_INPUT_RESIZE) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': mask output requires RAD_FILTER_INPUT_RESIZE",
+            nm);
+        return RAD_E_INVAL;
+    }
+    if (d->blend != RAD_FILTER_BLEND_CROP && d->blend != RAD_FILTER_BLEND_HANN) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': blend %d is not a RAD_FILTER_BLEND_*", nm,
+            (int)d->blend);
+        return RAD_E_INVAL;
+    }
+    if (d->tile < 8 || d->tile > 4096 || d->halo < 0 ||
+        (d->blend == RAD_FILTER_BLEND_HANN && (d->overlap < 0 || d->overlap > 90))) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': a tile of %d pixels, halo %d, overlap %d%%; "
+                         "the tile 8..4096, the overlap 0..90", nm, (int)d->tile, (int)d->halo,
+            (int)d->overlap);
+        return RAD_E_INVAL;
+    }
+    for (int32_t sc : { 1, 2, 4, 8 }) {
+        if (!(scales & (1u << sc))) continue;
+        /* The input tile at this scale, in input pixels. */
+        const int32_t in_t = d->input == RAD_FILTER_INPUT_PRESCALED ? d->tile / sc : d->tile;
+        if ((d->input == RAD_FILTER_INPUT_PRESCALED && (d->tile % sc || in_t < 8)) ||
+            (d->input != RAD_FILTER_INPUT_RESIZE && d->blend == RAD_FILTER_BLEND_CROP &&
+             in_t <= 2 * d->halo)) {
+            err(RAD_E_INVAL, "declare_image_filter '%s': at scale %d an input tile of %d pixels "
+                             "with a halo of %d (a prescaled tile must divide by every scale into "
+                             "at least 8 pixels; a cropped one exceed twice its halo)", nm, (int)sc,
+                (int)in_t, (int)d->halo);
+            return RAD_E_INVAL;
+        }
+    }
+    if (d->levels < 0 || d->levels > 64 ||
+        (d->levels > 0 && (d->default_level < 0 || d->default_level >= d->levels)) ||
+        (d->levels == 0 && d->default_level != 0)) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': %d levels with default %d; 0..64 levels, the "
+                         "default one of them", nm, (int)d->levels, (int)d->default_level);
+        return RAD_E_INVAL;
+    }
+    if (d->max_pixels < 0) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': max_pixels %lld is negative", nm,
+            (long long)d->max_pixels);
+        return RAD_E_INVAL;
+    }
+    const int64_t px = (int64_t)d->tile * d->tile;
+    if (prog_.ctx.max_tok < px) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': a pass carries %lld rows and a tile is %lld "
+                         "pixels", nm, (long long)prog_.ctx.max_tok, (long long)px);
+        return RAD_E_INVAL;
+    }
+    const int64_t os = d->input == RAD_FILTER_INPUT_NATIVE ? (int64_t)d->tile * smax : d->tile;
+    const int64_t out_n = os * os * (d->output == RAD_FILTER_OUTPUT_RGB ? 3 : 1);
+    if (!check_buf("declare_image_filter", nm, d->image_out, "image_out", RAD_F32, out_n))
+        return RAD_E_INVAL;
+    prog_.filt_name = nm;
+    prog_.filter = *d;
+    prog_.filter.name = nullptr;   /* the name lives in filt_name, as for the generators */
+    prog_.filter.scales = scales;  /* 0 read as `scale` alone, made explicit */
     return RAD_OK;
 }
 
@@ -2198,6 +2631,47 @@ int Builder::drafter_shared_kv(int pos_offset) {
     }
     prog_.drafter_shared_kv  = true;
     prog_.drafter_pos_offset = pos_offset;
+    return RAD_OK;
+}
+
+int Builder::video_long(int64_t max_long_chunks, int32_t long_overlap_chunks,
+                        int32_t keyframes_with_refs) {
+    if (finished_) { err(RAD_E_STATE, "video_long after declare finished"); return RAD_E_STATE; }
+    if (!prog_.is_video_generator()) {
+        err(RAD_E_STATE, "video_long before a video generator is declared");
+        return RAD_E_STATE;
+    }
+    const RadVideoGenDecl& d = prog_.video_gen;
+    if (max_long_chunks < 0 || long_overlap_chunks < 0 ||
+        (keyframes_with_refs != 0 && keyframes_with_refs != 1) ||
+        (max_long_chunks > d.max_chunks &&
+         (d.frames_tail < 0 || long_overlap_chunks >= d.max_chunks))) {
+        err(RAD_E_INVAL, "video_long: rolling-window settings out of range (max_long_chunks %lld, "
+                         "long_overlap_chunks %d, keyframes_with_refs %d)",
+            (long long)max_long_chunks, (int)long_overlap_chunks, (int)keyframes_with_refs);
+        return RAD_E_INVAL;
+    }
+    prog_.video_long.max_long_chunks = max_long_chunks;
+    prog_.video_long.long_overlap_chunks = long_overlap_chunks;
+    prog_.video_long.keyframes_with_refs = keyframes_with_refs;
+    return RAD_OK;
+}
+
+int Builder::gen_recommend(int64_t min_steps, int64_t max_steps, double min_cfg, double max_cfg) {
+    if (finished_) { err(RAD_E_STATE, "gen_recommend after declare finished"); return RAD_E_STATE; }
+    if (!prog_.is_generator() && !prog_.is_video_generator()) {
+        err(RAD_E_STATE, "gen_recommend before an image or video generator is declared");
+        return RAD_E_STATE;
+    }
+    const bool unguided = min_cfg < 0 && max_cfg < 0;
+    if (min_steps < 1 || max_steps < min_steps ||
+        !(unguided || (min_cfg >= 0 && max_cfg >= min_cfg && std::isfinite(max_cfg)))) {
+        err(RAD_E_INVAL, "gen_recommend: steps %lld..%lld and guidance %g..%g are not ranges",
+            (long long)min_steps, (long long)max_steps, min_cfg, max_cfg);
+        return RAD_E_INVAL;
+    }
+    prog_.gen_recommended = { min_steps, max_steps, unguided ? -1.0 : min_cfg,
+                              unguided ? -1.0 : max_cfg };
     return RAD_OK;
 }
 
@@ -2379,6 +2853,13 @@ void Builder::finish_weight_uses() {
             w.last_use_op = o.index;
         }
     }
+    for (size_t h = 1; h < prog_.weights.size(); ++h) {
+        const WeightInfo& w = prog_.weights[h];
+        if (w.alias_of == 0 || w.alias_of >= prog_.weights.size() || w.first_use_op < 0) continue;
+        WeightInfo& bw = prog_.weights[w.alias_of];
+        if (bw.first_use_op < 0 || w.first_use_op < bw.first_use_op) bw.first_use_op = w.first_use_op;
+        if (w.last_use_op > bw.last_use_op) bw.last_use_op = w.last_use_op;
+    }
 }
 
 /* The weight layout pass (spec §4.3). Each kernel's layout hook, given the weight's encoding and
@@ -2523,9 +3004,8 @@ void Builder::finish_layouts() {
                     if (L.bytes > 0) {
                         w.stored_bytes = L.bytes;
                     } else {
-                        int64_t nel = 1;
-                        for (uint32_t k = 0; k < L.rank && k < RAD_MAX_RANK; ++k) nel *= L.shape[k];
-                        const int64_t bs = rad_dtype_bytes(w.stored_dtype, nel);
+                        const int64_t nel = decl_numel(L.rank, L.shape);
+                        const int64_t bs = nel > 0 ? rad_dtype_bytes(w.stored_dtype, nel) : 0;
                         if (bs <= 0) {
                             err(RAD_E_SHAPE, "%s: kernel %s stores '%s' as dtype %u and gave no "
                                              "byte count, which the core cannot size",
@@ -2555,6 +3035,57 @@ void Builder::finish_layouts() {
                              "reading it (%s) have no layout that joins them (abi/rad_planes.h)",
                 w.name.c_str(), w.n_sel, w.source.c_str(), unjoined[h].c_str());
     }
+
+    for (size_t h = 1; h < prog_.weights.size(); ++h) {
+        WeightInfo& w = prog_.weights[h];
+        if (w.alias_of == 0 || w.alias_of >= prog_.weights.size()) continue;
+        const WeightInfo& base = prog_.weights[w.alias_of];
+        if (w.layout_tag != base.layout_tag || w.widen != base.widen || w.narrow != base.narrow) {
+            err(RAD_E_SHAPE, "weight '%s' aliases '%s' with layout '%s' vs base '%s'",
+                w.name.c_str(), base.name.c_str(),
+                w.layout_tag.empty() ? "(as it is)" : w.layout_tag.c_str(),
+                base.layout_tag.empty() ? "(as it is)" : base.layout_tag.c_str());
+            continue;
+        }
+        const int64_t b0 = base.decl.shape[0], a0 = w.decl.shape[0];
+        const bool row_tile_16 =
+            w.layout_tag == "r4d.i8h.w.frag64" || w.layout_tag == "r4d.i8.w.frag64" ||
+            w.layout_tag == "r4d.fp8.w.frag64" || w.layout_tag == "r4d.iq8r.s.t16" ||
+            w.layout_tag == "r4d.i8.s.t16";
+        if (!w.identity && !row_tile_16) {
+            err(RAD_E_SHAPE, "weight '%s' aliases '%s' under layout '%s', which is not row-contiguous",
+                w.name.c_str(), base.name.c_str(), w.layout_tag.c_str());
+            continue;
+        }
+        if (w.identity && (!base.row_order.empty() || w.n_sel != 1)) {
+            err(RAD_E_SHAPE, "weight '%s' cannot alias non-contiguous base '%s'",
+                w.name.c_str(), base.name.c_str());
+            continue;
+        }
+        if (row_tile_16 && (w.alias_row_off % 16 != 0 || a0 % 16 != 0)) {
+            err(RAD_E_SHAPE, "weight '%s' aliases '%s' [%lld, +%lld) under 16-row layout '%s', "
+                             "which requires 16-row alignment", w.name.c_str(), base.name.c_str(),
+                (long long)w.alias_row_off, (long long)a0, w.layout_tag.c_str());
+            continue;
+        }
+        if (b0 <= 0 || base.stored_bytes <= 0 || base.stored_bytes % b0 != 0) {
+            err(RAD_E_SHAPE, "weight '%s' base '%s' lacks uniform per-row stored bytes",
+                w.name.c_str(), base.name.c_str());
+            continue;
+        }
+        const int64_t row_bytes = base.stored_bytes / b0;
+        if (w.alias_row_off < 0 || w.alias_row_off > b0) {
+            err(RAD_E_SHAPE, "weight '%s' alias row offset %lld exceeds base '%s' (%lld rows)",
+                w.name.c_str(), (long long)w.alias_row_off, base.name.c_str(), (long long)b0);
+            continue;
+        }
+        w.alias_byte_off = w.alias_row_off * row_bytes;
+        if (w.stored_bytes < 0 || w.stored_bytes > base.stored_bytes - w.alias_byte_off) {
+            err(RAD_E_SHAPE, "weight '%s' alias byte span [%lld, +%lld) exceeds base '%s' (%lld)",
+                w.name.c_str(), (long long)w.alias_byte_off, (long long)w.stored_bytes,
+                base.name.c_str(), (long long)base.stored_bytes);
+        }
+    }
 }
 
 void Builder::finish_kv_groups() {
@@ -2580,7 +3111,7 @@ void Builder::finish_kv_groups() {
                 /* One block holds K and V for block_size tokens, the block manager's unit. */
                 gi.bytes_per_block =
                     rad_dtype_bytes(d.dtype, gi.block_size * elem_n_head *
-                                             rad_kv_row_elems(d.dtype, d.head_dim)) * n_bound;
+                                             rad_kv_group_row_elems(&d)) * n_bound;
                 gi.bytes_per_state = 0;
                 break;
             case RAD_KV_LINEAR:
@@ -2632,12 +3163,17 @@ void Builder::finish_buffer_liveness() {
     /* Each buffer's first and last declaring op, in one pass over the op lists. */
     const size_t nb = prog_.buffers.size();
     std::vector<int32_t> first(nb, -1), last(nb, -1);
-    for (size_t o = 1; o < op_bufs_.size(); ++o)
+    for (size_t o = 1; o < op_bufs_.size(); ++o) {
+        bool dev = false;
         for (const std::vector<rad_buf>* v : { &op_bufs_[o].reads, &op_bufs_[o].writes })
             for (rad_buf h : *v) {
                 if (first[h] < 0) first[h] = (int32_t)o;
                 last[h] = (int32_t)o;
+                if (h && (size_t)h < nb && prog_.buffers[h].decl.domain != RAD_DOMAIN_HOST)
+                    dev = true;
             }
+        if (o < prog_.ops.size()) prog_.ops[o].device_bufs = dev;
+    }
 
     for (size_t i = 1; i < nb; ++i) {
         BufferInfo& b = prog_.buffers[i];
@@ -2667,6 +3203,22 @@ void Builder::finish_buffer_liveness() {
          * sharing; the undeclared-use guard in core/runtime/issue.cpp enforces it. The pooled
          * output likewise: the engine reads it after the last op. */
         if ((rad_buf)i == prog_.logits_buf || (rad_buf)i == prog_.pooled_buf) b.last_use = last_op;
+        /* The engine reads an encoder's auxiliary outputs (DeepStack taps, written by early
+         * blocks) after the complete pass, so they cannot share later encoder scratch. The main
+         * output is not extended: its last declared use is the encoder's final op and it is read
+         * back before any trunk pass, so it stays reusable scratch as before. */
+        for (const auto* enc : {&prog_.encoder, &prog_.audio_encoder}) {
+            if (!enc->modalities) continue;
+            for (int tap = 0; tap < enc->n_aux; ++tap)
+                if ((rad_buf)i == enc->aux_out[tap]) b.last_use = last_op;
+            /* The alignment heads' logits are read the same way -- the word times and the
+             * transcript come off the item after the complete pass -- so a head that writes one
+             * buffer and nothing else must not be free to share its storage with every op after
+             * it. Without this the CTC logits and the boundary logits are clobbered by the ops
+             * that follow them and the forced alignment finds no labels at all. */
+            if (enc->align_dim > 0 && (rad_buf)i == enc->align_out) b.last_use = last_op;
+            if (enc->bound_dim > 0 && (rad_buf)i == enc->bound_out) b.last_use = last_op;
+        }
     }
 
     /* Region 1 holds what an op the second lane may issue asks for (Program::scratch_bytes_lane1):
@@ -2714,6 +3266,14 @@ int Builder::finish() {
                     w.source.c_str(), rad_dtype_name(w.decl.dtype));
         }
 
+    for (size_t h = 1; h < prog_.weights.size(); ++h) {
+        const WeightInfo& w = prog_.weights[h];
+        if (w.select_of > 0 && w.row_order.empty())
+            err(RAD_E_SHAPE, "weight '%s' is declared %lld of the %lld rows of '%s' and names no "
+                             "rows (rad_weight_row_order)", w.name.c_str(),
+                (long long)w.decl.shape[0], (long long)w.select_of, w.source.c_str());
+    }
+
     if (prog_.drafter.kind == RAD_DRAFT_BLOCK && !prog_.drafter_tree &&
         (prog_.drafter.block < prog_.drafter.depth ||
          prog_.drafter.block > (int64_t)prog_.drafter.depth + 1))
@@ -2750,7 +3310,7 @@ int Builder::finish() {
         /* Reported whole at the end (spec §1 step 4); the engine decides what is fatal. Split by
          * domain, since the tools read only this line. A device miss a host kernel stands in for
          * is not a hole (Program::device_holes; engine_bringup.cpp's miss_report). */
-        const size_t dev = prog_.device_holes(device_is_host()).size();
+        const size_t dev = prog_.device_holes(device_is_host(), device_unified()).size();
         /* Host-only misses are not a warning (see engine_bringup.cpp). */
         RAD_LOG_AT(dev ? Log::Warn : Log::Debug,
                    "declare: %zu device band(s) and %zu host band(s) resolved to nothing; "
@@ -2758,6 +3318,11 @@ int Builder::finish() {
     }
     return status_;
 }
+
+static std::atomic<std::set<std::string>*> g_meta_reads{ nullptr };
+static std::mutex g_meta_reads_mu;
+
+void meta_record_reads(std::set<std::string>* into) { g_meta_reads.store(into); }
 
 }  /* namespace rad */
 
@@ -2771,6 +3336,10 @@ static rad::Builder* B(RadBuilder* b) { return static_cast<rad::Builder*>(b); }
 rad_weight rad_decl_weight(RadBuilder* b, const char* name, const RadWeightDecl* d) {
     if (!b) return RAD_NULL_HANDLE;
     return B(b)->decl_weight(name, d);
+}
+
+int rad_same_bf16_matrix(RadBuilder* b, const char* lhs, const char* rhs, int64_t rows, int64_t cols) {
+    return b && B(b)->same_bf16_matrix(lhs, rhs, rows, cols);
 }
 
 int rad_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int64_t* shape,
@@ -2807,7 +3376,13 @@ int rad_bind_layer_kv(RadBuilder* b, int layer, rad_kvgroup g) {
 rad_op rad_decl_op(RadBuilder* b, const char* op, const RadParam* params, int n_params,
                    const rad_weight* weights, int n_weights) {
     if (!b) return RAD_NULL_HANDLE;
-    return B(b)->decl_op(op, params, n_params, weights, n_weights);
+    return B(b)->decl_op(op, params, n_params, weights, n_weights, false);
+}
+
+rad_op rad_decl_op_optional(RadBuilder* b, const char* op, const RadParam* params, int n_params,
+                            const rad_weight* weights, int n_weights) {
+    if (!b) return RAD_NULL_HANDLE;
+    return B(b)->decl_op(op, params, n_params, weights, n_weights, true);
 }
 
 int rad_op_resolved(RadBuilder* b, rad_op h) {
@@ -2856,6 +3431,22 @@ int rad_weight_shard_span_parts(RadBuilder* b, rad_weight w, const int64_t* lo, 
     return B(b)->weight_shard_span_parts(w, lo, hi, total, n);
 }
 
+rad_weight rad_weight_alias(RadBuilder* b, rad_weight base, const char* name,
+                            const RadWeightDecl* d, int64_t row_off) {
+    if (!b) return RAD_NULL_HANDLE;
+    return B(b)->weight_alias(base, name, d, row_off);
+}
+
+int rad_weight_row_order(RadBuilder* b, rad_weight w, const int32_t* order, int64_t n) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->weight_row_order(w, order, n);
+}
+
+int rad_expert_profile(RadBuilder* b, int layer, float* share, int64_t n) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->expert_profile(layer, share, n);
+}
+
 int rad_kv_group_zero(RadBuilder* b, rad_kvgroup g) {
     if (!b) return RAD_E_INVAL;
     return B(b)->kv_group_zero(g);
@@ -2869,6 +3460,11 @@ int rad_kv_group_dense_read(RadBuilder* b, rad_kvgroup g) {
 int rad_kv_group_replicated(RadBuilder* b, rad_kvgroup g) {
     if (!b) return RAD_E_INVAL;
     return B(b)->kv_group_replicated(g);
+}
+
+int rad_kv_group_head_span(RadBuilder* b, rad_kvgroup g, int64_t head_off, int64_t n_head_all) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->kv_group_head_span(g, head_off, n_head_all);
 }
 
 int rad_decl_name_map(RadBuilder* b, const RadNameMap* m) {
@@ -2934,6 +3530,14 @@ int rad_route_table(RadBuilder* b, rad_buf table) {
 
 int rad_chain_on(void) { return rad_dev_chain_enabled(); }
 
+static std::atomic<int> g_deterministic{0};
+void rad_deterministic_set(int on) {
+    g_deterministic.store(on ? 1 : 0, std::memory_order_release);
+}
+int rad_deterministic_on(void) {
+    return g_deterministic.load(std::memory_order_acquire);
+}
+
 int rad_drafter_short_block(RadBuilder* b, int64_t block) {
     if (!b) return RAD_E_INVAL;
     return B(b)->drafter_short_block(block);
@@ -2949,9 +3553,25 @@ int rad_declare_generator(RadBuilder* b, const RadGeneratorDecl* d) {
     return B(b)->declare_generator(d);
 }
 
+int rad_declare_restoration(RadBuilder* b, const RadRestorationDecl* d) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->declare_restoration(d);
+}
+
 int rad_declare_audio_generator(RadBuilder* b, const RadAudioGenDecl* d) {
     if (!b) return RAD_E_INVAL;
     return B(b)->declare_audio_generator(d);
+}
+
+int rad_audio_kind(RadBuilder* b, int32_t kind) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->audio_kind(kind);
+}
+
+int rad_audio_voices(RadBuilder* b, const char* const* voices, int32_t n_voices,
+                     int32_t voice_free) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->audio_voices(voices, n_voices, voice_free);
 }
 
 int rad_declare_video_generator(RadBuilder* b, const RadVideoGenDecl* d) {
@@ -2959,9 +3579,26 @@ int rad_declare_video_generator(RadBuilder* b, const RadVideoGenDecl* d) {
     return B(b)->declare_video_generator(d);
 }
 
+int rad_video_long(RadBuilder* b, int64_t max_long_chunks, int32_t long_overlap_chunks,
+                   int32_t keyframes_with_refs) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->video_long(max_long_chunks, long_overlap_chunks, keyframes_with_refs);
+}
+
+int rad_gen_recommend(RadBuilder* b, int64_t min_steps, int64_t max_steps, double min_cfg,
+                      double max_cfg) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->gen_recommend(min_steps, max_steps, min_cfg, max_cfg);
+}
+
 int rad_declare_shape_generator(RadBuilder* b, const RadShapeGenDecl* d) {
     if (!b) return RAD_E_INVAL;
     return B(b)->declare_shape_generator(d);
+}
+
+int rad_declare_image_filter(RadBuilder* b, const RadImageFilterDecl* d) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->declare_image_filter(d);
 }
 
 void rad_note(RadBuilder* b, const char* f, ...) {
@@ -2977,7 +3614,13 @@ void rad_note(RadBuilder* b, const char* f, ...) {
 static const char* meta_lookup(const RadModelMeta* m, const char* key) {
     if (!m || !key || !m->kv_key || !m->kv_val) return nullptr;
     for (int i = 0; i < m->n_kv; ++i)
-        if (m->kv_key[i] && !std::strcmp(m->kv_key[i], key)) return m->kv_val[i];
+        if (m->kv_key[i] && !std::strcmp(m->kv_key[i], key)) {
+            if (std::set<std::string>* r = rad::g_meta_reads.load(std::memory_order_relaxed)) {
+                std::lock_guard<std::mutex> lk(rad::g_meta_reads_mu);
+                r->insert(key);
+            }
+            return m->kv_val[i];
+        }
     return nullptr;
 }
 

@@ -6,7 +6,11 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#if defined(__APPLE__)
+#include <sys/mount.h>
+#else
 #include <sys/vfs.h>
+#endif
 #include <unistd.h>
 
 #include <cerrno>
@@ -97,15 +101,11 @@ std::string table_share_id(const std::string& container_path, int64_t foff, int6
                                                                      : container_path;
     struct stat st{};
     if (::stat(path.c_str(), &st) != 0) return std::string();
-    uint64_t h = 1469598103934665603ull;
-    auto feed = [&](const void* p, size_t len) {
-        const unsigned char* b = static_cast<const unsigned char*>(p);
-        for (size_t i = 0; i < len; ++i) h = (h ^ b[i]) * 1099511628211ull;
-    };
+    uint64_t h = kFnv1a64Basis;
     const int64_t parts[] = { (int64_t)st.st_size, (int64_t)st.st_mtim.tv_sec,
                               (int64_t)st.st_mtim.tv_nsec, foff, n };
-    feed(path.data(), path.size());
-    feed(parts, sizeof parts);
+    h = fnv1a64(path, h);
+    h = fnv1a64(parts, sizeof parts, h);
     return fmt("%016llx", (unsigned long long)h);
 }
 
@@ -119,7 +119,7 @@ int table_share_open(const std::string& dir, const std::string& id, int64_t n, T
     /* A holder that left last deletes the file while we open it: its unlink comes with LOCK_EX, so
      * once we hold LOCK_SH the link count says whether the file is still the one in the directory. */
     for (;;) {
-        out->fd = ::open(out->path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        out->fd = ::open(out->path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (out->fd < 0) {
             *why = fmt("opening %s: %s", out->path.c_str(), errno_text().c_str());
             *out = TableShare{};
@@ -136,12 +136,20 @@ int table_share_open(const std::string& dir, const std::string& id, int64_t n, T
             fail(out);
             return RAD_E_IO;
         }
+        if (!S_ISREG(st.st_mode) || st.st_uid != ::geteuid() ||
+            (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+            *why = fmt("%s has unexpected file type, owner, or permissions", out->path.c_str());
+            fail(out);
+            return RAD_E_INVAL;
+        }
         if (st.st_nlink > 0) {
+#if !defined(__APPLE__)
             struct statfs fs{};
             if (::fstatfs(out->fd, &fs) == 0 && (long)fs.f_type != 0x01021994L &&
                 (long)fs.f_type != 0x858458f6L)
                 RAD_WARN("n-gram table share: %s is not on a tmpfs or ramfs, so the table is "
                          "written to its disk and held in the page cache", dir.c_str());
+#endif
             break;
         }
         ::close(out->fd);
@@ -159,11 +167,18 @@ int table_share_open(const std::string& dir, const std::string& id, int64_t n, T
         return RAD_OK;
     }
 
-    out->lock_fd = ::open(out->lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    out->lock_fd = ::open(out->lock_path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (out->lock_fd < 0) {
         *why = fmt("opening %s: %s", out->lock_path.c_str(), errno_text().c_str());
         fail(out);
         return RAD_E_IO;
+    }
+    struct stat lst{};
+    if (::fstat(out->lock_fd, &lst) != 0 || !S_ISREG(lst.st_mode) ||
+        lst.st_uid != ::geteuid() || (lst.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        *why = fmt("%s has unexpected file type, owner, or permissions", out->lock_path.c_str());
+        fail(out);
+        return RAD_E_INVAL;
     }
     if (::flock(out->lock_fd, LOCK_EX) != 0) {
         *why = fmt("locking %s: %s", out->lock_path.c_str(), errno_text().c_str());
@@ -250,8 +265,14 @@ void table_share_close(TableShare* s) {
 
 bool table_share_is_ready(const std::string& dir, const std::string& id, int64_t n) {
     if (dir.empty() || id.empty() || n <= 0) return false;
-    const int fd = ::open(file_path(dir, id).c_str(), O_RDONLY | O_CLOEXEC);
+    const int fd = ::open(file_path(dir, id).c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return false;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_uid != ::geteuid() || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        ::close(fd);
+        return false;
+    }
     std::string why;
     const bool ready = classify(fd, id, n, &why) == Seen::Ready;
     ::close(fd);

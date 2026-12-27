@@ -18,6 +18,7 @@
 
 #include "rad_builder.h"
 #include "rad_device.h"
+#include "rad_encoding.h"
 #include "rad_runtime.h"
 
 #include <algorithm>
@@ -55,6 +56,8 @@ struct RecWeight {
     int             n_part_spans = 0;
     int64_t         part_lo[RAD_MAX_ROW_PARTS] = {0}, part_hi[RAD_MAX_ROW_PARTS] = {0};
     int64_t         part_total[RAD_MAX_ROW_PARTS] = {0};
+    /* rad_weight_row_order: declared row i is stored row row_order[i]; empty is stored order. */
+    std::vector<int32_t> row_order;
 };
 struct RecBuf    { std::string name; RadBufDecl    d{}; };
 struct RecOp {
@@ -64,6 +67,7 @@ struct RecOp {
     std::vector<rad_buf>    reads, writes;
     bool                    resolved = true;
     bool                    uses_declared = false;   /* rad_op_reads/writes were called */
+    bool                    optional = false;        /* rad_decl_op_optional / RAD_OP_OPT */
 };
 struct RecMap {
     std::string              declared;
@@ -71,9 +75,11 @@ struct RecMap {
     std::vector<std::string> src;
     int                      concat_dim = 0;
     std::vector<int>         src_index;   /* RadNameMap::src_index, one per source */
+    std::vector<int64_t>     src_rows;    /* RadNameMap::src_rows, one per source */
 };
 struct RecKV    { std::string name; RadKVGroupDecl d{}; bool zero = false; bool replicated = false;
-                  bool dense = false; };
+                  bool dense = false; size_t decl_op = 0;
+                  int64_t head_off = -1, n_head_all = 0; };   /* rad_kv_group_head_span */
 struct RecIssue {
     rad_op                  op = 0;
     std::vector<RadOperand> opd;
@@ -87,10 +93,12 @@ struct RecJoin  { size_t at = 0; int from = 0, to = 0; };
 using namespace rad_fake;
 
 struct RadBuilder {
+    bool (*same_bf16)(const char*, const char*, int64_t, int64_t) = nullptr;
     rad_buf    score_hidden = 0;   /* rad_declare_scores */
     rad_weight score_table = 0;
     std::vector<RecWeight> weights;
     std::vector<RecBuf>    bufs;
+    std::set<std::string>  seen_bufs;   /* buffer names declared so far; a repeat is a duplicate */
     std::vector<RecOp>     ops;
     std::vector<RecMap>    maps;
     std::vector<RecKV>     kv_groups;
@@ -129,6 +137,9 @@ struct RadBuilder {
     rad_buf        drafter_parents = 0;
     /* The routing counts' table (rad_route_table), 0 when the plugin declared none. */
     rad_buf        route_table = 0;
+    /* What rad_expert_profile answers: layer -> each model expert's share; a layer absent is
+     * RAD_E_NOTFOUND. Set by a test before the declare. */
+    std::map<int, std::vector<float>> expert_profile;
 
     /* The buffers named to rad_buf_concurrent: the ones a second lane touches. */
     std::vector<rad_buf> concurrent;
@@ -144,6 +155,12 @@ struct RadBuilder {
     /* The image generator's declaration (rad_declare_generator), if any. */
     RadGeneratorDecl generator{};
     std::string      generator_name;
+    /* The image filter's declaration (rad_declare_image_filter), if any. */
+    RadImageFilterDecl filter{};
+    std::string        filter_name;
+    /* rad_gen_recommend's steps and guidance; steps 0 when not called. */
+    int64_t rec_steps[2] = { 0, 0 };
+    double  rec_cfg[2] = { -1.0, -1.0 };
 
     /* Adapter key names (rad_lora_root, rad_lora_alias): (native, spellings), and each alias as
      * (native, from, to, from_lo, from_hi, to_lo). Runtime targets (rad_lora_source_targeted):
@@ -156,6 +173,8 @@ struct RadBuilder {
     /* What rad_weight_encoding answers: the first entry whose key the source name contains. Empty
      * means no model, so every weight is plain in its declared dtype. */
     std::vector<std::pair<std::string, RadEncoding>> encs;
+    /* As rad-convert: rad_weight_encoding answers RAD_E_NOTFOUND for a name with no map yet. */
+    bool encs_after_map = false;
     std::map<std::string, std::vector<int64_t>> shapes;  /* optional unsharded shapes by exact name */
 
     const RecOp* op_of(rad_op h) const { return h ? &ops[h - 1] : nullptr; }
@@ -174,6 +193,7 @@ struct StageRec {
 struct RadCtx {
     RadBuilder*     b     = nullptr;
     const RadBatch* batch = nullptr;
+    const RadVideoGenCont* vgen_cont = nullptr;   /* what rad_video_gen_cont answers */
     int             rank  = 0;
     int             world = 1;
     int             slot_base = 0;   /* the engine's RadBuildCtx::slot_base: slot_base + rank is its
@@ -195,6 +215,9 @@ struct RadCtx {
     std::vector<SnapRec>  snaps;     /* rad_ckpt_snap calls */
     /* kv_stage_next: after which issue index the next layer's copy was handed over. */
     std::vector<StageRec> stages_next;
+    struct RecCopyData { size_t at; rad_buf buf; std::vector<uint8_t> data; };
+    bool                     capture_copies = false;
+    std::vector<RecCopyData> copy_data;
 };
 
 /* -------------------------------------------------------------------- the declare-side ABI */
@@ -203,8 +226,18 @@ extern "C" rad_weight rad_decl_weight(RadBuilder* b, const char* name, const Rad
     return (rad_weight)b->weights.size();
 }
 
+extern "C" int rad_same_bf16_matrix(RadBuilder* b, const char* lhs, const char* rhs,
+                                    int64_t rows, int64_t cols) {
+    return b->same_bf16 && b->same_bf16(lhs, rhs, rows, cols);
+}
+
 extern "C" int rad_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int64_t* shape,
                                    uint32_t* rank) {
+    if (b->encs_after_map && source) {
+        bool mapped = false;
+        for (const RecMap& mp : b->maps) mapped = mapped || mp.declared == source;
+        if (!mapped) return RAD_E_NOTFOUND;
+    }
     for (const auto& [key, e] : b->encs) {
         if (!source || !std::strstr(source, key.c_str())) continue;
         *out = e;
@@ -224,6 +257,11 @@ extern "C" int rad_weight_encoding(RadBuilder* b, const char* source, RadEncodin
     return RAD_E_NOTFOUND;
 }
 extern "C" rad_buf rad_decl_buffer(RadBuilder* b, const char* name, const RadBufDecl* d) {
+    if (name && b->seen_bufs.count(name)) {
+        fprintf(stderr, "radiance: buffer '%s' declared twice\n", name);
+        return RAD_NULL_HANDLE;
+    }
+    if (name) b->seen_bufs.insert(name);
     b->bufs.push_back({name, *d});
     return (rad_buf)b->bufs.size();
 }
@@ -257,6 +295,14 @@ extern "C" rad_op rad_decl_op(RadBuilder* b, const char* op, const RadParam* par
     return r.resolved ? (rad_op)b->ops.size() : RAD_NULL_HANDLE;
 }
 
+extern "C" rad_op rad_decl_op_optional(RadBuilder* b, const char* op, const RadParam* params,
+                                       int n_params, const rad_weight* weights, int n_weights) {
+    const size_t before = b ? b->ops.size() : 0;
+    const rad_op h = rad_decl_op(b, op, params, n_params, weights, n_weights);
+    if (b && b->ops.size() > before) b->ops.back().optional = true;
+    return h;
+}
+
 extern "C" int rad_op_reads(RadBuilder* b, rad_op h, const rad_buf* bufs, int n) {
     if (!h) return RAD_E_INVAL;
     RecOp& r = b->ops[h - 1];
@@ -283,11 +329,27 @@ extern "C" int rad_op_declared(RadBuilder* b, const char* op) {
 
 extern "C" rad_kvgroup rad_decl_kv_group(RadBuilder* b, const char* name,
                                          const RadKVGroupDecl* d) {
-    b->kv_groups.push_back({name, *d, false});
+    RecKV k{name, *d, false, false, false, b->ops.size()};
+    b->kv_groups.push_back(k);
     return (rad_kvgroup)b->kv_groups.size();
 }
 
-extern "C" int64_t rad_kv_block_size(RadBuilder* b, rad_kvgroup g) { (void)g; return b->kv_block; }
+extern "C" int64_t rad_kv_block_size(RadBuilder* b, rad_kvgroup g) {
+    if (b && g > 0 && g <= b->kv_groups.size()) {
+        const size_t begin = b->kv_groups[g - 1].decl_op;
+        const size_t end = g < b->kv_groups.size() ? b->kv_groups[g].decl_op : b->ops.size();
+        for (size_t i = begin; i < end; ++i) {
+            if (b->ops[i].op == "attn_paged" || b->ops[i].op == "attn_paged_sink" ||
+                b->ops[i].op == "attn_paged_tree")
+                return b->kv_block;
+            for (const auto& p : b->ops[i].p) {
+                if (p.key == "block_size" && p.kind == RAD_P_INT && p.ival > 0)
+                    return p.ival;
+            }
+        }
+    }
+    return b ? b->kv_block : 0;
+}
 
 extern "C" int64_t rad_kv_layer_bytes(RadBuilder* b, rad_kvgroup g) {
     if (!b || !g || g > b->kv_groups.size()) return 0;
@@ -310,6 +372,7 @@ extern "C" int rad_decl_name_map(RadBuilder* b, const RadNameMap* m) {
     for (int i = 0; i < m->n_src; ++i) {
         r.src.push_back(m->src[i]);
         r.src_index.push_back(m->src_index[i]);
+        r.src_rows.push_back(m->src_rows[i]);
     }
     b->maps.push_back(r);
     return RAD_OK;
@@ -356,6 +419,25 @@ extern "C" int rad_declare_generator(RadBuilder* b, const RadGeneratorDecl* d) {
     if (!b || !d || !d->image_out || b->logits || b->pooled) return RAD_E_INVAL;
     b->generator = *d;
     b->generator_name = d->name ? d->name : "";
+    return RAD_OK;
+}
+
+/* An image filter's declaration, recorded whole; it too excludes logits. */
+extern "C" int rad_declare_image_filter(RadBuilder* b, const RadImageFilterDecl* d) {
+    if (!b || !d || !d->image_out || b->logits || b->pooled) return RAD_E_INVAL;
+    b->filter = *d;
+    b->filter_name = d->name ? d->name : "";
+    return RAD_OK;
+}
+
+/* Recorded: a generator's recommended ranges. */
+extern "C" int rad_gen_recommend(RadBuilder* b, int64_t min_steps, int64_t max_steps,
+                                 double min_cfg, double max_cfg) {
+    if (!b || min_steps < 1 || max_steps < min_steps || max_cfg < min_cfg) return RAD_E_INVAL;
+    b->rec_steps[0] = min_steps;
+    b->rec_steps[1] = max_steps;
+    b->rec_cfg[0] = min_cfg;
+    b->rec_cfg[1] = max_cfg;
     return RAD_OK;
 }
 
@@ -452,6 +534,32 @@ extern "C" int rad_weight_shard_span_parts(RadBuilder* b, rad_weight w, const in
     rw.n_part_spans = n;
     return RAD_OK;
 }
+extern "C" int rad_weight_row_order(RadBuilder* b, rad_weight w, const int32_t* order,
+                                    int64_t n) {
+    if (!b || w == 0 || w > b->weights.size() || !order) return RAD_E_INVAL;
+    RecWeight& rw = b->weights[w - 1];
+    if (rw.d.shard != RAD_SHARD_NONE || rw.d.rank < 1 || n != rw.d.shape[0]) return RAD_E_SHAPE;
+    std::vector<uint8_t> seen((size_t)n, 0);
+    for (int64_t i = 0; i < n; ++i) {
+        if (order[i] < 0 || order[i] >= n || seen[(size_t)order[i]]) return RAD_E_INVAL;
+        seen[(size_t)order[i]] = 1;
+    }
+    rw.row_order.assign(order, order + n);
+    return RAD_OK;
+}
+extern "C" rad_weight rad_weight_alias(RadBuilder* b, rad_weight base, const char* name,
+                                       const RadWeightDecl* d, int64_t row_off) {
+    (void)row_off;
+    return rad_decl_weight(b, name, d);
+}
+extern "C" int rad_expert_profile(RadBuilder* b, int layer, float* share, int64_t n) {
+    if (!b || !share || n < 0) return RAD_E_INVAL;
+    for (int64_t e = 0; e < n; ++e) share[e] = 0.0f;
+    auto it = b->expert_profile.find(layer);
+    if (it == b->expert_profile.end()) return RAD_E_NOTFOUND;
+    for (int64_t e = 0; e < n && e < (int64_t)it->second.size(); ++e) share[e] = it->second[(size_t)e];
+    return RAD_OK;
+}
 extern "C" int rad_kv_group_zero(RadBuilder* b, rad_kvgroup g) {
     if (!b || g == 0 || g > b->kv_groups.size()) return RAD_E_INVAL;
     if (b->kv_groups[g - 1].replicated) return RAD_E_INVAL;
@@ -470,6 +578,17 @@ extern "C" int rad_kv_group_dense_read(RadBuilder* b, rad_kvgroup g) {
 /* Recorded like zero, and like the real builder refused on a zero or unpaged group. Not part of
  * graph_hash(): the flag changes what a host tier slot holds, not the graph, so the pinned
  * graphs stand. */
+extern "C" int rad_kv_group_head_span(RadBuilder* b, rad_kvgroup g, int64_t head_off,
+                                      int64_t n_head_all) {
+    if (!b || g == 0 || g > b->kv_groups.size()) return RAD_E_INVAL;
+    RecKV& k = b->kv_groups[g - 1];
+    if (head_off < 0 || n_head_all <= 0 || head_off + k.d.n_head_kv > n_head_all)
+        return RAD_E_INVAL;
+    k.head_off = head_off;
+    k.n_head_all = n_head_all;
+    return RAD_OK;
+}
+
 extern "C" int rad_kv_group_replicated(RadBuilder* b, rad_kvgroup g) {
     if (!b || g == 0 || g > b->kv_groups.size()) return RAD_E_INVAL;
     RecKV& k = b->kv_groups[g - 1];
@@ -499,6 +618,8 @@ extern "C" int rad_drafter_tree(RadBuilder* b, rad_buf parents) {
  * test holds a ChainOn, to see where a plugin places work when launches chain. */
 static int g_chain_on = 0;
 extern "C" int rad_chain_on(void) { return g_chain_on; }
+extern "C" void rad_deterministic_set(int) {}
+extern "C" int rad_deterministic_on(void) { return 0; }
 struct ChainOn {
     explicit ChainOn(int on) { g_chain_on = on; }
     ~ChainOn() { g_chain_on = 0; }
@@ -599,6 +720,7 @@ extern "C" int rad_step_fail(RadCtx* c, const char* what) {
     return RAD_E_SHAPE;
 }
 extern "C" const RadBatch* rad_batch(RadCtx* c)      { return c->batch; }
+extern "C" const RadVideoGenCont* rad_video_gen_cont(RadCtx* c) { return c->vgen_cont; }
 extern "C" int             rad_rank(RadCtx* c)       { return c->rank; }
 /* slot_base + rank, the engine's own rad_slot: a second engine in this process addresses its
  * Model slot. Every other test leaves slot_base zero, so its slot is its rank. */
@@ -631,6 +753,9 @@ extern "C" int rad_expert_prefetch(RadCtx* c, const RadPrefetchNext* next, rad_b
 }
 extern "C" int rad_expert_prefetch_mark(RadCtx* c) { (void)c; return RAD_OK; }
 extern "C" int rad_expert_prefetch_step(RadCtx* c, int layer) { (void)c; (void)layer; return RAD_OK; }
+extern "C" int rad_cpu_tail_on(RadCtx* c) { (void)c; return 0; }
+extern "C" int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d) { (void)c; (void)d; return 0; }
+extern "C" int rad_cpu_tail_merge(RadCtx* c, rad_buf e, int64_t n) { (void)c; (void)e; (void)n; return RAD_OK; }
 /* Never dereferenced: a plugin passes these through to rad_route_report or offsets one into a raw
  * operand. Each handle gets its own 2^36-byte window above any user-space address, tagged by
  * kind in the top bits, so the step lint can map a raw operand inside a buffer back to that buffer
@@ -662,11 +787,17 @@ extern "C" void  rad_dev_free(void* p, int kind) { if (kind == RAD_MEM_HOST_PINN
 /* The device copies: nothing is copied. One into a buffer on a step's stream is recorded as a
  * write of that buffer before the next issue (RadCtx::copies). */
 extern "C" int rad_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream s) {
-    (void)src; (void)bytes;
     RadCtx* c = (RadCtx*)s;
-    if (c && c->b)
-        if (const rad_buf h = fake_buf_of(dst, c->b->bufs.size()))
+    if (c && c->b) {
+        if (const rad_buf h = fake_buf_of(dst, c->b->bufs.size())) {
             c->copies.push_back({ c->issues.size(), h });
+            if (c->capture_copies && src && bytes > 0 &&
+                ((uintptr_t)src & (kFakeBufTag | kFakeWeightTag)) == 0) {
+                const uint8_t* p = (const uint8_t*)src;
+                c->copy_data.push_back({ c->issues.size(), h, std::vector<uint8_t>(p, p + (size_t)bytes) });
+            }
+        }
+    }
     return RAD_OK;
 }
 /* The pitched copy: recorded exactly as the 1-D one (its destination's first byte names the
@@ -1016,10 +1147,13 @@ std::vector<std::string> lint_step(const RadBuilder& b, const std::vector<const 
                     const bool r = in(o->reads, h), w = in(o->writes, h);
                     if (r || !w) rd.push_back(h);
                     if (w || !r) wr.push_back(h);
-                    /* A GEMM's input is read as contiguous rows: libr4d refuses a column slice
-                     * narrower than its buffer. */
+                    /* A GEMM's input is read as contiguous rows unless the kernel takes row pitches
+                     * (`gemm_nt_q` / `gemm_nt_q_short` over i8/fp8 codes and scales). */
                     const int64_t width = d.rank ? d.shape[d.rank - 1] : 0;
-                    if (k == 0 && o->op.rfind("gemm_nt", 0) == 0 && od.cols > 0 &&
+                    const bool q_pitched = (o->op == "gemm_nt_q" || o->op == "gemm_nt_q_short") &&
+                        (pstr(o, "dtype") == "i8a8" || pstr(o, "dtype") == "i8a8h" ||
+                         pstr(o, "dtype") == "fp8a8" || pstr(o, "dtype") == "fp8a8f32");
+                    if (k == 0 && !q_pitched && o->op.rfind("gemm_nt", 0) == 0 && od.cols > 0 &&
                         (od.cols != width || od.offset % width))
                         bad.push_back(at + ": " + o->op + " reads " + std::to_string(od.cols) +
                                       " of " + std::to_string(width) + " columns of '" + name(h) +
@@ -1083,6 +1217,46 @@ std::vector<std::string> lint_step(const RadBuilder& b, const std::vector<const 
             }
             for (rad_buf h : wr) last_write[h] = pos;
         }
+    }
+    return bad;
+}
+
+/* The declared transients no issue of these passes writes, by name.
+ *
+ * lint_step cannot carry this: its cases look at what the issues DO, and most tests here hand-write
+ * a step that issues a subset of what the plugin declares, so "never written" is the normal case
+ * rather than a fault. A plugin whose real step() is under test is different -- there every declared
+ * transient should be written, and one that is not means the declaration and the issue disagree.
+ * That is how a boundary head's chain plane survived: the declaration named it, step() issued an
+ * older chain that wrote a different buffer, and the add then read the convolution's output where
+ * the reference's reads the block's input.
+ *
+ * An input buffer the caller fills and anything live over the whole program are excluded, as they
+ * are meant to have no write here. */
+std::vector<std::string> lint_unissued(const RadBuilder& b,
+                                       const std::vector<const RadCtx*>& passes) {
+    std::vector<std::string> bad;
+    const std::vector<Live> L = liveness(b);
+    std::vector<char> written(b.bufs.size() + 1, 0);
+    for (const RadCtx* c : passes) {
+        for (const RecIssue& is : c->issues) {
+            /* The operands THIS issue passed, not the op's declared ones: an issue that hands a
+             * different buffer than the declaration names is exactly the fault being looked for. */
+            for (const RadOperand& od : is.opd) {
+                if (od.kind != RAD_OPK_BUF) continue;
+                if (od.handle >= 1 && od.handle < (rad_buf)written.size()) {
+                    const RadBufDecl& d = b.bufs[od.handle - 1].d;
+                    if (d.kind == RAD_BUF_TRANSIENT || d.kind == 0) written[od.handle] = 1;
+                }
+            }
+        }
+        for (const auto& cp : c->copies)
+            if (cp.second >= 1 && cp.second < (rad_buf)written.size()) written[cp.second] = 1;
+    }
+    for (size_t i = 1; i <= b.bufs.size(); ++i) {
+        const rad_buf h = (rad_buf)i;
+        if (!L[h].transient || !L[h].planned || written[h]) continue;
+        bad.push_back(b.bufs[i - 1].name);
     }
     return bad;
 }
@@ -1278,6 +1452,7 @@ namespace rad_fake {
  * the logits / pooled / drafter / generator declarations and the concurrent list. Two declares
  * give one value only if the core would build the same program from them. */
 struct Fnv {
+    /* Keep legacy 19-digit offset basis matching pinned graph hashes in arch_test.cpp. */
     uint64_t h = 1469598103934665603ull;
     Fnv& raw(const void* p, size_t n) {
         const auto* c = (const unsigned char*)p;
@@ -1407,5 +1582,30 @@ uint64_t pinned_steps(RadBuilder& b, StepFn step, int rank, int world) {
 }
 
 }  /* namespace rad_fake */
+
+/* IQ8R trunk encoding: fwht128-rotated int8 codes, uint8 per-group scales (default group 256 =
+ * RAD_I8_GROUP_WIDE), and bf16 per-row second-level scale. */
+inline RadEncoding rad_enc_iq8r(int64_t group = 256) {
+    RadEncoding e{};
+    rad_enc_copy_str(e.scheme, "affine");
+    rad_enc_copy_str(e.transform, "fwht128");
+    e.n_planes = 3;
+    rad_enc_copy_str(e.plane[0].role, "codes");
+    e.plane[0].kind = RAD_PLANE_TILED;
+    e.plane[0].dtype = RAD_I8;
+    e.plane[0].block[0] = 1;
+    e.plane[0].block[1] = 1;
+    rad_enc_copy_str(e.plane[1].role, "scale");
+    e.plane[1].kind = RAD_PLANE_TILED;
+    e.plane[1].dtype = RAD_U8;
+    e.plane[1].block[0] = 1;
+    e.plane[1].block[1] = group;
+    rad_enc_copy_str(e.plane[2].role, "scale.1");
+    e.plane[2].kind = RAD_PLANE_TILED;
+    e.plane[2].dtype = RAD_BF16;
+    e.plane[2].block[0] = 1;
+    e.plane[2].block[1] = 0;
+    return e;
+}
 
 #endif /* RAD_ARCH_FAKES_H */

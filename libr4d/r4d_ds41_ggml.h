@@ -12,8 +12,14 @@
  * tokens for the grouped GEMM), `_tiled` the 128 x 128 tile path at any M. */
 int r4d_rad_gemm_nt_ggml_gemv(const RadArgs*, RadStream);
 int r4d_rad_gemm_nt_ggml_tiled(const RadArgs*, RadStream);
+int r4d_rad_gemm_nt_ggml2(const RadArgs*, RadStream);   /* Metal alone: slice 122's two-linear wave */
+int r4d_rad_gemm_nt_ggml_rope(const RadArgs*, RadStream);   /* Metal alone: slice 141 GGUF linear + rope */
+int r4d_rad_gemm_nt_ggml_gated(const RadArgs*, RadStream);  /* Metal alone: slice 141 GGUF gate_up + clamped SwiGLU */
+int r4d_rad_gemm_nt_ggml8(const RadArgs*, RadStream);   /* Metal alone: slice 122's eight-linear wave */
 int r4d_rad_moe_gemm_ggml_gemv(const RadArgs*, RadStream);
 int r4d_rad_moe_gemm_ggml_tiled(const RadArgs*, RadStream);
+int r4d_rad_moe_gemm_ggml_gated(const RadArgs*, RadStream);
+int r4d_rad_moe_gather_combpost(const RadArgs*, RadStream);
 int r4d_rad_logits_gemm_ggml_gemv(const RadArgs*, RadStream);
 int r4d_rad_logits_gemm_ggml_tiled(const RadArgs*, RadStream);
 int r4d_rad_embed_lookup_ggml(const RadArgs*, RadStream);
@@ -32,7 +38,12 @@ int r4d_ds41_ggml_unrelayout(const RadParam* p, int n_p, int operand, const RadE
 /* -- operand descriptions (r4d_ds41_ggml_shapes.inc), libref's: the weight in its float logical
  * form. */
 int r4d_shape_gemm_nt_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r4d_shape_gemm_nt_ggml2(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r4d_shape_gemm_nt_ggml_rope(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r4d_shape_gemm_nt_ggml_gated(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r4d_shape_gemm_nt_ggml8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_moe_gemm_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r4d_shape_moe_gemm_ggml_gated(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_logits_gemm_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_embed_lookup_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 

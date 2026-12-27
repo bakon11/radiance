@@ -108,6 +108,11 @@ function(rad_add_plugin name kind)
     list(APPEND srcs ${P_HIP_SOURCES})
   endif()
   add_library(${name} MODULE ${srcs})
+  # A plugin resolves the engine's rad_* symbols from the host at dlopen time, as on ELF. A Mach-O
+  # bundle must be told to leave them undefined (-undefined dynamic_lookup), or the link fails.
+  if(APPLE)
+    target_link_options(${name} PRIVATE -undefined dynamic_lookup)
+  endif()
   target_link_libraries(${name} PRIVATE radiance::abi ${P_LIBS})
   target_include_directories(${name} PRIVATE ${P_INCLUDES})
   # The build tree is a working $RADIANCE_HOME. Create the kind directory at configure time: the
@@ -152,6 +157,15 @@ function(rad_hip_repeatable tgt)
   endif()
 endfunction()
 
+# Uncompressed fat binary: the engine extracts the code object itself (core/device/aql_code.cpp)
+# and rejects a compressed one at first launch. This overrides any toolchain setting: some ROCm
+# toolchains compress offload bundles by default. Every target with HIP sources calls it, the
+# core as much as a plugin (tests/offload_uncompressed_check.cpp checks the built binaries).
+function(rad_hip_uncompressed tgt)
+  target_compile_options(${tgt} PRIVATE $<$<COMPILE_LANGUAGE:HIP>:--no-offload-compress>)
+  target_link_options(${tgt} PRIVATE $<$<LINK_LANGUAGE:HIP>:--no-offload-compress>)
+endfunction()
+
 # Set a target's HIP architectures and device flags. -ffp-contract=off is mandatory for any
 # quantised cross-rank op: two ranks sum the dequantised products in opposite order, and an FMA on
 # either side makes them differ by ~1 ULP, breaking the replicated-state invariant.
@@ -182,10 +196,7 @@ function(rad_hipify tgt)
     separate_arguments(lvl)
     target_compile_options(${tgt} PRIVATE "$<$<AND:$<COMPILE_LANGUAGE:HIP>,$<CONFIG:${cfg}>>:${lvl}>")
   endforeach()
-  # Uncompressed fat binary: the engine extracts the code object itself (core/device/aql_code.cpp)
-  # and rejects a compressed one at first launch. This overrides any toolchain setting.
-  target_compile_options(${tgt} PRIVATE $<$<COMPILE_LANGUAGE:HIP>:--no-offload-compress>)
-  target_link_options(${tgt} PRIVATE $<$<LINK_LANGUAGE:HIP>:--no-offload-compress>)
+  rad_hip_uncompressed(${tgt})
   target_link_libraries(${tgt} PRIVATE ${RAD_HIP_RUNTIME})
   rad_hip_repeatable(${tgt})
 endfunction()
@@ -195,7 +206,8 @@ endfunction()
 # plugin should then skip itself with a message rather than fail the configure.
 function(rad_plugin_gpu_targets out)
   set(keep "")
-  foreach(t ${RAD_GPU_TARGETS})
+  string(REPLACE "\\;" ";" _rad_targets "${RAD_GPU_TARGETS}")
+  foreach(t ${_rad_targets})
     foreach(pat ${ARGN})
       if(t MATCHES "${pat}")
         list(APPEND keep ${t})

@@ -3,6 +3,7 @@
  * `scale` comes from the original query/key head width, NOT the latent width. */
 #include "ref_common.h"
 #include "ref_ops.h"
+#include "rad_kv_i4r.h"
 #include <algorithm>
 #include <cmath>
 using namespace ref;
@@ -17,6 +18,8 @@ int ref_mla_project(const RadArgs* a, RadStream) {
                   l = p_int(a, "latent_dim", 0);
     const char* mode = p_str(a, "mode", "");
     const bool absorb = !std::strcmp(mode, "absorb"), expand = !std::strcmp(mode, "expand");
+    const int64_t ws = p_int(a, "w_stride", 2 * d);
+    const int64_t wo = p_int(a, "w_offset", expand ? d : 0);
     auto heads_view = [&](RadTensor& t, int64_t width) {
         if (h > 0 && width > 0 && t.rank == 2 && t.shape[1] == h * width) {
             t.rank = 3;
@@ -28,10 +31,10 @@ int ref_mla_project(const RadArgs* a, RadStream) {
     };
     heads_view(x, absorb ? d : l);
     heads_view(y, absorb ? l : d);
-    if ((!absorb && !expand) || h < 1 || d < 1 || l < 1 || x.rank != 3 || w.rank != 2 ||
-        y.rank != 3 || x.shape[0] < 1 || x.shape[1] != h || x.shape[2] != (absorb ? d : l) ||
-        w.shape[0] != h * 2 * d || w.shape[1] != l || y.shape[0] != x.shape[0] || y.shape[1] != h ||
-        y.shape[2] != (absorb ? l : d))
+    if ((!absorb && !expand) || h < 1 || d < 1 || l < 1 || ws < d || wo < 0 || wo + d > ws ||
+        x.rank != 3 || w.rank != 2 || y.rank != 3 || x.shape[0] < 1 || x.shape[1] != h ||
+        x.shape[2] != (absorb ? d : l) || w.shape[0] != h * ws || w.shape[1] != l ||
+        y.shape[0] != x.shape[0] || y.shape[1] != h || y.shape[2] != (absorb ? l : d))
         return RAD_E_SHAPE;
     if (x.dtype != RAD_BF16 || w.dtype != RAD_BF16 || y.dtype != RAD_BF16) return RAD_E_DTYPE;
     if (!x.data || !w.data || !y.data) return RAD_E_INVAL;
@@ -41,7 +44,7 @@ int ref_mla_project(const RadArgs* a, RadStream) {
             for (int64_t col = 0; col < (absorb ? l : d); ++col) {
                 float sum = 0;
                 for (int64_t j = 0; j < (absorb ? d : l); ++j) {
-                    const int64_t wr = head * 2 * d + (absorb ? j : d + col), wc = absorb ? col : j;
+                    const int64_t wr = head * ws + wo + (absorb ? j : col), wc = absorb ? col : j;
                     sum += ldt(&x, r * x.stride[0] + head * x.stride[1] + j * x.stride[2]) *
                            ldt(&w, wr * w.stride[0] + wc * w.stride[1]);
                 }
@@ -151,6 +154,27 @@ static inline void mla_i8_scales(const RadTensor& kv, int64_t base, int64_t d, f
     s[1] = rad_f16_to_f32(bits[1]);
 }
 
+/* One token's latent row `d` wide from the cache at `base` (in the tensor's element units), in the
+ * model's basis: an int8 row is d codes then two f16 half scales; a rotated row (abi/rad_kv_i4r.h)
+ * is two d/2-wide halves, each rotated and coded at the cache's width with its own scale; every
+ * other dtype is read as it lies. */
+static void mla_latent_row(const RadTensor& kv, int64_t base, int64_t d, int bits, float* v) {
+    if (bits) {
+        const int hd = (int)(d / 2);
+        rad_kvr_get((const uint8_t*)kv.data + base, hd, bits, 0, v);
+        rad_kvr_get((const uint8_t*)kv.data + base, hd, bits, 1, v + hd);
+        return;
+    }
+    if (kv.dtype == RAD_I8) {
+        float s[2] = {};
+        mla_i8_scales(kv, base, d, s);
+        for (int64_t c = 0; c < d; ++c)
+            v[c] = (float)((const int8_t*)kv.data)[base + c] * s[c >= d / 2];
+        return;
+    }
+    for (int64_t c = 0; c < d; ++c) v[c] = ldt(&kv, base + c * kv.stride[3]);
+}
+
 int ref_mla_attn(const RadArgs* a, RadStream) {
     if (!have(a, 5)) return RAD_E_INVAL;
     const auto &q = a->t[0], &kv = a->t[1], &bt = a->t[2], &len = a->t[3], &out = a->t[4];
@@ -158,17 +182,22 @@ int ref_mla_attn(const RadArgs* a, RadStream) {
                   bs = p_int(a, "block_size", 0);
     const float scale = p_f32(a, "scale", 0);
     const bool i8 = kv.dtype == RAD_I8;
+    /* The rotated caches: the latent is two halves, each a signed-Hadamard rotation coded at the
+     * dtype's width (i6r 6 bits, i4r 4). 'd + 4' at i8 is the same two-half shape in codes only. */
+    const int bits = rad_kvr_bits(kv.dtype);
+    const int64_t row = bits ? rad_kvr_row_bytes(d / 2, bits) : d + (i8 ? 4 : 0);
     if (d < 1 || d > 2048 || h < 1 || bs < 1 || !std::isfinite(scale) || scale <= 0 ||
         q.rank != 3 || q.shape[0] < 1 || q.shape[1] != h || q.shape[2] != d || kv.rank != 4 ||
-        kv.shape[1] != 1 || kv.shape[2] != bs || kv.shape[3] != d + (i8 ? 4 : 0) || bt.rank != 2 ||
+        kv.shape[1] != 1 || kv.shape[2] != bs || kv.shape[3] != row || bt.rank != 2 ||
         bt.shape[0] != q.shape[0] || len.rank != 1 || len.shape[0] != q.shape[0] || out.rank != 3 ||
         out.shape[0] != q.shape[0] || out.shape[1] != h || out.shape[2] != d ||
         bt.dtype != RAD_I32 || len.dtype != RAD_I32)
         return RAD_E_SHAPE;
-    if (i8 && d % 2) return RAD_E_SHAPE;
+    if ((i8 || bits) && d % 2) return RAD_E_SHAPE;
+    if (bits && !rad_kv_i4r_hd_ok(d / 2)) return RAD_E_SHAPE;
     // Metadata is byte-addressed and contiguous after the codes. Row/page padding is legal.
-    if (i8 && (kv.stride[3] != 1 || kv.stride[2] < d + 4 ||
-               kv.stride[0] / bs < kv.stride[2]))
+    if ((i8 || bits) && (kv.stride[3] != 1 || kv.stride[2] < row ||
+                         kv.stride[0] / bs < kv.stride[2]))
         return RAD_E_STRIDE;
     for (int i = 0; i < 5; ++i)
         if (!a->t[i].data) return RAD_E_INVAL;
@@ -184,15 +213,12 @@ int ref_mla_attn(const RadArgs* a, RadStream) {
                        ? -1
                        : page * kv.stride[0] + (token % bs) * kv.stride[2];
         };
+        float lat[2048];
         auto dot = [&](int64_t base) -> float {
-            float s[2] = {};
-            if (i8) mla_i8_scales(kv, base, d, s);
+            mla_latent_row(kv, base, d, bits, lat);
             float v = 0;
-            for (int64_t c = 0; c < d; ++c) {
-                const float k = i8 ? (float)((const int8_t*)kv.data)[base + c] * s[c >= d / 2]
-                                   : ldt(&kv, base + c * kv.stride[3]);
-                v += ldt(&q, r * q.stride[0] + head * q.stride[1] + c * q.stride[2]) * k;
-            }
+            for (int64_t c = 0; c < d; ++c)
+                v += ldt(&q, r * q.stride[0] + head * q.stride[1] + c * q.stride[2]) * lat[c];
             return v * scale;
         };
         float max = -INFINITY;
@@ -206,13 +232,8 @@ int ref_mla_attn(const RadArgs* a, RadStream) {
             if (base < 0) continue;
             const float w = std::exp(dot(base) - max);
             den += w;
-            float s[2] = {};
-            if (i8) mla_i8_scales(kv, base, d, s);
-            for (int64_t c = 0; c < d; ++c) {
-                const float v = i8 ? (float)((const int8_t*)kv.data)[base + c] * s[c >= d / 2]
-                                   : ldt(&kv, base + c * kv.stride[3]);
-                val[c] += w * v;
-            }
+            mla_latent_row(kv, base, d, bits, lat);
+            for (int64_t c = 0; c < d; ++c) val[c] += w * lat[c];
         }
         for (int64_t c = 0; c < d; ++c)
             stt(&out, r * out.stride[0] + head * out.stride[1] + c * out.stride[2],

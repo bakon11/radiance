@@ -15,9 +15,14 @@
  * model semantics (which heads and ff columns a rank owns), not by anything lora.cpp computes.
  */
 #include "rad_test.h"
+#include "lora_fixture.h"
 
 #include "build/rad_build.h"
+#include "format/checkpoint.h"
+#include "format/encoding.h"
+#include "format/safetensors.h"
 #include "lora/declare.h"
+#include "lora/library.h"
 #include "lora/lora.h"
 #include "lora/slots.h"
 #include "plugin/registry.h"
@@ -34,6 +39,7 @@
 #include <cstring>
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -50,10 +56,10 @@ using ojson = Json;
 
 namespace {
 
-Registry& empty_registry() {
-    static Registry r;   /* no plugin is ever loaded into it */
-    return r;
-}
+using rad_loratest::empty_registry;
+using rad_loratest::put;
+using rad_loratest::stored_then_bf16;
+using rad_loratest::val;
 
 /* ------------------------------------------------------------------ temp dirs */
 /* Under the harness's directory (radtest::tmpdir), which it removes when the binary passes. */
@@ -61,31 +67,6 @@ std::string new_dir(const std::string& name) {
     const std::string d = radtest::tmp_path(name);
     mkdir(d.c_str(), 0755);
     return d;
-}
-
-/* ------------------------------------------------------------------ deterministic values */
-float val(uint32_t seed, uint64_t i) {
-    uint64_t x = (uint64_t)seed * 0x9E3779B97F4A7C15ull + i * 0xBF58476D1CE4E5B9ull + 1;
-    x ^= x >> 31; x *= 0x94D049BB133111EBull; x ^= x >> 29;
-    return (float)((double)(x >> 11) / (double)(1ull << 53) - 0.5) * 0.5f;
-}
-
-/* What the stored element is, read back the way any reader would, and rounded to bf16 RNE -- the
- * value a packed slot can hold. */
-float stored_then_bf16(const std::string& dt, float f) {
-    float v = f;
-    if (dt == "F16") v = rad_f16_to_f32(rad_f32_to_f16(f));
-    else if (dt == "BF16") v = rad_bf16_to_f32(rad_f32_to_bf16(f));
-    return rad_bf16_to_f32(rad_f32_to_bf16(v));
-}
-
-void put(std::vector<uint8_t>* b, const std::string& dt, float f) {
-    if (dt == "F32") {
-        uint8_t x[4]; std::memcpy(x, &f, 4); b->insert(b->end(), x, x + 4);
-    } else {
-        const uint16_t h = dt == "F16" ? rad_f32_to_f16(f) : rad_f32_to_bf16(f);
-        uint8_t x[2]; std::memcpy(x, &h, 2); b->insert(b->end(), x, x + 2);
-    }
 }
 
 /* ------------------------------------------------------------------ a safetensors writer */
@@ -1096,6 +1077,301 @@ TEST(a_plain_gemm_over_a_transformed_weight_is_a_site) {
     CHECK_EQ(s.size(), (size_t)1);
 }
 
+/* Generator `gemm_nt_q` at `i8a8h` over an IQR trellis weight (e.g. `u4`/`u5` `fwht128`, as used
+ * by Qwen-Image-Edit-2511 IQR-V4) takes the exact same row-major `H128(x)` INT8 activation codes
+ * as `RAD_I8` `i8a8h` and must be accepted as an `fwht128_input` LoRA site. */
+TEST(generator_iqr_trellis_i8a8h_gemm_is_fwht128_lora_site) {
+    const RadModelMeta meta = llama_meta();
+    const RadBuildCtx ctx = ctx_for(0, 1);
+    Builder b(empty_registry(), meta, ctx);
+    b.program().generator.layout = 1;
+    b.program().lora_roots.push_back({ "transformer.", { "" } });
+    b.set_sources([](const std::string& name, const Program&, WeightSource* out) {
+        if (name != "dit.blk.0.to_q.weight") return (int)RAD_E_NOTFOUND;
+        RadEncoding e{};
+        rad_enc_copy_str(e.scheme, "trellis");
+        rad_enc_copy_str(e.transform, "fwht128");
+        e.n_planes = 2;
+        rad_enc_copy_str(e.plane[0].role, "codes");
+        e.plane[0].dtype = RAD_U4;
+        e.plane[0].kind = RAD_PLANE_TILED;
+        e.plane[0].block[0] = 1;
+        e.plane[0].block[1] = 1;
+        rad_enc_copy_str(e.plane[1].role, "scale");
+        e.plane[1].dtype = RAD_F32;
+        e.plane[1].kind = RAD_PLANE_TILED;
+        e.plane[1].block[0] = 1;
+        e.plane[1].block[1] = 0;
+        out->enc = e;
+        out->rank = 2; out->shape[0] = 128; out->shape[1] = 256;
+        return (int)RAD_OK;
+    });
+    AR::map_copy(&b, "dit.blk.0.to_q.weight", "transformer.transformer_blocks.0.attn.to_q.weight");
+    RadWeightDecl d{};
+    d.dtype = RAD_U4; d.rank = 2; d.shape[0] = 128; d.shape[1] = 256;
+    d.access = RAD_ACCESS_PER_TOKEN; d.shard = RAD_SHARD_NONE; d.group = AR::grp_layer(0);
+    const rad_weight wq = rad_decl_weight(&b, "dit.blk.0.to_q.weight", &d);
+    REQUIRE(wq);
+    REQUIRE(b.program().weights[wq].enc_known);
+    OpInfo op = gemm_op("gemm_nt_q", 128, 256, "i8a8h", 1, 64, { wq }, { 2 }, true);
+    push_op(b, std::move(op));
+    const lora::TargetSet t{ "to_q" };
+    std::vector<lora::Site> s;
+    std::string err;
+    REQUIRE_EQ(lora::build_sites(b.program(), t, 16, &s, &err), RAD_OK);
+    REQUIRE_EQ(s.size(), (size_t)1);
+    CHECK(s[0].fwht128_input);
+}
+
+/* A text model's (no rad_lora_root) gemm_nt_q at i8a8h over an fwht128 weight -- plain int8 or an
+ * IQR form -- is fed the same row-major H128(x) codes as a generator's, so it is a site that adapts
+ * in the rotated basis. What does not read those codes stays refused: the same weight at i8a8 (a
+ * plain int8 GEMM, which no rotated weight serves at), at a 64-wide group, or in the WMMA step
+ * order of w4a8. */
+TEST(text_i8a8h_gemm_over_an_fwht128_weight_is_a_rotated_input_site) {
+    const RadModelMeta meta = llama_meta();
+    const RadBuildCtx ctx = ctx_for(0, 1);
+    Builder b(empty_registry(), meta, ctx);
+    REQUIRE(b.program().lora_roots.empty());
+    b.set_sources([](const std::string& name, const Program&, WeightSource* out) {
+        RadEncoding e{};
+        if (name == "blk.0.attn_q.weight" || name == "blk.0.attn_k.weight") {
+            /* IQR's scalar codebook (`affine`, u4 codes indexing an i8 table). */
+            rad_enc_copy_str(e.scheme, "affine");
+            e.n_planes = 2;
+            rad_enc_copy_str(e.plane[0].role, "codes");
+            e.plane[0].dtype = RAD_U4;
+            e.plane[0].kind = RAD_PLANE_TILED;
+            e.plane[0].block[0] = 1; e.plane[0].block[1] = 1;
+            rad_enc_copy_str(e.plane[1].role, "scale");
+            e.plane[1].dtype = RAD_BF16;
+            e.plane[1].kind = RAD_PLANE_TILED;
+            e.plane[1].block[0] = 1; e.plane[1].block[1] = 128;
+        } else if (name == "blk.0.attn_v.weight" || name == "blk.0.attn_o.weight" ||
+                   name == "blk.0.ffn_up.weight") {
+            e = rad_enc_plain(RAD_I8);
+        } else {
+            return (int)RAD_E_NOTFOUND;
+        }
+        rad_enc_copy_str(e.transform, "fwht128");
+        out->enc = e;
+        out->rank = 2; out->shape[0] = 128; out->shape[1] = 256;
+        return (int)RAD_OK;
+    });
+    auto decl = [&](const char* name, const char* src, uint32_t dtype) {
+        AR::map_copy(&b, name, src);
+        RadWeightDecl d{};
+        d.dtype = dtype; d.rank = 2; d.shape[0] = 128; d.shape[1] = 256;
+        d.access = RAD_ACCESS_PER_TOKEN; d.shard = RAD_SHARD_NONE; d.group = AR::grp_layer(0);
+        return rad_decl_weight(&b, name, &d);
+    };
+    const rad_weight wq = decl("blk.0.attn_q.weight", "model.layers.0.self_attn.q_proj.weight", RAD_U4);
+    const rad_weight wk = decl("blk.0.attn_k.weight", "model.layers.0.self_attn.k_proj.weight", RAD_U4);
+    const rad_weight wv = decl("blk.0.attn_v.weight", "model.layers.0.self_attn.v_proj.weight", RAD_I8);
+    const rad_weight wo = decl("blk.0.attn_o.weight", "model.layers.0.self_attn.o_proj.weight", RAD_I8);
+    const rad_weight wu = decl("blk.0.ffn_up.weight", "model.layers.0.mlp.up_proj.weight", RAD_I8);
+    REQUIRE(wq && wk && wv && wo && wu);
+    REQUIRE(b.program().weights[wq].enc_known && b.program().weights[wv].enc_known);
+    push_op(b, gemm_op("gemm_nt_q", 128, 256, "i8a8h", 1, 64, { wq, wq }, { 2, 3 }, true));
+    push_op(b, gemm_op("gemm_nt_q", 128, 256, "i8a8h", 1, 64, { wv, wv }, { 2, 3 }, true));
+    OpInfo narrow = gemm_op("gemm_nt_q", 128, 256, "i8a8h", 1, 64, { wk, wk }, { 2, 3 }, true);
+    narrow.base.set_i("group", 64);
+    push_op(b, narrow);
+    push_op(b, gemm_op("gemm_nt_q", 128, 256, "i8a8", 1, 64, { wo, wo }, { 2, 3 }, true));
+    push_op(b, gemm_op("gemm_nt_q", 128, 256, "w4a8", 1, 64, { wu, wu }, { 2, 3 }, true));
+    const lora::TargetSet t{ "q_proj", "k_proj", "v_proj", "o_proj", "up_proj" };
+    std::vector<lora::UnsupportedUse> un;
+    REQUIRE_EQ(lora::find_unsupported_uses(b.program(), t, &un), 3);
+    CHECK_EQ(un[0].weight, std::string("blk.0.attn_k.weight"));
+    CHECK(has(un[0].why, "fwht128"));
+    CHECK_EQ(un[1].weight, std::string("blk.0.attn_o.weight"));
+    CHECK(has(un[1].why, "fwht128"));
+    CHECK_EQ(un[2].weight, std::string("blk.0.ffn_up.weight"));
+    CHECK(has(un[2].why, "step order"));
+    std::vector<lora::Site> s;
+    std::string err;
+    REQUIRE_EQ(lora::build_sites(b.program(), t, 16, &s, &err), RAD_OK);
+    REQUIRE_EQ(s.size(), (size_t)2);
+    CHECK_EQ(s[0].weight, std::string("blk.0.attn_q.weight"));
+    CHECK_EQ(s[1].weight, std::string("blk.0.attn_v.weight"));
+    CHECK(s[0].fwht128_input && s[1].fwht128_input);
+}
+
+/* A column slice of a rotated weight carries the adapter only in whole 128-column Hadamard
+ * blocks: A is rotated block by block, and a block cut between two ranks has no rotated form on
+ * either. Row-parallel at world 2 over 384 columns, or at world 3 over 576, gives each rank 192,
+ * so the site is refused; 512 at two ranks and 768 at three give whole blocks. */
+TEST(a_rotated_site_column_slice_must_align_to_the_hadamard_blocks) {
+    const RadModelMeta meta = llama_meta();
+    const struct { int world; int64_t K; } kCases[] = { { 2, 512 }, { 2, 384 }, { 3, 768 },
+                                                         { 3, 576 } };
+    for (const auto& c : kCases) {
+        const int64_t K = c.K, K_r = K / c.world;
+        const RadBuildCtx ctx = ctx_for(1, c.world);
+        Builder b(empty_registry(), meta, ctx);
+        b.set_sources([K](const std::string& name, const Program&, WeightSource* out) {
+            if (name != "blk.0.attn_o.weight") return (int)RAD_E_NOTFOUND;
+            out->enc = rad_enc_plain(RAD_I8);
+            rad_enc_copy_str(out->enc.transform, "fwht128");
+            out->rank = 2; out->shape[0] = 128; out->shape[1] = K;
+            return (int)RAD_OK;
+        });
+        AR::map_copy(&b, "blk.0.attn_o.weight", "model.layers.0.self_attn.o_proj.weight");
+        RadWeightDecl d{};
+        d.dtype = RAD_I8; d.rank = 2; d.shape[0] = 128; d.shape[1] = K_r;
+        d.access = RAD_ACCESS_PER_TOKEN; d.shard = RAD_SHARD_COL; d.group = AR::grp_layer(0);
+        const rad_weight wo = rad_decl_weight(&b, "blk.0.attn_o.weight", &d);
+        REQUIRE(wo);
+        push_op(b, gemm_op("gemm_nt_q", 128, K_r, "i8a8h", 1, 64, { wo, wo }, { 2, 3 }, true));
+        const lora::TargetSet t{ "o_proj" };
+        std::vector<lora::Site> s;
+        std::string err;
+        const int st = lora::build_sites(b.program(), t, 16, &s, &err);
+        if (K_r % 128 == 0) {
+            REQUIRE_EQ(st, RAD_OK);
+            REQUIRE_EQ(s.size(), (size_t)1);
+            CHECK(s[0].fwht128_input);
+            CHECK_EQ(s[0].k_lo, K_r);
+            CHECK_EQ(s[0].K_r, K_r);
+        } else {
+            CHECK_EQ(st, RAD_E_SHAPE);
+            CHECK(has(err, "Hadamard"));
+        }
+    }
+}
+
+/* What reads a text model's rotated weight other than as a full row of H128(x) codes stays refused,
+ * each by its own reason: a GEMM over rotated parts (pb1, pb2), one that reads a widened input
+ * (K beyond the weight's columns), gemm_nt_q_bias (no rotated-input path), and a weight in another
+ * transform basis. The rotated asymmetric U4 GEMM (w4a8i8_asym over an affine fwht128 U4 weight
+ * with an f16 scale and a u8 zero per 128) is a site, as at i8a8h. */
+TEST(text_rotated_weight_readers_that_are_not_sites_say_why) {
+    const RadModelMeta meta = llama_meta();
+    const RadBuildCtx ctx = ctx_for(0, 1);
+    Builder b(empty_registry(), meta, ctx);
+    b.set_sources([](const std::string& name, const Program&, WeightSource* out) {
+        RadEncoding e{};
+        if (name == "blk.0.ffn_down.weight") {
+            rad_enc_copy_str(e.scheme, "affine");
+            rad_enc_add_plane(&e, "codes", RAD_U4, 1, 1);
+            rad_enc_add_plane(&e, "scale", RAD_F16, 1, 128);
+            rad_enc_add_plane(&e, "zero", RAD_U8, 1, 128);
+        } else if (name.rfind("blk.0.", 0) == 0) {
+            e = rad_enc_plain(RAD_I8);
+        } else {
+            return (int)RAD_E_NOTFOUND;
+        }
+        rad_enc_copy_str(e.transform, name == "blk.0.ffn_up.weight" ? "givens" : "fwht128");
+        out->enc = e;
+        out->rank = 2; out->shape[0] = 128; out->shape[1] = 256;
+        return (int)RAD_OK;
+    });
+    auto decl = [&](const char* name, const char* src, uint32_t dtype) {
+        AR::map_copy(&b, name, src);
+        RadWeightDecl d{};
+        d.dtype = dtype; d.rank = 2; d.shape[0] = 128; d.shape[1] = 256;
+        d.access = RAD_ACCESS_PER_TOKEN; d.shard = RAD_SHARD_NONE; d.group = AR::grp_layer(0);
+        return rad_decl_weight(&b, name, &d);
+    };
+    const rad_weight wq = decl("blk.0.attn_q.weight", "model.layers.0.self_attn.q_proj.weight", RAD_I8);
+    const rad_weight wk = decl("blk.0.attn_k.weight", "model.layers.0.self_attn.k_proj.weight", RAD_I8);
+    const rad_weight wv = decl("blk.0.attn_v.weight", "model.layers.0.self_attn.v_proj.weight", RAD_I8);
+    const rad_weight wo = decl("blk.0.attn_o.weight", "model.layers.0.self_attn.o_proj.weight", RAD_I8);
+    const rad_weight wu = decl("blk.0.ffn_up.weight", "model.layers.0.mlp.up_proj.weight", RAD_I8);
+    const rad_weight wd = decl("blk.0.ffn_down.weight", "model.layers.0.mlp.down_proj.weight", RAD_U4);
+    REQUIRE(wq && wk && wv && wo && wu && wd);
+    REQUIRE(b.program().weights[wd].enc_known);
+    OpInfo p1 = gemm_op("gemm_nt_q", 128, 256, "i8a8h", 1, 64, { wq, wq }, { 2, 3 }, true);
+    p1.base.set_i("group", 128);
+    p1.base.set_i("pb1", 64);
+    push_op(b, p1);
+    OpInfo p2 = gemm_op("gemm_nt_q", 128, 256, "i8a8h", 1, 64, { wk, wk }, { 2, 3 }, true);
+    p2.base.set_i("group", 128);
+    p2.base.set_i("pb2", 64);
+    push_op(b, p2);
+    OpInfo wide = gemm_op("gemm_nt_q", 128, 512, "i8a8h", 1, 64, { wv, wv }, { 2, 3 }, true);
+    wide.base.set_i("group", 128);
+    push_op(b, wide);
+    OpInfo bias = gemm_op("gemm_nt_q_bias", 128, 256, "i8a8h", 1, 64, { wo, wo }, { 2, 3 }, true);
+    bias.base.set_i("group", 128);
+    push_op(b, bias);
+    OpInfo giv = gemm_op("gemm_nt_q", 128, 256, "i8a8h", 1, 64, { wu, wu }, { 2, 3 }, true);
+    giv.base.set_i("group", 128);
+    push_op(b, giv);
+    OpInfo asym = gemm_op("gemm_nt_q", 128, 256, "w4a8i8_asym", 1, 64, { wd, wd }, { 2, 3 }, true);
+    asym.base.set_i("group", 128);
+    push_op(b, asym);
+    const lora::TargetSet t{ "q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj" };
+    std::vector<lora::UnsupportedUse> un;
+    REQUIRE_EQ(lora::find_unsupported_uses(b.program(), t, &un), 5);
+    CHECK_EQ(un[0].weight, std::string("blk.0.attn_q.weight"));
+    CHECK(has(un[0].why, "pb1=64"));
+    CHECK_EQ(un[1].weight, std::string("blk.0.attn_k.weight"));
+    CHECK(has(un[1].why, "pb2=64"));
+    CHECK_EQ(un[2].weight, std::string("blk.0.attn_v.weight"));
+    CHECK(has(un[2].why, "K=512"));
+    CHECK_EQ(un[3].weight, std::string("blk.0.attn_o.weight"));
+    CHECK(has(un[3].why, "fwht128"));
+    CHECK_EQ(un[4].weight, std::string("blk.0.ffn_up.weight"));
+    CHECK(has(un[4].why, "givens"));
+    std::vector<lora::Site> s;
+    std::string err;
+    REQUIRE_EQ(lora::build_sites(b.program(), t, 16, &s, &err), RAD_OK);
+    REQUIRE_EQ(s.size(), (size_t)1);
+    CHECK_EQ(s[0].weight, std::string("blk.0.ffn_down.weight"));
+    CHECK(s[0].fwht128_input);
+}
+
+/* A text model's rotated weight that is a column slice of its checkpoint tensor (RAD_MAP_COLS) or
+ * holds a column span of it (an uneven split) carries the adapter only from a 128-aligned first
+ * column: A is rotated in 128-column blocks counted from that column, and a block cut in two has
+ * no rotated form. A misaligned one is a startup error for a text model, by name. */
+TEST(text_rotated_slices_and_spans_must_start_on_a_hadamard_block) {
+    const RadModelMeta meta = llama_meta();
+    for (const bool span : { false, true })
+        for (const int64_t first : { (int64_t)128, (int64_t)64 }) {
+            const RadBuildCtx ctx = ctx_for(0, span ? 2 : 1);
+            Builder b(empty_registry(), meta, ctx);
+            /* A column slice is its own container tensor; a span is a rank's share of one. */
+            b.set_sources([span](const std::string& name, const Program&, WeightSource* out) {
+                if (name != "blk.0.attn_o.weight") return (int)RAD_E_NOTFOUND;
+                out->enc = rad_enc_plain(RAD_I8);
+                rad_enc_copy_str(out->enc.transform, "fwht128");
+                out->rank = 2; out->shape[0] = 128; out->shape[1] = span ? 512 : 256;
+                return (int)RAD_OK;
+            });
+            const char* src = "model.layers.0.self_attn.o_proj.weight";
+            if (span) AR::map_copy(&b, "blk.0.attn_o.weight", src);
+            else REQUIRE_EQ(AR::map_cols((RadBuilder*)&b, "blk.0.attn_o.weight", src, (int)first,
+                                         256), RAD_OK);
+            RadWeightDecl d{};
+            d.dtype = RAD_I8; d.rank = 2; d.shape[0] = 128; d.shape[1] = 256;
+            d.access = RAD_ACCESS_PER_TOKEN; d.group = AR::grp_layer(0);
+            d.shard = span ? RAD_SHARD_COL : RAD_SHARD_NONE;
+            const rad_weight wo = rad_decl_weight(&b, "blk.0.attn_o.weight", &d);
+            REQUIRE(wo);
+            if (span) REQUIRE_EQ(rad_weight_shard_span(&b, wo, first, first + 256), RAD_OK);
+            OpInfo op = gemm_op("gemm_nt_q", 128, 256, "i8a8h", 1, 64, { wo, wo }, { 2, 3 }, true);
+            op.base.set_i("group", 128);
+            push_op(b, op);
+            const lora::TargetSet t{ "o_proj" };
+            std::vector<lora::Site> s;
+            std::string err;
+            const int st = lora::build_sites(b.program(), t, 16, &s, &err);
+            if (first % 128 == 0) {
+                REQUIRE_EQ(st, RAD_OK);
+                REQUIRE_EQ(s.size(), (size_t)1);
+                CHECK(s[0].fwht128_input);
+                CHECK_EQ(span ? s[0].k_lo : s[0].col0, first);
+            } else {
+                if (st != RAD_E_SHAPE) fprintf(stderr, "    span %d first %lld: %s\n", (int)span,
+                                               (long long)first, err.c_str());
+                CHECK_EQ(st, RAD_E_SHAPE);
+                CHECK(has(err, "Hadamard"));
+            }
+        }
+}
+
 TEST(declare_refuses_a_model_that_does_not_generate_text) {
     const RadModelMeta meta = llama_meta();
     const RadBuildCtx ctx = ctx_for(0, 1);
@@ -1349,6 +1625,82 @@ TEST(pattern_keys_match_the_end_of_the_module_name_as_peft_does) {
     }
 }
 
+/* rad-convert --lora (Checkpoint::add_lora) merges a PEFT adapter at the scale load_adapter serves
+ * it at. The llama adapter (rank_pattern and alpha_pattern, so its modules run at 1, 2 and 4), and
+ * the same with use_rslora, merged into zero weights: each module's merged weight is scale * B @ A
+ * for the scale the runtime packed that module at, to the target's bf16 rounding. */
+TEST(a_merged_adapter_runs_at_the_scale_a_served_one_does) {
+    RankProg rp;
+    const std::vector<lora::Site> sites = llama_sites(0, 1, kLlamaTargets, &rp);
+    auto stored = [](const std::string& dt, float f) {
+        if (dt == "F16") return rad_f16_to_f32(rad_f32_to_f16(f));
+        if (dt == "BF16") return rad_bf16_to_f32(rad_f32_to_bf16(f));
+        return f;
+    };
+    for (const bool rslora : { false, true }) {
+        Adapter ad = llama_adapter();
+        if (rslora) {
+            ojson c = base_cfg(8, 16.0, { "q_proj", "v_proj", "o_proj", "gate_proj", "up_proj",
+                                          "down_proj" });
+            c["rank_pattern"] = { { "self_attn\\.q_proj", 16 }, { "up_proj", 16 } };
+            c["alpha_pattern"] = { { "down_proj$", 32 } };
+            c["use_rslora"] = true;
+            write_adapter(&ad, "llama_rslora", c);
+        }
+        lora::AdapterInfo info;
+        std::vector<lora::PackedSite> packed;
+        std::string err;
+        REQUIRE_EQ(lora::load_adapter(ad.dir, sites, 16, &info, &packed, &err), RAD_OK);
+        REQUIRE_EQ(info.modules.size(), ad.mods.size());
+
+        const std::string cdir = new_dir(rslora ? "merge_base_rslora" : "merge_base");
+        std::vector<TW> ws;
+        for (const ModSpec& m : ad.mods)
+            ws.push_back({ m.module + ".weight", "BF16", { m.rows, m.cols },
+                           std::vector<uint8_t>((size_t)(m.rows * m.cols * 2), 0) });
+        write_st(cdir + "/model.safetensors", ws);
+        std::ofstream(cdir + "/config.json")
+            << "{\"model_type\":\"qwen3_5\",\"hidden_size\":256,\"num_hidden_layers\":2}";
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(cdir), RAD_OK);
+        std::vector<std::string> merged;
+        REQUIRE_EQ(ck.add_lora(ad.dir, 1.0, &merged), RAD_OK);
+        REQUIRE_EQ(merged.size(), ad.mods.size());
+
+        for (const lora::AdapterInfo::Module& im : info.modules) {
+            const ModSpec* m = nullptr;
+            for (const ModSpec& s : ad.mods)
+                if (s.module == im.name) m = &s;
+            REQUIRE(m != nullptr);
+            if (!rslora) CHECK_EQ(im.scale, m->scale);
+            const SrcTensor* W = ck.find(m->module + ".weight");
+            REQUIRE(W != nullptr);
+            CkptWeight cw;
+            cw.name = m->module; cw.rank = 2; cw.shape[0] = m->rows; cw.shape[1] = m->cols;
+            cw.rows = m->rows; cw.cols = m->cols; cw.pieces = { W }; cw.scales = { nullptr };
+            cw.enc = rad_enc_plain(RAD_BF16); cw.trivial = true;
+            std::vector<float> got((size_t)(m->rows * m->cols));
+            REQUIRE_EQ(ckpt_rows_f32(cw, 0, m->rows, got.data(), &err), RAD_OK);
+            int64_t bad = 0;
+            for (int64_t i = 0; i < m->rows; ++i)
+                for (int64_t k = 0; k < m->cols; ++k) {
+                    double d = 0.0;
+                    for (int64_t j = 0; j < m->r; ++j)
+                        d += (double)stored(m->dtB, val(m->seed + 7777, (uint64_t)(i * m->r + j))) *
+                             (double)stored(m->dtA, val(m->seed, (uint64_t)(j * m->cols + k)));
+                    const double want = (double)im.scale * d;
+                    if (std::fabs(got[(size_t)(i * m->cols + k)] - want) > std::fabs(want) / 128 + 1e-6)
+                        ++bad;
+                }
+            if (bad)
+                fprintf(stderr, "    %s%s: %lld of %lld merged values are not %g * B @ A\n",
+                        m->module.c_str(), rslora ? " (rsLoRA)" : "", (long long)bad,
+                        (long long)(m->rows * m->cols), (double)im.scale);
+            CHECK_EQ(bad, (int64_t)0);
+        }
+    }
+}
+
 /* ================================================================== the slot table
  * lora/slots.h: which adapter a slot holds, the holds requests take on it, and draining. */
 
@@ -1519,6 +1871,211 @@ TEST(a_matching_published_combination_wins_over_a_full_slot_table) {
     std::shared_ptr<void> missing;
     CHECK_EQ(table.acquire("different", &slot, &uid, &missing, &all_held), RAD_E_NOTFOUND);
     CHECK(all_held);
+}
+
+static lora::Site make_pack_site(int p, const std::string& mod_name, int max_rank,
+                                 int64_t K, int64_t N, bool fwht128 = false) {
+    lora::Site s;
+    s.pool = p;
+    s.weight = "blk." + std::to_string(p) + ".attn_q.weight";
+    s.max_rank = max_rank; s.R = max_rank; s.K_r = K; s.K_full = K; s.N_r = N;
+    s.fwht128_input = fwht128;
+    s.parts_resolved = true;
+    s.part_total = { N };
+    lora::SiteSource src;
+    src.module = mod_name; src.slot = 0; src.targeted = true; src.part_lo = 0; src.part_hi = 1;
+    s.sources.push_back(src);
+    lora::SitePart sp;
+    sp.module = mod_name; sp.y_col = 0; sp.src_lo = 0; sp.src_hi = N;
+    s.parts.push_back(sp);
+    return s;
+}
+
+static StTensor make_f32_st(const std::string& name, std::vector<int64_t> shape,
+                            const std::vector<float>& buf) {
+    StTensor t;
+    t.name = name; t.dtype = RAD_F32; t.dtype_str = "F32"; t.shape = std::move(shape);
+    t.bytes = buf.size() * sizeof(float);
+    t.data = reinterpret_cast<const uint8_t*>(buf.data());
+    return t;
+}
+
+TEST(parallel_pack_modules_bit_exact_across_many_sites_and_fwht128) {
+    constexpr int kPools = 64, kMaxRank = 8;
+    constexpr int64_t kK = 256, kN = 32, kRank = 4; /* 2 blocks of 128 for fwht128 */
+
+    std::vector<lora::Site> sites;
+    std::map<std::string, lora::AdModule> mods;
+    std::vector<std::vector<float>> a_bufs(kPools), b_bufs(kPools);
+    std::vector<StTensor> a_tensors(kPools), b_tensors(kPools);
+
+    for (int p = 0; p < kPools; ++p) {
+        const std::string mod_name = "model.layers." + std::to_string(p) + ".self_attn.q_proj";
+        sites.push_back(make_pack_site(p, mod_name, kMaxRank, kK, kN, p % 2 == 1));
+        if (p % 7 == 0) continue; /* exercise mixed empty/non-empty pools */
+
+        a_bufs[(size_t)p].resize((size_t)(kRank * kK));
+        for (size_t i = 0; i < a_bufs[(size_t)p].size(); ++i)
+            a_bufs[(size_t)p][i] = std::sin(0.013f * (float)(p * 97 + (int)i)) * 0.5f;
+        b_bufs[(size_t)p].resize((size_t)(kN * kRank));
+        for (size_t i = 0; i < b_bufs[(size_t)p].size(); ++i)
+            b_bufs[(size_t)p][i] = std::cos(0.017f * (float)(p * 53 + (int)i)) * 0.25f;
+
+        a_tensors[(size_t)p] = make_f32_st(mod_name + ".lora_A.weight", { kRank, kK }, a_bufs[(size_t)p]);
+        b_tensors[(size_t)p] = make_f32_st(mod_name + ".lora_B.weight", { kN, kRank }, b_bufs[(size_t)p]);
+        mods[mod_name] = { mod_name, &a_tensors[(size_t)p], &b_tensors[(size_t)p], kRank, 16.0, 1.5f + 0.01f * (float)p };
+    }
+
+    lora::AdapterInfo info;
+    std::vector<lora::PackedSite> packed;
+    std::string err;
+    REQUIRE_EQ(lora::pack_modules(sites, kMaxRank, mods, &info, &packed, &err, /*compact=*/true), RAD_OK);
+    REQUIRE_EQ(packed.size(), (size_t)kPools);
+    CHECK(info.absent.empty());
+    CHECK_EQ(info.modules.size(), mods.size());
+
+    /* Compare every pool bit-for-bit against single-site (single-threaded) packing. */
+    for (int p = 0; p < kPools; ++p) {
+        lora::Site single = sites[(size_t)p];
+        single.pool = 0;
+        std::map<std::string, lora::AdModule> one_mod;
+        auto it = mods.find(single.sources[0].module);
+        if (it != mods.end()) one_mod[it->first] = it->second;
+
+        lora::AdapterInfo one_info;
+        std::vector<lora::PackedSite> one_packed;
+        std::string one_err;
+        REQUIRE_EQ(lora::pack_modules({ single }, kMaxRank, one_mod, &one_info, &one_packed, &one_err,
+                                      /*compact=*/true),
+                   RAD_OK);
+        REQUIRE_EQ(one_packed.size(), (size_t)1);
+
+        CHECK_EQ(packed[(size_t)p].pool, p);
+        CHECK_EQ(packed[(size_t)p].empty, one_packed[0].empty);
+        CHECK_EQ(packed[(size_t)p].r_used, one_packed[0].r_used);
+        CHECK(packed[(size_t)p].a == one_packed[0].a);
+        CHECK(packed[(size_t)p].b == one_packed[0].b);
+        CHECK(packed[(size_t)p].scale == one_packed[0].scale);
+    }
+}
+
+TEST(parallel_pack_modules_reports_deterministic_first_error) {
+    constexpr int kPools = 32, kMaxRank = 8;
+    constexpr int64_t kK = 128, kN = 16, kRank = 4;
+
+    std::vector<lora::Site> sites;
+    std::map<std::string, lora::AdModule> mods;
+    std::vector<std::vector<float>> a_bufs(kPools), b_bufs(kPools);
+    std::vector<StTensor> a_tensors(kPools), b_tensors(kPools);
+
+    for (int p = 0; p < kPools; ++p) {
+        const std::string mod_name = "model.layers." + std::to_string(p) + ".self_attn.q_proj";
+        sites.push_back(make_pack_site(p, mod_name, kMaxRank, kK, kN));
+
+        /* Inject bad K on pools 5, 17, 29; deterministic first error must always be pool 5. */
+        const int64_t kc = (p == 5 || p == 17 || p == 29) ? (kK / 2) : kK;
+        a_bufs[(size_t)p].assign((size_t)(kRank * kc), 0.1f);
+        b_bufs[(size_t)p].assign((size_t)(kN * kRank), 0.1f);
+        a_tensors[(size_t)p] = make_f32_st(mod_name + ".lora_A.weight", { kRank, kc }, a_bufs[(size_t)p]);
+        b_tensors[(size_t)p] = make_f32_st(mod_name + ".lora_B.weight", { kN, kRank }, b_bufs[(size_t)p]);
+        mods[mod_name] = { mod_name, &a_tensors[(size_t)p], &b_tensors[(size_t)p], kRank, 8.0, 1.0f };
+    }
+
+    for (int iter = 0; iter < 16; ++iter) {
+        lora::AdapterInfo info;
+        std::vector<lora::PackedSite> packed;
+        std::string err;
+        CHECK_EQ(lora::pack_modules(sites, kMaxRank, mods, &info, &packed, &err), RAD_E_SHAPE);
+        CHECK(has(err, "layers.5."));
+    }
+}
+
+TEST(lora_sidecar_rejects_escaping_symlinks_and_deeply_nested_json) {
+    namespace fs = std::filesystem;
+    const fs::path base = fs::temp_directory_path() / ("rad_lora_sidecar_" + std::to_string(::getpid()));
+    const fs::path outside = fs::temp_directory_path() / ("rad_lora_outside_" + std::to_string(::getpid()) + ".json");
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    fs::create_directories(base, ec);
+    { std::ofstream(outside) << R"({"secret":"leak"})"; }
+    { std::ofstream(base / "a.safetensors") << "dummy"; }
+    fs::create_symlink(outside, base / "a.metadata.json", ec);
+    { std::ofstream(base / "deep.safetensors") << "dummy"; }
+    {
+        std::string deep = "{\"a\":";
+        deep.append(5000, '[');
+        deep.append(5000, ']');
+        deep += "}";
+        std::ofstream(base / "deep.metadata.json") << deep;
+    }
+    { std::ofstream(base / "good.safetensors") << "dummy"; }
+    { std::ofstream(base / "good.metadata.json") << R"({"tag":"ok"})"; }
+
+    const auto adapters = lora::discovered_adapters(base.string());
+    const Json data = lora::listing(adapters);
+    REQUIRE(data.is_array());
+    REQUIRE_EQ(data.size(), (size_t)3);
+    for (const Json& entry : data) {
+        const std::string id = entry.value("id", "");
+        if (id == "a") CHECK(!entry.contains("metadata"));
+        else if (id == "deep") CHECK(!entry.contains("metadata"));
+        else if (id == "good") CHECK_EQ(entry["metadata"].value("tag", ""), "ok");
+    }
+    fs::remove_all(base, ec);
+    fs::remove(outside, ec);
+}
+
+/* The listing states each adapter's rank, the largest among its modules, from the shapes alone:
+ * a LoRA's down rows, a LoHa's two factor ranks multiplied; a file that is no adapter has none. */
+TEST(the_listing_states_each_adapters_rank) {
+    const std::string dir = new_dir("lora_listing_rank");
+    auto zeros = [](std::vector<int64_t> shape) {
+        int64_t n = 2;
+        for (int64_t d : shape) n *= d;
+        return TW{ "", "BF16", shape, std::vector<uint8_t>((size_t)n, 0) };
+    };
+    auto named = [](TW t, const char* name) { t.name = name; return t; };
+    write_st(dir + "/mixed.safetensors",
+             { named(zeros({ 4, 32 }), "lora_unet_a.lora_down.weight"),
+               named(zeros({ 32, 4 }), "lora_unet_a.lora_up.weight"),
+               named(zeros({ 16, 32 }), "lora_unet_b.lora_down.weight"),
+               named(zeros({ 32, 16 }), "lora_unet_b.lora_up.weight"),
+               named(zeros({ 32, 2 }), "lora_unet_c.hada_w1_a"),
+               named(zeros({ 2, 32 }), "lora_unet_c.hada_w1_b"),
+               named(zeros({ 32, 3 }), "lora_unet_c.hada_w2_a"),
+               named(zeros({ 3, 32 }), "lora_unet_c.hada_w2_b") });
+    { std::ofstream(dir + "/broken.safetensors") << "dummy"; }
+    const Json data = lora::listing(lora::discovered_adapters(dir));
+    REQUIRE_EQ(data.size(), (size_t)2);
+    CHECK_EQ(data[0].value("id", ""), "broken");
+    CHECK(!data[0].contains("rank"));
+    CHECK_EQ(data[1].value("id", ""), "mixed");
+    CHECK_EQ(data[1].value("rank", 0), 16);
+}
+
+/* The listing states each adapter's SHA-256, hashed in the background: a later listing has it,
+ * and a rewritten file is hashed again. */
+TEST(the_listing_states_each_adapters_sha256_once_hashed) {
+    const std::string dir = new_dir("lora_listing_sha256");
+    { std::ofstream(dir + "/small.safetensors") << "dummy"; }
+    {
+        /* 56 bytes past a whole number of blocks, so the length takes a second padding block. */
+        std::string big((1u << 20) + 56, '\0');
+        for (size_t i = 0; i < big.size(); ++i) big[i] = (char)(i % 251);
+        std::ofstream(dir + "/big.safetensors", std::ios::binary) << big;
+    }
+    auto hashed = [&](size_t i) {
+        for (int tries = 0; tries < 500; ++tries) {
+            const Json data = lora::listing(lora::discovered_adapters(dir));
+            if (data[i].contains("sha256")) return data[i].value("sha256", "");
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return std::string();
+    };
+    CHECK_EQ(hashed(0), std::string("953ac3f8a7675a28b0bb09a3cd9778e4138e5eabce9a4469ba6e665027929e5c"));
+    CHECK_EQ(hashed(1), std::string("b5a2c96250612366ea272ffac6d9744aaf4b45aacd96aa7cfcb931ee3b558259"));
+    { std::ofstream(dir + "/small.safetensors") << "abc"; }
+    CHECK_EQ(hashed(1), std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
 }
 
 RAD_TEST_MAIN()

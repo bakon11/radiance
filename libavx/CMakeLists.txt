@@ -37,11 +37,15 @@ set(AVX_KERNEL_SRC
   avx_elementwise.cpp
   avx_norm.cpp
   avx_hc.cpp
+  avx_wres.cpp
   avx_glm.cpp
+  avx_ernie.cpp
   avx_dsa.cpp
+  avx_sdsa.cpp
   avx_mla.cpp
   avx_quant.cpp
   avx_gemm.cpp
+  avx_trellis.cpp
   avx_gemm_tile.cpp
   avx_planes.cpp
   avx_lora.cpp
@@ -55,6 +59,8 @@ set(AVX_KERNEL_SRC
   avx_qsa.cpp
   avx_moe.cpp
   avx_gdn.cpp
+  avx_gdp.cpp
+  avx_rda.cpp
   avx_ssd.cpp
   avx_sample.cpp
   avx_misc.cpp
@@ -64,9 +70,11 @@ set(AVX_KERNEL_SRC
   avx_wan.cpp
   avx_ltx.cpp
   avx_vsa.cpp
+  avx_block_sparse.cpp
   avx_audio.cpp
   avx_lili.cpp
   avx_attn_res.cpp
+  avx_hy4.cpp
 )
 
 # The flag sets, written out because each states which instructions the object may contain.
@@ -103,6 +111,14 @@ foreach(lvl RANGE 0 3)
     target_link_libraries(avx_lvl${lvl} PRIVATE OpenMP::OpenMP_CXX)
   endif()
 endforeach()
+
+# Sampler outputs are token ids and thresholded candidate masks, where a 1-ulp FMA contraction
+# in `cum += exp(v - mx) * inv` flips a boundary draw (issue #795).
+set_source_files_properties(avx_sample.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+
+# Trellis dots are exact integers. Keep the two scale multiplies and the add in
+# libref's order too, including the scalar tail of a tile.
+set_source_files_properties(avx_trellis.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 
 # The GEMMs over llama.cpp's native blocks dequantise with libquant's one definition of them, its
 # sources compiled once into the plugin as libref compiles them (nothing is linked, so abi/ stays the
@@ -145,22 +161,28 @@ endif()
 # ============================ the harnesses ============================
 # The harnesses dlopen both plugins by path and link neither, so they exercise the exact .so the
 # engine would load, in either build or against a plugin built elsewhere.
-add_executable(rad-avx-check avx_check.cpp avx_check_hand.cpp avx_check_rows.cpp avx_cases.cpp)
-target_include_directories(rad-avx-check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(rad-avx-check PRIVATE radiance::abi ${CMAKE_DL_LIBS} Threads::Threads)
-# In the source tree the checker also decodes weights with the core's own decoder, an oracle
-# independent of both plugins (avx_check_hand.cpp). One source file, not the core library.
-if(TARGET rad_core)
-  target_sources(rad-avx-check PRIVATE ${CMAKE_SOURCE_DIR}/core/format/encoding.cpp)
-  target_include_directories(rad-avx-check PRIVATE ${CMAKE_SOURCE_DIR}/core)
-  target_compile_definitions(rad-avx-check PRIVATE AVX_CHECK_CORE_DECODER=1)
-endif()
-set_target_properties(rad-avx-check PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${AVX_OUT_DIR})
+if(RAD_BUILD_TESTS OR CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+  add_library(rad_avx_cases_obj OBJECT avx_cases.cpp)
+  target_include_directories(rad_avx_cases_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(rad_avx_cases_obj PRIVATE radiance::abi)
 
-add_executable(rad-avx-bench avx_bench.cpp avx_cases.cpp)
-target_include_directories(rad-avx-bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(rad-avx-bench PRIVATE radiance::abi ${CMAKE_DL_LIBS})
-set_target_properties(rad-avx-bench PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${AVX_OUT_DIR})
-if(OpenMP_CXX_FOUND)
-  target_link_libraries(rad-avx-bench PRIVATE OpenMP::OpenMP_CXX)
+  add_executable(rad-avx-check avx_check.cpp avx_check_hand.cpp avx_check_rows.cpp)
+  target_include_directories(rad-avx-check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(rad-avx-check PRIVATE rad_avx_cases_obj radiance::abi ${CMAKE_DL_LIBS} Threads::Threads)
+  # In the source tree the checker also decodes weights with the core's own decoder, an oracle
+  # independent of both plugins (avx_check_hand.cpp). One source file, not the core library.
+  if(TARGET rad_core)
+    target_sources(rad-avx-check PRIVATE ${CMAKE_SOURCE_DIR}/core/format/encoding.cpp)
+    target_include_directories(rad-avx-check PRIVATE ${CMAKE_SOURCE_DIR}/core)
+    target_compile_definitions(rad-avx-check PRIVATE AVX_CHECK_CORE_DECODER=1)
+  endif()
+  set_target_properties(rad-avx-check PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${AVX_OUT_DIR})
+
+  add_executable(rad-avx-bench avx_bench.cpp)
+  target_include_directories(rad-avx-bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(rad-avx-bench PRIVATE rad_avx_cases_obj radiance::abi ${CMAKE_DL_LIBS})
+  set_target_properties(rad-avx-bench PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${AVX_OUT_DIR})
+  if(OpenMP_CXX_FOUND)
+    target_link_libraries(rad-avx-bench PRIVATE OpenMP::OpenMP_CXX)
+  endif()
 endif()

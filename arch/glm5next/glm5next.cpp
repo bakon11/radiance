@@ -22,13 +22,13 @@
  * public ABI and the installed common headers. */
 #include <arch/rad_block_glm_mhc.h>
 #include <arch/rad_block_glm_kda.h>
-#include <arch/rad_block_glm_mla.h>
-#include <arch/rad_block_glm_indexer.h>
+#include "rad_block_glm_mla.h"
+#include "rad_block_glm_indexer.h"
 #include <arch/rad_block_glm_mtp.h>
-#include <arch/rad_block_glm_vision.h>
+#include "rad_block_glm_vision.h"
 #include <arch/rad_block_mlp_q.h>
 #include <arch/rad_block_moe_q.h>
-#include <arch/rad_expert_split.h>
+#include <rad_expert_split.h>
 #include <cstdio>
 #include <memory>
 
@@ -76,6 +76,9 @@ struct Model {
     int64_t trunk_g8 = RAD_SCALE_GROUP;
     bool norm_fed = false;
     rad_kvgroup latent = 0, index = 0, tail = 0, state = 0, conv = 0;
+    /* The KDA state cache's element type (RadBuildCtx::state_dtype): f32, or f16 under
+     * --state-cache-dtype f16. It is the group's dtype and the kda_update ops' `state_fp16`. */
+    uint32_t state_dtype = RAD_F32;
     /* The streams and the step's stream-wide buffers. */
     rad_buf h0 = 0, h1 = 0, x = 0, y = 0, post = 0, comb = 0, final_hidden = 0, logit_input = 0,
             logits = 0;
@@ -106,18 +109,30 @@ static thread_local std::unique_ptr<Model> probe_model;
  * bf16 expert is served only whole. No answer means no container entry, and what is not known to
  * be MXFP4 stays whole. */
 /* Whether every routed expert can be split by width over the ranks: MXFP4 (format 8) or the IQR
- * computed trellis (format 11), each a scale a row and K in whole 128-wide units, so a rank's 512
- * columns of an expert's down projection are four whole units and its gate/up rows whole rows. */
-static bool experts_split_by_width(RadBuilder* b, Names& nm) {
-    for (int l = 3; l < 45; ++l)
+ * computed trellis (format 11), each a scale a row and K in whole 128-wide units, and for trellis
+ * gate_up the rank's per-part width must be a whole multiple of the trellis run length so no run
+ * is sliced across ranks (e.g. GLM-5.3-Flash TP8 has width 256 < run 512 and uses whole experts). */
+static bool experts_split_by_width(RadBuilder* b, Names& nm, int world, Names* mtp_nm = nullptr) {
+    const int64_t width = GlmTp::expert_width(world);
+    auto check_layer = [&](Names& n, int l) {
         for (int ge = 0; ge < 288; ++ge)
-            for (const char* fmt : { "blk.%d.ffn_gate_up_exps.%d.weight",
-                                     "blk.%d.ffn_down_exps.%d.weight" }) {
+            for (int p = 0; p < 2; ++p) {
+                const char* fmt = p == 0 ? "blk.%d.ffn_gate_up_exps.%d.weight"
+                                         : "blk.%d.ffn_down_exps.%d.weight";
                 RadEncoding e{};
-                if (!weight_enc(b, nm.f(fmt, l, ge), &e)) return false;
+                if (!weight_enc(b, n.f(fmt, l, ge), &e)) return false;
                 const int f = MoeQ::format_of(e);
                 if (f != 8 && f != 11) return false;
+                if (f == 11 && p == 0) {
+                    const RadEncPlane* tp = rad_enc_plane(&e, "trellis");
+                    if (!tp || tp->block[0] <= 0 || (width % tp->block[0]) != 0) return false;
+                }
             }
+        return true;
+    };
+    for (int l = 3; l < 45; ++l)
+        if (!check_layer(nm, l)) return false;
+    if (mtp_nm && !check_layer(*mtp_nm, 45)) return false;
     return true;
 }
 
@@ -279,12 +294,13 @@ static int indexer_buffers(RadBuilder* b, Model& m) {
     c.unscored = decl_b(b, nm.f("index_unscored"), RAD_F32, { T, std::min<int64_t>(513, blocks) });
     c.selected = m.aw.core.selected;
     c.length = m.aw.core.length;
-    c.nsel = decl_b(b, nm.f("selected_count"), RAD_I32, { T });
+    c.nsel = decl_b(b, nm.f("selected_count"), RAD_I32, { TQ });
     /* The MLA block's resolve count: qsa_select's second output, never `length`. */
     m.aw.core.nsel = c.nsel;
     if (g.world > 1) {
         c.cu_part = decl_b(b, nm.f("index_part_bounds"), RAD_I32, { g.max_seqs + 1 });
         c.sel_part = decl_b(b, nm.f("selected_part"), RAD_I32, { part, 513 });
+        c.nsel_part = decl_b(b, nm.f("selected_count_part"), RAD_I32, { part });
         c.len_part = decl_b(b, nm.f("length_part"), RAD_I32, { part });
     }
     return RAD_OK;
@@ -341,13 +357,13 @@ static int ffn_buffers(RadBuilder* b, Model& m) {
     mw.sgate = bf("shared_one", 1);
     return RAD_OK;
 }
-static int kv_groups(RadBuilder* b, Model& m) {
+static int kv_groups(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     auto& g = m.g;
     auto& nm = m.nm;
     RadKVGroupDecl d{};
     d.kind = RAD_KV_FULL;
-    // bf16, E4M3 under --kv-cache-dtype fp8, or the int8 row under i8 (geometry); the other groups
-    // keep their own.
+    // bf16, E4M3 under --kv-cache-dtype fp8, the int8 row under i8, or the rotated int6 cache under
+    // i6r (geometry); the other groups keep their own.
     d.dtype = rad_dtype_parse(g.kv_dtype);
     d.n_head_kv = 1;
     d.head_dim = 256;
@@ -360,8 +376,13 @@ static int kv_groups(RadBuilder* b, Model& m) {
     d.state_dim[1] = 256;
     m.tail = rad_decl_kv_group(b, nm.f("kv_index_tail"), &d);
     d = {};
+    /* The KDA recurrence's state, f32 unless the deployment chose f16 (--state-cache-dtype f16,
+     * RadBuildCtx::state_dtype). The live state is rounded at every token, unlike the checkpoint
+     * snapshots' --checkpoint-dtype: halving it halves the state traffic and changes the text. */
     d.kind = RAD_KV_LINEAR;
-    d.dtype = RAD_F32;
+    d.dtype = ctx && ctx->state_dtype == RAD_F16 ? RAD_F16 : RAD_F32;
+    m.state_dtype = d.dtype;
+    if (d.dtype == RAD_F16) rad_note(b, "KDA state cache f16 (--state-cache-dtype f16)");
     d.n_head_kv = GlmTp::heads(g.world);
     d.state_dim[0] = d.state_dim[1] = 128;
     m.state = rad_decl_kv_group(b, nm.f("kv_kda"), &d);
@@ -433,7 +454,7 @@ static MoeQ::Src moe_source(const Model& m, Names& nm, int l) {
 
 static int layer(RadBuilder* b, Model& m, Layer& lay, Names& nm, int l, bool draft) {
     const auto& g = m.g;
-    if (!draft && l >= 3 && (size_t)l >= m.moe_src.size()) return RAD_E_INVAL;
+    if (l >= 3 && (size_t)l >= m.moe_src.size()) return RAD_E_INVAL;
     lay.draft = draft;
     lay.full = draft || l % 4 == 3;
     const char* pre = nm.ckpt("model.language_model.layers.%d", l);
@@ -468,7 +489,8 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, Names& nm, int l, bool dra
         KdaState::Src s{ nm.ckpt("%s.q_conv1d.weight", ap), nm.ckpt("%s.k_conv1d.weight", ap),
                          nm.ckpt("%s.v_conv1d.weight", ap), nm.ckpt("%s.A_log", ap),
                          nm.ckpt("%s.dt_bias", ap),         nm.ckpt("%s.o_norm.weight", ap) };
-        RAD_ARCH_TRY(lay.kda.declare(b, nm, g, l, m.kw, ap, s, m.state, m.conv));
+        RAD_ARCH_TRY(lay.kda.declare(b, nm, g, l, m.kw, ap, s, m.state, m.conv, true,
+                                     m.state_dtype));
     }
     // The ffn connection is declared after the attention's post: declaration order is liveness.
     if (!draft) {
@@ -492,15 +514,9 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, Names& nm, int l, bool dra
     } else {
         auto w = m.mw;
         w.x = input;
-        /* The trunk's routed layers were probed before the buffers (declare); the draft layer is
-         * probed here, through its own names. */
-        MoeQ::Src s;
-        if (draft) {
-            s = moe_source(m, nm, l);
-            RAD_ARCH_TRY(MoeQ::probe(b, nm, l, s, &s.cfg));
-        } else {
-            s = m.moe_src[(size_t)l];
-        }
+        /* Every routed layer (trunk 3..44, and draft 45 when declared) was probed before the
+         * buffers in declare(); reuse its source so no name map is declared twice. */
+        MoeQ::Src s = m.moe_src[(size_t)l];
         /* The MoE helper takes a protected bf16 expert's whole width from `n_ff_all`, which the
          * model sets to the dense layers' 12288; an expert is 2048 wide. */
         Geom mg = g;
@@ -534,12 +550,16 @@ static int geometry(Geom& g, const RadModelMeta* meta, const RadBuildCtx* ctx, i
     /* Filled by hand here, not by geom_from: without it kv_resolve would declare the whole context as
      * the ring. */
     g.kv_resident = ctx->kv_resident_blocks;
+    g.kv_host_tokens = ctx->kv_host_tokens;
+    g.kv_stream_layers = meta->n_layers;
     g.max_logit_rows = std::min<int64_t>(g.max_tok, g.max_seqs * (g.max_spec + 1));
     if (ctx->max_out_rows > g.max_logit_rows) g.max_logit_rows = ctx->max_out_rows;
     g.eps = meta->rms_eps;
     /* --kv-cache-dtype names the latent cache's dtype only (kv_groups); declare refuses all but
-     * bf16, fp8 and i8. */
-    g.kv_dtype = rad_dtype_name(rad_kv_cache_dtype(ctx, RAD_BF16));
+     * bf16, fp8, i8 and i6r. The rotated caches are asked for by name: rad_kv_cache_dtype_i4r
+     * leaves i4r and i6r through for declare to answer, where the generic helper returns
+     * RAD_DT_INVALID for both and the group would be refused with no word of why. */
+    g.kv_dtype = rad_dtype_name(rad_kv_cache_dtype_i4r(ctx, RAD_BF16));
     g.wire_exact = !ctx->tp_wire_lossy;
     g.wire_min_bytes = ctx->tp_wire_min_bytes;
     return g.max_tok < 1 || g.max_ctx < 1 || g.max_seqs < 1 || g.eps <= 0 ? RAD_E_INVAL : RAD_OK;
@@ -580,13 +600,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return RAD_E_UNSUPPORTED;
     }
     /* fp8 narrows the latent attention cache to E4M3 at a descale of 1, i8 to the ordinary int8
-     * cache row at head_dim 256 (each 256-wide half of the latent its own f16 scale; its device
-     * reader is the GLM kernel plugin's, plugin/glm) (kv_groups); the index tail, the DSA index and
-     * the KDA caches keep their dtypes. */
+     * cache row, and i6r to the rotated int6 cache (abi/rad_kv_i4r.h: two 256-wide signed-Hadamard
+     * halves at 6 bits, 388-byte rows), all at head_dim 256 with each 256-wide half of the latent
+     * its own f16 scale. Their device rows are the GLM kernel plugin's (plugin/glm, mla_attn at
+     * kv_dtype i8 and i6r) and libr4d's kv_store_i6r; the index tail, the DSA index and the KDA
+     * caches keep their dtypes. i4r has no MLA row, so it is refused here by name. */
     if (ctx->kv_dtype && ctx->kv_dtype != RAD_BF16 && ctx->kv_dtype != RAD_F8E4M3 &&
-        ctx->kv_dtype != RAD_I8) {
+        ctx->kv_dtype != RAD_I8 && ctx->kv_dtype != RAD_I6R) {
         fprintf(stderr, "radiance: glm5next: --kv-cache-dtype %s; this plugin serves its latent "
-                        "attention cache in bf16, fp8 or i8 only\n",
+                        "attention cache in bf16, fp8, i8 or i6r only (i4r has no MLA kernel)\n",
                 rad_dtype_name(ctx->kv_dtype));
         return RAD_E_UNSUPPORTED;
     }
@@ -598,8 +620,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     auto& nm = m.nm;
     m.form = ctx->tp_attn_rows ? GlmMla::Form::rows : GlmMla::Form::heads;
     RAD_ARCH_TRY(geometry(g, meta, ctx, world));
+    const bool want_mtp = rad_ctx_draft_head(ctx) != 0;
     m.whole_experts = world == 2 || (world > 2 && (ctx->expert_file_tier ||
-                                                   !experts_split_by_width(b, nm)));
+                                                   !experts_split_by_width(
+                                                       b, nm, world,
+                                                       want_mtp ? &m.mtp.nm : nullptr)));
     if (m.whole_experts) {
         /* Even counts, as the quantised GEMM's two parity tables need. A rank given few enough
          * experts to hold them all in VRAM streams none over its link. */
@@ -625,10 +650,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* ---- each routed layer's expert format, read before any buffer is declared: the format
      * decides the routed arm's code pair (ffn_buffers). The probe declares the layer's first
      * experts' name maps, which the layer's declare skips. */
-    m.moe_src.assign(45, MoeQ::Src{});
+    const int n_routed_end = want_mtp ? 46 : 45;
+    m.moe_src.assign((size_t)n_routed_end, MoeQ::Src{});
     for (int l = 3; l < 45; ++l) {
         m.moe_src[(size_t)l] = moe_source(m, nm, l);
         RAD_ARCH_TRY(MoeQ::probe(b, nm, l, m.moe_src[(size_t)l], &m.moe_src[(size_t)l].cfg));
+    }
+    if (want_mtp) {
+        m.moe_src[45] = moe_source(m, m.mtp.nm, 45);
+        RAD_ARCH_TRY(MoeQ::probe(b, m.mtp.nm, 45, m.moe_src[45], &m.moe_src[45].cfg));
     }
     /* ---- the trunk's stored form, read from layer 0's dense gate_up through that layer's own
      * LinearQ (MlpQ then does not map it again). */
@@ -643,7 +673,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                       linear_is_w8h(enc) && !linear_is_wnh(enc);
         m.trunk_g8 = m.trunk_rot ? linear_w8h_group(enc) : (int64_t)RAD_SCALE_GROUP;
     }
-    for (int l = 3; l < 45; ++l) {
+    if (m.trunk_rot && want_mtp) {
+        RadEncoding e45{};
+        const char* p45 = m.mtp.nm.f("blk.45.ffn_gate_up_exps.%lld.weight",
+                                     (long long)m.moe_src[45].cfg.probed_expert);
+        if (!weight_enc(b, p45, &e45)) {
+            fprintf(stderr, "radiance: glm5next: container has no MTP draft layer "
+                            "(converted with --max-spec 0); serve with "
+                            "num-speculative-tokens: 0 or re-convert with --max-spec > 0\n");
+            return RAD_E_UNSUPPORTED;
+        }
+    }
+    for (int l = 3; l < n_routed_end; ++l) {
         const MoeQ::Config& c = m.moe_src[(size_t)l].cfg;
         const bool int8_experts = c.expert_iqr || c.expert_i8;
         if (m.trunk_rot && (c.expert_bf16 || !int8_experts)) {
@@ -659,15 +700,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             return RAD_E_UNSUPPORTED;
         }
     }
-    /* The draft layer's IQ8R and IQR wiring is not yet covered (its names are under the draft
-     * scope and it reads the trunk's pairs from its own join), so an IQ8R container is served
-     * without it until it is. */
-    if (m.trunk_rot && ctx->max_spec > 0) {
-        fprintf(stderr, "radiance: glm5next: the MTP draft layer of an IQ8R trunk is not served yet; "
-                        "`num-speculative-tokens: 0` serves the model without it (and rad-convert "
-                        "--max-spec 0 converts it without it)\n");
-        return RAD_E_UNSUPPORTED;
-    }
     if (m.trunk_rot && m.form == GlmMla::Form::rows) {
         fprintf(stderr, "radiance: glm5next: the MLA row form (tp-attn-rows) views its head-form "
                         "weights, which an IQ8R trunk's int8 linears cannot; serve the head form\n");
@@ -679,7 +711,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(mla_buffers(b, m));
     RAD_ARCH_TRY(indexer_buffers(b, m));
     RAD_ARCH_TRY(ffn_buffers(b, m));
-    RAD_ARCH_TRY(kv_groups(b, m));
+    RAD_ARCH_TRY(kv_groups(b, m, ctx));
     RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"),
                           nm.ckpt("model.language_model.embed_tokens.weight")));
     RAD_ARCH_TRY(map_copy(b, nm.f("output.weight"), nm.ckpt("lm_head.weight")));
@@ -822,10 +854,14 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     // The tower's merged block, so a pass size the core picks itself is whole output rows.
     if (GlmVision::present(meta)) {
         const int64_t k = rad_meta_geti(meta, "vision_config.spatial_merge_size", 0);
-        if (k > 0) out->enc_merge = k * k;
+        if (k > 0 && k <= INT64_MAX / k) out->enc_merge = k * k;
     }
     out->shape_probe_ok = 1;
     out->tp_attn_rows_ok = 1;
+    /* --state-cache-dtype f16: the KDA state group is declared at RadBuildCtx::state_dtype and
+     * kda_update reads that width (kv_groups, rad_block_glm_kda.h). Lossy: the live state is
+     * rounded every token. */
+    out->state_f16_ok = 1;
     /* --kv-cache-dtype fp8: the latent attention cache as E4M3 (declare, kv_groups). */
     out->kv_fp8_ok = 1;
     /* Nearly every launch of a decode pass depends on the one before it. Chained, at TP4 on four

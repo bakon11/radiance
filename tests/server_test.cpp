@@ -5,6 +5,7 @@
  * streaming wire format deterministic. No port is bound; transport_test.cpp covers the socket.
  */
 #include "server_fakes.h"
+#include "cpp-httplib/httplib.h"
 #include "rad_plugin.h"
 
 #include "lora/slots.h"
@@ -17,6 +18,65 @@
 #include <deque>
 #include <limits>
 #include <random>
+#include <thread>
+
+/* ================================================================== request helpers */
+
+static HttpResponse chat_post(Fixture& f, const std::string& body) {
+    return f.post("/v1/chat/completions", body);
+}
+
+static json post_json(Fixture& f, const std::string& path, const std::string& body,
+                      int want_status = 200) {
+    HttpResponse r = f.post(path.c_str(), body);
+    CHECK_EQ(r.status, want_status);
+    return json::parse(r.body);
+}
+
+static json get_json(Fixture& f, const std::string& path, int want_status = 200) {
+    HttpResponse r = f.get(path.c_str());
+    CHECK_EQ(r.status, want_status);
+    return json::parse(r.body);
+}
+
+static json chat_json(Fixture& f, const std::string& body, int want_status = 200) {
+    return post_json(f, "/v1/chat/completions", body, want_status);
+}
+
+static HttpResponse messages_post(Fixture& f, const std::string& body) {
+    return f.post("/v1/messages", body);
+}
+
+static json messages_json(Fixture& f, const std::string& body, int want_status = 200) {
+    return post_json(f, "/v1/messages", body, want_status);
+}
+
+static std::vector<std::string> parse_sse_ok(const std::string& body) {
+    int bad = 0;
+    std::vector<std::string> ps = sse_payloads(body, &bad);
+    CHECK_EQ(bad, 0);
+    return ps;
+}
+
+static std::vector<std::string> drain_sse(HttpResponse& r) {
+    return parse_sse_ok(drain(r));
+}
+
+static OaiRequest parse_chat_ok(Fixture& f, const std::string& body, const OaiLimits& lim) {
+    OaiRequest r;
+    ApiError e;
+    CHECK_OK(parse_chat_request(body, f.odeps(), lim, &r, &e));
+    return r;
+}
+
+static OaiRequest parse_chat_ok(Fixture& f, const std::string& body) {
+    return parse_chat_ok(f, body, f.limits());
+}
+
+static void check_refused(const HttpResponse& r, const char* needle, int want_status = 400) {
+    CHECK_EQ(r.status, want_status);
+    CHECK(r.body.find(needle) != std::string::npos);
+}
 
 /* ================================================================== parsing */
 
@@ -42,9 +102,7 @@ TEST(oai_parses_a_full_chat_request_into_sampling_params) {
       "user":"u-1"
     })";
 
-    OaiRequest r;
-    ApiError e;
-    CHECK_OK(parse_chat_request(body, f.odeps(), f.limits(), &r, &e));
+    OaiRequest r = parse_chat_ok(f, body);
 
     CHECK_NEAR(r.sp.temp, 0.7f, 1e-6);
     CHECK_NEAR(r.sp.top_p, 0.9f, 1e-6);
@@ -451,51 +509,43 @@ TEST(unsupported_parameters_are_400_and_name_themselves) {
     Fixture f;
 
     /* A parameter we know about and do not implement. */
-    HttpResponse r = f.post("/v1/chat/completions",
+    json e = chat_json(f, 
                             R"({"messages":[{"role":"user","content":"hi"}],
-                                "logit_bias":{"5":10}})");
-    CHECK_EQ(r.status, 400);
-    json e = json::parse(r.body);
+                                "logit_bias":{"5":10}})", 400);
     CHECK_EQ(e["error"]["param"].get<std::string>(), std::string("logit_bias"));
     CHECK_EQ(e["error"]["code"].get<std::string>(), std::string("unsupported_parameter"));
     CHECK(e["error"]["message"].get<std::string>().find("logit_bias") != std::string::npos);
 
     /* An unknown parameter is a client's own extension and is ignored, as llama.cpp and vLLM
      * ignore it; refusing one (e.g. OpenRouter's session_id) breaks clients. */
-    HttpResponse r2 = f.post("/v1/chat/completions",
+    HttpResponse r2 = chat_post(f, 
                              R"({"messages":[{"role":"user","content":"hi"}],
                                  "wobble":1,"session_id":"abc"})");
     CHECK_EQ(r2.status, 200);
 
     /* What llama.cpp-built clients send on every request: samplers this server does not run, at
      * their off values. Accepted, and refused by name once one is switched on. */
-    HttpResponse off = f.post("/v1/chat/completions",
+    HttpResponse off = chat_post(f, 
                              R"({"messages":[{"role":"user","content":"hi"}],
                                  "mirostat":0,"top_n_sigma":-1,"dynatemp_range":0,
                                  "logit_bias":{},"cache_prompt":true,"id_slot":-1,
                                  "backend_sampling":false,"speculative.n_max":16})");
     CHECK_EQ(off.status, 200);
-    HttpResponse on = f.post("/v1/chat/completions",
-                             R"({"messages":[{"role":"user","content":"hi"}],"mirostat":2})");
-    CHECK_EQ(on.status, 400);
-    CHECK_EQ(json::parse(on.body)["error"]["param"].get<std::string>(), std::string("mirostat"));
+    CHECK_EQ(chat_json(f, 
+                             R"({"messages":[{"role":"user","content":"hi"}],"mirostat":2})", 400)["error"]["param"].get<std::string>(), std::string("mirostat"));
 
     /* Out-of-range values name the field and the range. */
-    HttpResponse r3 = f.post("/v1/chat/completions",
+    check_refused(chat_post(f, 
                              R"({"messages":[{"role":"user","content":"hi"}],
-                                 "temperature":9})");
-    CHECK_EQ(r3.status, 400);
-    CHECK(r3.body.find("temperature") != std::string::npos);
+                                 "temperature":9})"), "temperature");
 
     /* logprobs without sampler support is refused rather than answered with nulls. */
-    HttpResponse r5 = f.post("/v1/chat/completions",
+    check_refused(chat_post(f, 
                              R"({"messages":[{"role":"user","content":"hi"}],
-                                 "logprobs":true})");
-    CHECK_EQ(r5.status, 400);
-    CHECK(r5.body.find("logprobs") != std::string::npos);
+                                 "logprobs":true})"), "logprobs");
 
     /* A body that is not an object at all. */
-    HttpResponse r6 = f.post("/v1/chat/completions", "[]");
+    HttpResponse r6 = chat_post(f, "[]");
     CHECK_EQ(r6.status, 400);
 }
 
@@ -513,7 +563,7 @@ TEST(unknown_routes_and_methods_say_which) {
 TEST(non_streaming_chat_response_has_the_openai_shape) {
     Fixture f;
     f.sched.reply = "hello";
-    HttpResponse r = f.post("/v1/chat/completions",
+    HttpResponse r = chat_post(f, 
                             R"({"messages":[{"role":"user","content":"hi"}]})");
     CHECK_EQ(r.status, 200);
     CHECK(!r.streaming());
@@ -542,9 +592,7 @@ TEST(non_streaming_chat_response_has_the_openai_shape) {
 TEST(non_streaming_completion_response_has_the_openai_shape) {
     Fixture f;
     f.sched.reply = "abc";
-    HttpResponse r = f.post("/v1/completions", R"({"prompt":"hi","max_tokens":8})");
-    CHECK_EQ(r.status, 200);
-    json j = json::parse(r.body);
+    json j = post_json(f, "/v1/completions", R"({"prompt":"hi","max_tokens":8})");
     CHECK_EQ(j["object"].get<std::string>(), std::string("text_completion"));
     CHECK_EQ(j["choices"][0]["text"].get<std::string>(), std::string("abc"));
     CHECK_EQ(j["choices"][0]["finish_reason"].get<std::string>(), std::string("stop"));
@@ -583,10 +631,8 @@ TEST(a_reply_finishing_during_a_drain_keeps_its_last_tokens) {
 TEST(n_greater_than_one_fans_out_into_one_choice_each) {
     Fixture f;
     f.sched.reply = "xy";
-    HttpResponse r = f.post("/v1/chat/completions",
+    json j = chat_json(f, 
                             R"({"messages":[{"role":"user","content":"hi"}],"n":3})");
-    CHECK_EQ(r.status, 200);
-    json j = json::parse(r.body);
     CHECK_EQ((int)j["choices"].size(), 3);
     CHECK_EQ(j["choices"][2]["index"].get<int>(), 2);
     CHECK_EQ((int)f.sched.submitted.size(), 3);
@@ -595,10 +641,8 @@ TEST(n_greater_than_one_fans_out_into_one_choice_each) {
 TEST(a_stop_string_is_cut_out_of_the_answer) {
     Fixture f;
     f.sched.reply = "abENDcd";
-    HttpResponse r = f.post("/v1/chat/completions",
+    json j = chat_json(f, 
                             R"({"messages":[{"role":"user","content":"hi"}],"stop":["END"]})");
-    CHECK_EQ(r.status, 200);
-    json j = json::parse(r.body);
     CHECK_EQ(j["choices"][0]["message"]["content"].get<std::string>(), std::string("ab"));
     CHECK_EQ(j["choices"][0]["finish_reason"].get<std::string>(), std::string("stop"));
     /* Cutting the answer frees the blocks immediately rather than at completion (spec §14). */
@@ -608,11 +652,9 @@ TEST(a_stop_string_is_cut_out_of_the_answer) {
 TEST(a_complete_tool_call_is_reported_as_tool_calls) {
     Fixture f;
     f.sched.reply = "TOOL:get_weather:{\"city\":\"berlin\"}";
-    HttpResponse r = f.post("/v1/chat/completions",
+    json j = chat_json(f, 
                             R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":128,
                                 "tools":[{"type":"function","function":{"name":"get_weather"}}]})");
-    CHECK_EQ(r.status, 200);
-    json j = json::parse(r.body);
     const auto& c = j["choices"][0];
     CHECK_EQ(c["finish_reason"].get<std::string>(), std::string("tool_calls"));
     CHECK_EQ((int)c["message"]["tool_calls"].size(), 1);
@@ -657,9 +699,7 @@ TEST(hyv3_native_markup_flows_through_openai_tools_api) {
     const std::string body = json({{"messages", messages}, {"tools", tools},
                                    {"parallel_tool_calls", true}, {"max_tokens", 512}}).dump();
 
-    HttpResponse buffered = f.post("/v1/chat/completions", body);
-    CHECK_EQ(buffered.status, 200);
-    const json c = json::parse(buffered.body)["choices"][0];
+    const json c = chat_json(f, body)["choices"][0];
     CHECK_EQ(c["finish_reason"].get<std::string>(), std::string("tool_calls"));
     CHECK_EQ(c["message"]["content"].get<std::string>(),
              std::string("The weather is cloudy, and the sum is 42."));
@@ -675,7 +715,7 @@ TEST(hyv3_native_markup_flows_through_openai_tools_api) {
     CHECK_EQ(f.tmpl.last_tool_msgs, 2);
     CHECK(has(f.tmpl.last_prompt, "Summarize the results."));
 
-    HttpResponse streamed = f.post("/v1/chat/completions",
+    HttpResponse streamed = chat_post(f, 
                                    json({{"messages", messages}, {"tools", tools},
                                          {"stream", true}, {"max_tokens", 512}}).dump());
     CHECK_EQ(streamed.status, 200);
@@ -725,12 +765,12 @@ TEST(the_ways_of_turning_thinking_off_all_reach_the_template) {
              R"({"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"disabled"}})",
              R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"none"})" }) {
         Fixture f;
-        CHECK_EQ(f.post("/v1/chat/completions", body).status, 200);
+        CHECK_EQ(chat_post(f, body).status, 200);
         CHECK(!f.tmpl.last_opt.enable_thinking);
     }
     /* ...and the default is left alone. */
     Fixture f;
-    CHECK_EQ(f.post("/v1/chat/completions",
+    CHECK_EQ(chat_post(f, 
                     R"({"messages":[{"role":"user","content":"hi"}]})").status, 200);
     CHECK(f.tmpl.last_opt.enable_thinking);
 }
@@ -740,13 +780,13 @@ TEST(the_ways_of_turning_thinking_off_all_reach_the_template) {
  * out of the reply, or to merge it into it, is never served silently as the opposite. */
 TEST(the_grouped_reasoning_spellings_reach_the_template_or_are_refused) {
     Fixture f;
-    CHECK_EQ(f.post("/v1/chat/completions",
+    CHECK_EQ(chat_post(f, 
                     R"({"messages":[{"role":"user","content":"hi"}],
                         "reasoning":{"effort":"high"}})").status, 200);
     CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"),
              std::string("\"high\""));
     /* A flat spelling named with the grouped one wins, as with the other spellings. */
-    CHECK_EQ(f.post("/v1/chat/completions",
+    CHECK_EQ(chat_post(f, 
                     R"({"messages":[{"role":"user","content":"hi"}],
                         "reasoning":{"effort":"high"},"reasoning_effort":"low"})").status, 200);
     CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"),
@@ -757,17 +797,16 @@ TEST(the_grouped_reasoning_spellings_reach_the_template_or_are_refused) {
                            Case{ R"("separate_reasoning":false)", "separate_reasoning" },
                            Case{ R"("reasoning":true)", "reasoning" },
                            Case{ R"("thinking":{"type":"sideways"})", "thinking.type" } }) {
-        HttpResponse r = f.post("/v1/chat/completions",
+        HttpResponse r = chat_post(f, 
                                 std::string(R"({"messages":[{"role":"user","content":"hi"}],)") +
                                     c.extra + "}");
         CHECK_EQ(r.status, 400);
         CHECK_EQ(json::parse(r.body)["error"]["param"].get<std::string>(), std::string(c.param));
     }
     /* At the values this server's replies already have, both switches are accepted. */
-    CHECK_EQ(f.post("/v1/chat/completions",
+    CHECK_EQ(chat_post(f, 
                     R"({"messages":[{"role":"user","content":"hi"}],
                         "include_reasoning":true,"separate_reasoning":true})").status, 200);
-    f.sched.join_all();
 }
 
 /* ================================================================== deployment defaults
@@ -1105,6 +1144,12 @@ TEST(an_effort_the_template_refuses_is_answered_with_the_set_it_takes) {
     }
     chat_with(f, lim, R"("reasoning_effort":"xhigh")");
     chat_with(f, lim, R"("reasoning_effort":"none")");
+    chat_with(f, lim, R"("reasoning_effort":"off")");
+    CHECK(!f.tmpl.last_opt.enable_thinking);
+    CHECK(!f.tmpl.last_opt.template_kwargs.count("reasoning_effort"));
+    chat_with(f, lim, R"("reasoning":{"effort":"off"})");
+    CHECK(!f.tmpl.last_opt.enable_thinking);
+    CHECK(!f.tmpl.last_opt.template_kwargs.count("reasoning_effort"));
 
     const json j = json::parse(f.srv->router().call("GET", "/server_info").body);
     const json& caps = j["capabilities"]["reasoning_efforts"];
@@ -1164,7 +1209,8 @@ TEST(none_reaches_a_template_that_has_it_as_a_level) {
     lim.template_off_efforts = off;
     /* Every spelling of the effort; enable_thinking stays as it was, since "minimal" may still
      * reason and the reply is parsed by that field. */
-    for (const char* extra : { R"("reasoning_effort":"none")", R"("reasoning":{"effort":"none"})" }) {
+    for (const char* extra : { R"("reasoning_effort":"none")", R"("reasoning":{"effort":"none"})",
+                               R"("reasoning_effort":"off")", R"("reasoning":{"effort":"off"})" }) {
         const OaiRequest r = chat_with(f, lim, extra);
         CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"), std::string("\"none\""));
         CHECK(f.tmpl.last_opt.enable_thinking);
@@ -1340,6 +1386,7 @@ TEST(a_mapped_effort_reaches_the_template_as_the_deployments_word) {
         d.chat = &f.tmpl;
         ServerOptions o;
         o.reasoning_effort_map = m;
+        o.reasoning_effort_budgets["xhigh"] = ThinkingTokenRange{ 8, 64 };
         Server srv(d, o);
         const json j = json::parse(srv.router().call("GET", "/server_info").body);
         CHECK_EQ(j["request_defaults"]["reasoning_effort_map"].size(), m.size());
@@ -1424,7 +1471,7 @@ TEST(preserve_thinking_at_the_top_level_reaches_the_template) {
 TEST(parallel_tool_calls_false_reaches_the_template) {
     Fixture f;
     f.sched.reply = "TOOL:a:{}";
-    HttpResponse r = f.post("/v1/chat/completions",
+    HttpResponse r = chat_post(f, 
                             R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":128,
                                 "tools":[{"type":"function","function":{"name":"a"}}],
                                 "parallel_tool_calls":false})");
@@ -1438,7 +1485,7 @@ TEST(parallel_tool_calls_false_reaches_the_template) {
 TEST(a_forced_tool_choice_reaches_the_template) {
     Fixture f;
     f.sched.reply = "TOOL:a:{}";
-    HttpResponse r = f.post("/v1/chat/completions",
+    HttpResponse r = chat_post(f, 
                             R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":128,
                                 "tools":[{"type":"function","function":{"name":"a"}}],
                                 "tool_choice":"required"})");
@@ -1446,7 +1493,7 @@ TEST(a_forced_tool_choice_reaches_the_template) {
     CHECK_EQ(f.tmpl.last_opt.tool_choice, std::string("required"));
     CHECK(f.tmpl.last_opt.tool_name.empty());
 
-    HttpResponse r2 = f.post("/v1/chat/completions",
+    HttpResponse r2 = chat_post(f, 
                              R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":128,
                                  "tools":[{"type":"function","function":{"name":"a"}},
                                           {"type":"function","function":{"name":"b"}}],
@@ -1462,7 +1509,7 @@ TEST(a_forced_tool_choice_reaches_the_template) {
 TEST(a_forced_tool_choice_that_cannot_be_kept_is_refused) {
     Fixture f;
     auto refused = [&](const std::string& body) {
-        HttpResponse r = f.post("/v1/chat/completions", body);
+        HttpResponse r = chat_post(f, body);
         return r.status == 400 && r.body.find("tool_choice") != std::string::npos;
     };
     CHECK(refused(R"({"messages":[{"role":"user","content":"hi"}],"tool_choice":"required"})"));
@@ -1477,20 +1524,16 @@ TEST(a_forced_tool_choice_that_cannot_be_kept_is_refused) {
 /* A grammar the compiler cannot run is a 400 at admission, not a request that dies mid-stream. */
 TEST(a_grammar_that_cannot_be_run_is_refused_at_the_door) {
     Fixture f;
-    HttpResponse r = f.post("/v1/chat/completions",
+    check_refused(chat_post(f, 
                             R"({"messages":[{"role":"user","content":"hi"}],
-                                "grammar":"root ::= bad"})");
-    CHECK_EQ(r.status, 400);
-    CHECK(r.body.find("grammar") != std::string::npos);
+                                "grammar":"root ::= bad"})"), "grammar");
 }
 
 /* The same on /v1/completions, which has no template in between: the grammar is the client's own
  * text, and the first place it can be refused is here. */
 TEST(a_completion_grammar_that_cannot_be_run_is_refused_at_the_door) {
     Fixture f;
-    HttpResponse r = f.post("/v1/completions", R"({"prompt":"hi","grammar":"root ::= bad"})");
-    CHECK_EQ(r.status, 400);
-    CHECK(r.body.find("grammar") != std::string::npos);
+    check_refused(f.post("/v1/completions", R"({"prompt":"hi","grammar":"root ::= bad"})"), "grammar");
 }
 
 /* A model whose tool calls the reply parser cannot describe still chats, and a request that sends
@@ -1499,13 +1542,13 @@ TEST(a_completion_grammar_that_cannot_be_run_is_refused_at_the_door) {
 TEST(tools_for_a_model_whose_calls_cannot_be_read_are_refused_with_the_reason) {
     Fixture f;
     f.tmpl.refusal = "the template writes each call as a JSON object";
-    HttpResponse r = f.post("/v1/chat/completions",
+    HttpResponse r = chat_post(f, 
                             R"({"messages":[{"role":"user","content":"hi"}],
                                 "tools":[{"type":"function","function":{"name":"get_weather"}}]})");
     CHECK_EQ(r.status, 400);
     CHECK(r.body.find("tools") != std::string::npos);
     CHECK(r.body.find("JSON object") != std::string::npos);
-    CHECK_EQ(f.post("/v1/chat/completions",
+    CHECK_EQ(chat_post(f, 
                     R"({"messages":[{"role":"user","content":"hi"}]})").status, 200);
 }
 
@@ -1514,11 +1557,9 @@ TEST(an_incomplete_tool_call_is_content_not_a_tool_call) {
     /* The model stopped mid-object. Reporting this as a tool call would make the client invoke
      * the tool with truncated arguments (json_partial.h). */
     f.sched.reply = "TOOL:get_weather:{\"city\":\"ber";
-    HttpResponse r = f.post("/v1/chat/completions",
+    json j = chat_json(f, 
                             R"({"messages":[{"role":"user","content":"hi"}],
                                 "tools":[{"type":"function","function":{"name":"get_weather"}}]})");
-    CHECK_EQ(r.status, 200);
-    json j = json::parse(r.body);
     const auto& c = j["choices"][0];
     CHECK_EQ(c["finish_reason"].get<std::string>(), std::string("stop"));
     CHECK(!c["message"].contains("tool_calls"));
@@ -1548,6 +1589,13 @@ static std::vector<AnthEvent> anth_events(const std::string& body, int* failures
     return out;
 }
 
+static std::vector<AnthEvent> drain_anth(HttpResponse& r) {
+    int bad = 0;
+    std::vector<AnthEvent> evs = anth_events(drain(r), &bad);
+    CHECK_EQ(bad, 0);
+    return evs;
+}
+
 /* A chat stream sends no data event while the prompt is read: its first event is the opening
  * `role: assistant` chunk, written with the first output, as vLLM and llama-server write it. A
  * client that times its first data chunk (llama-benchy's time to first response) then measures
@@ -1557,7 +1605,7 @@ TEST(a_chat_streams_first_event_comes_with_the_first_token) {
     const char* body = R"({"messages":[{"role":"user","content":"hi"}],"stream":true,
                            "logprobs":true,"stream_options":{"include_usage":true}})";
     f.sched.manual = true;
-    HttpResponse r = f.post("/v1/chat/completions", body);
+    HttpResponse r = chat_post(f, body);
     f.sched.manual = false;
     REQUIRE(r.streaming());
     const size_t i = f.sched.seen.size() - 1;
@@ -1592,7 +1640,7 @@ TEST(a_chat_streams_first_event_comes_with_the_first_token) {
 
     /* No output at all: the opening chunk, then the final one. */
     f.sched.manual = true;
-    HttpResponse e = f.post("/v1/chat/completions", body);
+    HttpResponse e = chat_post(f, body);
     f.sched.manual = false;
     REQUIRE(e.streaming());
     c.clear();
@@ -1609,7 +1657,7 @@ TEST(a_chat_streams_first_event_comes_with_the_first_token) {
     /* A first token whose text is held back (it may begin a stop string) still opens the stream
      * when it is generated. */
     f.sched.manual = true;
-    HttpResponse h = f.post("/v1/chat/completions",
+    HttpResponse h = chat_post(f, 
                             R"({"messages":[{"role":"user","content":"hi"}],"stream":true,
                                 "stop":["xyz"]})");
     f.sched.manual = false;
@@ -1642,7 +1690,7 @@ TEST(the_messages_streams_first_event_comes_with_the_first_token) {
     const char* body = R"({"model":"m","max_tokens":16,"stream":true,
                            "messages":[{"role":"user","content":"hi"}]})";
     f.sched.manual = true;
-    HttpResponse r = f.post("/v1/messages", body);
+    HttpResponse r = messages_post(f, body);
     f.sched.manual = false;
     REQUIRE(r.streaming());
     const size_t i = f.sched.seen.size() - 1;
@@ -1668,7 +1716,7 @@ TEST(the_messages_streams_first_event_comes_with_the_first_token) {
     CHECK(has(rest, "message_stop"));
 
     f.sched.manual = true;
-    HttpResponse e = f.post("/v1/messages", body);
+    HttpResponse e = messages_post(f, body);
     f.sched.manual = false;
     REQUIRE(e.streaming());
     c.clear();
@@ -1694,7 +1742,7 @@ TEST(the_messages_streams_first_event_comes_with_the_first_token) {
 TEST(streaming_chat_is_valid_sse_and_ends_with_done) {
     Fixture f;
     f.sched.reply = "hey";
-    HttpResponse r = f.post("/v1/chat/completions",
+    HttpResponse r = chat_post(f, 
                             R"({"messages":[{"role":"user","content":"hi"}],
                                 "stream":true,
                                 "stream_options":{"include_usage":true}})");
@@ -1707,9 +1755,7 @@ TEST(streaming_chat_is_valid_sse_and_ends_with_done) {
     CHECK(body.size() > sizeof(SSE_DONE));
     CHECK(body.compare(body.size() - std::strlen(SSE_DONE), std::strlen(SSE_DONE), SSE_DONE) == 0);
 
-    int bad = 0;
-    auto payloads = sse_payloads(body, &bad);
-    CHECK_EQ(bad, 0);
+    auto payloads = parse_sse_ok(body);
     CHECK(payloads.size() >= 3);
     CHECK_EQ(payloads.back(), std::string("[DONE]"));
 
@@ -1741,10 +1787,7 @@ TEST(streaming_completions_use_the_text_completion_chunk_shape) {
     f.sched.reply = "pq";
     HttpResponse r = f.post("/v1/completions", R"({"prompt":"hi","stream":true})");
     CHECK_EQ(r.status, 200);
-    std::string body = drain(r);
-    int bad = 0;
-    auto p = sse_payloads(body, &bad);
-    CHECK_EQ(bad, 0);
+    auto p = drain_sse(r);
     CHECK_EQ(p.back(), std::string("[DONE]"));
     std::string text;
     for (size_t i = 0; i + 1 < p.size(); ++i) {
@@ -1765,10 +1808,8 @@ TEST(a_request_the_engine_failed_says_what_failed) {
     const std::string want = "the engine failed this request: the engine stopped on an error and "
                              "is not serving (unsupported)";
 
-    HttpResponse r = f.post("/v1/chat/completions",
-                            R"({"messages":[{"role":"user","content":"hi"}]})");
-    CHECK_EQ(r.status, 500);
-    CHECK_EQ(json::parse(r.body)["error"]["message"].get<std::string>(), want);
+    CHECK_EQ(chat_json(f, 
+                            R"({"messages":[{"role":"user","content":"hi"}]})", 500)["error"]["message"].get<std::string>(), want);
 
     HttpResponse s = f.post("/v1/completions", R"({"prompt":"hi","stream":true})");
     CHECK_EQ(s.status, 200);
@@ -1785,7 +1826,7 @@ TEST(a_request_the_engine_failed_says_what_failed) {
 
     /* With no reason given, the status alone, and never "ok". */
     f.sched.fail_why = nullptr;
-    HttpResponse t = f.post("/v1/chat/completions",
+    HttpResponse t = chat_post(f, 
                             R"({"messages":[{"role":"user","content":"hi"}]})");
     CHECK_EQ(json::parse(t.body)["error"]["message"].get<std::string>(),
              std::string("the engine failed this request: unsupported"));
@@ -1811,9 +1852,7 @@ TEST(a_reply_ending_inside_a_call_keeps_its_reasoning_and_earlier_calls) {
     f.tmpl.real_parser = qwen_reply_parser(tools);
     REQUIRE(f.tmpl.real_parser != nullptr);
     f.sched.reply = reply;
-    HttpResponse r = f.post("/v1/chat/completions", body + "}");
-    CHECK_EQ(r.status, 200);
-    const json c = json::parse(r.body)["choices"][0];
+    const json c = chat_json(f, body + "}")["choices"][0];
     CHECK_EQ(c["finish_reason"].get<std::string>(), std::string("stop"));
     CHECK_EQ(c["message"]["reasoning_content"].get<std::string>(), std::string("Look first.\n"));
     /* The same text under vLLM's name for it, so either reader keeps it. */
@@ -1824,7 +1863,7 @@ TEST(a_reply_ending_inside_a_call_keeps_its_reasoning_and_earlier_calls) {
              std::string("{\"command\":\"ls\"}"));
 
     /* Streamed: the same reasoning, the closed call, the same finish reason. */
-    HttpResponse s = f.post("/v1/chat/completions", body + R"(,"stream":true})");
+    HttpResponse s = chat_post(f, body + R"(,"stream":true})");
     CHECK_EQ(s.status, 200);
     int bad = 0;
     std::string reasoning, reasoning_alias, finish;
@@ -1855,14 +1894,11 @@ TEST(a_reply_ending_inside_a_call_keeps_its_reasoning_and_earlier_calls) {
 TEST(a_streamed_tool_call_is_named_before_its_arguments_flow) {
     Fixture f;
     f.sched.reply = "TOOL:lookup:{\"q\":\"x\"}";
-    HttpResponse r = f.post("/v1/chat/completions",
+    HttpResponse r = chat_post(f, 
                             R"({"messages":[{"role":"user","content":"hi"}],"stream":true,
                                 "tools":[{"type":"function","function":{"name":"lookup"}}]})");
     CHECK_EQ(r.status, 200);
-    std::string body = drain(r);
-    int bad = 0;
-    auto p = sse_payloads(body, &bad);
-    CHECK_EQ(bad, 0);
+    auto p = drain_sse(r);
 
     bool named = false;
     std::string args;
@@ -1905,9 +1941,7 @@ TEST(a_streamed_completion_ends_with_its_whole_text) {
             f.sched.reply = reply;
             HttpResponse r = f.post("/v1/completions", body);
             CHECK_EQ(r.status, 200);
-            int bad = 0;
-            auto p = sse_payloads(drain(r), &bad);
-            CHECK_EQ(bad, 0);
+            auto p = parse_sse_ok(drain(r));
             std::string text;
             for (size_t i = 0; i + 1 < p.size(); ++i) {
                 json j = json::parse(p[i]);
@@ -1927,12 +1961,10 @@ TEST(a_chat_stream_that_sent_no_tools_never_reports_a_tool_call) {
     {
         Fixture f;
         f.sched.reply = reply;
-        HttpResponse r = f.post("/v1/chat/completions",
+        HttpResponse r = chat_post(f, 
                                 R"({"messages":[{"role":"user","content":"hi"}],"stream":true})");
         CHECK_EQ(r.status, 200);
-        int bad = 0;
-        auto p = sse_payloads(drain(r), &bad);
-        CHECK_EQ(bad, 0);
+        auto p = parse_sse_ok(drain(r));
         std::string content, finish;
         bool saw_call = false;
         for (size_t i = 0; i + 1 < p.size(); ++i) {
@@ -1950,10 +1982,8 @@ TEST(a_chat_stream_that_sent_no_tools_never_reports_a_tool_call) {
     {
         Fixture f;
         f.sched.reply = reply;
-        HttpResponse r = f.post("/v1/chat/completions",
+        json j = chat_json(f, 
                                 R"({"messages":[{"role":"user","content":"hi"}]})");
-        CHECK_EQ(r.status, 200);
-        json j = json::parse(r.body);
         const auto& c = j["choices"][0];
         CHECK(!c["message"].contains("tool_calls"));
         CHECK_EQ(c["finish_reason"].get<std::string>(), std::string("stop"));
@@ -1976,9 +2006,7 @@ TEST(n_streamed_choices_share_one_usage_chunk_after_every_final_chunk) {
         f.sched.reply = "ok";
         HttpResponse r = f.post(paths[k], bodies[k]);
         CHECK_EQ(r.status, 200);
-        int bad = 0;
-        auto p = sse_payloads(drain(r), &bad);
-        CHECK_EQ(bad, 0);
+        auto p = parse_sse_ok(drain(r));
         REQUIRE(p.size() >= 2);
         CHECK_EQ(p.back(), std::string("[DONE]"));
 
@@ -2014,28 +2042,35 @@ TEST(usage_reports_the_reasoning_tokens_inside_completion_tokens) {
         f.tmpl.think_close = "|";
         f.tmpl.think_starts_open = true;
         f.sched.reply = "abc|xyz";
-        HttpResponse r = f.post("/v1/chat/completions",
+        HttpResponse r = chat_post(f, 
                                 R"({"messages":[{"role":"user","content":"hi"}]})");
         CHECK_EQ(r.status, 200);
         const json j = json::parse(r.body);
         CHECK_EQ(j["usage"]["completion_tokens"].get<int>(), 7);
         CHECK_EQ(j["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>(), 4);
 
-        HttpResponse st = f.post("/v1/chat/completions",
+        HttpResponse st = chat_post(f, 
                                  R"({"messages":[{"role":"user","content":"hi"}],"stream":true,
                                      "stream_options":{"include_usage":true}})");
-        int bad = 0;
-        auto p = sse_payloads(drain(st), &bad);
-        CHECK_EQ(bad, 0);
+        auto p = parse_sse_ok(drain(st));
         REQUIRE(p.size() >= 2);
         const json u = json::parse(p[p.size() - 2]);
         CHECK_EQ(u["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>(), 4);
     }
     {
         Fixture f;
-        f.tmpl.think_close = "</t>";       /* four tokens: not a countable block */
+        f.tmpl.think_close = "</t>";       /* four tokens: countable up to ReasoningSpan::kMaxSeq */
         f.tmpl.think_starts_open = true;
-        HttpResponse r = f.post("/v1/chat/completions",
+        f.sched.reply = "abc</t>yz";
+        const json j = chat_json(f, R"({"messages":[{"role":"user","content":"hi"}]})");
+        CHECK_EQ(j["usage"]["completion_tokens"].get<int>(), 9);
+        CHECK_EQ(j["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>(), 7);
+    }
+    {
+        Fixture f;
+        f.tmpl.think_close = "</thinking>"; /* 11 tokens: exceeds ReasoningSpan::kMaxSeq (8) */
+        f.tmpl.think_starts_open = true;
+        HttpResponse r = chat_post(f, 
                                 R"({"messages":[{"role":"user","content":"hi"}]})");
         CHECK_EQ(r.status, 200);
         CHECK(!json::parse(r.body)["usage"].contains("completion_tokens_details"));
@@ -2052,10 +2087,8 @@ TEST(stop_strings_wait_for_the_reasoning_closer) {
         f.tmpl.think_close = close;
         f.tmpl.think_starts_open = true;
         f.sched.reply = std::string("aENDb") + close + "cENDd";
-        HttpResponse r = f.post("/v1/chat/completions",
+        const json j = chat_json(f, 
                                 R"({"messages":[{"role":"user","content":"hi"}],"stop":["END"]})");
-        CHECK_EQ(r.status, 200);
-        const json j = json::parse(r.body);
         CHECK_EQ(j["choices"][0]["message"]["content"].get<std::string>(),
                  std::string("aENDb") + close + "c");
         CHECK_EQ(j["choices"][0]["finish_reason"].get<std::string>(), std::string("stop"));
@@ -2066,12 +2099,49 @@ TEST(stop_strings_wait_for_the_reasoning_closer) {
     f.tmpl.think_close = "|";
     f.tmpl.think_starts_open = true;
     f.sched.reply = "aENDb|cd";
-    HttpResponse r = f.post("/v1/chat/completions",
+    const json j = chat_json(f, 
                             R"({"messages":[{"role":"user","content":"hi"}],"stop":["END"]})");
-    CHECK_EQ(r.status, 200);
-    const json j = json::parse(r.body);
     CHECK_EQ(j["choices"][0]["message"]["content"].get<std::string>(), std::string("aENDb|cd"));
     CHECK(!f.sched.saw_cancel());             /* ended by the reply itself, not cut */
+}
+
+/* Muse opens a channel after <|start|>assistant. A leading space merges with "to"
+ * in the generated header, but the reply parser supplies the trimmed marker. */
+TEST(thinking_budget_recognizes_a_space_merged_into_the_first_opener_token) {
+    struct Merging : FakeTokenizer {
+        std::vector<int32_t> encode(const std::string& s, bool add, bool special) const override {
+            if (s == "to=self<|message|>") return {661, 19669, 200023};
+            if (s == " to=self<|message|>") return {328, 19669, 200023};
+            if (s == "<|eom|><|start|>assistant to=user<|message|>")
+                return {200007, 200022, 140680, 328, 76976, 200023};
+            return FakeTokenizer::encode(s, add, special);
+        }
+    } tok;
+    Fixture f;
+    f.tmpl.think_open = "to=self<|message|>";
+    f.tmpl.think_close = "<|eom|><|start|>assistant to=user<|message|>";
+    OaiDeps d = f.odeps();
+    d.tok = &tok;
+    OaiRequest r;
+    ApiError err;
+    CHECK_OK(parse_chat_request(
+        R"({"messages":[{"role":"user","content":"hi"}],"thinking_token_budget":2})",
+        d, f.limits(), &r, &err));
+    const auto& span = r.sp.reasoning;
+    ReasoningCount c;
+    for (int first : {328, 661}) {
+        c.start(span);
+        for (int id : {first, 19669, 200023, 42, 43}) c.push(span, id);
+        CHECK(c.inside());
+        CHECK_EQ(c.body, r.sp.thinking_budget);
+        for (int id : {200007, 200022, 140680, 328, 76976, 200023}) c.push(span, id);
+        CHECK_EQ(c.tokens, 11);
+        CHECK(!c.inside());
+    }
+    c.start(span);
+    for (int id : {328, 76976, 200023}) c.push(span, id);  /* to=user */
+    CHECK_EQ(c.tokens, 0);
+    CHECK(!c.inside());
 }
 
 /* The budget reaches the engine in every spelling (vLLM's, Qwen's and llama.cpp's two) with the
@@ -2084,7 +2154,7 @@ TEST(a_thinking_budget_reaches_the_engine_or_is_refused_by_name) {
     f.tmpl.think_starts_open = true;
     for (const char* k : { "thinking_token_budget", "thinking_budget", "thinking_budget_tokens",
                            "reasoning_budget_tokens" }) {
-        HttpResponse r = f.post("/v1/chat/completions",
+        HttpResponse r = chat_post(f, 
                                 std::string(R"({"messages":[{"role":"user","content":"hi"}],")") +
                                     k + R"(":7})");
         CHECK_EQ(r.status, 200);
@@ -2099,7 +2169,7 @@ TEST(a_thinking_budget_reaches_the_engine_or_is_refused_by_name) {
     /* The grouped spellings carry the same budget. */
     for (const char* extra : { R"("reasoning":{"max_tokens":7})",
                                R"("thinking":{"type":"enabled","budget_tokens":7})" }) {
-        HttpResponse r = f.post("/v1/chat/completions",
+        HttpResponse r = chat_post(f, 
                                 std::string(R"({"messages":[{"role":"user","content":"hi"}],)") +
                                     extra + "}");
         CHECK_EQ(r.status, 200);
@@ -2114,7 +2184,7 @@ TEST(a_thinking_budget_reaches_the_engine_or_is_refused_by_name) {
                            Case{ R"("thinking_budget":"3")", "thinking_budget" },
                            Case{ R"("thinking_token_budget":3,"reasoning":{"max_tokens":4})",
                                  "reasoning.max_tokens" } }) {
-        HttpResponse r = f.post("/v1/chat/completions",
+        HttpResponse r = chat_post(f, 
                                 std::string(R"({"messages":[{"role":"user","content":"hi"}],)") +
                                     c.extra + "}");
         CHECK_EQ(r.status, 400);
@@ -2122,7 +2192,7 @@ TEST(a_thinking_budget_reaches_the_engine_or_is_refused_by_name) {
     }
 
     {
-        HttpResponse r = f.post("/v1/chat/completions",
+        HttpResponse r = chat_post(f, 
                                 R"({"messages":[{"role":"user","content":"hi"}],
                                     "reasoning_budget_tokens":-1})");
         CHECK_EQ(r.status, 200);
@@ -2132,17 +2202,31 @@ TEST(a_thinking_budget_reaches_the_engine_or_is_refused_by_name) {
     }
 
     Fixture multi;
-    multi.tmpl.think_close = "</t>";
+    multi.tmpl.think_close = "</t>";       /* 4 tokens <= ReasoningSpan::kMaxSeq (8): accepted */
     multi.tmpl.think_starts_open = true;
-    HttpResponse r = multi.post("/v1/chat/completions",
+    HttpResponse mr = chat_post(multi,
+                                R"({"messages":[{"role":"user","content":"hi"}],
+                                    "thinking_token_budget":5})");
+    CHECK_EQ(mr.status, 200);
+    multi.sched.join_all();
+    {
+        std::lock_guard<std::mutex> lk(multi.sched.mu);
+        CHECK_EQ(multi.sched.last_sp.thinking_budget, 5);
+        CHECK_EQ(multi.sched.last_sp.reasoning.n_close, 4);
+    }
+
+    Fixture too_long;
+    too_long.tmpl.think_close = "</thinking>"; /* 11 tokens > ReasoningSpan::kMaxSeq (8): refused */
+    too_long.tmpl.think_starts_open = true;
+    HttpResponse r = chat_post(too_long,
                                 R"({"messages":[{"role":"user","content":"hi"}],
                                     "thinking_token_budget":5})");
     CHECK_EQ(r.status, 400);
-    CHECK(json::parse(r.body)["error"]["message"].get<std::string>().find("4 tokens") !=
+    CHECK(json::parse(r.body)["error"]["message"].get<std::string>().find("11 tokens") !=
           std::string::npos);
 
     Fixture none;
-    HttpResponse n = none.post("/v1/chat/completions",
+    HttpResponse n = chat_post(none, 
                                R"({"messages":[{"role":"user","content":"hi"}],
                                    "thinking_token_budget":5})");
     CHECK_EQ(n.status, 400);
@@ -2153,6 +2237,48 @@ TEST(a_thinking_budget_reaches_the_engine_or_is_refused_by_name) {
 /* The deployment's budget applies to a request that names none, loses to one that does, and is
  * not applied where the block cannot be counted (it could not be held there). The startup check
  * says why a model cannot take it at all. */
+TEST(effort_ranges_follow_the_mapped_effort_and_requests_override_each_bound) {
+    Fixture f;
+    f.tmpl.think_close = "|";
+    f.tmpl.think_starts_open = true;
+    OaiLimits lim = f.limits();
+    lim.default_max_tokens = 1024;
+    lim.reasoning_effort_map = { { "medium", "high" } };
+    lim.reasoning_effort_budgets["high"] = ThinkingTokenRange{ 64, 512 };
+
+    OaiRequest mapped = chat_with(f, lim, R"("reasoning_effort":"medium")");
+    CHECK_EQ(mapped.sp.thinking_min_tokens, 64);
+    CHECK_EQ(mapped.sp.thinking_budget, 512);
+
+    OaiRequest each = chat_with(f, lim,
+        R"("reasoning_effort":"medium","reasoning":{"min_tokens":96,"max_tokens":384})");
+    CHECK_EQ(each.sp.thinking_min_tokens, 96);
+    CHECK_EQ(each.sp.thinking_budget, 384);
+
+    OaiRequest max_only = chat_with(f, lim,
+        R"("reasoning_effort":"medium","thinking_token_budget":256)");
+    CHECK_EQ(max_only.sp.thinking_min_tokens, 64);
+    CHECK_EQ(max_only.sp.thinking_budget, 256);
+
+    OaiRequest unlimited = chat_with(f, lim,
+        R"("reasoning_effort":"medium","reasoning":{"max_tokens":-1})");
+    CHECK_EQ(unlimited.sp.thinking_min_tokens, 64);
+    CHECK_EQ(unlimited.sp.thinking_budget, -1);
+
+    OaiRequest r;
+    ApiError e;
+    const std::string bad = R"({"messages":[{"role":"user","content":"hi"}],
+                                  "reasoning_effort":"medium",
+                                  "reasoning":{"min_tokens":513}})";
+    CHECK_EQ(parse_chat_request(bad, f.odeps(), lim, &r, &e), RAD_E_INVAL);
+    CHECK_EQ(e.param, std::string("reasoning.min_tokens"));
+
+    const std::string short_output =
+        R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"medium","max_tokens":65})";
+    CHECK_EQ(parse_chat_request(short_output, f.odeps(), lim, &r, &e), RAD_E_INVAL);
+    CHECK_EQ(e.param, std::string("reasoning.min_tokens"));
+}
+
 TEST(the_deployment_s_thinking_budget_is_a_default_a_request_can_override) {
     Fixture f;
     f.tmpl.think_close = "|";
@@ -2182,6 +2308,16 @@ TEST(the_deployment_s_thinking_budget_is_a_default_a_request_can_override) {
     g.tmpl.think_close = "|";
     g.tmpl.think_starts_open = true;
     CHECK(s.check_thinking_budget().empty());
+
+    o.default_thinking_budget = -1;
+    o.reasoning_effort_budgets["high"] = ThinkingTokenRange{ 8, 64 };
+    Server ranged(d, o);
+    CHECK(ranged.check_thinking_budget().empty());
+    const json info = json::parse(ranged.router().call("GET", "/server_info").body);
+    CHECK_EQ(info["request_defaults"]["reasoning_effort_budgets"]["high"]["min_tokens"], 8);
+    CHECK_EQ(info["request_defaults"]["reasoning_effort_budgets"]["high"]["max_tokens"], 64);
+    g.tmpl.think_close.clear();
+    CHECK(ranged.check_thinking_budget().find("effort 'high'") != std::string::npos);
 }
 
 /* ================================================================== timings */
@@ -2197,6 +2333,7 @@ TEST(a_response_carries_its_requests_timings_and_draft_counts) {
         CHECK_EQ(t["predicted_n"].get<int64_t>(), predicted);
         CHECK(t["prompt_ms"].is_number());
         CHECK(t["predicted_ms"].is_number());
+        CHECK_NEAR(t["preempted_ms"].get<double>(), 0.0, 0.0);   /* never preempted */
         CHECK(t["prompt_ms"].get<double>() >= 0.0);
         for (const char* k : { "prompt_per_token_ms", "prompt_per_second",
                                "predicted_per_token_ms", "predicted_per_second" })
@@ -2210,7 +2347,7 @@ TEST(a_response_carries_its_requests_timings_and_draft_counts) {
     {
         Fixture f;
         f.sched.drafts = 3;
-        HttpResponse r = f.post("/v1/chat/completions",
+        HttpResponse r = chat_post(f, 
                                 R"({"messages":[{"role":"user","content":"hi"}]})");
         CHECK_EQ(r.status, 200);
         const json j = json::parse(r.body);
@@ -2238,9 +2375,7 @@ TEST(a_response_carries_its_requests_timings_and_draft_counts) {
                                     (usage ? R"(,"stream_options":{"include_usage":true}})"
                                            : "}"));
             CHECK_EQ(r.status, 200);
-            int bad = 0;
-            auto p = sse_payloads(drain(r), &bad);
-            CHECK_EQ(bad, 0);
+            auto p = parse_sse_ok(drain(r));
             int finals = 0, with_timings = 0;
             for (size_t i = 0; i + 1 < p.size(); ++i) {
                 const json j = json::parse(p[i]);
@@ -2280,6 +2415,7 @@ TEST(timings_rates_divide_the_tokens_by_the_time_that_produced_them) {
     CHECK_NEAR(j["prompt_per_token_ms"].get<double>(), 0.5, 1e-12);
     CHECK_NEAR(j["predicted_per_second"].get<double>(), 100.0, 1e-9);
     CHECK_NEAR(j["predicted_per_token_ms"].get<double>(), 10.0, 1e-12);
+    CHECK_NEAR(j["preempted_ms"].get<double>(), 0.0, 0.0);
     CHECK(!j.contains("draft_n"));
 
     t.decode_n = 0;
@@ -2339,10 +2475,8 @@ TEST(timings_count_ttft_and_total_from_the_bodys_arrival) {
     }
     {
         Fixture f;
-        HttpResponse r = f.post("/v1/chat/completions",
-                                R"({"messages":[{"role":"user","content":"hi"}]})");
-        CHECK_EQ(r.status, 200);
-        const json t = json::parse(r.body)["timings"];
+        const json t = chat_json(f, 
+                                R"({"messages":[{"role":"user","content":"hi"}]})")["timings"];
         CHECK(t["ttft_ms"].is_null());
         CHECK(t["total_ms"].is_null());
     }
@@ -2362,6 +2496,64 @@ TEST(a_sink_keeps_its_first_admission_and_sums_its_drafts) {
     s.add_drafts(3, 3);
     CHECK_EQ(s.n_drafted(), (int64_t)7);
     CHECK_EQ(s.n_draft_accepted(), (int64_t)5);
+}
+
+/* Preempted time counts between the first token and the last: a preemption before the first token
+ * is prompt time, and one no token follows (a request cancelled while it waited) is after the
+ * last. What counts is the wait from preemption to re-admission. */
+TEST(a_sink_counts_preempted_time_only_inside_its_decode_window) {
+    Sink s;
+    s.mark_preempted();                           /* before the first token */
+    s.mark_admitted();
+    s.push(1);
+    CHECK_EQ(s.preempted_ns(), (int64_t)0);
+
+    s.mark_preempted();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    s.mark_admitted();
+    CHECK_EQ(s.preempted_ns(), (int64_t)0);       /* no token after it yet */
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    s.push(2);
+    const int64_t p = s.preempted_ns();
+    CHECK(p >= 20000000);
+    CHECK(p < s.t_last_token_ns() - s.t_first_token_ns());   /* the 5 ms after it ran */
+
+    s.mark_preempted();                           /* cancelled while waiting: never counted */
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    s.mark_admitted();
+    s.finish(Finish::Cancelled);
+    CHECK_EQ(s.preempted_ns(), p);
+}
+
+/* prompt_ms times the first prefill, so the prompt counts are the first placement's too: a
+ * recompute after preemption, with its own prefix hit, does not replace them. */
+TEST(a_sink_keeps_the_first_placements_prompt_counts) {
+    Sink s;
+    s.set_prompt_stats(100000, 90000);
+    s.set_prompt_stats(100000, 0);                /* the recompute found nothing cached */
+    CHECK_EQ(s.n_prompt(), 100000);
+    CHECK_EQ(s.n_cached(), 90000);
+}
+
+/* A request aborted before its first token never places its prompt, so set_prompt_stats never
+ * runs: the hit the admission already reported is what its closing log line must print. A
+ * placed prompt keeps its own count even when that is 0, though a recompute after preemption
+ * reports a progress hit. */
+TEST(a_sink_reports_the_admissions_hit_before_the_prompt_places) {
+    Sink s;
+    CHECK_EQ(s.cached_tokens(), 0);
+    s.set_prompt_progress(6144, 34500, 6144);     /* admitted on a 6144-token prefix hit */
+    CHECK_EQ(s.n_cached(), 0);
+    CHECK_EQ(s.cached_tokens(), 6144);
+    s.set_prompt_stats(34500, 6144);              /* placed: the placed count takes over */
+    CHECK_EQ(s.cached_tokens(), 6144);
+    s.set_prompt_progress(34000, 34500, 0);       /* a later recompute's progress does not win */
+    CHECK_EQ(s.cached_tokens(), 6144);
+
+    Sink z;                                       /* placed with a legitimate zero hit */
+    z.set_prompt_stats(34500, 0);
+    z.set_prompt_progress(34000, 34500, 6144);    /* preempted, re-admitted on its tail snapshot */
+    CHECK_EQ(z.cached_tokens(), 0);
 }
 
 /* A request the scheduler refuses gets id 0 and a failed sink, so the HTTP thread waiting on the
@@ -2462,7 +2654,6 @@ TEST(ending_streams_ends_a_stream_the_engine_no_longer_feeds) {
     CHECK(f.sched.saw_cancel());
     CHECK_EQ(f.srv->in_flight(), 0LL);
     f.srv->end_streams(false);
-    f.sched.join_all();
 }
 
 TEST(a_dropped_non_streaming_request_cancels_too) {
@@ -2604,7 +2795,7 @@ TEST(metrics_is_valid_prometheus_text_with_vllm_names) {
     f.sched.m.preemptions = 2;
 
     /* One completed request so the histograms have an observation in them. */
-    CHECK_EQ(f.post("/v1/chat/completions",
+    CHECK_EQ(chat_post(f, 
                     R"({"messages":[{"role":"user","content":"hi"}]})").status, 200);
 
     HttpResponse r = f.get("/metrics");
@@ -2617,57 +2808,59 @@ TEST(metrics_is_valid_prometheus_text_with_vllm_names) {
     }
     CHECK_EQ((int)d.errors.size(), 0);
 
-    /* The names existing dashboards query, with the types they expect. */
-    CHECK_EQ(d.type["vllm:num_requests_running"], std::string("gauge"));
-    CHECK_EQ(d.type["vllm:num_requests_waiting"], std::string("gauge"));
-    CHECK_EQ(d.type["vllm:gpu_cache_usage_perc"], std::string("gauge"));
-    CHECK_EQ(d.type["vllm:prompt_tokens_total"], std::string("counter"));
-    CHECK_EQ(d.type["vllm:generation_tokens_total"], std::string("counter"));
-    CHECK_EQ(d.type["vllm:num_preemptions_total"], std::string("counter"));
-    CHECK_EQ(d.type["vllm:request_success_total"], std::string("counter"));
-    CHECK_EQ(d.type["vllm:time_to_first_token_seconds"], std::string("histogram"));
-    CHECK_EQ(d.type["vllm:time_per_output_token_seconds"], std::string("histogram"));
-    CHECK_EQ(d.type["vllm:e2e_request_latency_seconds"], std::string("histogram"));
-    CHECK_EQ(d.type["vllm:request_prompt_tokens"], std::string("histogram"));
-    CHECK_EQ(d.type["vllm:request_generation_tokens"], std::string("histogram"));
+    /* The names existing dashboards query, with the types they expect; Radiance's own metrics are
+     * under our own prefix, never invented under vllm:. KV streaming names are present even when
+     * no group streams so a dashboard can query them before the feature is turned on. */
+    const struct { const char* name; const char* type; } kTypes[] = {
+        { "vllm:num_requests_running", "gauge" },
+        { "vllm:num_requests_waiting", "gauge" },
+        { "vllm:gpu_cache_usage_perc", "gauge" },
+        { "vllm:prompt_tokens_total", "counter" },
+        { "vllm:generation_tokens_total", "counter" },
+        { "vllm:num_preemptions_total", "counter" },
+        { "vllm:request_success_total", "counter" },
+        { "vllm:time_to_first_token_seconds", "histogram" },
+        { "vllm:time_per_output_token_seconds", "histogram" },
+        { "vllm:e2e_request_latency_seconds", "histogram" },
+        { "vllm:request_prompt_tokens", "histogram" },
+        { "vllm:request_generation_tokens", "histogram" },
+        { "radiance:draft_acceptance_ratio", "gauge" },
+        { "radiance:decode_tokens_per_second", "gauge" },
+        { "radiance:http_admission_rejected_total", "counter" },
+        { "radiance:kv_resident_blocks", "gauge" },
+        { "radiance:kv_stream_misses_total", "counter" },
+        { "radiance:kv_stream_bytes_total", "counter" },
+        { "radiance:draft_reach_declined_steps_total", "counter" },
+        { "radiance:draft_spec_off_sequences", "gauge" },
+        { "radiance:prefix_window_seed_failures_total", "counter" },
+        { "radiance:draft_window_stale_ckpt_total", "counter" },
+    };
+    for (const auto& t : kTypes) CHECK_EQ(d.type[t.name], std::string(t.type));
 
-    /* Radiance's own metrics are under our own prefix, never invented under vllm:. */
-    CHECK_EQ(d.type["radiance:draft_acceptance_ratio"], std::string("gauge"));
-    CHECK_EQ(d.type["radiance:decode_tokens_per_second"], std::string("gauge"));
-    CHECK_EQ(d.type["radiance:http_admission_rejected_total"], std::string("counter"));
-    /* KV streaming (docs/KV-STREAMING.md §4.2), present even when no group streams so a dashboard
-     * can query the names before the feature is turned on. The bytes counter carries `dir`. */
-    CHECK_EQ(d.type["radiance:kv_resident_blocks"], std::string("gauge"));
-    CHECK_EQ(d.type["radiance:kv_stream_misses_total"], std::string("counter"));
-    CHECK_EQ(d.type["radiance:kv_stream_bytes_total"], std::string("counter"));
-
-    /* The scheduler's numbers reached the gauges. */
+    /* The scheduler's numbers reached the gauges (and streaming numbers are zero here). */
     auto find_one = [&](const std::string& prefix) -> double {
         for (auto& kv : d.samples)
             if (kv.first.rfind(prefix, 0) == 0) return kv.second;
         return -12345.0;
     };
-    CHECK_NEAR(find_one("vllm:num_requests_running{"), 3.0, 1e-9);
-    CHECK_NEAR(find_one("vllm:num_requests_waiting{"), 7.0, 1e-9);
-    CHECK_NEAR(find_one("vllm:gpu_cache_usage_perc{"), 0.42, 1e-9);
-    CHECK_NEAR(find_one("radiance:draft_acceptance_ratio{"), 0.61, 1e-9);
-    /* Why a block drafter stayed quiet, one counter a cause. */
-    CHECK_EQ(d.type["radiance:draft_reach_declined_steps_total"], std::string("counter"));
-    CHECK_EQ(d.type["radiance:draft_spec_off_sequences"], std::string("gauge"));
-    CHECK_NEAR(find_one("radiance:draft_reach_declined_steps_total{"), 9.0, 1e-9);
-    CHECK_NEAR(find_one("radiance:draft_gated_steps_total{"), 4.0, 1e-9);
-    CHECK_NEAR(find_one("radiance:draft_acc_gated_steps_total{"), 6.0, 1e-9);
-    CHECK_EQ(d.type["radiance:prefix_window_seed_failures_total"], std::string("counter"));
-    CHECK_EQ(d.type["radiance:draft_window_stale_ckpt_total"], std::string("counter"));
-    CHECK_NEAR(find_one("radiance:prefix_window_seed_failures_total{"), 3.0, 1e-9);
-    CHECK_NEAR(find_one("radiance:draft_window_stale_ckpt_total{"), 5.0, 1e-9);
-    CHECK_NEAR(find_one("radiance:draft_refill_tokens_total{"), 512.0, 1e-9);
-    CHECK_NEAR(find_one("radiance:draft_spec_off_sequences{"), 2.0, 1e-9);
-    CHECK_NEAR(find_one("vllm:generation_tokens_total{"), 5.0, 1e-9);
-    /* This server streams nothing, so every streaming number is zero. */
-    CHECK_NEAR(find_one("radiance:kv_resident_blocks{"), 0.0, 1e-9);
-    CHECK_NEAR(find_one("radiance:kv_stream_misses_total{"), 0.0, 1e-9);
-    CHECK_NEAR(find_one("radiance:kv_stream_bytes_total{"), 0.0, 1e-9);
+    const struct { const char* prefix; double want; } kVals[] = {
+        { "vllm:num_requests_running{", 3.0 },
+        { "vllm:num_requests_waiting{", 7.0 },
+        { "vllm:gpu_cache_usage_perc{", 0.42 },
+        { "radiance:draft_acceptance_ratio{", 0.61 },
+        { "radiance:draft_reach_declined_steps_total{", 9.0 },
+        { "radiance:draft_gated_steps_total{", 4.0 },
+        { "radiance:draft_acc_gated_steps_total{", 6.0 },
+        { "radiance:prefix_window_seed_failures_total{", 3.0 },
+        { "radiance:draft_window_stale_ckpt_total{", 5.0 },
+        { "radiance:draft_refill_tokens_total{", 512.0 },
+        { "radiance:draft_spec_off_sequences{", 2.0 },
+        { "vllm:generation_tokens_total{", 5.0 },
+        { "radiance:kv_resident_blocks{", 0.0 },
+        { "radiance:kv_stream_misses_total{", 0.0 },
+        { "radiance:kv_stream_bytes_total{", 0.0 },
+    };
+    for (const auto& v : kVals) CHECK_NEAR(find_one(v.prefix), v.want, 1e-9);
 
     /* An unmeasured decode floor is absent, not 0, which a scrape would plot as the fastest step
      * ever. This fixture completes no single-stream window, so neither series appears. */
@@ -2905,9 +3098,7 @@ TEST(a_request_handed_on_reads_the_capture_of_the_route_that_matched_it) {
 
 TEST(models_and_health_answer) {
     Fixture f;
-    HttpResponse r = f.get("/v1/models");
-    CHECK_EQ(r.status, 200);
-    json j = json::parse(r.body);
+    json j = get_json(f, "/v1/models");
     CHECK_EQ(j["object"].get<std::string>(), std::string("list"));
     CHECK_EQ(j["data"][0]["id"].get<std::string>(), std::string("test-model"));
 
@@ -3006,9 +3197,7 @@ TEST(an_adapter_in_use_drains_on_unload_and_frees_itself_when_its_last_request_e
         }
 
         /* Unloaded while in use: 202, draining, the one request counted. */
-        HttpResponse u = f.post("/v1/unload_lora_adapter", unload);
-        CHECK_EQ(u.status, 202);
-        const json uj = json::parse(u.body);
+        const json uj = post_json(f, "/v1/unload_lora_adapter", unload, 202);
         CHECK_EQ(uj.value("action", std::string()), std::string("draining"));
         CHECK_EQ(uj.value("lora_name", std::string()), std::string("ad"));
         CHECK_EQ(uj.value("in_flight", 0), 1);
@@ -3018,7 +3207,7 @@ TEST(an_adapter_in_use_drains_on_unload_and_frees_itself_when_its_last_request_e
         CHECK_EQ(json::parse(u2.body).value("in_flight", 0), 1);
 
         /* A new request naming it is told what an unknown model is told, and it is not listed. */
-        HttpResponse n = f.post("/v1/chat/completions", chat_ad);
+        HttpResponse n = chat_post(f, chat_ad);
         CHECK_EQ(n.status, 404);
         CHECK_EQ(json::parse(n.body)["error"].value("message", std::string()),
                  std::string("no such model or adapter: ad (served: test-model)"));
@@ -3116,7 +3305,7 @@ TEST(local_operator_reads_all_three_legs) {
         q.peer = q.raw_peer = peer;
         if (host) q.headers["Host"] = host;
         if (origin) q.headers["Origin"] = origin;
-        return local_operator(q, bind, pinned);
+        return local_operator(q, bind, pinned, false);
     };
     /* The machine dialling itself: loopback socket, loopback Host. */
     CHECK(ask("127.0.0.1:50122", "localhost:8000", nullptr, "0.0.0.0"));
@@ -3135,6 +3324,121 @@ TEST(local_operator_reads_all_three_legs) {
     CHECK(!ask("192.168.1.20:50122", "localhost:8000", nullptr, "0.0.0.0"));
 }
 
+/* The keyless remote switch (a trusted LAN, no key) drops the socket and Host legs for read-only
+ * (GET/HEAD) dashboard and status routes only, keeps the Origin leg on every route, and keeps
+ * mutating methods (POST/PUT/DELETE) restricted to loopback. */
+TEST(local_operator_with_keyless_remote_access_drops_socket_and_host_but_keeps_origin) {
+    const std::vector<std::string> pinned = {};
+    auto ask = [&](const char* peer, const char* host, const char* origin, bool remote_ok,
+                   const char* method = "GET") {
+        HttpRequest q;
+        q.method = method;
+        q.peer = q.raw_peer = peer;
+        if (host) q.headers["Host"] = host;
+        if (origin) q.headers["Origin"] = origin;
+        return local_operator(q, "0.0.0.0", pinned, remote_ok);
+    };
+    /* Off: unchanged. A LAN client is no operator, whatever it sends. */
+    CHECK(!ask("192.168.1.20:50122", "box.lan:8000", nullptr, false));
+    CHECK(!ask("192.168.1.20:50122", "localhost:8000", nullptr, false));
+    CHECK(ask("127.0.0.1:50122", "localhost:8000", nullptr, false));
+    CHECK(!ask("127.0.0.1:50122", "box.lan:8000", nullptr, false));
+    /* On: a LAN client with no Origin (curl, a script) and one whose Origin is its own Host (the
+     * dashboard served by this server) pass on GET/HEAD, under any Host. */
+    CHECK(ask("192.168.1.20:50122", "box.lan:8000", nullptr, true, "GET"));
+    CHECK(ask("192.168.1.20:50122", "box.lan:8000", nullptr, true, "HEAD"));
+    CHECK(ask("192.168.1.20:50122", "192.168.1.5:8000", "http://192.168.1.5:8000", true, "GET"));
+    CHECK(ask("127.0.0.1:50122", "public.example:8000", nullptr, true, "GET"));
+    /* On: mutating methods from remote peers (or through a non-loopback Host) remain refused;
+     * loopback callers on localhost still pass. */
+    CHECK(!ask("192.168.1.20:50122", "box.lan:8000", nullptr, true, "POST"));
+    CHECK(!ask("192.168.1.20:50122", "box.lan:8000", nullptr, true, "DELETE"));
+    CHECK(!ask("192.168.1.20:50122", "box.lan:8000", nullptr, true, "PUT"));
+    CHECK(!ask("127.0.0.1:50122", "public.example:8000", nullptr, true, "POST"));
+    CHECK(ask("127.0.0.1:50122", "localhost:8000", nullptr, true, "POST"));
+    CHECK(ask("127.0.0.1:50122", "localhost:8000", nullptr, true, "DELETE"));
+    /* On: a foreign Origin is still refused, from the LAN and from loopback alike. */
+    CHECK(!ask("192.168.1.20:50122", "box.lan:8000", "http://evil.test", true, "GET"));
+    CHECK(!ask("127.0.0.1:50122", "localhost:8000", "http://evil.test", true, "GET"));
+}
+
+/* The same switch through real routes: read-only dashboard/status routes open to the LAN, while
+ * mutating admin routes stay restricted to loopback even when keyless_remote_access is on. */
+TEST(diagnostics_opens_to_the_lan_only_with_keyless_remote_access) {
+    FakeScheduler sched;
+    FakeTokenizer tok;
+    Deps d;
+    d.sched = &sched;
+    d.tok = &tok;
+    d.save_prefix_cache = [](const std::string&, Deps::PrefixCacheSaveResult*, std::string* err) {
+        if (err) err->clear();
+        return RAD_OK;
+    };
+    ServerOptions o;
+    o.model_id = "test-model";
+    o.max_seqs = 8;
+    o.diagnostics_json = [] { return std::string(R"({"findings":[]})"); };
+    o.lora_load = [](const std::string&, const std::string&, std::string*) { return RAD_OK; };
+    o.lora_unload = [](const std::string&, std::string*, int*) { return RAD_OK; };
+    auto call = [](Server& s, const char* method, const char* path, const char* peer,
+                   const char* host, const char* body = "", const char* origin = nullptr) {
+        HttpRequest q;
+        q.method = method;
+        q.path = path;
+        q.body = body;
+        q.peer = peer;
+        q.raw_peer = peer;
+        q.headers["Host"] = host;
+        if (origin) q.headers["Origin"] = origin;
+        return s.router().dispatch(q).status;
+    };
+    Server off(d, o);
+    CHECK_EQ(call(off, "GET", "/diagnostics", "192.168.1.20:50122", "box.lan:8000"), 403);
+    CHECK_EQ(call(off, "GET", "/diagnostics", "127.0.0.1:50122", "localhost:8000"), 200);
+    o.keyless_remote_access = true;
+    Server on(d, o);
+    CHECK_EQ(call(on, "GET", "/diagnostics", "192.168.1.20:50122", "box.lan:8000"), 200);
+    CHECK_EQ(call(on, "GET", "/diagnostics", "192.168.1.20:50122", "box.lan:8000", "",
+                  "http://box.lan:8000"), 200);
+    CHECK_EQ(call(on, "GET", "/diagnostics", "192.168.1.20:50122", "box.lan:8000", "",
+                  "http://evil.test"), 403);
+    /* Mutating admin routes stay 403 for remote callers even with keyless_remote_access on. */
+    CHECK_EQ(call(on, "POST", "/admin/prefix-cache/save", "192.168.1.20:50122", "box.lan:8000",
+                  "{}"), 403);
+    CHECK_EQ(call(on, "POST", "/admin/max-in-flight", "192.168.1.20:50122", "box.lan:8000",
+                  R"({"max_in_flight":2})"), 403);
+    CHECK_EQ(call(on, "POST", "/reset_prefix_cache", "192.168.1.20:50122", "box.lan:8000"), 403);
+    CHECK_EQ(call(on, "POST", "/admin/control-vector", "192.168.1.20:50122", "box.lan:8000",
+                  R"({"enabled":true})"), 403);
+    CHECK_EQ(call(on, "DELETE", "/sessions/s1", "192.168.1.20:50122", "box.lan:8000"), 403);
+    CHECK_EQ(call(on, "POST", "/v1/load_lora_adapter", "192.168.1.20:50122", "box.lan:8000",
+                  R"({"lora_name":"a","lora_path":"/tmp/a"})"), 403);
+    /* Loopback without an API key still reaches mutating admin routes. */
+    CHECK_EQ(call(on, "POST", "/admin/max-in-flight", "127.0.0.1:50122", "localhost:8000",
+                  R"({"max_in_flight":2})"), 200);
+    CHECK_EQ(call(on, "POST", "/admin/prefix-cache/save", "127.0.0.1:50122", "localhost:8000",
+                  "{}"), 200);
+}
+
+/* The warning names the switch, the bind address and each concrete risk, and is logged at warn
+ * level so it is found in the engine's normal log. */
+TEST(the_keyless_remote_access_warning_names_the_risks_and_the_bind_address) {
+    const Log saved = log_level();
+    log_set_level(Log::Warn);
+    const std::string wide = stderr_of([] { warn_keyless_remote_access("0.0.0.0", 8000); });
+    const std::string one = stderr_of([] { warn_keyless_remote_access("192.168.1.5", 8000); });
+    log_set_level(saved);
+    CHECK(has(wide, "DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey"));
+    CHECK(has(wide, "WITHOUT AUTHENTICATION"));
+    CHECK(has(wide, "port 8000"));
+    CHECK(has(wide, "listens on 0.0.0.0"));
+    CHECK(has(wide, "NEVER face the public internet"));
+    CHECK(has(wide, "kernel, boot parameters, PCI layout, memory limits"));
+    CHECK(has(wide, "restricted to loopback"));
+    CHECK(has(wide, "foreign Origin"));
+    CHECK(has(one, "listens on 192.168.1.5"));
+}
+
 TEST(the_model_entry_and_server_info_report_the_same_capabilities) {
     Fixture f;
     const json info = json::parse(f.get("/server_info").body)["capabilities"];
@@ -3147,13 +3451,14 @@ TEST(the_model_entry_and_server_info_report_the_same_capabilities) {
     CHECK(info.value("tools", false));
     f.tmpl.tools_ok = false;
     CHECK(!json::parse(f.get("/v1/models").body)["data"][0]["capabilities"].value("tools", true));
+    CHECK(!info.value("documents", true));
+    Fixture d(Fixture::Tweak{[](ServerOptions& o, Deps&) { o.docs.enabled = true; }});
+    CHECK(json::parse(d.get("/server_info").body)["capabilities"].value("documents", false));
 }
 
 TEST(embeddings_without_an_embedder_is_501_not_an_empty_200) {
     Fixture f;
-    HttpResponse r = f.post("/v1/embeddings", R"({"input":"hi"})");
-    CHECK_EQ(r.status, 501);
-    CHECK(r.body.find("embedding") != std::string::npos);
+    check_refused(f.post("/v1/embeddings", R"({"input":"hi"})"), "embedding", 501);
 }
 
 /* ================================================================== partial JSON */
@@ -3368,9 +3673,7 @@ TEST(server_info_lists_the_router_rather_than_a_copy_of_it) {
 
 TEST(props_answers_what_a_llama_server_client_reads) {
     Fixture f;
-    HttpResponse r = f.get("/props");
-    CHECK_EQ(r.status, 200);
-    const json p = json::parse(r.body);
+    const json p = get_json(f, "/props");
     CHECK_EQ(p.value("total_slots", (int64_t)0), (int64_t)4);
     /* No media pipeline attached: no image button. */
     CHECK(!p["modalities"].value("vision", true));
@@ -3720,7 +4023,7 @@ TEST(a_429_carries_the_deployments_retry_after) {
 TEST(llama_server_spellings_reach_the_engine) {
     Fixture f;
     auto post = [&](const std::string& extra) {
-        HttpResponse r = f.post("/v1/chat/completions",
+        HttpResponse r = chat_post(f, 
                                 R"({"messages":[{"role":"user","content":"hi"}])" + extra + "}");
         f.sched.join_all();
         return r;
@@ -3766,18 +4069,17 @@ TEST(llama_server_spellings_reach_the_engine) {
  * usage on every chunk, are refused by name rather than answered with only the last. */
 TEST(openrouters_usage_ask_gets_the_final_usage_chunk) {
     Fixture f;
-    HttpResponse r = f.post("/v1/chat/completions",
+    HttpResponse r = chat_post(f, 
                             R"({"messages":[{"role":"user","content":"hi"}],"stream":true,
                                 "usage":{"include":true}})");
     CHECK_EQ(r.status, 200);
     CHECK(has(drain(r), "\"usage\""));
-    HttpResponse bad = f.post("/v1/chat/completions",
+    HttpResponse bad = chat_post(f, 
                               R"({"messages":[{"role":"user","content":"hi"}],"stream":true,
                                   "stream_options":{"continuous_usage_stats":true}})");
     CHECK_EQ(bad.status, 400);
     CHECK_EQ(json::parse(bad.body)["error"]["param"].get<std::string>(),
              std::string("stream_options.continuous_usage_stats"));
-    f.sched.join_all();
 }
 
 /* `samplers`: a stage left out is off, temperature after the cuts sets temp_last, and an order the
@@ -3785,7 +4087,7 @@ TEST(openrouters_usage_ask_gets_the_final_usage_chunk) {
 TEST(the_sampler_order_is_honoured_or_refused) {
     Fixture f;
     auto post = [&](const std::string& extra) {
-        HttpResponse r = f.post("/v1/chat/completions",
+        HttpResponse r = chat_post(f, 
                                 R"({"messages":[{"role":"user","content":"hi"}],"temperature":1.5,)"
                                 R"("top_p":0.5,"top_k":40)" + extra + "}");
         f.sched.join_all();
@@ -3813,7 +4115,7 @@ TEST(the_sampler_order_is_honoured_or_refused) {
 /* OpenRouter's session_id travels to the engine as the conversation's label, and nothing else. */
 TEST(the_session_id_labels_the_request) {
     Fixture f;
-    CHECK_EQ(f.post("/v1/chat/completions",
+    CHECK_EQ(chat_post(f, 
                     R"({"messages":[{"role":"user","content":"hi"}],"session_id":"conv-7"})").status,
              200);
     f.sched.join_all();
@@ -3827,52 +4129,51 @@ TEST(a_trailing_assistant_message_is_continued) {
     Fixture f;
     const std::string msgs =
         R"("messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"The"}])";
-    CHECK_EQ(f.post("/v1/chat/completions", "{" + msgs + "}").status, 200);
+    CHECK_EQ(chat_post(f, "{" + msgs + "}").status, 200);
     CHECK_EQ(f.tmpl.last_opt.continue_final, std::string("auto"));
     CHECK(!f.tmpl.last_opt.add_generation_prompt);
-    CHECK_EQ(f.post("/v1/chat/completions",
+    CHECK_EQ(chat_post(f, 
                     "{" + msgs + R"(,"continue_final_message":"content"})").status, 200);
     CHECK_EQ(f.tmpl.last_opt.continue_final, std::string("content"));
-    CHECK_EQ(f.post("/v1/chat/completions",
+    CHECK_EQ(chat_post(f, 
                     "{" + msgs + R"(,"add_generation_prompt":true})").status, 200);
     CHECK(f.tmpl.last_opt.continue_final.empty());
     CHECK(f.tmpl.last_opt.add_generation_prompt);
-    CHECK_EQ(f.post("/v1/chat/completions",
+    CHECK_EQ(chat_post(f, 
                     "{" + msgs + R"(,"continue_final_message":true,"add_generation_prompt":true})")
                  .status, 400);
-    CHECK_EQ(f.post("/v1/chat/completions",
+    CHECK_EQ(chat_post(f, 
                     R"({"messages":[{"role":"user","content":"hi"}],"continue_final_message":true})")
                  .status, 400);
-    f.sched.join_all();
 }
 
 /* The deprecated functions API, llama-server's json_schema and reasoning_format reach the
  * template as the fields they spell. */
 TEST(older_and_llama_server_chat_spellings_reach_the_template) {
     Fixture f;
-    CHECK_EQ(f.post("/v1/chat/completions",
+    CHECK_EQ(chat_post(f, 
                     R"({"messages":[{"role":"user","content":"hi"}],
                         "functions":[{"name":"f","parameters":{"type":"object"}}]})").status, 200);
     CHECK_EQ(f.tmpl.last_n_tools, 1);
-    CHECK_EQ(f.post("/v1/chat/completions",
+    CHECK_EQ(chat_post(f, 
                     R"({"messages":[{"role":"user","content":"hi"}],"functions":[],"tools":[]})")
                  .status, 400);
-    CHECK_EQ(f.post("/v1/chat/completions",
+    CHECK_EQ(chat_post(f, 
                     R"({"messages":[{"role":"user","content":"hi"}],"reasoning_format":"none"})")
                  .status, 200);
     CHECK_EQ(f.tmpl.last_opt.reasoning_format, std::string("none"));
-    CHECK_EQ(f.post("/v1/chat/completions",
+    CHECK_EQ(chat_post(f, 
                     R"({"messages":[{"role":"user","content":"hi"}],
                         "reasoning_format":"deepseek-legacy"})").status, 400);
     /* The schema reaches the template as JSON text, to be built into the grammar there. */
-    CHECK_EQ(f.post("/v1/chat/completions",
+    CHECK_EQ(chat_post(f, 
                     R"({"messages":[{"role":"user","content":"hi"}],"json_schema":{"type":"object"}})")
                  .status, 200);
     CHECK_EQ(f.tmpl.last_opt.json_schema, std::string(R"({"type":"object"})"));
 
     /* A Responses-flat tool and choice, and text parts under their Responses names, are
      * folded into the Chat spellings rather than refused. */
-    CHECK_EQ(f.post("/v1/chat/completions",
+    CHECK_EQ(chat_post(f, 
                     R"({"messages":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}],
                         "tools":[{"type":"function","name":"f","parameters":{"type":"object"}}],
                         "tool_choice":{"type":"function","name":"f"}})").status, 200);
@@ -3880,7 +4181,6 @@ TEST(older_and_llama_server_chat_spellings_reach_the_template) {
     CHECK_EQ(f.tmpl.last_opt.tool_choice, std::string("required"));
     CHECK_EQ(f.tmpl.last_opt.tool_name, std::string("f"));
     CHECK(has(f.tmpl.last_prompt, "hi"));
-    f.sched.join_all();
 }
 
 /* The routes llama-server answers, answered here too: without /v1, the token count, the rendered
@@ -4029,10 +4329,8 @@ TEST(an_anthropic_request_becomes_the_chat_request_it_means) {
 /* The answer and the errors in Anthropic's shapes, through the server. */
 TEST(the_messages_api_answers_in_anthropics_shapes) {
     Fixture f;
-    HttpResponse r = f.post("/v1/messages",
+    const json m = messages_json(f, 
                             R"({"model":"x","max_tokens":16,"messages":[{"role":"user","content":"hi"}]})");
-    CHECK_EQ(r.status, 200);
-    const json m = json::parse(r.body);
     CHECK_EQ(m.value("type", ""), std::string("message"));
     CHECK(has(m.value("id", ""), "msg_"));
     CHECK_EQ(m["content"][0].value("type", ""), std::string("text"));
@@ -4041,9 +4339,7 @@ TEST(the_messages_api_answers_in_anthropics_shapes) {
     CHECK(m["usage"].contains("input_tokens") && m["usage"].contains("output_tokens"));
     f.sched.join_all();
 
-    HttpResponse bad = f.post("/v1/messages", R"({"model":"x","max_tokens":16})");
-    CHECK_EQ(bad.status, 400);
-    const json e = json::parse(bad.body);
+    const json e = messages_json(f, R"({"model":"x","max_tokens":16})", 400);
     CHECK_EQ(e.value("type", ""), std::string("error"));
     CHECK_EQ(e["error"].value("type", ""), std::string("invalid_request_error"));
 
@@ -4054,7 +4350,7 @@ TEST(the_messages_api_answers_in_anthropics_shapes) {
 
     /* The stream: message_start, a text block opened, filled and stopped, then message_delta and
      * message_stop, and no [DONE]. */
-    HttpResponse s = f.post("/v1/messages", R"({"model":"x","max_tokens":16,"stream":true,
+    HttpResponse s = messages_post(f, R"({"model":"x","max_tokens":16,"stream":true,
                                                "messages":[{"role":"user","content":"hi"}]})");
     CHECK_EQ(s.status, 200);
     const std::string body = drain(s);
@@ -4069,7 +4365,6 @@ TEST(the_messages_api_answers_in_anthropics_shapes) {
     CHECK(std::find(types.begin(), types.end(), "content_block_start") != types.end());
     CHECK(std::find(types.begin(), types.end(), "message_delta") != types.end());
     CHECK(!has(body, "[DONE]"));
-    f.sched.join_all();
 }
 
 static const char* const kMsgTool = R"({"name":"get_weather","description":"d",
@@ -4082,7 +4377,7 @@ static const char* const kMsgTool = R"({"name":"get_weather","description":"d",
 TEST(messages_take_a_request_without_a_max_tokens) {
     Fixture f;
     f.sched.reply = "hi there";
-    const HttpResponse r = f.post("/v1/messages",
+    const HttpResponse r = messages_post(f, 
                                   R"({"model":"test-model",
                                       "messages":[{"role":"user","content":"hi"}]})");
     CHECK_EQ(r.status, 200);
@@ -4092,7 +4387,7 @@ TEST(messages_take_a_request_without_a_max_tokens) {
 
 /* `fields` posted to /v1/messages beside one user turn. */
 static HttpResponse post_messages(Fixture& f, const std::string& fields) {
-    return f.post("/v1/messages", R"({"model":"test-model","max_tokens":32,)" + fields +
+    return messages_post(f, R"({"model":"test-model","max_tokens":32,)" + fields +
                                       R"(,"messages":[{"role":"user","content":"hi"}]})");
 }
 
@@ -4137,6 +4432,20 @@ TEST(messages_carry_the_penalties_and_min_p_to_the_sampler) {
     CHECK_EQ(f.sched.last_sp.penalty_last_n, 256);
     Fixture g;
     CHECK(anthropic_refusal(post_messages(g, R"("presence_penalty":3)"), "presence_penalty"));
+    CHECK(g.sched.submitted.empty());
+}
+
+/* The chat path's scheduling priority, under its name and checks: a client on this format ranks
+ * its requests as one on the chat path does. */
+TEST(messages_carry_the_priority_to_the_scheduler) {
+    Fixture f;
+    f.sched.reply = "fine";
+    const HttpResponse r = post_messages(f, R"("priority":5)");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ((int)f.sched.seen.size(), 1);
+    CHECK_EQ(f.sched.seen[0].priority, 5);
+    Fixture g;
+    CHECK(anthropic_refusal(post_messages(g, R"("priority":"high")"), "priority"));
     CHECK(g.sched.submitted.empty());
 }
 
@@ -4203,7 +4512,7 @@ TEST(messages_pass_the_effort_to_the_template) {
     CHECK(has(f.tmpl.last_prompt, "[reasoning_effort=\"high\"]"));
     f.sched.join_all();
 
-    const HttpResponse r = f.post("/v1/messages", R"({"model":"test-model","max_tokens":32,
+    const HttpResponse r = messages_post(f, R"({"model":"test-model","max_tokens":32,
         "output_config":{"effort":"high"},
         "messages":[{"role":"user","content":"plan"},{"role":"assistant","content":"ok"},
                     {"role":"system","content":[],"output_config":{"effort":"low"}},
@@ -4244,7 +4553,7 @@ TEST(messages_read_every_thinking_type) {
 TEST(messages_lower_a_mid_conversation_system_message_to_user_in_place) {
     Fixture f;
     f.sched.reply = "hi there";
-    const HttpResponse r = f.post("/v1/messages",
+    const HttpResponse r = messages_post(f, 
                                   R"({"model":"test-model","max_tokens":32,
                                       "messages":[{"role":"user","content":"hello"},
                                                   {"role":"system",
@@ -4258,7 +4567,7 @@ TEST(messages_lower_a_mid_conversation_system_message_to_user_in_place) {
 TEST(messages_keep_a_leading_system_message_as_the_system_block) {
     Fixture f;
     f.sched.reply = "hi there";
-    const HttpResponse r = f.post("/v1/messages",
+    const HttpResponse r = messages_post(f, 
                                   R"({"model":"test-model","max_tokens":32,
                                       "messages":[{"role":"system","content":"be brief"},
                                                   {"role":"user","content":"hello"}]})");
@@ -4271,7 +4580,7 @@ TEST(messages_keep_a_leading_system_message_as_the_system_block) {
 TEST(messages_join_the_leading_system_messages_into_the_system_block) {
     Fixture f;
     f.sched.reply = "hi there";
-    const HttpResponse r = f.post("/v1/messages",
+    const HttpResponse r = messages_post(f, 
                                   R"({"model":"test-model","max_tokens":32,
                                       "system":"preamble",
                                       "messages":[{"role":"system","content":"first"},
@@ -4288,7 +4597,7 @@ TEST(messages_join_the_leading_system_messages_into_the_system_block) {
 TEST(messages_clear_a_turn_scoped_system_message) {
     Fixture f;
     f.sched.reply = "hi there";
-    const HttpResponse r = f.post("/v1/messages", R"({"model":"test-model","max_tokens":32,
+    const HttpResponse r = messages_post(f, R"({"model":"test-model","max_tokens":32,
         "messages":[{"role":"user","content":"run it"},
                     {"role":"system","clear_at":"next_user_message","content":"old"},
                     {"role":"assistant","content":"ran"},
@@ -4299,13 +4608,13 @@ TEST(messages_clear_a_turn_scoped_system_message) {
     CHECK_EQ(f.tmpl.last_prompt,
              std::string("<user>run it<assistant>ran<user>again\nnew\nkept<assistant>"));
     f.sched.join_all();
-    const HttpResponse bad = f.post("/v1/messages", R"({"model":"test-model","max_tokens":32,
+    const HttpResponse bad = messages_post(f, R"({"model":"test-model","max_tokens":32,
         "messages":[{"role":"user","content":"hi"},
                     {"role":"system","clear_at":"later","content":"x"}]})");
     CHECK(anthropic_refusal(bad, "messages[].clear_at"));
     /* A tool change carried in a system message would change the tools; it is refused by its
      * block type. */
-    const HttpResponse tool = f.post("/v1/messages", R"({"model":"test-model","max_tokens":32,
+    const HttpResponse tool = messages_post(f, R"({"model":"test-model","max_tokens":32,
         "messages":[{"role":"user","content":"hi"},
                     {"role":"system","content":[{"type":"tool_addition","tool":{}}]}]})");
     CHECK(anthropic_refusal(tool, "messages[].content[].type"));
@@ -4381,7 +4690,7 @@ TEST(a_mid_conversation_system_message_keeps_the_roles_alternating) {
 TEST(messages_hold_the_billing_stamp_in_a_leading_system_message) {
     Fixture f;
     f.sched.reply = "hi there";
-    CHECK_EQ(f.post("/v1/messages", R"({"model":"test-model","max_tokens":32,
+    CHECK_EQ(messages_post(f, R"({"model":"test-model","max_tokens":32,
         "messages":[{"role":"system","content":"x-anthropic-billing-header: cc_version=1; cch=a5145;"},
                     {"role":"user","content":"hi"}]})").status, 200);
     CHECK(has(f.tmpl.last_prompt, "cch=fffff;"));
@@ -4393,11 +4702,9 @@ TEST(messages_hold_the_billing_stamp_in_a_leading_system_message) {
 TEST(messages_render_a_turn_and_report_the_usage_split) {
     Fixture f;
     f.sched.reply = "hi there";
-    const HttpResponse r = f.post("/v1/messages",
+    const auto j = messages_json(f, 
                                   R"({"model":"test-model","max_tokens":32,"system":"be brief",
                                       "messages":[{"role":"user","content":"hello"}]})");
-    CHECK_EQ(r.status, 200);
-    const auto j = json::parse(r.body);
     CHECK(j["id"].get<std::string>().rfind("msg_", 0) == 0);
     CHECK_EQ(j["type"].get<std::string>(), std::string("message"));
     CHECK_EQ(j["role"].get<std::string>(), std::string("assistant"));
@@ -4421,12 +4728,10 @@ TEST(messages_render_a_turn_and_report_the_usage_split) {
 TEST(messages_return_a_tool_call_as_a_tool_use_block) {
     Fixture f;
     f.sched.reply = "TOOL:get_weather:{\"city\":\"Paris\"}";
-    const HttpResponse r = f.post("/v1/messages",
+    const auto j = messages_json(f, 
                                   std::string(R"({"model":"test-model","max_tokens":128,
                                       "tools":[)") + kMsgTool + R"(],
                                       "messages":[{"role":"user","content":"weather in Paris?"}]})");
-    CHECK_EQ(r.status, 200);
-    const auto j = json::parse(r.body);
     CHECK_EQ(j["stop_reason"].get<std::string>(), std::string("tool_use"));
     CHECK_EQ(j["content"].size(), (size_t)1);
     const auto& b = j["content"][0];
@@ -4463,7 +4768,7 @@ TEST(messages_empty_a_tool_use_input_too_deep_to_parse) {
 TEST(messages_turns_a_tool_result_back_into_a_tool_message) {
     Fixture f;
     f.sched.reply = "sunny";
-    const HttpResponse r = f.post("/v1/messages",
+    const auto j = messages_json(f, 
                                   R"({"model":"test-model","max_tokens":32,
                                       "tools":[)" + std::string(kMsgTool) + R"(],
                                       "messages":[
@@ -4475,8 +4780,6 @@ TEST(messages_turns_a_tool_result_back_into_a_tool_message) {
                                           {"role":"user","content":[
                                               {"type":"tool_result","tool_use_id":"toolu_1",
                                                "content":"sunny, 21C"}]}]})");
-    CHECK_EQ(r.status, 200);
-    const auto j = json::parse(r.body);
     CHECK_EQ(j["content"][0]["text"].get<std::string>(), std::string("sunny"));
     /* The tool_result reached the template as a tool message. */
     CHECK_EQ(f.tmpl.last_tool_msgs, 1);
@@ -4487,7 +4790,7 @@ TEST(messages_turns_a_tool_result_back_into_a_tool_message) {
 TEST(messages_drop_a_turn_of_redacted_thinking_only) {
     Fixture f;
     f.sched.reply = "fine";
-    const HttpResponse r = f.post("/v1/messages",
+    const HttpResponse r = messages_post(f, 
                                   R"({"model":"test-model","max_tokens":32,
                                       "messages":[
                                           {"role":"user","content":"hi"},
@@ -4502,12 +4805,10 @@ TEST(messages_drop_a_turn_of_redacted_thinking_only) {
 TEST(messages_report_the_stop_sequence_that_ended_them) {
     Fixture f;
     f.sched.reply = "hello world";
-    const HttpResponse r = f.post("/v1/messages",
+    const auto j = messages_json(f, 
                                   R"({"model":"test-model","max_tokens":32,
                                       "stop_sequences":[" world"],
                                       "messages":[{"role":"user","content":"hi"}]})");
-    CHECK_EQ(r.status, 200);
-    const auto j = json::parse(r.body);
     CHECK_EQ(j["content"][0]["text"].get<std::string>(), std::string("hello"));
     CHECK_EQ(j["stop_reason"].get<std::string>(), std::string("stop_sequence"));
     CHECK_EQ(j["stop_sequence"].get<std::string>(), std::string(" world"));
@@ -4518,7 +4819,7 @@ TEST(messages_carry_the_thinking_budget_to_the_sampler) {
     f.tmpl.think_open = "T";
     f.tmpl.think_close = "t";
     f.sched.reply = "fine";
-    const HttpResponse r = f.post("/v1/messages",
+    const HttpResponse r = messages_post(f, 
                                   R"({"model":"test-model","max_tokens":32,
                                       "thinking":{"type":"enabled","budget_tokens":2048},
                                       "messages":[{"role":"user","content":"hi"}]})");
@@ -4530,7 +4831,7 @@ TEST(messages_carry_the_thinking_budget_to_the_sampler) {
 TEST(messages_disable_thinking_when_asked) {
     Fixture f;
     f.sched.reply = "fine";
-    const HttpResponse r = f.post("/v1/messages",
+    const HttpResponse r = messages_post(f, 
                                   R"({"model":"test-model","max_tokens":32,
                                       "thinking":{"type":"disabled"},
                                       "messages":[{"role":"user","content":"hi"}]})");
@@ -4543,7 +4844,7 @@ TEST(messages_disable_thinking_when_asked) {
 TEST(messages_stream_is_the_anthropic_event_sequence) {
     Fixture f;
     f.sched.reply = "hi there";
-    HttpResponse r = f.post("/v1/messages",
+    HttpResponse r = messages_post(f, 
                                   R"({"model":"test-model","max_tokens":32,"stream":true,
                                       "messages":[{"role":"user","content":"hello"}]})");
     CHECK_EQ(r.status, 200);
@@ -4606,14 +4907,12 @@ TEST(messages_stream_is_the_anthropic_event_sequence) {
 TEST(messages_stream_a_tool_call_as_blocks) {
     Fixture f;
     f.sched.reply = "TOOL:get_weather:{\"city\":\"Paris\"}";
-    HttpResponse r = f.post("/v1/messages",
+    HttpResponse r = messages_post(f, 
                                   std::string(R"({"model":"test-model","max_tokens":128,"stream":true,
                                       "tools":[)") + kMsgTool + R"(],
                                       "messages":[{"role":"user","content":"weather in Paris?"}]})");
     CHECK_EQ(r.status, 200);
-    int bad = 0;
-    const std::vector<AnthEvent> evs = anth_events(drain(r), &bad);
-    CHECK_EQ(bad, 0);
+    const std::vector<AnthEvent> evs = drain_anth(r);
     REQUIRE(evs.size() >= 5);
     CHECK_EQ(evs[1].name, std::string("content_block_start"));
     {
@@ -4649,14 +4948,12 @@ TEST(messages_stream_a_thinking_reply_as_blocks) {
     f.tmpl.think_open = "T";
     f.tmpl.think_close = "t";
     f.sched.reply = "think think\nanswer";
-    HttpResponse r = f.post("/v1/messages",
+    HttpResponse r = messages_post(f, 
                                   R"({"model":"test-model","max_tokens":32,"stream":true,
                                       "thinking":{"type":"enabled","budget_tokens":2048},
                                       "messages":[{"role":"user","content":"hi"}]})");
     CHECK_EQ(r.status, 200);
-    int bad = 0;
-    const std::vector<AnthEvent> evs = anth_events(drain(r), &bad);
-    CHECK_EQ(bad, 0);
+    const std::vector<AnthEvent> evs = drain_anth(r);
 
     /* Thinking, then text: the text block is index 1, as indices run over the whole message. */
     REQUIRE(evs.size() >= 7);
@@ -4718,8 +5015,7 @@ TEST(a_responses_request_becomes_the_chat_request_it_means) {
         "model":"m","instructions":"Be terse.","max_output_tokens":7,
         "reasoning":{"effort":"low"},"top_k":5,
         "text":{"format":{"type":"json_schema","name":"a","schema":{"type":"object"}}},
-        "tools":[{"type":"function","name":"get","parameters":{"type":"object"}},
-                 {"type":"web_search"}],
+        "tools":[{"type":"function","name":"get","parameters":{"type":"object"}}],
         "input":[
           {"role":"user","content":"weather?"},
           {"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"think"}]},
@@ -4732,7 +5028,7 @@ TEST(a_responses_request_becomes_the_chat_request_it_means) {
     CHECK_EQ(c["messages"][2].value("reasoning_content", ""), std::string("think"));
     CHECK_EQ(c["messages"][2]["tool_calls"][0].value("id", ""), std::string("c1"));
     CHECK_EQ(c["messages"][3].value("role", ""), std::string("tool"));
-    CHECK_EQ(c["tools"].size(), (size_t)1);                       /* web_search left out */
+    CHECK_EQ(c["tools"].size(), (size_t)1);
     CHECK_EQ(c.value("max_tokens", 0), 7);
     CHECK_EQ(c.value("reasoning_effort", ""), std::string("low"));
     CHECK_EQ(c.value("top_k", 0), 5);                             /* passed through */
@@ -4751,6 +5047,47 @@ TEST(a_responses_request_becomes_the_chat_request_it_means) {
 
     CHECK(responses_to_chat(R"({"input":"x","previous_response_id":"resp_1"})", lim, &chat,
                             &echo, &e) < 0);
+
+    /* Unsupported tool types (tool_search, web_search, non-function inside a namespace) are
+     * refused with 400 rather than silently dropped. */
+    CHECK_EQ(responses_to_chat(R"({"input":"x","tools":[{"type":"tool_search"}]})",
+                               lim, &chat, &echo, &e), RAD_E_UNSUPPORTED);
+    CHECK_EQ(e.status, 400);
+    CHECK_EQ(e.param, std::string("tools"));
+    CHECK(has(e.message, "tool_search"));
+
+    CHECK_EQ(responses_to_chat(R"({"input":"x","tools":[{"type":"web_search"}]})",
+                               lim, &chat, &echo, &e), RAD_E_UNSUPPORTED);
+    CHECK_EQ(e.status, 400);
+
+    CHECK_EQ(responses_to_chat(
+                 R"({"input":"x","tools":[{"type":"namespace","name":"crm","tools":[{"type":"custom","name":"raw"}]}]})",
+                 lim, &chat, &echo, &e), RAD_E_UNSUPPORTED);
+    CHECK_EQ(e.status, 400);
+
+    /* Malformed historical function_call arguments wrap into valid JSON so replay continues. */
+    CHECK_OK(responses_to_chat(R"({
+        "model":"m",
+        "input":[
+          {"role":"user","content":"Call probe with 42."},
+          {"type":"function_call","call_id":"c_bad","name":"probe","arguments":"{\"value\":42"},
+          {"type":"function_call_output","call_id":"c_bad","output":"Invalid JSON; retry."}]})",
+        lim, &chat, &echo, &e));
+    {
+        const json c_bad = json::parse(chat);
+        const std::string a = c_bad["messages"][1]["tool_calls"][0]["function"]["arguments"];
+        const json parsed = json::parse(a);
+        CHECK_EQ(parsed.value("_raw", ""), std::string("{\"value\":42"));
+    }
+    CHECK_EQ(e.param, std::string("tools[].tools"));
+
+    Fixture f;
+    const HttpResponse r = f.post("/v1/responses",
+                                  R"({"model":"m","input":"x","tools":[{"type":"tool_search"}]})");
+    CHECK_EQ(r.status, 400);
+    const json err = json::parse(r.body)["error"];
+    CHECK_EQ(str_at(err, "param"), std::string("tools"));
+    CHECK(has(str_at(err, "message"), "tool_search"));
 }
 
 /* A namespace groups function tools (Codex sends every MCP server's tools that way). They reach
@@ -4764,15 +5101,14 @@ TEST(a_namespaces_tools_are_offered_flat_and_answered_apart) {
     CHECK_OK(responses_to_chat(R"({
         "tools":[{"type":"function","name":"plain","parameters":{"type":"object"}},
                  {"type":"namespace","name":"crm","description":"d","tools":[
-                    {"type":"function","name":"find","parameters":{"type":"object"}},
-                    {"type":"custom","name":"raw"}]}],
+                    {"type":"function","name":"find","parameters":{"type":"object"}}]}],
         "tool_choice":{"type":"function","namespace":"crm","name":"find"},
         "input":[{"role":"user","content":"x"},
                  {"type":"function_call","call_id":"c1","namespace":"crm","name":"find","arguments":"{}"},
                  {"type":"function_call_output","call_id":"c1","output":"y"}]})",
         lim, &chat, &echo, &e, &ns));
     const json c = json::parse(chat);
-    CHECK_EQ(c["tools"].size(), (size_t)2);                       /* the custom tool left out */
+    CHECK_EQ(c["tools"].size(), (size_t)2);
     CHECK_EQ(c["tools"][1]["function"].value("name", ""), std::string("crm__find"));
     CHECK_EQ(c["messages"][1]["tool_calls"][0]["function"].value("name", ""), std::string("crm__find"));
     CHECK_EQ(c["tool_choice"]["function"].value("name", ""), std::string("crm__find"));
@@ -4789,9 +5125,7 @@ TEST(a_namespaces_tools_are_offered_flat_and_answered_apart) {
     f.sched.reply = R"(TOOL:crm__find:{"q":"P"})";
     const std::string tools = R"("tools":[{"type":"namespace","name":"crm","tools":[)"
                               R"({"type":"function","name":"find","parameters":{"type":"object"}}]}],)";
-    HttpResponse r = f.post("/v1/responses", "{" + tools + R"("input":"find P"})");
-    CHECK_EQ(r.status, 200);
-    const json o = json::parse(r.body);
+    const json o = post_json(f, "/v1/responses", "{" + tools + R"("input":"find P"})");
     CHECK_EQ(o["output"][0].value("type", ""), std::string("function_call"));
     CHECK_EQ(o["output"][0].value("namespace", ""), std::string("crm"));
     CHECK_EQ(o["output"][0].value("name", ""), std::string("find"));
@@ -4800,14 +5134,11 @@ TEST(a_namespaces_tools_are_offered_flat_and_answered_apart) {
     const std::string body = drain(st);
     CHECK(has(body, R"("namespace":"crm")"));
     CHECK(!has(body, "crm__find"));
-    f.sched.join_all();
 }
 
 TEST(the_responses_api_answers_with_a_response_object_and_its_events) {
     Fixture f;
-    HttpResponse r = f.post("/v1/responses", R"({"model":"m","input":"hi"})");
-    CHECK_EQ(r.status, 200);
-    const json o = json::parse(r.body);
+    const json o = post_json(f, "/v1/responses", R"({"model":"m","input":"hi"})");
     CHECK_EQ(o.value("object", ""), std::string("response"));
     CHECK(has(o.value("id", ""), "resp_"));
     CHECK_EQ(o.value("status", ""), std::string("completed"));
@@ -4839,7 +5170,6 @@ TEST(the_responses_api_answers_with_a_response_object_and_its_events) {
     CHECK(!types.empty() && types.back() == "response.completed");
     CHECK(std::find(types.begin(), types.end(), "response.output_text.delta") != types.end());
     CHECK(!has(body, "[DONE]"));
-    f.sched.join_all();
 }
 
 /* ================================================================== llama-server's native shape */
@@ -4849,9 +5179,7 @@ TEST(the_responses_api_answers_with_a_response_object_and_its_events) {
  * strings and ids is one prompt. */
 TEST(the_native_completion_answers_in_llama_servers_shape) {
     Fixture f;
-    HttpResponse r = f.post("/completion", R"({"prompt":["a",98],"n_predict":10,"return_tokens":true})");
-    CHECK_EQ(r.status, 200);
-    const json o = json::parse(r.body);
+    const json o = post_json(f, "/completion", R"({"prompt":["a",98],"n_predict":10,"return_tokens":true})");
     CHECK_EQ(o.value("content", ""), std::string("hello"));
     CHECK(o.value("stop", false));
     CHECK_EQ(o.value("stop_type", ""), std::string("eos"));
@@ -4882,7 +5210,7 @@ TEST(the_openai_endpoints_return_the_generated_ids_when_asked) {
     CHECK_EQ(o["usage"]["completion_tokens"].get<int64_t>(), (int64_t)5);
     f.sched.join_all();
 
-    r = f.post("/v1/chat/completions",
+    r = chat_post(f, 
                R"({"messages":[{"role":"user","content":"hi"}],"return_token_ids":true})");
     CHECK_EQ(r.status, 200);
     o = json::parse(r.body);
@@ -4950,7 +5278,7 @@ TEST(the_sink_carries_a_tokens_alternatives) {
 TEST(chat_logprobs_come_back_per_token_with_their_alternatives) {
     Fixture f(true, 0, "", true);
     f.sched.reply = "abc";
-    HttpResponse r = f.post("/v1/chat/completions",
+    HttpResponse r = chat_post(f, 
                             R"({"messages":[{"role":"user","content":"hi"}],
                                 "logprobs":true,"top_logprobs":2})");
     CHECK_EQ(r.status, 200);
@@ -4967,7 +5295,7 @@ TEST(chat_logprobs_come_back_per_token_with_their_alternatives) {
     f.sched.join_all();
 
     /* `logprobs` alone gives the token's own and no alternatives, OpenAI's default of 0. */
-    HttpResponse z = f.post("/v1/chat/completions",
+    HttpResponse z = chat_post(f, 
                             R"({"messages":[{"role":"user","content":"hi"}],"logprobs":true})");
     CHECK_EQ(f.sched.last_sp.n_probs, 0);
     const json zc = json::parse(z.body)["choices"][0]["logprobs"]["content"];
@@ -4976,7 +5304,7 @@ TEST(chat_logprobs_come_back_per_token_with_their_alternatives) {
     f.sched.join_all();
 
     /* Streamed: each token's entry rides a chunk, and together they are the reply's. */
-    HttpResponse s = f.post("/v1/chat/completions",
+    HttpResponse s = chat_post(f, 
                             R"({"messages":[{"role":"user","content":"hi"}],"stream":true,
                                 "logprobs":true,"top_logprobs":1})");
     const std::string body = drain(s);
@@ -4989,15 +5317,14 @@ TEST(chat_logprobs_come_back_per_token_with_their_alternatives) {
             n += ch["logprobs"]["content"].size();
     }
     CHECK_EQ(n, (size_t)3);
-    f.sched.join_all();
 }
 
 TEST(logprobs_are_refused_out_of_range_and_with_echo) {
     Fixture f(true, 0, "", true);
-    CHECK_EQ(f.post("/v1/chat/completions",
+    CHECK_EQ(chat_post(f, 
                     R"({"messages":[{"role":"user","content":"hi"}],"logprobs":true,
                         "top_logprobs":21})").status, 400);
-    CHECK_EQ(f.post("/v1/chat/completions",
+    CHECK_EQ(chat_post(f, 
                     R"({"messages":[{"role":"user","content":"hi"}],"top_logprobs":2})").status,
              400);
     CHECK_EQ(f.post("/v1/completions", R"({"prompt":"hi","logprobs":2,"echo":true})").status,
@@ -5019,7 +5346,6 @@ TEST(completion_logprobs_have_the_legacy_shape) {
     CHECK_EQ(lp["top_logprobs"][0]["x"].get<float>(), -1.0f);
     CHECK_EQ(lp["text_offset"][2].get<int>(), 2);
     CHECK_EQ(lp["content"].size(), (size_t)3);
-    f.sched.join_all();
 }
 
 /* A stop string's own tokens never went out, so their logprobs do not either. */
@@ -5030,7 +5356,6 @@ TEST(logprobs_end_where_the_stop_string_cut_the_reply) {
     const json o = json::parse(r.body)["choices"][0];
     CHECK_EQ(o["text"].get<std::string>(), std::string("ab"));
     CHECK_EQ(o["logprobs"]["tokens"].size(), (size_t)2);
-    f.sched.join_all();
 }
 
 /* llama-server's native n_probs: completion_probabilities on the answer, and on each streamed
@@ -5038,9 +5363,7 @@ TEST(logprobs_end_where_the_stop_string_cut_the_reply) {
 TEST(native_n_probs_return_completion_probabilities) {
     Fixture f(true, 0, "", true);
     f.sched.reply = "ab";
-    HttpResponse r = f.post("/completion", R"({"prompt":"hi","n_probs":3})");
-    CHECK_EQ(r.status, 200);
-    const json o = json::parse(r.body);
+    const json o = post_json(f, "/completion", R"({"prompt":"hi","n_probs":3})");
     CHECK_EQ(o["completion_probabilities"].size(), (size_t)2);
     CHECK_EQ(o["completion_probabilities"][0]["top_logprobs"].size(), (size_t)3);
     CHECK_EQ(o["completion_probabilities"][0]["id"].get<int>(), (int)'a');
@@ -5050,7 +5373,6 @@ TEST(native_n_probs_return_completion_probabilities) {
     HttpResponse s = f.post("/completion", R"({"prompt":"hi","n_probs":1,"stream":true})");
     const std::string body = drain(s);
     CHECK(has(body, "\"completion_probabilities\":[{"));
-    f.sched.join_all();
 }
 
 /* A model with no fill-in-the-middle tokens (the fixture's) cannot infill, and says so. */
@@ -5129,7 +5451,7 @@ TEST(a_failed_stream_ends_in_its_apis_own_failure) {
     f.sched.fail_status = RAD_E_UNSUPPORTED;
     f.sched.fail_why = "boom";
 
-    HttpResponse a = f.post("/v1/messages", R"({"model":"x","max_tokens":16,"stream":true,
+    HttpResponse a = messages_post(f, R"({"model":"x","max_tokens":16,"stream":true,
                                                "messages":[{"role":"user","content":"hi"}]})");
     const std::string ab = drain(a);
     CHECK(has(ab, "event: error\ndata: {\"type\":\"error\""));
@@ -5146,12 +5468,22 @@ TEST(a_failed_stream_ends_in_its_apis_own_failure) {
     CHECK(!has(rb, "response.completed"));
     f.sched.join_all();
 
-    HttpResponse c = f.post("/v1/chat/completions", R"({"stream":true,
+    HttpResponse c = chat_post(f, R"({"stream":true,
                                                        "messages":[{"role":"user","content":"hi"}]})");
     const std::string cb = drain(c);
     CHECK(has(cb, "\"finish_reason\":\"error\""));
     CHECK(has(cb, "boom"));
-    f.sched.join_all();
+
+    /* When failure happens before any token is emitted (e.g. prefill eviction), /v1/chat/completions
+     * sends only the SSE error event without a synthetic role or finish_reason:"error" chunk. */
+    f.sched.reply.clear();
+    HttpResponse c0 = chat_post(f, R"({"stream":true,
+                                      "messages":[{"role":"user","content":"hi"}]})");
+    const std::string c0b = drain(c0);
+    CHECK(has(c0b, "\"error\":{"));
+    CHECK(has(c0b, "boom"));
+    CHECK(!has(c0b, "\"role\":\"assistant\""));
+    CHECK(!has(c0b, "\"finish_reason\":\"error\""));
 }
 
 /* ================================================================== the functions API */
@@ -5163,7 +5495,7 @@ TEST(the_functions_api_answers_and_continues_in_its_own_shape) {
     Fixture f;
     f.sched.reply = R"(TOOL:get:{"c":"P"})";
     const std::string fns = R"("functions":[{"name":"get","parameters":{"type":"object"}}],)";
-    HttpResponse r = f.post("/v1/chat/completions",
+    HttpResponse r = chat_post(f, 
                             "{" + fns + R"("messages":[{"role":"user","content":"weather?"}]})");
     CHECK_EQ(r.status, 200);
     CHECK(!f.tmpl.last_opt.parallel_tool_calls);
@@ -5175,7 +5507,7 @@ TEST(the_functions_api_answers_and_continues_in_its_own_shape) {
     CHECK(!c["message"].contains("tool_calls"));
     f.sched.join_all();
 
-    HttpResponse s = f.post("/v1/chat/completions",
+    HttpResponse s = chat_post(f, 
                             "{" + fns + R"("stream":true,"messages":[{"role":"user","content":"w"}]})");
     const std::string body = drain(s);
     CHECK(has(body, R"("delta":{"function_call":{"name":"get","arguments":""}})"));
@@ -5184,14 +5516,13 @@ TEST(the_functions_api_answers_and_continues_in_its_own_shape) {
     f.sched.join_all();
 
     f.sched.reply = "sunny";
-    HttpResponse t = f.post("/v1/chat/completions", "{" + fns + R"("messages":[
+    HttpResponse t = chat_post(f, "{" + fns + R"("messages":[
         {"role":"user","content":"weather?"},
         {"role":"assistant","content":null,"function_call":{"name":"get","arguments":"{\"c\":\"P\"}"}},
         {"role":"function","name":"get","content":"sun"}]})");
     CHECK_EQ(t.status, 200);
     CHECK_EQ(json::parse(t.body)["choices"][0]["message"]["content"].get<std::string>(),
              std::string("sunny"));
-    f.sched.join_all();
 }
 
 /* ================================================================== odds and ends */
@@ -5210,7 +5541,6 @@ TEST(the_responses_api_refuses_what_a_response_cannot_carry) {
     const std::string body = drain(ok);
     CHECK(!has(body, "chat.completion.chunk"));
     CHECK(has(body, "response.completed"));
-    f.sched.join_all();
 }
 
 /* text_offset is where each token's text starts in the reply, streamed or not, even where a token
@@ -5235,7 +5565,6 @@ TEST(text_offset_is_the_same_streamed_and_not_past_a_split_character) {
     }
     CHECK_EQ(bad, 0);
     CHECK(got == want);
-    f.sched.join_all();
 }
 
 /* A piece that is not whole UTF-8 goes as its bytes, 0 to 255, as llama-server sends it. */
@@ -5253,7 +5582,7 @@ TEST(tokenize_pieces_carry_bytes_unsigned) {
 TEST(a_long_session_label_is_cut_on_a_character) {
     Fixture f;
     const std::string id = std::string(127, 'a') + "\xC3\xA9";
-    CHECK_EQ(f.post("/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],
+    CHECK_EQ(chat_post(f, R"({"messages":[{"role":"user","content":"hi"}],
                                                "session_id":")" + id + "\"}").status, 200);
     f.sched.join_all();
     std::lock_guard<std::mutex> lk(f.sched.mu);
@@ -5263,11 +5592,10 @@ TEST(a_long_session_label_is_cut_on_a_character) {
 /* Anthropic's reply names the model the request asked for, as Anthropic's does. */
 TEST(the_messages_api_names_the_requested_model) {
     Fixture f;
-    HttpResponse r = f.post("/v1/messages", R"({"model":"claude-x","max_tokens":4,
+    HttpResponse r = messages_post(f, R"({"model":"claude-x","max_tokens":4,
                                                "messages":[{"role":"user","content":"hi"}]})");
     CHECK_EQ(r.status, 200);
     CHECK_EQ(json::parse(r.body).value("model", ""), std::string("claude-x"));
-    f.sched.join_all();
 }
 
 /* ================================================================== the request-key policy */
@@ -5309,7 +5637,7 @@ TEST(the_control_vector_variant_runs_with_the_vector_and_is_listed) {
         d.control_vector.available   = [] { return true; };
         d.control_vector.get_default = [] { return false; };
     } });
-    HttpResponse r = f.post("/v1/chat/completions",
+    HttpResponse r = chat_post(f, 
                             R"({"model":"uncensored","messages":[{"role":"user","content":"hi"}],
                                 "max_tokens":4})");
     if (r.streaming()) drain(r);
@@ -5318,7 +5646,7 @@ TEST(the_control_vector_variant_runs_with_the_vector_and_is_listed) {
     CHECK(f.sched.last_sp.use_control_vector);
 
     /* The model's own name runs the default, off here. */
-    HttpResponse r2 = f.post("/v1/chat/completions",
+    HttpResponse r2 = chat_post(f, 
                              R"({"model":"test-model","messages":[{"role":"user","content":"hi"}],
                                  "max_tokens":4})");
     if (r2.streaming()) drain(r2);
@@ -5327,14 +5655,14 @@ TEST(the_control_vector_variant_runs_with_the_vector_and_is_listed) {
     CHECK(!f.sched.last_sp.use_control_vector);
 
     /* The variant's name with an explicit true is the same request; with false it asks for both. */
-    HttpResponse r3 = f.post("/v1/chat/completions",
+    HttpResponse r3 = chat_post(f, 
                              R"({"model":"uncensored","messages":[{"role":"user","content":"hi"}],
                                  "max_tokens":4,"control_vector":true})");
     if (r3.streaming()) drain(r3);
     f.sched.join_all();
     CHECK_EQ(r3.status, 200);
     CHECK(f.sched.last_sp.use_control_vector);
-    HttpResponse r4 = f.post("/v1/chat/completions",
+    HttpResponse r4 = chat_post(f, 
                              R"({"model":"uncensored","messages":[{"role":"user","content":"hi"}],
                                  "max_tokens":4,"control_vector":false})");
     if (r4.streaming()) drain(r4);
@@ -5376,7 +5704,7 @@ TEST(the_control_vector_variant_is_not_an_adapter) {
         d.control_vector.available   = [] { return true; };
         d.control_vector.get_default = [] { return false; };
     } });
-    HttpResponse r = f.post("/v1/chat/completions",
+    HttpResponse r = chat_post(f, 
                             R"({"model":"uncensored","messages":[{"role":"user","content":"hi"}],
                                 "max_tokens":4})");
     if (r.streaming()) drain(r);
@@ -5386,7 +5714,7 @@ TEST(the_control_vector_variant_is_not_an_adapter) {
     CHECK(f.sched.last_sp.use_control_vector);
 
     /* Any other name still goes to the adapters, which do not know it. */
-    HttpResponse r2 = f.post("/v1/chat/completions",
+    HttpResponse r2 = chat_post(f, 
                              R"({"model":"other","messages":[{"role":"user","content":"hi"}],
                                  "max_tokens":4})");
     if (r2.streaming()) drain(r2);
@@ -5394,10 +5722,8 @@ TEST(the_control_vector_variant_is_not_an_adapter) {
     CHECK_EQ(r2.status, 404);
     CHECK_EQ(lookups, 1);
 
-    const HttpResponse l = f.post("/v1/load_lora_adapter",
-                                  R"({"lora_name":"uncensored","lora_path":"/adapters/u"})");
-    CHECK_EQ(l.status, 400);
-    CHECK(l.body.find("control-vector variant") != std::string::npos);
+    check_refused(f.post("/v1/load_lora_adapter",
+                                  R"({"lora_name":"uncensored","lora_path":"/adapters/u"})"), "control-vector variant");
 }
 
 /* The control vector: absent, the deployment's default applies; an explicit `true` on a
@@ -5407,20 +5733,20 @@ TEST(the_control_vector_field_overrides_the_default_or_is_refused) {
     const json body = json::parse(R"({"messages":[{"role":"user","content":"hi"}],
                                        "max_tokens":4,
                                        "control_vector":true})");
+    auto send_chat = [](Fixture& f, const std::string& b) {
+        HttpResponse r = chat_post(f, b);
+        if (r.streaming()) drain(r);
+        f.sched.join_all();
+        return r;
+    };
     {
         /* No vector loaded: refused, naming the field. */
         Fixture f;
-        HttpResponse r = f.post("/v1/chat/completions", body.dump());
-        if (r.streaming()) drain(r);
-        f.sched.join_all();
-        CHECK_EQ(r.status, 400);
-        CHECK(r.body.find("control_vector") != std::string::npos);
+        check_refused(send_chat(f, body.dump()), "control_vector");
         /* The route itself is present and answers 404 on both methods: that is what the page tests
          * for before it hides the panel, and what distinguishes "no vector here" from "not signed
          * in". */
-        const HttpResponse g0 = f.get("/admin/control-vector");
-        CHECK_EQ(g0.status, 404);
-        CHECK(g0.body.find("not_found_error") != std::string::npos);
+        check_refused(f.get("/admin/control-vector"), "not_found_error", 404);
         CHECK_EQ(f.post("/admin/control-vector", R"({"enabled":true})").status, 404);
     }
     {
@@ -5435,105 +5761,56 @@ TEST(the_control_vector_field_overrides_the_default_or_is_refused) {
                        (def ? "true" : "false") + "}";
             };
         } });
-        HttpResponse r = f.post("/v1/chat/completions", body.dump());
-        if (r.streaming()) drain(r);
-        f.sched.join_all();
-        CHECK_EQ(r.status, 200);
-        CHECK(f.sched.last_sp.use_control_vector);
-
-        /* The same request naming nothing runs the default, which the admin route flips. */
-        def = true;
-        HttpResponse r2 = f.post("/v1/chat/completions",
-                                 R"({"messages":[{"role":"user","content":"hi"}],
-                                     "max_tokens":4})");
-        if (r2.streaming()) drain(r2);
-        f.sched.join_all();
-        CHECK_EQ(r2.status, 200);
-        CHECK(f.sched.last_sp.use_control_vector);
-
-        /* An explicit false wins over the default (on, here). */
-        HttpResponse r3 = f.post("/v1/chat/completions",
-                                 R"({"messages":[{"role":"user","content":"hi"}],
-                                     "max_tokens":4,
-                                     "control_vector":false})");
-        if (r3.streaming()) drain(r3);
-        f.sched.join_all();
-        CHECK_EQ(r3.status, 200);
-        CHECK(!f.sched.last_sp.use_control_vector);
-
-        /* A JSON null is "not sent", not "false": the deployment's default (on, here) applies. */
-        HttpResponse r4 = f.post("/v1/chat/completions",
-                                 R"({"messages":[{"role":"user","content":"hi"}],
-                                     "max_tokens":4,
-                                     "control_vector":null})");
-        if (r4.streaming()) drain(r4);
-        f.sched.join_all();
-        CHECK_EQ(r4.status, 200);
-        CHECK(f.sched.last_sp.use_control_vector);
+        const struct { bool def_val; const char* req; bool want; } kCases[] = {
+            { false, R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"control_vector":true})",  true  },
+            { true,  R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4})",                        true  },
+            { true,  R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"control_vector":false})", false },
+            { true,  R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"control_vector":null})",  true  },
+        };
+        for (const auto& c : kCases) {
+            def = c.def_val;
+            CHECK_EQ(send_chat(f, c.req).status, 200);
+            CHECK_EQ(f.sched.last_sp.use_control_vector, c.want);
+        }
 
         const HttpResponse g = f.get("/admin/control-vector");
         CHECK_EQ(g.status, 200);
         CHECK(g.body.find("\"default\":true") != std::string::npos);
-        const HttpResponse p = f.post("/admin/control-vector", R"({"enabled":false})");
-        CHECK_EQ(p.status, 200);
+        CHECK_EQ(f.post("/admin/control-vector", R"({"enabled":false})").status, 200);
         CHECK(!def);
-        /* Refuses a body that names no boolean rather than guessing. */
+        /* Refuses a body that names no boolean, or deeply nested brackets. */
         CHECK_EQ(f.post("/admin/control-vector", R"({"enabled":"yes"})").status, 400);
-        /* And a body that is brackets alone: valid JSON, nested deeper than any stack wants to
-         * tear down, parsed bounded and refused. */
         CHECK_EQ(f.post("/admin/control-vector",
                         std::string(20000, '[') + std::string(20000, ']')).status, 400);
+
         /* Without --api-key the vector is read and changed by the machine itself, and its Host
          * must still name it: under DNS rebinding the victim's browser IS the loopback peer and
          * its Origin matches its Host — only the dialled name tells the two apart. */
-        HttpRequest q;
-        q.method = "POST";
-        q.path = "/admin/control-vector";
-        q.body = R"({"enabled":true})";
-        q.peer = "192.168.1.20:50122";
-        q.raw_peer = q.peer;
-        q.headers["Host"] = "127.0.0.1:8080";
-        CHECK_EQ(f.srv->router().dispatch(q).status, 403);
+        auto dispatch_admin = [&](const char* method, const char* req_body, const char* peer,
+                                  const char* host, const char* origin) {
+            HttpRequest q;
+            if (method) q.method = method;
+            q.path = "/admin/control-vector";
+            if (req_body) q.body = req_body;
+            if (peer) { q.peer = peer; q.raw_peer = q.peer; }
+            if (host) q.headers["Host"] = host;
+            if (origin) q.headers["Origin"] = origin;
+            return f.srv->router().dispatch(q).status;
+        };
+        CHECK_EQ(dispatch_admin("POST", R"({"enabled":true})",  "192.168.1.20:50122", "127.0.0.1:8080", nullptr), 403);
         CHECK(!def);
-        q.peer = "127.0.0.1:50122";
-        q.raw_peer = q.peer;
-        q.headers["Host"] = "localhost:8000";
-        CHECK_EQ(f.srv->router().dispatch(q).status, 200);
+        CHECK_EQ(dispatch_admin("POST", R"({"enabled":true})",  "127.0.0.1:50122",    "localhost:8000", nullptr), 200);
         CHECK(def);
-        /* The rebinding page: loopback peer, Origin and Host both the attacker's domain, the
-         * pair no `Origin != Host` check can see. */
-        q.body = R"({"enabled":false})";
-        q.headers["Host"] = "evil.test:8000";
-        q.headers["Origin"] = "http://evil.test:8000";
-        CHECK_EQ(f.srv->router().dispatch(q).status, 403);
+        /* Rebinding page and cross-origin browser page vs same-origin browser traffic. */
+        CHECK_EQ(dispatch_admin("POST", R"({"enabled":false})", "127.0.0.1:50122", "evil.test:8000", "http://evil.test:8000"), 403);
         CHECK(def);
-        /* A browser page on another origin is not a loopback client, even though its own
-         * browser makes the request arrive loopback: defeating the guard that way is exactly
-         * what the drive-by would do. Same-origin browser traffic still passes. */
-        HttpRequest x;
-        x.method = "POST";
-        x.path = "/admin/control-vector";
-        x.body = R"({"enabled":false})";
-        x.peer = "127.0.0.1:50122";
-        x.raw_peer = x.peer;
-        x.headers["Origin"] = "http://evil.test";
-        x.headers["Host"]   = "127.0.0.1:8080";
-        CHECK_EQ(f.srv->router().dispatch(x).status, 403);
+        CHECK_EQ(dispatch_admin("POST", R"({"enabled":false})", "127.0.0.1:50122", "127.0.0.1:8080", "http://evil.test"), 403);
         CHECK(def);
-        x.headers["Origin"] = "http://127.0.0.1:8080";
-        CHECK_EQ(f.srv->router().dispatch(x).status, 200);
+        CHECK_EQ(dispatch_admin("POST", R"({"enabled":false})", "127.0.0.1:50122", "127.0.0.1:8080", "http://127.0.0.1:8080"), 200);
         CHECK(!def);
-        /* Reading is guarded like the change: what a keyless deployment carries — that it has
-         * a vector at all, its family and range — is no remote caller's business. */
-        HttpRequest g2;
-        g2.path = "/admin/control-vector";
-        g2.peer = "192.168.1.20:50122";
-        g2.raw_peer = g2.peer;
-        g2.headers["Host"] = "box.example:8000";
-        CHECK_EQ(f.srv->router().dispatch(g2).status, 403);
-        HttpRequest g3;
-        g3.path = "/admin/control-vector";
-        CHECK_EQ(f.srv->router().dispatch(g3).status, 200);   /* in-process */
+        /* Reading is guarded like the change; in-process passes. */
+        CHECK_EQ(dispatch_admin(nullptr, nullptr, "192.168.1.20:50122", "box.example:8000", nullptr), 403);
+        CHECK_EQ(dispatch_admin(nullptr, nullptr, nullptr, nullptr, nullptr), 200);
     }
 }
 
@@ -5743,9 +6020,7 @@ TEST(a_seed_is_the_requests_or_a_fresh_one_and_each_choice_draws_its_own) {
         CHECK_EQ(two[1], two[0] + 1);
     }
     for (const char* bad : { R"(,"seed":"7"})", R"(,"seed":1.5})", R"(,"seed":[1]})" }) {
-        HttpResponse r = f.post("/v1/chat/completions", chat + bad);
-        CHECK_EQ(r.status, 400);
-        CHECK_EQ(str_at(json::parse(r.body)["error"], "param"), std::string("seed"));
+        CHECK_EQ(str_at(chat_json(f, chat + bad, 400)["error"], "param"), std::string("seed"));
     }
 }
 
@@ -5910,11 +6185,8 @@ TEST(a_media_part_that_cannot_be_served_is_refused_by_name) {
     }
 }
 
-/* The media marker is the server's own placeholder, so text that spells it is refused in a
- * request carrying media, as the embeddings endpoint refuses it: otherwise it counts as a picture's
- * place, and with a template that drops a part the picture's tokens land where the user typed it.
- * Without media the marker is plain text and reaches the model as such. */
-TEST(text_spelling_the_media_marker_is_refused_beside_media) {
+// Quoted markers cannot consume a real image, even if the template drops one.
+TEST(text_spelling_the_media_marker_is_quoted_beside_media) {
     Fixture f;
     FakeMultimodal mm;
     OaiDeps d = f.odeps();
@@ -5929,11 +6201,12 @@ TEST(text_spelling_the_media_marker_is_refused_beside_media) {
     {
         OaiRequest r;
         ApiError e;
-        CHECK_EQ(parse(json::array({ json{ { "role", "user" }, { "content", json::array({
-                           json{ { "type", "text" }, { "text", typed } }, image }) } } }), &r, &e),
-                 RAD_E_INVAL);
-        CHECK(has(e.param, "messages"));
-        CHECK(has(e.message, RAD_MEDIA_MARKER));
+        CHECK_OK(parse(json::array({ json{ { "role", "user" }, { "content", json::array({
+                           json{ { "type", "text" }, { "text", typed } }, image }) } } }), &r, &e));
+        REQUIRE(r.prompts.size() == 1);
+        REQUIRE(r.prompts[0].media != nullptr);
+        CHECK(has(r.prompts[0].text, "look: < __media__> here"));
+        CHECK(has(r.prompts[0].text, RAD_MEDIA_MARKER));
     }
     {
         /* A template that drops the picture's message would leave one marker for one picture:
@@ -5945,7 +6218,7 @@ TEST(text_spelling_the_media_marker_is_refused_beside_media) {
                                      json{ { "role", "user" }, { "content", json::array({ image }) } } }),
                        &r, &e),
                  RAD_E_INVAL);
-        CHECK(has(e.message, RAD_MEDIA_MARKER));
+        CHECK(has(e.message, "dropped a media part"));
         f.tmpl.drop_after_first = false;
     }
     {
@@ -5956,6 +6229,77 @@ TEST(text_spelling_the_media_marker_is_refused_beside_media) {
         CHECK(r.prompts[0].media == nullptr);
         CHECK(has(r.prompts[0].text, RAD_MEDIA_MARKER));
     }
+}
+
+TEST(anthropic_image_tool_result_keeps_both_images_in_order_around_quoted_markers) {
+    Fixture f;
+    FakeMultimodal mm;
+    OaiDeps d = f.odeps();
+    d.mm = &mm;
+    OaiLimits lim = f.limits();
+    lim.allow_image = true;
+    const std::string body = R"({
+        "model":"test","max_tokens":32,
+        "messages":[
+            {"role":"user","content":"Log <__media__>"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"toolu_123",
+                                             "name":"read","input":{"log":"<__media__>"}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_123",
+                "content":[
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":"QQ=="}},
+                    {"type":"text","text":"<__media__><__media__>"},
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":"Qg=="}}
+                ]}]}
+        ]})";
+    std::string chat;
+    ApiError e;
+    CHECK_OK(anthropic_to_chat(body, lim, &chat, nullptr, &e));
+    OaiRequest r;
+    CHECK_OK(parse_chat_request(chat, d, lim, &r, &e));
+    REQUIRE(r.prompts.size() == 1 && r.prompts[0].media);
+    const auto& p = r.prompts.front();
+    REQUIRE(p.media->items.size() == 2 && mm.got.size() == 2);
+    CHECK(mm.got[0].second == std::vector<uint8_t>{'A'});
+    CHECK(mm.got[1].second == std::vector<uint8_t>{'B'});
+    CHECK(has(p.text, "Log < __media__>"));
+    CHECK(has(p.text, "<__media__>< __media__>< __media__><__media__>"));
+    CHECK(p.media->items[0].tok < p.media->items[1].tok);
+}
+
+TEST(image_history_accepts_flat_and_nested_tool_argument_values) {
+    Fixture f;
+    FakeMultimodal mm;
+    OaiDeps d = f.odeps();
+    d.mm = &mm;
+    OaiLimits lim = f.limits();
+    lim.allow_image = true;
+    OaiRequest r;
+    ApiError e;
+    CHECK_OK(parse_chat_request(R"({"messages":[
+        {"role":"assistant","tool_calls":[
+            {"id":"a","name":"read","arguments":{"lines":["<__media__>"]}},
+            {"id":"b","type":"function","function":{"name":"read","arguments":{"query":"<__media__>"}}}
+        ]},
+        {"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}
+    ]})", d, lim, &r, &e));
+    REQUIRE(r.prompts.size() == 1 && r.prompts.front().media);
+    CHECK(r.prompts.front().media->items.size() == 1);
+}
+
+TEST(a_client_cannot_inject_a_media_marker_part) {
+    Fixture f;
+    FakeMultimodal mm;
+    OaiDeps d = f.odeps();
+    d.mm = &mm;
+    OaiLimits lim = f.limits();
+    lim.allow_image = true;
+    OaiRequest r;
+    ApiError e;
+    CHECK_EQ(parse_chat_request(R"({"messages":[{"role":"user","content":[
+        {"type":"media_marker","text":"<__media__>"},
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}
+    ]}]})", d, lim, &r, &e), RAD_E_INVAL);
+    CHECK(has(e.message, "unsupported content part"));
 }
 
 /* ================================================================== embeddings, end to end */
@@ -6110,6 +6454,73 @@ TEST(a_chat_prompt_gets_the_tokenizers_bos_once) {
     REQUIRE(parse_chat_request(R"({"messages":[{"role":"user","content":"hi"}]})", d, lim, &n,
                                &e) == RAD_OK);
     CHECK(n.prompts[0].tokens == text);
+}
+
+/* A chat prompt names where its rendered history ends (Request::history_end): before the
+ * template's generation prompt, the point the next turn of the conversation parts from it. The
+ * BOS in front counts; a prompt whose render has no generation prompt (a continued assistant
+ * message, or a template that reports none) names none. */
+TEST(a_chat_prompt_names_where_its_history_ends) {
+    Fixture f;
+    f.tmpl.reports_generation_prompt = true;
+    const std::string hi = R"({"messages":[{"role":"user","content":"hi"}]})";
+    const int64_t history = (int64_t)byte_ids("<user>hi").size();
+    OaiRequest r;
+    ApiError e;
+    REQUIRE(parse_chat_request(hi, f.odeps(), f.limits(), &r, &e) == RAD_OK);
+    CHECK_EQ(r.prompts[0].history_end, history);
+    CHECK_EQ((int64_t)r.prompts[0].tokens.size(), history + (int64_t)byte_ids("<assistant>").size());
+
+    f.tok.add_bos = true;
+    OaiRequest b;
+    REQUIRE(parse_chat_request(hi, f.odeps(), f.limits(), &b, &e) == RAD_OK);
+    CHECK_EQ(b.prompts[0].history_end, history + 1);
+    f.tok.add_bos = false;
+
+    OaiRequest c;
+    REQUIRE(parse_chat_request(R"({"messages":[{"role":"user","content":"hi"},
+        {"role":"assistant","content":"he"}]})", f.odeps(), f.limits(), &c, &e) == RAD_OK);
+    CHECK_EQ(c.prompts[0].history_end, (int64_t)0);
+
+    /* And it reaches the scheduler with the request. */
+    HttpResponse res = chat_post(f, hi);
+    CHECK_EQ(res.status, 200);
+    REQUIRE(!f.sched.seen.empty());
+    CHECK_EQ(f.sched.seen.back().history_end, history);
+
+    f.tmpl.reports_generation_prompt = false;
+    OaiRequest n;
+    REQUIRE(parse_chat_request(hi, f.odeps(), f.limits(), &n, &e) == RAD_OK);
+    CHECK_EQ(n.prompts[0].history_end, (int64_t)0);
+}
+
+/* The history's end is named only where the history, tokenised alone, is the prompt's first
+ * tokens: a merge across the boundary would put a snapshot where the next turn's tokens differ. */
+TEST(a_history_end_needs_the_historys_own_tokens_in_front) {
+    struct Merging : FakeTokenizer {
+        /* "ab" is one token, as a BPE merge would make it. */
+        std::vector<int32_t> encode(const std::string& s, bool add_special,
+                                    bool parse_special) const override {
+            std::vector<int32_t> v = FakeTokenizer::encode(s, add_special, parse_special);
+            std::vector<int32_t> out;
+            for (size_t i = 0; i < v.size(); ++i) {
+                if (i + 1 < v.size() && v[i] == 'a' && v[i + 1] == 'b') { out.push_back(2000); ++i; }
+                else out.push_back(v[i]);
+            }
+            return out;
+        }
+    } tok;
+    auto end_of = [&](const std::string& rendered, const std::string& gp, int64_t lead = 0) {
+        std::vector<int32_t> t = tok.encode(rendered, false, true);
+        if (lead) t.insert(t.begin(), 1);
+        return chat_history_end(tok, rendered, gp, t, lead);
+    };
+    CHECK_EQ(end_of("xy<g>", "<g>"), (int64_t)2);
+    CHECK_EQ(end_of("xy<g>", "<g>", 1), (int64_t)3);
+    CHECK_EQ(end_of("xab", "b"), (int64_t)0);          /* "xa" alone is not "x" + "ab" */
+    CHECK_EQ(end_of("xy<g>", "<h>"), (int64_t)0);      /* not the prompt's suffix */
+    CHECK_EQ(end_of("xy<g>", ""), (int64_t)0);
+    CHECK_EQ(end_of("<g>", "<g>"), (int64_t)0);        /* no history before it */
 }
 
 /* ================================================================== infill's layout */
@@ -6501,60 +6912,7 @@ TEST(a_streamed_transcription_sends_the_transcript_and_ends_with_done) {
 
 /* The client's end of a socket, in-process: what the client sends is queued for the route to read,
  * and what the route sends is kept, as events, for the test to wait on. */
-struct FakeConn : WsConn {
-    std::mutex m;
-    std::condition_variable cv;
-    std::deque<std::pair<std::string, bool>> in;
-    bool hung_up = false;
-    std::vector<std::string> out;
-    bool closed = false;
-    int  close_code = 0;
-    /* While set, send() blocks: a client that has stopped reading. `held` counts the sends
-     * waiting on it. */
-    bool hold = false;
-    int  held = 0;
-
-    bool read(std::string* msg, bool* binary) override {
-        std::unique_lock<std::mutex> lk(m);
-        cv.wait(lk, [&] { return !in.empty() || hung_up || closed; });
-        if (in.empty()) return false;
-        *msg = std::move(in.front().first);
-        *binary = in.front().second;
-        in.pop_front();
-        return true;
-    }
-    bool send(const std::string& t) override {
-        std::unique_lock<std::mutex> lk(m);
-        ++held;
-        cv.notify_all();
-        cv.wait(lk, [&] { return !hold || closed; });
-        --held;
-        out.push_back(t);
-        cv.notify_all();
-        return !closed;
-    }
-    void close(int code, const std::string&) override {
-        std::lock_guard<std::mutex> lk(m);
-        closed = true;
-        close_code = code;
-        cv.notify_all();
-    }
-
-    void client(const json& j) {
-        std::lock_guard<std::mutex> lk(m);
-        in.emplace_back(j.dump(), false);
-        cv.notify_all();
-    }
-    void client_binary(const std::string& bytes) {
-        std::lock_guard<std::mutex> lk(m);
-        in.emplace_back(bytes, true);
-        cv.notify_all();
-    }
-    void hangup() {
-        std::lock_guard<std::mutex> lk(m);
-        hung_up = true;
-        cv.notify_all();
-    }
+struct FakeConn : FakeWsConn {
     void set_hold(bool h) {
         std::lock_guard<std::mutex> lk(m);
         hold = h;
@@ -7029,6 +7387,1091 @@ TEST(rerank_pair_context_includes_prefixes_and_accepts_the_exact_boundary) {
         f.sched.join_all();
     }
     CHECK_EQ(f.srv->in_flight(), 0);
+}
+
+namespace {
+/* A ModernBERT cross-encoder: a sequence classifier of one logit (arch id `modernbert`) whose
+ * conversion declared it a reranker (--set retrieval.type=rerank). `declared` false is the same
+ * checkpoint without that declaration: a classifier, and no reranker. */
+struct CrossEncInfo final : IEmbedder {
+    const char* keys[2] = {"architectures", "retrieval.type"};
+    const char* values[2] = {"ModernBertForSequenceClassification", "rerank"};
+    RadModelMeta meta{};
+    int64_t width = 1;
+    explicit CrossEncInfo(bool declared = true) {
+        meta.arch_id = "modernbert";
+        meta.n_kv = declared ? 2 : 1;
+        meta.kv_key = keys;
+        meta.kv_val = values;
+        meta.n_vocab = 256;
+        meta.n_ctx_train = 8192;
+    }
+    int64_t dim() const override { return width; }
+    int64_t max_input() const override { return 8192; }
+    const RadModelMeta* metadata() const override { return &meta; }
+};
+} // namespace
+
+TEST(a_modernbert_cross_encoder_reranks_bos_query_eos_document_eos) {
+    CrossEncInfo info;
+    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        d.embed = &info;
+        o.max_ctx = 32768;
+    }});
+    const auto caps = json::parse(f.get("/server_info").body)["capabilities"];
+    CHECK(caps["rerank"].get<bool>());
+    CHECK(!caps["embedding"].get<bool>());
+    CHECK(!caps.contains("classify"));
+    f.sched.embedding = {-2.75f};
+    auto r = f.post("/v1/rerank", R"({"query":"q","documents":["a","bb"]})");
+    f.sched.join_all();
+    REQUIRE_EQ(r.status, 200);
+    /* The pair the scheduler must see: <bos> query <eos> document <eos> with parse_special=false. */
+    const auto pair = [&](const std::string& doc) {
+        std::vector<int32_t> t = f.tok.encode("q", true, false);
+        const std::vector<int32_t> d = f.tok.encode(doc, false, false);
+        t.insert(t.end(), d.begin(), d.end());
+        t.push_back(f.tok.eos());
+        return t;
+    };
+    {
+        std::lock_guard<std::mutex> lk(f.sched.mu);
+        REQUIRE_EQ(f.sched.prompts.size(), (size_t)2);
+        CHECK(f.sched.prompts[0] == pair("a"));
+        CHECK(f.sched.prompts[1] == pair("bb"));
+    }
+    const auto b = json::parse(r.body);
+    REQUIRE_EQ(b["results"].size(), (size_t)2);
+    CHECK_EQ(b["results"][0]["index"].get<int>(), 0);
+    CHECK_EQ(b["results"][1]["index"].get<int>(), 1);
+    CHECK_NEAR(b["results"][0]["relevance_score"].get<float>(), -2.75, 0);
+    CHECK_NEAR(b["results"][1]["relevance_score"].get<float>(), -2.75, 0);
+    CHECK_EQ(b["usage"]["prompt_tokens"].get<int>(),
+             (int)pair("a").size() + (int)pair("bb").size());
+    CHECK_EQ(b["usage"]["total_tokens"].get<int>(),
+             (int)pair("a").size() + (int)pair("bb").size());
+    CHECK_EQ(f.srv->in_flight(), 0);
+}
+
+TEST(a_modernbert_classifier_without_the_rerank_declaration_is_not_a_reranker) {
+    CrossEncInfo undeclared{false};
+    Fixture u(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        d.embed = &undeclared;
+        o.max_ctx = 32768;
+    }});
+    CHECK(!json::parse(u.get("/server_info").body)["capabilities"].contains("rerank"));
+    const auto refused = u.post("/v1/rerank", R"({"query":"q","documents":["d"]})");
+    CHECK_EQ(refused.status, 501);
+    CHECK(json::parse(refused.body)["error"]["message"].get<std::string>().find(
+              "rerank requires a reranking model") != std::string::npos);
+    CHECK(u.sched.submitted.empty());
+
+    CrossEncInfo info;
+    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        d.embed = &info;
+        o.max_ctx = 32768;
+    }});
+    for (const std::string& body :
+         {R"({"query":"q","documents":[1]})",
+          R"({"query":"q","documents":[{"content":[{"type":"text","text":"d"}]}]})"}) {
+        const auto r = f.post("/rerank", body);
+        CHECK_EQ(r.status, 400);
+        CHECK(json::parse(r.body)["error"]["message"].get<std::string>().find("documents") !=
+              std::string::npos);
+    }
+    CHECK_EQ(f.post("/rerank", R"({"query":"q","documents":["d"],"use_activation":true})").status,
+             400);
+    CHECK(f.sched.submitted.empty());
+    CHECK_EQ(f.srv->in_flight(), 0);
+}
+
+TEST(a_modernbert_cross_encoder_without_an_eos_token_is_refused_by_name) {
+    struct NoEos final : FakeTokenizer {
+        int32_t eos() const override { return -1; }
+    } tok;
+    CrossEncInfo info;
+    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        d.embed = &info;
+        d.tok = &tok;
+        o.max_ctx = 32768;
+    }});
+    const auto r = f.post("/rerank", R"({"query":"q","documents":["a"]})");
+    CHECK_EQ(r.status, 501);
+    CHECK(json::parse(r.body)["error"]["message"].get<std::string>().find("EOS") != std::string::npos);
+    CHECK(f.sched.submitted.empty());
+    CHECK_EQ(f.srv->in_flight(), 0);
+}
+
+/* ================================================================== /classify */
+
+namespace {
+/* A sequence classifier's config: three labels, one logit each in the pooled row. */
+struct ClassifierInfo final : IEmbedder {
+    const char* keys[5] = {"architectures", "problem_type", "id2label.0", "id2label.1",
+                           "id2label.2"};
+    const char* values[5] = {"ModernBertForSequenceClassification", "multi_label_classification",
+                             "neg", "neu", "pos"};
+    RadModelMeta meta{};
+    ClassifierInfo() {
+        meta.n_kv = 5;
+        meta.kv_key = keys;
+        meta.kv_val = values;
+        meta.n_vocab = 256;
+        meta.n_ctx_train = 16;
+    }
+    int64_t dim() const override { return 3; }
+    int64_t max_input() const override { return 16; }
+    const RadModelMeta* metadata() const override { return &meta; }
+};
+} // namespace
+
+TEST(classify_answers_vllms_shape_with_labels_probabilities_and_usage) {
+    ClassifierInfo info;
+    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        d.embed = &info;
+        o.max_ctx = 4096;
+    }});
+    CHECK(json::parse(f.get("/server_info").body)["capabilities"]["classify"].get<bool>());
+    f.sched.embedding = {0.f, 2.f, -1.f};
+    for (const char* route : {"/classify", "/v1/classify"}) {
+        auto r = f.post(route, R"({"model":"m","input":[5,6,7]})");
+        f.sched.join_all();
+        REQUIRE_EQ(r.status, 200);
+        const auto b = json::parse(r.body);
+        CHECK_EQ(b["object"].get<std::string>(), "list");
+        CHECK(b["id"].get<std::string>().rfind("classify-", 0) == 0);
+        REQUIRE_EQ(b["data"].size(), (size_t)1);
+        const auto& d = b["data"][0];
+        CHECK_EQ(d["index"].get<int>(), 0);
+        CHECK_EQ(d["label"].get<std::string>(), "neu");
+        CHECK_EQ(d["num_classes"].get<int>(), 3);
+        /* multi_label_classification: a sigmoid each */
+        CHECK_NEAR(d["probs"][0].get<double>(), 0.5, 1e-6);
+        CHECK_NEAR(d["probs"][1].get<double>(), 1.0 / (1.0 + std::exp(-2.0)), 1e-6);
+        CHECK_NEAR(d["probs"][2].get<double>(), 1.0 / (1.0 + std::exp(1.0)), 1e-6);
+        CHECK_EQ(b["usage"]["prompt_tokens"].get<int>(), 3);
+        CHECK_EQ(b["usage"]["total_tokens"].get<int>(), 3);
+    }
+    /* Several inputs answer in order; use_activation false gives the logits (the fake's first
+     * logit is the input's token count, one token a byte). */
+    f.sched.embed_mark_length = true;
+    auto r = f.post("/classify", R"({"input":["abcd","ab"],"use_activation":false})");
+    f.sched.join_all();
+    REQUIRE_EQ(r.status, 200);
+    auto b = json::parse(r.body);
+    REQUIRE_EQ(b["data"].size(), (size_t)2);
+    CHECK_EQ(b["data"][0]["probs"][0].get<double>(), 4.0);
+    CHECK_EQ(b["data"][1]["probs"][0].get<double>(), 2.0);
+    CHECK_EQ(b["data"][1]["index"].get<int>(), 1);
+    CHECK_EQ(b["usage"]["prompt_tokens"].get<int>(), 6);
+    /* Any other problem type with several labels: a softmax. */
+    f.sched.embed_mark_length = false;
+    info.values[1] = "single_label_classification";
+    r = f.post("/classify", R"({"input":"abc"})");
+    f.sched.join_all();
+    REQUIRE_EQ(r.status, 200);
+    b = json::parse(r.body);
+    double sum = 0;
+    for (const auto& p : b["data"][0]["probs"]) sum += p.get<double>();
+    CHECK_NEAR(sum, 1.0, 1e-6);
+    CHECK_EQ(b["data"][0]["label"].get<std::string>(), "neu");
+    CHECK_EQ(f.srv->in_flight(), 0);
+}
+
+TEST(classify_refuses_long_inputs_unsupported_options_nonfinite_logits_and_other_models) {
+    ClassifierInfo info;
+    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        d.embed = &info;
+        o.max_ctx = 4096;
+    }});
+    f.sched.embedding = {0.f, 0.f, 0.f};
+    /* The model's 16 tokens fit; 17 are refused, never truncated. */
+    CHECK_EQ(f.post("/classify", json({{"input", std::string(16, 'a')}}).dump()).status, 200);
+    f.sched.join_all();
+    auto r = f.post("/classify", json({{"input", {"ok", std::string(17, 'a')}}}).dump());
+    CHECK_EQ(r.status, 400);
+    CHECK_EQ(json::parse(r.body)["error"]["code"].get<std::string>(), "context_length_exceeded");
+    for (const char* body :
+         {R"({"input":[]})", R"({"input":1})", R"({"input":["a",[]]})", R"({"input":[300]})",
+          R"({"input":"a","truncate_prompt_tokens":8})", R"({"input":"a","messages":[]})",
+          R"({"input":"a","use_activation":1})"})
+        CHECK_EQ(f.post("/classify", body).status, 400);
+    /* vLLM's defaults are accepted. */
+    CHECK_EQ(f.post("/classify", R"({"input":"a","add_special_tokens":true,"priority":0})").status,
+             200);
+    f.sched.join_all();
+    /* A non-finite logit fails the request rather than answering null probabilities. */
+    f.sched.embedding = {0.f, std::numeric_limits<float>::quiet_NaN(), 0.f};
+    CHECK_EQ(f.post("/classify", R"({"input":"a"})").status, 500);
+    f.sched.join_all();
+    CHECK_EQ(f.srv->in_flight(), 0);
+    /* Not a classifier: an embedding model, a reranker, a generator. */
+    FakeEmbedder embedder;
+    Fixture e(Fixture::Tweak{[&](ServerOptions&, Deps& d) { d.embed = &embedder; }});
+    CHECK_EQ(e.post("/classify", R"({"input":"a"})").status, 501);
+    CHECK(!json::parse(e.get("/server_info").body)["capabilities"].contains("classify"));
+    RerankInfo reranker;
+    Fixture rr(Fixture::Tweak{[&](ServerOptions&, Deps& d) { d.embed = &reranker; }});
+    CHECK_EQ(rr.post("/classify", R"({"input":"a"})").status, 501);
+    Fixture generation;
+    CHECK_EQ(generation.post("/classify", R"({"input":"a"})").status, 501);
+}
+
+/* ------------------------------------------------------------------ control-vector slots */
+namespace {
+
+HttpResponse cvec_chat(Fixture& f, const std::string& field) {
+    HttpResponse r = chat_post(f, 
+                            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4)" +
+                                (field.empty() ? field : "," + field) + "}");
+    if (r.streaming()) drain(r);
+    f.sched.join_all();
+    return r;
+}
+
+HttpRequest cvec_admin(const char* method, const std::string& path, const std::string& body = "",
+                       const char* type = "application/json") {
+    HttpRequest q;
+    q.method = method;
+    q.path = path;
+    q.body = body;
+    if (type) q.headers["Content-Type"] = type;
+    return q;
+}
+
+}  /* namespace */
+
+TEST(without_slots_the_control_vector_field_takes_no_name) {
+    Fixture f(Fixture::Tweak{ [](ServerOptions&, Deps& d) {
+        d.control_vector.available   = [] { return true; };
+        d.control_vector.get_default = [] { return false; };
+    } });
+    const HttpResponse r = cvec_chat(f, R"("control_vector":"default")");
+    CHECK_EQ(r.status, 400);
+    CHECK(r.body.find("expected a boolean") != std::string::npos);
+    CHECK_EQ(f.get("/admin/control-vectors").status, 404);
+    CHECK(f.sched.seen.empty());
+}
+
+TEST(a_request_runs_with_the_slot_it_names_and_holds_it) {
+    FakeCvecSlots cv;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
+        o.control_vector_variant = "uncensored";
+        cv.wire(d);
+    } });
+    const auto last = [&f] { return f.sched.seen.back(); };
+
+    CHECK_EQ(cvec_chat(f, "").status, 200);                          /* default off */
+    CHECK(!last().sp.use_control_vector);
+    CHECK(!last().cvec_hold);
+    CHECK_EQ(cvec_chat(f, R"("control_vector":false)").status, 200);
+    CHECK_EQ(cv.claims, 0);
+
+    CHECK_EQ(cvec_chat(f, R"("control_vector":true)").status, 200);
+    const Request def = last();
+    CHECK(def.sp.use_control_vector);
+    CHECK_EQ(def.cvec_offset, 0);
+    CHECK(def.cvec_salt != 0);
+    CHECK(def.cvec_hold != nullptr);
+
+    CHECK_EQ(cvec_chat(f, R"("control_vector":"b")").status, 200);
+    CHECK(last().sp.use_control_vector);
+    CHECK_EQ(last().cvec_offset, 32);
+    CHECK(last().cvec_salt != 0 && last().cvec_salt != def.cvec_salt);
+
+    CHECK_EQ(cvec_chat(f, R"("model":"uncensored")").status, 200);   /* the variant: default */
+    CHECK_EQ(last().cvec_offset, 0);
+    CHECK_EQ(last().cvec_salt, def.cvec_salt);
+    cv.def = true;
+    CHECK_EQ(cvec_chat(f, "").status, 200);                          /* the runtime default */
+    CHECK_EQ(last().cvec_salt, def.cvec_salt);
+
+    /* `n` choices share one claim, given back when the requests are gone. */
+    f.sched.seen.clear();
+    CHECK_EQ(cvec_chat(f, R"("control_vector":"b","n":3)").status, 200);
+    CHECK_EQ(f.sched.seen.size(), (size_t)3);
+    CHECK_EQ(cv.slots.in_use("b"), 1);
+    f.sched.seen.clear();
+    CHECK_EQ(cv.slots.in_use("b"), 0);
+}
+
+TEST(a_slot_that_cannot_be_claimed_refuses_the_request_and_holds_nothing) {
+    FakeCvecSlots cv;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) { cv.wire(d); } });
+    for (const char* field : { R"("control_vector":"none")", R"("control_vector":"")",
+                               R"("control_vector":"true")", R"("control_vector":7)" }) {
+        const HttpResponse r = cvec_chat(f, field);
+        CHECK_EQ(r.status, 400);
+        CHECK(r.body.find("control_vector") != std::string::npos);
+    }
+    CHECK(f.sched.seen.empty());
+
+    /* Being changed for longer than a request waits: 409. */
+    std::atomic<bool> writing{ false }, release{ false };
+    std::thread admin([&] {
+        std::string why;
+        cv.slots.install("b", FakeCvecSlots::vector(2),
+                         [&](int, const std::vector<float>&, std::string*) {
+                             writing = true;
+                             while (!release)
+                                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                             return (int)RAD_OK;
+                         }, &why);
+    });
+    CHECK(eventually([&] { return writing.load(); }));
+    const HttpResponse busy = cvec_chat(f, R"("control_vector":"b")");
+    CHECK_EQ(busy.status, 409);
+    CHECK(busy.body.find("conflict_error") != std::string::npos);
+    CHECK_EQ(cvec_chat(f, R"("control_vector":true)").status, 200);   /* another slot */
+    release = true;
+    admin.join();
+
+    /* A submission the scheduler refuses leaves no claim behind. */
+    f.sched.seen.clear();
+    f.sched.refuse = true;
+    CHECK(cvec_chat(f, R"("control_vector":"b")").status >= 400);
+    CHECK_EQ(cv.slots.in_use("b"), 0);
+}
+
+TEST(the_slot_routes_pass_what_they_read_and_report_what_the_table_says) {
+    FakeCvecSlots cv;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) { cv.wire(d); } });
+    const auto send = [&f](HttpRequest q) { return f.srv->router().dispatch(std::move(q)); };
+
+    const json l = get_json(f, "/admin/control-vectors");
+    CHECK_EQ(l["slots"].get<int>(), 2);
+    CHECK_EQ(l["vectors"].size(), (size_t)2);
+
+    /* A raw upload: the bytes as sent, name and range from the query. */
+    const std::string blob("GGUF\0\x01&name=evil", 17);
+    HttpRequest raw = cvec_admin("POST", "/admin/control-vectors", blob,
+                                 "application/octet-stream");
+    raw.query = { { "name", "x" }, { "first", "1" }, { "last", "3" }, { "strength", "2.5" } };
+    CHECK_EQ(send(raw).status, 200);
+    CHECK_EQ(cv.called, std::string("upload"));
+    CHECK_EQ(cv.name, std::string("x"));
+    CHECK(std::string(cv.bytes.begin(), cv.bytes.end()) == blob);
+    CHECK(cv.tune.first && *cv.tune.first == 1);
+    CHECK(cv.tune.last && *cv.tune.last == 3);
+    CHECK(cv.tune.strength && *cv.tune.strength == 2.5f);
+
+    cv.called.clear();
+    for (const std::map<std::string, std::string>& query :
+         { std::map<std::string, std::string>{ { "first", "1" }, { "last", "3" } },
+           std::map<std::string, std::string>{ { "name", "x" } },
+           std::map<std::string, std::string>{ { "name", "x" }, { "first", "1" } },
+           std::map<std::string, std::string>{ { "name", "x" }, { "last", "3" } },
+           std::map<std::string, std::string>{ { "name", "x" }, { "first", "a" }, { "last", "3" } },
+           std::map<std::string, std::string>{ { "name", "true" }, { "first", "1" },
+                                               { "last", "3" } },
+           std::map<std::string, std::string>{ { "name", "a/b" }, { "first", "1" },
+                                               { "last", "3" } },
+           std::map<std::string, std::string>{ { "name", "x" }, { "first", "1" }, { "last", "3" },
+                                               { "strength", "17" } },
+           std::map<std::string, std::string>{ { "name", "x" }, { "first", "1" }, { "last", "3" },
+                                               { "strength", "nan" } } }) {
+        HttpRequest q = raw;
+        q.query = query;
+        CHECK_EQ(send(q).status, 400);
+    }
+    for (const char* type : { "text/plain", "application/x-www-form-urlencoded",
+                              (const char*)nullptr }) {
+        HttpRequest q = cvec_admin("POST", "/admin/control-vectors", blob, type);
+        q.query = raw.query;
+        CHECK_EQ(send(q).status, 415);
+    }
+    HttpRequest big = raw;
+    big.body.assign((size_t)kCvecUploadMaxBytes + 1, 'x');
+    CHECK_EQ(send(big).status, 413);
+    CHECK(cv.called.empty());
+
+    CHECK_EQ(send(cvec_admin("POST", "/admin/control-vectors",
+                             R"({"model":"test-model","name":"p","path":"/v/p.gguf",
+                                 "strength":0.5})")).status, 200);
+    CHECK_EQ(cv.called, std::string("upload_path"));
+    CHECK_EQ(cv.name, std::string("p"));
+    CHECK_EQ(cv.path, std::string("/v/p.gguf"));
+    CHECK(!cv.tune.first && !cv.tune.last);
+    CHECK(cv.tune.strength && *cv.tune.strength == 0.5f);
+
+    CHECK_EQ(send(cvec_admin("POST", "/admin/control-vectors/b",
+                             R"({"first":2,"last":3})")).status, 200);
+    CHECK_EQ(cv.called, std::string("retune"));
+    CHECK_EQ(cv.name, std::string("b"));
+    CHECK(cv.tune.first && *cv.tune.first == 2 && !cv.tune.strength);
+    CHECK_EQ(send(cvec_admin("DELETE", "/admin/control-vectors/b", "", nullptr)).status, 200);
+    CHECK_EQ(cv.called, std::string("remove"));
+
+    cv.called.clear();
+    for (const char* body : { "{}", "[]", "nope", R"({"strength":"1"})", R"({"strength":0})",
+                              R"({"first":1.5})", R"({"first":-1})", R"({"scale":1})",
+                              R"({"name":"b","strength":1})" })
+        CHECK_EQ(send(cvec_admin("POST", "/admin/control-vectors/b", body)).status, 400);
+    for (const char* body : { "{}", R"({"name":"p"})", R"({"path":"/p"})",
+                              R"({"name":"p","path":""})", R"({"name":1,"path":"/p"})",
+                              R"({"name":"p","path":"/p","extra":1})",
+                              R"({"name":"off","path":"/p"})", R"({"name":"a b","path":"/p"})" })
+        CHECK_EQ(send(cvec_admin("POST", "/admin/control-vectors", body)).status, 400);
+    CHECK_EQ(send(cvec_admin("POST", "/admin/control-vectors",
+                             std::string(20000, '[') + std::string(20000, ']'))).status, 400);
+    CHECK(cv.called.empty());
+
+    const std::pair<int, int> statuses[] = {
+        { RAD_E_INVAL, 400 }, { RAD_E_NOTFOUND, 404 }, { RAD_E_UNSUPPORTED, 404 },
+        { RAD_E_STATE, 409 }, { RAD_E_FULL, 409 }, { RAD_E_DEVICE, 500 } };
+    for (const auto& [rc, status] : statuses) {
+        cv.rc = rc;
+        const HttpResponse r = send(cvec_admin("DELETE", "/admin/control-vectors/b", "", nullptr));
+        CHECK_EQ(r.status, status);
+        CHECK(r.body.find("injected reason") != std::string::npos);
+        CHECK_EQ(send(raw).status, status);
+    }
+}
+
+TEST(the_slot_routes_are_the_local_operators) {
+    FakeCvecSlots cv;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) { cv.wire(d); } });
+    const std::pair<const char*, const char*> routes[] = {
+        { "GET", "/admin/control-vectors" }, { "POST", "/admin/control-vectors" },
+        { "POST", "/admin/control-vectors/b" }, { "DELETE", "/admin/control-vectors/b" } };
+    for (const auto& [method, path] : routes) {
+        HttpRequest q = cvec_admin(method, path, R"({"strength":1})");
+        q.peer = "192.168.1.20:50122";
+        q.raw_peer = q.peer;
+        q.headers["Host"] = "box.example:8000";
+        CHECK_EQ(f.srv->router().dispatch(q).status, 403);
+        q.peer = "127.0.0.1:50122";
+        q.raw_peer = q.peer;
+        q.headers["Host"] = "127.0.0.1:8000";
+        q.headers["Origin"] = "http://evil.test";
+        CHECK_EQ(f.srv->router().dispatch(q).status, 403);
+    }
+    CHECK(cv.called.empty());
+}
+
+TEST(the_default_cannot_be_turned_on_over_an_empty_default_slot) {
+    FakeCvecSlots cv;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) { cv.wire(d); } });
+    CHECK_EQ(f.post("/admin/control-vector", R"({"enabled":true})").status, 200);
+    CHECK_EQ(f.post("/admin/control-vector", R"({"enabled":false})").status, 200);
+    std::string why;
+    CHECK_OK(cv.slots.remove("default", &why));
+    CHECK_EQ(f.post("/admin/control-vector", R"({"enabled":true})").status, 409);
+    CHECK(!cv.def);
+    CHECK_EQ(f.post("/admin/control-vector", R"({"enabled":false})").status, 200);
+    CHECK_EQ(cvec_chat(f, R"("control_vector":true)").status, 400);
+    CHECK_EQ(cvec_chat(f, R"("control_vector":"b")").status, 200);
+}
+
+/* Over a socket: a raw upload's body reaches the handler as bytes, and nothing in it becomes a
+ * query parameter; the type httplib would parse into parameters is refused. */
+TEST(a_raw_upload_over_a_socket_takes_its_parameters_from_the_query_alone) {
+    FakeCvecSlots cv;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) { cv.wire(d); } });
+    HttpTransport transport;
+    TransportOptions to;
+    to.host = "127.0.0.1";
+    to.port = 0;
+    std::thread serving([&] { transport.serve(f.srv->router(), to); });
+    CHECK(eventually([&] { return transport.port() != 0; }));
+    {
+        httplib::Client client("127.0.0.1", transport.port());
+        client.set_read_timeout(5, 0);
+        const std::string body = "GGUF&first=2&last=2&name=evil&strength=9";
+        auto r = client.Post("/admin/control-vectors?name=x&first=1&last=3", body,
+                             "application/octet-stream");
+        CHECK(r && r->status == 200);
+        CHECK_EQ(cv.name, std::string("x"));
+        CHECK(cv.tune.first && *cv.tune.first == 1);
+        CHECK(cv.tune.last && *cv.tune.last == 3);
+        CHECK(!cv.tune.strength);
+        CHECK(std::string(cv.bytes.begin(), cv.bytes.end()) == body);
+        cv.called.clear();
+        r = client.Post("/admin/control-vectors", "name=evil&first=1&last=3",
+                        "application/x-www-form-urlencoded");
+        CHECK(r && r->status == 415);
+        CHECK(cv.called.empty());
+        /* A body of the largest vector's size passes the transport. */
+        const std::string most((size_t)kCvecUploadMaxBytes, '\0');
+        r = client.Post("/admin/control-vectors?name=x&first=1&last=3", most,
+                        "application/octet-stream");
+        CHECK(r && r->status == 200);
+        CHECK_EQ(cv.bytes.size(), most.size());
+        r = client.Delete("/admin/control-vectors/b");
+        CHECK(r && r->status == 200);
+        CHECK_EQ(cv.called, std::string("remove"));
+    }
+    transport.stop();
+    serving.join();
+}
+
+TEST(the_slot_routes_accept_additive_mode_and_negative_strength) {
+    FakeCvecSlots cv;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) { cv.wire(d); } });
+    auto send = [&](const HttpRequest& q) { return f.srv->router().dispatch(q); };
+
+    /* Raw upload with ?mode=add&strength=-1.5 passes mode and negative strength. */
+    HttpRequest raw = cvec_admin("POST", "/admin/control-vectors", "GGUF",
+                                 "application/octet-stream");
+    raw.query = { { "name", "w" }, { "first", "2" }, { "last", "3" },
+                  { "mode", "add" }, { "strength", "-1.5" } };
+    CHECK_EQ(send(raw).status, 200);
+    CHECK(cv.tune.mode && *cv.tune.mode == CvecMode::Add);
+    CHECK(cv.tune.strength && *cv.tune.strength == -1.5f);
+
+    /* Raw upload with negative strength without mode=add (defaults to project) is refused. */
+    cv.called.clear();
+    raw.query = { { "name", "w" }, { "first", "2" }, { "last", "3" }, { "strength", "-1.5" } };
+    CHECK_EQ(send(raw).status, 400);
+    raw.query = { { "name", "w" }, { "first", "2" }, { "last", "3" }, { "mode", "nope" } };
+    CHECK_EQ(send(raw).status, 400);
+    CHECK(cv.called.empty());
+
+    /* JSON path upload and re-tune accept mode:"add" and negative strength, and refuse bad mode
+     * or negative strength with explicit mode:"project". */
+    CHECK_EQ(send(cvec_admin("POST", "/admin/control-vectors",
+                             R"({"name":"w","path":"/v/w.gguf","mode":"add","strength":-0.5})"))
+                 .status, 200);
+    CHECK(cv.tune.mode && *cv.tune.mode == CvecMode::Add);
+    CHECK(cv.tune.strength && *cv.tune.strength == -0.5f);
+
+    CHECK_EQ(send(cvec_admin("POST", "/admin/control-vectors/b",
+                             R"({"mode":"add","strength":-2.0})")).status, 200);
+    CHECK(cv.tune.mode && *cv.tune.mode == CvecMode::Add);
+    CHECK(cv.tune.strength && *cv.tune.strength == -2.0f);
+
+    cv.called.clear();
+    for (const char* bad : { R"({"mode":"nope"})", R"({"mode":1})",
+                             R"({"mode":"project","strength":-1.0})" })
+        CHECK_EQ(send(cvec_admin("POST", "/admin/control-vectors/b", bad)).status, 400);
+    CHECK(cv.called.empty());
+}
+
+TEST(a_request_may_stack_two_slots_in_order_and_holds_both) {
+    /* Without slots, an array control_vector is refused. */
+    {
+        Fixture f(Fixture::Tweak{ [](ServerOptions&, Deps& d) {
+            d.control_vector.available   = [] { return true; };
+            d.control_vector.get_default = [] { return false; };
+        } });
+        CHECK_EQ(cvec_chat(f, R"("control_vector":["default","b"])").status, 400);
+        CHECK(f.sched.seen.empty());
+    }
+
+    FakeCvecSlots cv;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) { cv.wire(d); } });
+    const auto last = [&f] { return f.sched.seen.back(); };
+
+    /* 1-element array behaves identically to a single slot name. */
+    CHECK_EQ(cvec_chat(f, R"("control_vector":"default")").status, 200);
+    const int32_t  def_off  = last().cvec_offset;
+    const uint64_t def_salt = last().cvec_salt;
+    CHECK_EQ(cvec_chat(f, R"("control_vector":["default"])").status, 200);
+    CHECK(last().sp.use_control_vector);
+    CHECK_EQ(last().cvec_offset, def_off);
+    CHECK_EQ(last().cvec_salt, def_salt);
+    CHECK(!last().cvec_on2);
+    CHECK(!last().cvec_hold2);
+
+    /* 2-element array holds both slots and produces an order-sensitive salt. */
+    f.sched.seen.clear();
+    CHECK_EQ(cvec_chat(f, R"("control_vector":["default","b"])").status, 200);
+    const uint64_t ab_salt = last().cvec_salt;
+    CHECK(last().sp.use_control_vector);
+    CHECK_EQ(last().cvec_offset, 0);
+    CHECK(last().cvec_on2);
+    CHECK_EQ(last().cvec_offset2, 32);
+    CHECK(last().cvec_hold != nullptr);
+    CHECK(last().cvec_hold2 != nullptr);
+    CHECK(ab_salt != 0 && ab_salt != def_salt);
+    CHECK_EQ(cv.slots.in_use("default"), 1);
+    CHECK_EQ(cv.slots.in_use("b"), 1);
+
+    CHECK_EQ(cvec_chat(f, R"("control_vector":["b","default"])").status, 200);
+    CHECK_EQ(last().cvec_offset, 32);
+    CHECK(last().cvec_on2);
+    CHECK_EQ(last().cvec_offset2, 0);
+    CHECK(last().cvec_salt != 0 && last().cvec_salt != ab_salt && last().cvec_salt != def_salt);
+
+    f.sched.seen.clear();
+    CHECK_EQ(cv.slots.in_use("default"), 0);
+    CHECK_EQ(cv.slots.in_use("b"), 0);
+
+    /* Bad arrays (empty, >2, non-string, empty string, unknown 2nd slot) refuse without leaking. */
+    for (const char* field : { R"("control_vector":[])",
+                               R"("control_vector":["default","b","default"])",
+                               R"("control_vector":[""])",
+                               R"("control_vector":["default",""])",
+                               R"("control_vector":["default",7])",
+                               R"("control_vector":["default","none"])" }) {
+        const HttpResponse r = cvec_chat(f, field);
+        CHECK_EQ(r.status, 400);
+        CHECK(r.body.find("control_vector") != std::string::npos);
+    }
+    CHECK(f.sched.seen.empty());
+    CHECK_EQ(cv.slots.in_use("default"), 0);
+    CHECK_EQ(cv.slots.in_use("b"), 0);
+
+    /* Busy second slot returns 409 and does not leak slot 1's claim. */
+    std::atomic<bool> writing{ false }, release{ false };
+    std::thread admin([&] {
+        std::string why;
+        cv.slots.install("b", FakeCvecSlots::vector(2),
+                         [&](int, const std::vector<float>&, std::string*) {
+                             writing = true;
+                             while (!release)
+                                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                             return (int)RAD_OK;
+                         }, &why);
+    });
+    CHECK(eventually([&] { return writing.load(); }));
+    const HttpResponse busy = cvec_chat(f, R"("control_vector":["default","b"])");
+    CHECK_EQ(busy.status, 409);
+    CHECK_EQ(cv.slots.in_use("default"), 0);
+    release = true;
+    admin.join();
+}
+
+TEST(partial_submit_all_refusal_cancels_and_reaps_accepted_ids) {
+    struct PartialRefuseScheduler : FakeScheduler {
+        void submit_all(std::vector<Request>& rqs, std::vector<uint64_t>* ids) override {
+            ids->assign(rqs.size(), 0);
+            for (size_t i = 0; i < rqs.size(); ++i) {
+                if (i == 1) {
+                    sink_fail(rqs[i].sink, RAD_E_FULL, "full");
+                    (*ids)[i] = 0;
+                    continue;
+                }
+                const uint64_t id = next_id++;
+                (*ids)[i] = id;
+                std::lock_guard<std::mutex> lk(mu);
+                sinks[id] = static_cast<Sink*>(rqs[i].sink);
+            }
+        }
+        void cancel(uint64_t id) override {
+            Sink* sk = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                cancelled.push_back(id);
+                auto it = sinks.find(id);
+                if (it != sinks.end()) {
+                    sk = it->second;
+                    sinks.erase(it);
+                }
+            }
+            if (sk) sink_finish(sk, Finish::Cancelled);
+        }
+    };
+
+    /* Embeddings: items 0 and 2 accepted, item 1 refused -> both accepted ids cancelled & reaped. */
+    {
+        PartialRefuseScheduler sched;
+        FakeTokenizer tok;
+        FakeEmbedder emb;
+        Deps d;
+        d.sched = &sched;
+        d.tok = &tok;
+        d.embed = &emb;
+        ServerOptions o;
+        o.model_id = "emb";
+        o.max_ctx = 4096;
+        Server srv(d, o);
+        HttpRequest q;
+        q.method = "POST";
+        q.path = "/v1/embeddings";
+        q.body = R"({"input":["a","b","c"]})";
+        const HttpResponse r = srv.router().dispatch(q);
+        CHECK_EQ(r.status, 500);
+        CHECK_EQ(srv.in_flight(), 0);
+        CHECK_EQ(sched.cancelled.size(), 2u);
+        CHECK(sched.sinks.empty());
+    }
+
+    /* Rerank: same partial submit_all refusal path. */
+    {
+        PartialRefuseScheduler sched;
+        FakeTokenizer tok;
+        RerankInfo rr;
+        Deps d;
+        d.sched = &sched;
+        d.tok = &tok;
+        d.embed = &rr;
+        ServerOptions o;
+        o.model_id = "rr";
+        o.max_ctx = 4096;
+        Server srv(d, o);
+        HttpRequest q;
+        q.method = "POST";
+        q.path = "/rerank";
+        q.body = R"({"query":"q","documents":["a","b","c"]})";
+        const HttpResponse r = srv.router().dispatch(q);
+        CHECK_EQ(r.status, 500);
+        CHECK_EQ(srv.in_flight(), 0);
+        CHECK_EQ(sched.cancelled.size(), 2u);
+        CHECK(sched.sinks.empty());
+    }
+}
+
+TEST(streamed_transcription_exits_promptly_on_server_stop) {
+    SpeechRig r;
+    r.sched.manual = true;
+    HttpResponse res = r.post({ audio_file(tone(8000)), field("stream", "true") });
+    REQUIRE(res.streaming());
+    CHECK_EQ(r.srv->in_flight(), 1);
+    r.srv->stop();
+    std::string chunk;
+    CHECK(!res.next(chunk));
+    res.next = nullptr;
+    if (res.on_close) res.on_close(true);
+    CHECK_EQ(r.srv->in_flight(), 0);
+    CHECK(r.sched.saw_cancel());
+}
+
+TEST(admin_max_in_flight_tunes_concurrency_live_and_validates_bounds) {
+    Fixture f(Fixture::Tweak{ [](ServerOptions& o, Deps&) {
+        o.max_seqs = 16;
+    } });
+    f.sched.max_seqs_limit = 16;
+    f.sched.max_in_flight_val.store(16);
+
+    /* /server_info echoes both max_num_seqs and max_in_flight. */
+    {
+        const HttpResponse r = f.get("/server_info");
+        CHECK_EQ(r.status, 200);
+        const json j = json::parse(r.body);
+        CHECK_EQ(j["server"]["max_num_seqs"].get<int64_t>(), 16);
+        CHECK_EQ(j["server"]["max_in_flight"].get<int64_t>(), 16);
+    }
+
+    /* Lowering to 4 succeeds and reflects in /server_info. */
+    {
+        const HttpResponse r = f.post("/admin/max-in-flight", R"({"max_in_flight":4})");
+        CHECK_EQ(r.status, 200);
+        const json j = json::parse(r.body);
+        CHECK_EQ(j["max_in_flight"].get<int64_t>(), 4);
+        CHECK_EQ(j["max_num_seqs"].get<int64_t>(), 16);
+        CHECK_EQ(f.sched.max_in_flight(), 4);
+        const json info = json::parse(f.get("/server_info").body);
+        CHECK_EQ(info["server"]["max_in_flight"].get<int64_t>(), 4);
+    }
+
+    /* Out-of-bounds values (0, > ceiling) and non-integer bodies return 400 naming the ceiling. */
+    {
+        const HttpResponse r0 = f.post("/admin/max-in-flight", R"({"max_in_flight":0})");
+        CHECK_EQ(r0.status, 400);
+        CHECK(has(r0.body, "16"));
+        const HttpResponse rhi = f.post("/admin/max-in-flight", R"({"max_in_flight":17})");
+        CHECK_EQ(rhi.status, 400);
+        CHECK(has(rhi.body, "16"));
+        const HttpResponse rbad = f.post("/admin/max-in-flight", R"({"max_in_flight":"4"})");
+        CHECK_EQ(rbad.status, 400);
+        CHECK_EQ(f.sched.max_in_flight(), 4);
+    }
+
+    /* Non-loopback keyless request is refused with 403. */
+    {
+        HttpRequest q;
+        q.method = "POST";
+        q.path = "/admin/max-in-flight";
+        q.body = R"({"max_in_flight":2})";
+        q.peer = "192.0.2.10";
+        const HttpResponse r = f.srv->router().dispatch(q);
+        CHECK_EQ(r.status, 403);
+        CHECK_EQ(f.sched.max_in_flight(), 4);
+    }
+}
+
+/* /stats requests[] echoes session_id when non-empty and omits the key on unlabeled rows
+ * (issue #783). */
+TEST(stats_requests_echo_session_id_only_when_set) {
+    struct LabelSched : FakeScheduler {
+        int requests(std::vector<RequestStat>* out) const override {
+            RequestStat a;
+            a.id = 10;
+            a.state = "decode";
+            a.prompt_tokens = 128;
+            a.computed_tokens = 128;
+            a.output_tokens = 12;
+            a.session_id = "conv-42";
+
+            RequestStat b;
+            b.id = 11;
+            b.state = "prefill";
+            b.prompt_tokens = 128;
+            b.computed_tokens = 64;
+
+            out->clear();
+            out->push_back(std::move(a));
+            out->push_back(std::move(b));
+            return 2;
+        }
+    };
+    LabelSched sched;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) { d.sched = &sched; } });
+    const json stats = get_json(f, "/stats");
+    REQUIRE(stats.contains("requests") && stats["requests"].is_array());
+    REQUIRE_EQ(stats["requests"].size(), 2u);
+    CHECK_EQ(stats["requests"][0]["id"].get<uint64_t>(), 10u);
+    REQUIRE(stats["requests"][0].contains("session_id"));
+    CHECK_EQ(stats["requests"][0]["session_id"].get<std::string>(), "conv-42");
+    CHECK_EQ(stats["requests"][1]["id"].get<uint64_t>(), 11u);
+    CHECK(!stats["requests"][1].contains("session_id"));
+}
+
+/* POST /admin/prefix-cache/save: on-demand prefix-cache dump (#655). */
+TEST(admin_prefix_cache_save) {
+    /* Without a callback wired, the route answers 501. */
+    {
+        Fixture f;
+        const HttpResponse r = f.post("/admin/prefix-cache/save", "{}");
+        CHECK_EQ(r.status, 501);
+    }
+
+    std::string last_path;
+    int next_rc = RAD_OK;
+    std::string next_why;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) {
+        d.save_prefix_cache = [&](const std::string& path,
+                                  Deps::PrefixCacheSaveResult* out,
+                                  std::string* why) -> int {
+            last_path = path;
+            if (next_rc != RAD_OK) {
+                if (why) *why = next_why;
+                return next_rc;
+            }
+            if (out) {
+                out->path      = path.empty() ? "/var/cache/default.pcs" : path;
+                out->entries   = 12;
+                out->tokens    = 192;
+                out->snapshots = 2;
+                out->sessions  = 1;
+                out->bytes     = 65536;
+            }
+            return RAD_OK;
+        };
+    } });
+
+    /* Empty body saves to the configured --prefix-cache-save path. */
+    {
+        const HttpResponse r = f.post("/admin/prefix-cache/save", "");
+        CHECK_EQ(r.status, 200);
+        CHECK_EQ(last_path, "");
+        const json j = json::parse(r.body);
+        CHECK_EQ(j["path"].get<std::string>(), "/var/cache/default.pcs");
+        CHECK_EQ(j["entries"].get<int64_t>(), 12);
+        CHECK_EQ(j["tokens"].get<int64_t>(), 192);
+        CHECK_EQ(j["snapshots"].get<int64_t>(), 2);
+        CHECK_EQ(j["sessions"].get<int64_t>(), 1);
+        CHECK_EQ(j["bytes"].get<int64_t>(), 65536);
+    }
+
+    /* Optional model field (and explicit null path) saves to the configured path. */
+    {
+        const HttpResponse r = f.post("/admin/prefix-cache/save",
+                                      R"({"model":"test","path":null})");
+        CHECK_EQ(r.status, 200);
+        CHECK_EQ(last_path, "");
+        const json j = json::parse(r.body);
+        CHECK_EQ(j["path"].get<std::string>(), "/var/cache/default.pcs");
+    }
+
+    /* Client-supplied path is rejected with 400 so HTTP callers cannot overwrite arbitrary files. */
+    {
+        CHECK_EQ(f.post("/admin/prefix-cache/save",
+                        R"({"model":"test","path":"/tmp/on-demand.pcs"})").status, 400);
+        CHECK_EQ(f.post("/admin/prefix-cache/save", "not-json").status, 400);
+        CHECK_EQ(f.post("/admin/prefix-cache/save", R"({"path":123})").status, 400);
+    }
+
+    /* Error code mapping: RAD_E_INVAL -> 400, RAD_E_UNSUPPORTED -> 501, RAD_E_STATE -> 429, RAD_E_IO -> 500. */
+    {
+        next_rc = RAD_E_INVAL;
+        next_why = "no path given";
+        CHECK_EQ(f.post("/admin/prefix-cache/save", "{}").status, 400);
+        next_rc = RAD_E_UNSUPPORTED;
+        next_why = "no host tier";
+        CHECK_EQ(f.post("/admin/prefix-cache/save", "{}").status, 501);
+        next_rc = RAD_E_STATE;
+        next_why = "already saving";
+        CHECK_EQ(f.post("/admin/prefix-cache/save", "{}").status, 429);
+        next_rc = RAD_E_IO;
+        next_why = "disk full";
+        CHECK_EQ(f.post("/admin/prefix-cache/save", "{}").status, 500);
+        next_rc = RAD_OK;
+    }
+
+    /* Non-loopback keyless request is refused with 403. */
+    {
+        HttpRequest q;
+        q.method = "POST";
+        q.path = "/admin/prefix-cache/save";
+        q.body = "{}";
+        q.peer = "192.0.2.10";
+        const HttpResponse r = f.srv->router().dispatch(q);
+        CHECK_EQ(r.status, 403);
+    }
+}
+
+TEST(adversarial_anthropic_citations_flat_tool_depth_tokenize_and_penalty_bounds) {
+    Fixture f;
+    /* Anthropic document citations.enabled with non-boolean must be HTTP 400, never 500. */
+    {
+        const HttpResponse r = f.post(
+            "/v1/messages",
+            R"({"model":"test-model","max_tokens":16,"messages":[{"role":"user","content":[{"type":"document","citations":{"enabled":"true"},"source":{"type":"text","media_type":"text/plain","data":"hi"}}]}]})");
+        CHECK_EQ(r.status, 400);
+    }
+    /* Deeply nested JSON string in flat tool_calls[].arguments and /tokenize must be HTTP 400. */
+    {
+        const std::string deep = std::string(kJsonMaxDepth + 50, '[') + std::string(kJsonMaxDepth + 50, ']');
+        const json body = {
+            { "messages", json::array({
+                json{ { "role", "assistant" }, { "content", "" },
+                      { "tool_calls", json::array({
+                          json{ { "id", "c1" }, { "name", "f" }, { "arguments", deep } }
+                      }) } },
+                json{ { "role", "user" }, { "content", "hi" } },
+            }) },
+        };
+        CHECK_EQ(f.post("/v1/chat/completions", body.dump()).status, 400);
+        CHECK_EQ(f.post("/tokenize", body.dump()).status, 400);
+    }
+    /* Out-of-range penalty values that would overflow float32 to +Inf/0 must be HTTP 400. */
+    {
+        CHECK_EQ(f.post("/v1/chat/completions",
+                        R"({"messages":[{"role":"user","content":"hi"}],"repetition_penalty":1e39})")
+                     .status,
+                 400);
+        CHECK_EQ(f.post("/v1/chat/completions",
+                        R"({"messages":[{"role":"user","content":"hi"}],"repetition_penalty":1e-40})")
+                     .status,
+                 400);
+        CHECK_EQ(f.post("/v1/chat/completions",
+                        R"({"messages":[{"role":"user","content":"hi"}],"dry_multiplier":1e39})")
+                     .status,
+                 400);
+    }
+}
+
+TEST(audit22_batch_limits_sse_usage_and_linear_escape) {
+    /* 1. Streaming /v1/responses with usage.include=true must not append a stray OpenAI chunk. */
+    {
+        Fixture f;
+        f.sched.reply = "hello";
+        HttpResponse r = f.post(
+            "/v1/responses",
+            R"({"model":"test-model","input":"hi","stream":true,"usage":{"include":true}})");
+        CHECK_EQ(r.status, 200);
+        const std::string body = drain(r);
+        CHECK(body.find("event: response.completed") != std::string::npos);
+        CHECK(body.find("chat.completion.chunk") == std::string::npos);
+        CHECK(body.find("[DONE]") == std::string::npos);
+    }
+    /* 2. Streaming /completion (LlamaNative) must not append an OpenAI text_completion usage chunk. */
+    {
+        Fixture f;
+        f.sched.reply = "hello";
+        HttpResponse r = f.post(
+            "/completion",
+            R"({"prompt":"hi","stream":true,"stream_options":{"include_usage":true}})");
+        CHECK_EQ(r.status, 200);
+        const std::string body = drain(r);
+        CHECK(body.find("text_completion") == std::string::npos);
+    }
+    /* 3. Pre-admission batch limit rejects oversized /v1/completions batches with HTTP 400. */
+    {
+        Fixture f(Fixture::Tweak{ [](ServerOptions& o, Deps&) { o.queue_depth = 4; } });
+        json batch = json::array();
+        for (int i = 0; i < 8; ++i) batch.push_back("hi");
+        const HttpResponse r = f.post("/v1/completions", json{ { "prompt", batch } }.dump());
+        CHECK_EQ(r.status, 400);
+    }
+    /* 4. Linear replace_all handles large repeated matches without quadratic blowup. */
+    {
+        std::string s;
+        s.reserve(50000 * 6);
+        for (int i = 0; i < 50000; ++i) s += "[MASK]";
+        const std::string out = replace_all(s, "[MASK]", " ");
+        CHECK_EQ(out.size(), (size_t)50000);
+        CHECK(out.find('[') == std::string::npos);
+    }
+}
+
+TEST(audit24_reserved_chat_template_kwargs_rejected) {
+    Fixture f;
+    for (const char* key : { "messages", "tools", "bos_token", "eos_token",
+                             "strftime_now", "raise_exception" }) {
+        json body = {
+            { "messages", json::array({ { { "role", "user" }, { "content", "hi" } } }) },
+            { "chat_template_kwargs", json::object({ { key, "override" } }) },
+        };
+        CHECK_EQ(f.post("/v1/chat/completions", body.dump()).status, 400);
+        CHECK_EQ(f.post("/tokenize", body.dump()).status, 400);
+    }
+    /* Non-reserved chat_template_kwargs remain accepted. */
+    {
+        json ok = {
+            { "messages", json::array({ { { "role", "user" }, { "content", "hi" } } }) },
+            { "chat_template_kwargs", json::object({ { "custom_flag", true } }) },
+        };
+        CHECK_EQ(f.post("/v1/chat/completions", ok.dump()).status, 200);
+        CHECK_EQ(f.post("/tokenize", ok.dump()).status, 200);
+    }
+}
+
+TEST(audit25_sink_wait_done_does_not_spin_after_cancel) {
+    Sink sink(16);
+    sink.request_cancel();
+    /* wait() returns immediately on cancel_, whereas wait_done() must actually sleep until
+     * finish() is called (or timeout expires) so cancelled prefill handoff never busy-spins. */
+    CHECK(sink.wait(50));
+    const uint64_t t0 = rad_mono_ns();
+    CHECK(!sink.wait_done(40));
+    const uint64_t dt_ms = (rad_mono_ns() - t0) / 1000000ull;
+    CHECK(dt_ms >= 20ull);
+
+    std::thread finisher([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        sink.finish(Finish::Cancelled);
+    });
+    CHECK(sink.wait_done(500));
+    CHECK(sink.done());
+    finisher.join();
+}
+
+TEST(assistant_message_accepts_null_or_omitted_content) {
+    Fixture f;
+    /* Assistant turn with null content (e.g. replayed reasoning-only turn without tool_calls). */
+    {
+        json body = {
+            { "messages", json::array({
+                { { "role", "user" }, { "content", "hi" } },
+                { { "role", "assistant" }, { "content", nullptr }, { "reasoning_content", "thinking" } },
+                { { "role", "user" }, { "content", "continue" } },
+            }) },
+        };
+        CHECK_EQ(f.post("/v1/chat/completions", body.dump()).status, 200);
+    }
+    /* Assistant turn with omitted content and no tool_calls. */
+    {
+        json body = {
+            { "messages", json::array({
+                { { "role", "user" }, { "content", "hi" } },
+                { { "role", "assistant" }, { "reasoning_content", "thinking" } },
+                { { "role", "user" }, { "content", "continue" } },
+            }) },
+        };
+        CHECK_EQ(f.post("/v1/chat/completions", body.dump()).status, 200);
+    }
+    /* User message with null content is still rejected. */
+    {
+        json body = {
+            { "messages", json::array({
+                { { "role", "user" }, { "content", nullptr } },
+            }) },
+        };
+        CHECK_EQ(f.post("/v1/chat/completions", body.dump()).status, 400);
+    }
 }
 
 RAD_TEST_MAIN()

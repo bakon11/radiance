@@ -927,20 +927,20 @@ __global__ __launch_bounds__(BW * 32) void halo_gemm_i8a8_kernel(
  * the WMMA tile -> this: 2560 x 6144 95.9 -> 75.4 us, 1280 x 2560 20.1 -> 17.1, 2560 x 640 12.8
  * -> 9.9, 512 x 2560 12.1 -> 8.9, 10240 x 2560 135 -> 124, 2560 x 2560 38.5 -> 31.0; M 1 and 8
  * ahead at every shape too, M 16 level (the tile keeps it). A deeper ring (3, 4 groups) and more
- * waves (finer splits) both measured slower. */
+ * waves (finer splits) both measured slower.
+ *
+ * K is bounded by what the block stages, not by a constant: the activation's M x K bytes (plus
+ * the split partials) in I8V_MAX_LDS, its loads in 16 waves (i8v_launch). Unsplit, every M fits
+ * to K 8192; past it the fewer rows a launch has the longer K may be (K 17408: M 1-3). */
 #define I8V_MAX_M 8
-#define I8V_MAX_K 8192
+#define I8V_MAX_LDS 65536     /* a workgroup's LDS on gfx11 */
+#define I8V_PIN_OLD_K 8192    /* pin 1's K cap: the GEMV's bound before the LDS rule */
 #define I8V_D 2               /* groups the weight is issued ahead */
 #define I8V_WAVES 320         /* the split law's target: tiles x splits */
 #define I8V_BLOCK_WAVES 4     /* a block's waves before the staging rule widens it */
 
 __device__ __forceinline__ int i8v_dot4(int a, int b, int c) {
-#if defined(__HIP__)
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
-#else
-    for (int i = 0; i < 4; ++i) c += (int)(int8_t)(a >> (8 * i)) * (int)(int8_t)(b >> (8 * i));
-    return c;
-#endif
 }
 
 template <int MR, int D, int SB>
@@ -963,18 +963,18 @@ __device__ __forceinline__ void halo_gemm_i8v_body(
     struct Slot { uint4 w[4]; float wsc, as[MR]; };
     const uint8_t* wt = W + (size_t)ts * (K >> 6) * 1024 + c * 32 + p * 16;
     const uint16_t* wst = Ws + (size_t)ts * nkb * 16 + c;
-    const int rot = ROT && SK > 1 ? (ts % (ng / UG)) * UG : 0;
+    const int rot = ROT ? (ts % (ng / UG)) * UG : 0;
     auto gmap = [&](int g) { return g + rot < ng ? g + rot : g + rot - ng; };
     auto load = [&](Slot& s, int g) {
         const int k0 = kbase + gmap(g) * 128, gabs = k0 / SB;
         const uint8_t* ch = wt + (size_t)(k0 >> 6) * 1024;
-        s.w[0] = *(const uint4*)ch;
-        s.w[1] = *(const uint4*)(ch + 512);
-        s.w[2] = *(const uint4*)(ch + 1024);
-        s.w[3] = *(const uint4*)(ch + 1536);
-        s.wsc = __uint_as_float((uint32_t)wst[(size_t)gabs * 16] << 16);
+        s.w[0] = halo_ldg((const uint4*)ch);
+        s.w[1] = halo_ldg((const uint4*)(ch + 512));
+        s.w[2] = halo_ldg((const uint4*)(ch + 1024));
+        s.w[3] = halo_ldg((const uint4*)(ch + 1536));
+        s.wsc = __uint_as_float((uint32_t)halo_ldg(wst + (size_t)gabs * 16) << 16);
 #pragma unroll
-        for (int m = 0; m < MR; ++m) s.as[m] = Ascale[(size_t)(m < M ? m : M - 1) * sa_ld + gabs];
+        for (int m = 0; m < MR; ++m) s.as[m] = halo_ldg(Ascale + (size_t)(m < M ? m : M - 1) * sa_ld + gabs);
     };
     /* The block's activation rows (M x K bytes) are read into registers first and stored to LDS
      * after the weight's first groups are issued: loads retire in order, so a staging load issued
@@ -989,7 +989,7 @@ __device__ __forceinline__ void halo_gemm_i8v_body(
         int i = threadIdx.x + j * blockDim.x;
         i = i < total ? i : total - 1;
         const int m = i / per_row, q = i - m * per_row;
-        stg[j] = *(const uint4*)(A + (size_t)m * a_ld + q * 16);
+        stg[j] = halo_ldg((const uint4*)(A + (size_t)m * a_ld + q * 16));
     }
     Slot r[D];
 #pragma unroll
@@ -1000,13 +1000,9 @@ __device__ __forceinline__ void halo_gemm_i8v_body(
         i = i < total ? i : total - 1;
         lds4[i] = stg[j];
     }
-#if defined(__HIP__)
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
 
     float acc[MR];
     int part[MR];
@@ -1083,27 +1079,28 @@ __global__ __launch_bounds__(512) void halo_gemm_i8v_kernel(
     if constexpr (CH::on) halo_chain_done();
 }
 
-/* Whether the GEMV serves a launch: a few rows, the activation small enough to stage (eight waves
- * of STG loads cover it), 16-byte rows. */
+/* Whether the GEMV may serve a launch: a few rows, 16-byte rows. Whether the activation can be
+ * staged (LDS, waves) is i8v_launch's to say: it returns -1 and the tile serves. */
 static bool i8v_takes(int M, int K, int a_ld, const void* A) {
-    return M <= I8V_MAX_M && K <= I8V_MAX_K && (a_ld % 16) == 0 && ((uintptr_t)A % 16) == 0;
+    (void)K;
+    return M <= I8V_MAX_M && (a_ld % 16) == 0 && ((uintptr_t)A % 16) == 0;
 }
 
 template <int SB>
 static int i8v_launch(const uint8_t* A, const float* As, const uint8_t* W, const uint16_t* Ws,
                       __hip_bfloat16* C, int M, int K, int N, int a_ld, int sa_ld, int c_ld,
-                      int SK, hipStream_t stream, bool chain) {
+                      int SK, hipStream_t stream, bool chain, int rotf = 1) {
     if (SK < 1 || SK > 16 || (K / SB) % SK) return -1;
     const int MR = M <= 4 ? M : 8, stg = MR > 4 ? 16 : 8;
-    /* At least I8V_BLOCK_WAVES waves, and enough that the staging loads cover M x K (at most
-     * eight waves' worth by i8v_takes, so the block stays within 16 waves). */
+    /* At least I8V_BLOCK_WAVES waves, and enough that the staging loads cover M x K; a block
+     * past 16 waves, or an activation and partials past the LDS, is the tile's. */
     const int need = (M * (K / 16) + WAVE * stg - 1) / (WAVE * stg);
     const int want = need > I8V_BLOCK_WAVES ? need : I8V_BLOCK_WAVES;
     const int tpb = (want + SK - 1) / SK, waves = tpb * SK;
     if (waves > 16) return -1;
     const int nblocks = (N / 16 + tpb - 1) / tpb;
     const size_t smem = (size_t)M * K + (SK > 1 ? (size_t)waves * 16 * MR * 4 : 0);
-    const int rotf = 1;
+    if (smem > I8V_MAX_LDS) return -1;
 #define I8VG(MR_, CH_) hipLaunchKernelGGL((halo_gemm_i8v_kernel<MR_, I8V_D, SB, CH_>), dim3(nblocks), \
                                           dim3(waves * 32), smem, stream, A, As, W, Ws, C, M, K, N,   \
                                           a_ld, sa_ld, c_ld, SK, tpb, rotf)
@@ -1175,9 +1172,12 @@ static int i8_gemm(long a, long ascale, long wq, long ws, long c, int M, int K, 
             if (16 % sv) sv = 1;
             while (sv > 1 && (K / sb) % sv) sv /= 2;
         }
+        /* Rotate K at SK == 1 too unless the caller explicitly pinned split_k == 1 (e.g. i8_tiled
+         * expecting unrotated prefill-tile bytes). */
+        const int rotf = sk_want == 1 ? 0 : 1;
         const int rc = sb == 256
-            ? i8v_launch<256>(A, As, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, sv, stream, chain)
-            : i8v_launch<128>(A, As, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, sv, stream, chain);
+            ? i8v_launch<256>(A, As, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, sv, stream, chain, rotf)
+            : i8v_launch<128>(A, As, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, sv, stream, chain, rotf);
         if (rc != -1) return rc;
     }
     int sk = sk_want > 0 ? sk_want

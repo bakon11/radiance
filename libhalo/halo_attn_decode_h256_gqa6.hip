@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_attn_decode_h256_gqa6.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // Halo split-KV paged decode (also the MTP-verify shape), head_dim 256, 6 queries per KV head,
 // paged block 16. Same core as libr4d's (lazy reference-max softmax, f16 operands, folded query
 // scale, contiguous-k fragments, prefetch + scheduling barrier, dot2 row sum), and the same two
@@ -850,6 +848,7 @@ void splitkv_combine_vec_body(const HaloArgs& a, int splits, int tile, const Hal
     const int job  = blockIdx.x * JPB + (int)(threadIdx.x >> 5);
     if (job >= halo_q_total(a) * a.q_heads) return;
     const int tok = job / a.q_heads;
+    if (a.cu_q && (tok < a.cu_q[0] || tok >= a.cu_q[a.num_seqs])) return;
     const int seq = halo_q_seq(a.cu_q, a.num_seqs, a.q_len, tok);
     const int ctx = a.seqused_k[seq];
     uint16_t* outp = (uint16_t*)a.out + (size_t)job * HEAD_DIM + lane * DPL;
@@ -1040,6 +1039,7 @@ void splitkv_combine_body(const HaloArgs& a, int splits, int tile, const HaloGat
     __shared__ float red[HEAD_DIM];
     const int job = blockIdx.x, d = threadIdx.x;
     const int tok = job / a.q_heads;
+    if (a.cu_q && (tok < a.cu_q[0] || tok >= a.cu_q[a.num_seqs])) return;
     const int seq = halo_q_seq(a.cu_q, a.num_seqs, a.q_len, tok);
     const int ctx = a.seqused_k[seq];
 
@@ -1298,8 +1298,12 @@ static inline long decode_scratch_bytes(const HaloArgs* a) {
  * with "invalid argument". q_len is the band's upper bound, since the region is sized once for the
  * worst step.
  *
- * The size is the maximum over every sequence count up to max_seqs: S * splits(S) is not monotone
- * in S (the law is a closed form, so the sweep is cheap).
+ * The size is the maximum over every sequence count up to max_seqs and every q_len up to the
+ * band's bound: neither S * splits(S) nor q_len * splits(q_len) is monotone (the law is a closed
+ * form, so the sweep is cheap). q_len matters because the law switches target from 192 workgroups
+ * at q_len * gqa <= 32 to 128 above it: at gqa 8 a 4-row verify step takes more splits (and so
+ * more partials) than the band bound of 5, and sizing only at the bound refused the verify launch
+ * with RAD_E_SCRATCH.
  *
  * `row`: a token's bytes in a (block, head) page (fill_paged_row), 0 for 2 * head_dim; `rep`: the
  * launch maps each cache head onto `rep` query groups (HaloArgs::kv_rep), so the split law counts
@@ -1332,10 +1336,14 @@ static int64_t decode_scratch(const RadArgs* a, long long row = 0, int rep = 1,
          * a launch that later picks more, so refuse. */
         if (r.max_ctx <= 0) return HALO_NO(RAD_E_INVAL);
         int64_t worst = 0;
-        for (long long n = 1; n <= max_seqs; ++n) {
-            r.num_seqs = (int)n;
-            const int64_t need = (int64_t)decode_scratch_bytes<OPT, WIN>(&r);
-            if (need > worst) worst = need;
+        const int q_hi = r.q_len > 0 ? r.q_len : 1;
+        for (int q = 1; q <= q_hi; ++q) {
+            r.q_len = q;
+            for (long long n = 1; n <= max_seqs; ++n) {
+                r.num_seqs = (int)n;
+                const int64_t need = (int64_t)decode_scratch_bytes<OPT, WIN>(&r);
+                if (need > worst) worst = need;
+            }
         }
         return worst;
     }

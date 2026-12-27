@@ -16,7 +16,12 @@
 #include <fstream>
 #include <mutex>
 #include <sstream>
+#if defined(__linux__)
 #include <sys/syscall.h>
+#else
+#include <mach/mach.h>
+#include <pthread.h>
+#endif
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -24,6 +29,15 @@
 namespace rad {
 
 namespace {
+
+/* The calling thread's id: a Linux tid, or on Darwin the mach port pthread_kill can address. */
+pid_t rad_gettid() {
+#if defined(__APPLE__)
+    return (pid_t)pthread_mach_thread_np(pthread_self());
+#else
+    return (pid_t)syscall(SYS_gettid);
+#endif
+}
 
 std::string read_first_line(const std::string& path) {
     std::ifstream f(path);
@@ -71,24 +85,41 @@ const char* syscall_name(long nr) {
 #endif
 }
 
-bool is_ioctl(long nr) { return nr == SYS_ioctl; }
+bool is_ioctl(long nr) {
+#if defined(__linux__)
+    return nr == SYS_ioctl;
+#else
+    (void)nr;  /* Darwin keeps no /proc/<pid>/syscall, so nothing is ever named an ioctl */
+    return false;
+#endif
+}
 
 /* ---- the stack of a thread that waits in user space, taken by a signal it handles itself ---- */
 
 constexpr int kMaxFrames = 48;
+static_assert(std::atomic<pid_t>::is_always_lock_free, "g_want_tid must be lock-free");
+static_assert(std::atomic<int>::is_always_lock_free, "g_have must be lock-free");
+std::mutex         g_stack_mu;
 std::atomic<pid_t> g_want_tid{0};
 std::atomic<int>   g_have{0};
 void*              g_frames[kMaxFrames];
 int                g_n_frames = 0;
 
 void on_stack_signal(int) {
-    if ((pid_t)syscall(SYS_gettid) != g_want_tid.load(std::memory_order_acquire)) return;
+    pid_t expected = rad_gettid();
+    if (!g_want_tid.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) return;
     g_n_frames = backtrace(g_frames, kMaxFrames);
     g_have.store(1, std::memory_order_release);
 }
 
 /* A real-time signal nothing else in the process uses (glibc keeps the first few for itself). */
-int stack_signal() { return SIGRTMIN + 7; }
+int stack_signal() {
+#if defined(__APPLE__)
+    return SIGUSR1;  /* Darwin has no SIGRTMIN */
+#else
+    return SIGRTMIN + 7;
+#endif
+}
 
 std::once_flag g_install_once;
 void install_stack_handler() {
@@ -106,20 +137,35 @@ void install_stack_handler() {
 
 std::string stack_of(pid_t tid) {
     install_stack_handler();
+    std::lock_guard<std::mutex> lk(g_stack_mu);
+    g_n_frames = 0;
     g_have.store(0, std::memory_order_relaxed);
     g_want_tid.store(tid, std::memory_order_release);
+#if defined(__APPLE__)
+    if (pthread_kill(pthread_from_mach_thread_np((mach_port_t)tid), stack_signal()) != 0) {
+#else
     if (syscall(SYS_tgkill, getpid(), tid, stack_signal()) != 0) {
-        g_want_tid.store(0);
+#endif
+        g_want_tid.store(0, std::memory_order_release);
         return "the thread could not be signalled";
     }
     for (int i = 0; i < 200 && !g_have.load(std::memory_order_acquire); ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    g_want_tid.store(0, std::memory_order_release);
-    if (!g_have.load(std::memory_order_acquire))
-        return "no stack: the thread did not take the signal within 2 s";
+    const pid_t prev = g_want_tid.exchange(0, std::memory_order_acq_rel);
+    if (!g_have.load(std::memory_order_acquire)) {
+        if (prev == 0) {
+            /* The handler won the CAS on g_want_tid and is finishing backtrace(). Wait before
+             * releasing g_stack_mu so it cannot write g_frames/g_n_frames into a later call. */
+            while (!g_have.load(std::memory_order_acquire))
+                std::this_thread::yield();
+        } else {
+            return "no stack: the thread did not take the signal within 2 s";
+        }
+    }
+    const int n = std::min(g_n_frames, kMaxFrames);
     std::string s;
     /* Frame 0 and 1 are the handler and the signal trampoline. */
-    for (int i = 2; i < g_n_frames; ++i)
+    for (int i = 2; i < n; ++i)
         s += (s.empty() ? "" : " ") + stall_module_offset((uintptr_t)g_frames[i]);
     return s;
 }
@@ -222,7 +268,7 @@ struct StallWatch::Impl {
     std::thread             th;
 
     void report(uint64_t silent_ns) {
-        const pid_t me = (pid_t)syscall(SYS_gettid);
+        const pid_t me = rad_gettid();
         std::string others;
         int n_others = 0;
         if (DIR* d = opendir("/proc/self/task")) {
@@ -271,7 +317,7 @@ StallWatch::StallWatch(const char* phase, uint64_t quiet_ms) : p_(std::make_uniq
     /* A quarter of the quiet interval, so a report is at most that late, and at most a second. */
     p_->poll_ns = std::max<uint64_t>(1000000ull, std::min<uint64_t>(1000000000ull,
                                                                     p_->quiet_ns / 4));
-    p_->holder = (pid_t)syscall(SYS_gettid);
+    p_->holder = rad_gettid();
     install_stack_handler();
     p_->th = std::thread([this] { p_->run(beat_); });
 }

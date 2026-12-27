@@ -2,10 +2,11 @@
  *
  * A schema names operands and roles but not extents, which the run phase supplies at issue. Tools
  * that call an op cold (rad-kbench, rad-tune) need them to size buffers. The kernel's
- * RadKernelInfo::opd_shape hook is asked first (rad_operand_shapes_hook); the fallback recipes
- * (rad_operand_shapes) cover the docs/OPS.md ops whose shapes follow from their parameters. Ops
- * covered by neither are skipped and counted by the caller, never guessed: an invented extent
- * tests bounds handling, not correctness.
+ * RadKernelInfo::opd_shape hook is asked first (rad_operand_shapes_hook); the fallback
+ * (rad_operand_shapes) covers only the packed-weight gemm_nt_q grids (`mxfp4a8`, `w2a8`,
+ * `w5a8i8`, `w4a8i8_asym`) whose stored layouts libref declines. Ops covered by neither are
+ * skipped and counted by the caller, never guessed: an invented extent tests bounds handling, not
+ * correctness.
  *
  * Shared by rad-kbench and rad-tune so a tuning case and its correctness check use the same shape.
  */
@@ -44,9 +45,10 @@ struct OpdShape {
      * non-positive, so every GDN decay factor e^{g_i - g_j} (j <= i) is <= 1. With normals the
      * oracle overflows. fill_chunk is the chunk width where the cumsum resets (RAD_GDN_CHUNK).
      * FillSampleParams writes sampler rows (RAD_FILL_SAMPLE_PARAMS); for it fill_chunk is the
-     * history width and idx_max the bitmask's row count. */
+     * history width and idx_max the bitmask's row count. FillKvScales is a cache whose rows end
+     * in their own f16 scales (RAD_FILL_KV_SCALES). */
     enum Fill { FillNormal = 0, FillSigmoid, FillGateCumsum, FillTriLower, FillUnitRow,
-                FillSampleParams };
+                FillSampleParams, FillKvScales };
     int                  fill = FillNormal;
     int64_t              fill_chunk = 0;
     /* An optional operand this case does not pass; it is a null RadTensor (rad_abi.h), and the
@@ -78,9 +80,9 @@ struct ShapeCtx {
 int rad_operand_shapes_hook(const RadKernelInfo* k, const Geometry& g, int n_opd,
                             std::vector<OpdShape>* out);
 
-/* Fills one entry per schema operand, in order. RAD_E_UNSUPPORTED when this op has no recipe or
- * the geometry does not carry the parameters the recipe needs. `M` is the value of the ranged
- * parameter for the band being sized. */
+/* Fallback for the packed-weight gemm_nt_q grids (`mxfp4a8`, `w2a8`, `w5a8i8`, `w4a8i8_asym`)
+ * whose stored layouts libref declines. All other ops are described by `RadKernelInfo::opd_shape`
+ * in libref/ref_shapes.cpp. */
 int rad_operand_shapes(const std::string& op, const Geometry& g, int n_opd, int64_t M,
                        std::vector<OpdShape>* out, const ShapeCtx* ctx = nullptr);
 

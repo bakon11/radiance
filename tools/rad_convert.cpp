@@ -16,11 +16,14 @@
  */
 #include "iface.h"
 #include "convert_work_queue.h"
+#include "device/device.h"
 #include "format/checkpoint.h"
 #include "format/encoding.h"
 #include "format/imatrix.h"
 #include "format/quantise.h"
 #include "format/recipe.h"
+#include "build/rad_build.h"
+#include "place/xstats.h"
 #include "plugin/registry.h"
 #include "text/tokenizer.h"
 #include "rad_plugin.h"
@@ -56,10 +59,22 @@
 using namespace rad;
 
 namespace rad {
-int rad_add_gemma4_vision(const std::string& base_path, const std::string& input,
+int rad_add_vision(const std::string& base_path, const std::string& input,
                          const std::string& config_dir, const std::string& out,
                          const std::string& home, const std::vector<std::string>& hierarchy,
                          bool plan_only);
+int rad_replace_draft(const std::string& base_path, const std::string& draft_dir,
+                      const std::string& recipe_file, const std::string& out,
+                      const std::string& home, const std::vector<std::string>& hierarchy,
+                      bool plan_only);
+int clef_metadata(const std::string& in, const std::string& config_dir, const Checkpoint& ck,
+                  MetaOwn& meta);
+int readout_metadata(const std::string& in, const std::string& config_dir, Checkpoint& ck,
+                     MetaOwn& meta);
+extern const char* const kLayaBf16;
+int laya_metadata(const std::string& in, const std::string& config_dir, MetaOwn& meta,
+                  std::string* tokjson);
+int hsdecide_metadata(const std::string& in, const std::string& config_dir, MetaOwn& meta);
 }
 
 namespace {
@@ -110,7 +125,7 @@ std::string journal_fingerprint(const std::string& in, const std::string& out,
                                 const std::vector<std::string>& names,
                                 const std::vector<int64_t>& bytes,
                                 const std::vector<std::string>& encs) {
-    uint64_t h = 1469598103934665603ull;
+    uint64_t h = 14695981039346656037ull;
     h = journal_fnv(in, h);
     h = journal_fnv(out, h);
     h = journal_fnv(recipe_text, h);
@@ -140,213 +155,6 @@ bool journal_read(const std::string& path, std::string* fp, std::set<std::string
     return true;
 }
 
-/* The directory the head and encoder files are read from: --config, else the input checkpoint
- * directory, else the directory holding the input file. */
-std::string checkpoint_dir(const std::string& in, const std::string& config_dir) {
-    if (!config_dir.empty()) return config_dir;
-    struct stat st{};
-    if (stat(in.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) return in;
-    const size_t slash = in.find_last_of('/');
-    return slash == std::string::npos ? "." : in.substr(0, slash);
-}
-
-/* clef (decision.type=clef): the head's geometry from joint_head_config.json beside the
- * checkpoint, and its three learned scalars from the head's own tensors (joint_head.safetensors,
- * merged with --add), into the header. The plugin declares the head from the geometry
- * (arch/common/rad_block_clef.h) and the server applies the scalars (core/server/clef.h). */
-int clef_metadata(const std::string& in, const std::string& config_dir, const Checkpoint& ck,
-                  MetaOwn& meta) {
-    /* The head lives in the clef plugins, selected by the architecture id. A container that
-     * says decision.type=clef but keeps its qwen35 id would load the trunk alone and answer
-     * /v1/systemone from a head that never ran. */
-    if (meta.arch != "clef") {
-        RAD_ERR("%s: decision.type=clef needs the clef plugins: convert with --arch clef (the "
-                "container's architecture is '%s')", in.c_str(), meta.arch.c_str());
-        return -1;
-    }
-    const std::string dir = checkpoint_dir(in, config_dir);
-    const std::string path = dir + "/joint_head_config.json";
-    std::ifstream f(path);
-    if (!f) {
-        RAD_ERR("%s: decision.type=clef needs the head's joint_head_config.json beside the "
-                "checkpoint (or under --config)", path.c_str());
-        return -1;
-    }
-    Json c;
-    try { f >> c; } catch (const std::exception& e) {
-        RAD_ERR("%s: %s", path.c_str(), e.what());
-        return -1;
-    }
-    for (const char* k :
-         { "hidden_size", "width", "routing_layers", "layers", "heads", "feedforward" }) {
-        if (!c.contains(k) || !c[k].is_number_integer() || c[k].get<long long>() <= 0) {
-            RAD_ERR("%s: `%s` is missing or not a positive integer", path.c_str(), k);
-            return -1;
-        }
-        meta.set(std::string("decision.clef.") + k, std::to_string(c[k].get<long long>()));
-    }
-    for (const char* k : { "prior_logit_scale", "joint_logit_scale", "residual_gate" }) {
-        const SrcTensor* t = ck.find(k);
-        if (!t || !t->data || t->bytes < 2) {
-            RAD_ERR("the head's `%s` is not in the checkpoint: add joint_head.safetensors with "
-                    "--add", k);
-            return -1;
-        }
-        float v = 0.0f;
-        if (t->rad_dtype == RAD_BF16) {
-            uint16_t h = 0;
-            std::memcpy(&h, t->data, 2);
-            const uint32_t u = (uint32_t)h << 16;
-            std::memcpy(&v, &u, 4);
-        } else if (t->rad_dtype == RAD_F32 && t->bytes >= 4) {
-            std::memcpy(&v, t->data, 4);
-        } else {
-            RAD_ERR("the head's `%s` is %s; bf16 or f32 is read", k, rad_dtype_name(t->rad_dtype));
-            return -1;
-        }
-        char s[32];
-        std::snprintf(s, sizeof s, "%.9g", (double)v);
-        meta.set(std::string("decision.clef.") + k, s);
-    }
-    RAD_INFO("clef     head %s x %s, %s routing + %s decoder layers; scalars from the checkpoint",
-             meta.get("decision.clef.width"), meta.get("decision.clef.heads"),
-             meta.get("decision.clef.routing_layers"), meta.get("decision.clef.layers"));
-    return 0;
-}
-
-/* The rounding every Laya checkpoint needs: the release ships f16 (laya.train saves .half()), and
- * the laya plugin reads its linears and tables in bf16, as the release computes them on a card.
- * Norms and biases are declared f32, an exact widening of f16, so no rule names them. */
-const char* const kLayaBf16 =
-    "token_embd.weight          cast dtype=bf16\n"
-    "type_emb.weight            cast dtype=bf16\n"
-    "scorer.fc1.weight          cast dtype=bf16\n"
-    "scorer.fc2.weight          cast dtype=bf16\n"
-    "blk.*.attn_qkv.weight      cast dtype=bf16\n"
-    "blk.*.attn_out.weight      cast dtype=bf16\n"
-    "blk.*.ffn_in_gate.weight   cast dtype=bf16\n"
-    "blk.*.ffn_down.weight      cast dtype=bf16\n"
-    "head.*.attn_qkv.weight     cast dtype=bf16\n"
-    "head.*.attn_out.weight     cast dtype=bf16\n"
-    "head.*.ffn_up.weight       cast dtype=bf16\n"
-    "head.*.ffn_down.weight     cast dtype=bf16\n";
-
-/* Laya (a checkpoint whose config.json says model_type laya, or --set decision.type=laya): the
- * release keeps its parts in folders, so the encoder's geometry comes from encoder/config.json,
- * the head's settings from rl_agent_config.json and the vocabulary from tokenizer/. The plugin
- * declares from the geometry (arch/laya); the server builds each question's sequence from the
- * special tokens and lengths and applies the fitted temperatures (core/server/laya.h). */
-int laya_metadata(const std::string& in, const std::string& config_dir, MetaOwn& meta,
-                  std::string* tokjson) {
-    if (meta.arch != "laya") {
-        RAD_ERR("%s: decision.type=laya needs a Laya checkpoint directory, whose config.json says "
-                "model_type laya (this one's architecture is '%s')", in.c_str(), meta.arch.c_str());
-        return -1;
-    }
-    const std::string dir = checkpoint_dir(in, config_dir);
-    auto read_json = [](const std::string& path, Json* j) {
-        std::ifstream f(path);
-        if (!f) {
-            RAD_ERR("%s: a Laya checkpoint carries it; cannot read it", path.c_str());
-            return -1;
-        }
-        try { f >> *j; } catch (const std::exception& e) {
-            RAD_ERR("%s: %s", path.c_str(), e.what());
-            return -1;
-        }
-        return j->is_object() ? 0 : -1;
-    };
-
-    /* The encoder's own config: its geometry and free-form keys (layer_types, local_attention,
-     * the rotary thetas), keeping the checkpoint's model_type, which named the plugin. */
-    MetaOwn enc;
-    if (meta_from_config_json(dir + "/encoder", &enc) != RAD_OK) return -1;
-    for (size_t i = 0; i < enc.keys.size(); ++i)
-        if (enc.keys[i] != "model_type" && enc.keys[i] != "architectures")
-            meta.set(enc.keys[i], enc.vals[i]);
-    meta.m = enc.m;
-
-    Json rl;
-    if (read_json(dir + "/rl_agent_config.json", &rl) < 0) return -1;
-    const std::pair<const char*, long long> counts[] = { { "max_len", 1 }, { "head_max_len", 1 },
-                                                         { "head_layers", 0 } };
-    for (const auto& [k, least] : counts) {
-        if (!rl.contains(k) || !rl[k].is_number_integer() || rl[k].get<long long>() < least) {
-            RAD_ERR("%s/rl_agent_config.json: `%s` is missing or not a count", dir.c_str(), k);
-            return -1;
-        }
-        meta.set(std::string("decision.laya.") + k, std::to_string(rl[k].get<long long>()));
-    }
-    if (rl.contains("option_layout") && rl["option_layout"] != "sequential") {
-        RAD_ERR("%s/rl_agent_config.json: option_layout '%s'; the sequential layout every "
-                "published checkpoint uses is served", dir.c_str(),
-                rl["option_layout"].dump().c_str());
-        return -1;
-    }
-    auto num = [](double v) {
-        char s[32];
-        std::snprintf(s, sizeof s, "%.9g", v);
-        return std::string(s);
-    };
-    std::string temps = "1 1 1";
-    if (rl.contains("temperature")) {
-        const Json& t = rl["temperature"];
-        if (!t.is_array() || t.size() != 3 || !t[0].is_number() || !t[1].is_number() ||
-            !t[2].is_number()) {
-            RAD_ERR("%s/rl_agent_config.json: `temperature` is not three numbers (choice, score, "
-                    "noul)", dir.c_str());
-            return -1;
-        }
-        temps = num(t[0].get<double>()) + " " + num(t[1].get<double>()) + " " +
-                num(t[2].get<double>());
-    }
-    meta.set("decision.laya.temperature", temps);
-    if (rl.contains("temperature_by_options") && rl["temperature_by_options"].is_object())
-        for (const auto& kv : rl["temperature_by_options"].items())
-            if (kv.value().is_number())
-                meta.set("decision.laya.temperature_by_options." + kv.key(),
-                         num(kv.value().get<double>()));
-
-    /* The special tokens by name (tokenizer_config.json), their ids from tokenizer.json. */
-    const std::string tdir = dir + "/tokenizer";
-    if (tokjson->empty()) *tokjson = tdir + "/tokenizer.json";
-    Json tc, tj;
-    if (read_json(tdir + "/tokenizer_config.json", &tc) < 0 || read_json(*tokjson, &tj) < 0)
-        return -1;
-    for (const char* which : { "cls_token", "sep_token", "mask_token" }) {
-        const Json* v = tc.contains(which) ? &tc[which] : nullptr;
-        if (v && v->is_object() && v->contains("content")) v = &(*v)["content"];
-        if (!v || !v->is_string()) {
-            RAD_ERR("%s/tokenizer_config.json: no `%s`", tdir.c_str(), which);
-            return -1;
-        }
-        const std::string tok = v->get<std::string>();
-        long long id = -1;
-        if (tj.contains("added_tokens"))
-            for (const auto& a : tj["added_tokens"])
-                if (a.contains("content") && a["content"] == tok && a.contains("id"))
-                    id = a["id"].get<long long>();
-        if (id < 0 && tj.contains("model") && tj["model"].contains("vocab") &&
-            tj["model"]["vocab"].is_object() && tj["model"]["vocab"].contains(tok))
-            id = tj["model"]["vocab"][tok].get<long long>();
-        if (id < 0) {
-            RAD_ERR("%s: the %s '%s' is not in the vocabulary", tokjson->c_str(), which,
-                    tok.c_str());
-            return -1;
-        }
-        const std::string base = std::string(which).substr(0, std::strlen(which) - 6);
-        meta.set("decision.laya." + base, std::to_string(id));
-        if (base == "mask") meta.set("decision.laya.mask_token", tok);
-    }
-    meta.set("decision.type", "laya");
-    meta.finish();
-    RAD_INFO("laya     %s: encoder %lld x %lld, head %s layers, max_len %s, head_max_len %s",
-             dir.c_str(), (long long)meta.m.n_layers, (long long)meta.m.n_embd,
-             meta.get("decision.laya.head_layers"), meta.get("decision.laya.max_len"),
-             meta.get("decision.laya.head_max_len"));
-    return 0;
-}
-
 /* `blk.12.attn_q.weight` -> 12; -1 for a model-level name (GGUF naming, as in an imatrix). */
 int32_t layer_from_name(const std::string& n) {
     if (!n.starts_with("blk.")) return -1;
@@ -366,6 +174,9 @@ struct Logical {
     RadEncoding     enc{};
     int             status = RAD_OK;
     std::string     why;
+    /* from a --reuse container when its source shard was skipped (not on disk) */
+    bool                reused_stub = false;
+    const RadFileEntry* reuse_entry = nullptr;
     /* from the declarations that take it */
     bool    declared = false;
     int32_t layer = -1, expert = -1, slot = 0;
@@ -373,6 +184,11 @@ struct Logical {
     /* the report */
     double  err = -1, err_imp = -1;
 };
+
+/* The `cast` quantiser: it changes a weight's dtype and none of its values. */
+bool is_cast_rule(const CompiledRule* r) {
+    return r && r->q && std::strcmp(r->q->name, "cast") == 0;
+}
 
 RadQuantWeight quant_weight(const Logical& L, const float* importance) {
     RadQuantWeight qw{};
@@ -388,7 +204,7 @@ RadQuantWeight quant_weight(const Logical& L, const float* importance) {
 }
 
 /* Movement-unit order: model-level weights, then each layer's own, then its experts in id order
- * with their slots adjacent, so experts are addressable as base + id * stride. */
+ * with their slots adjacent, so a layer's expert run is contiguous in the directory. */
 bool plan_less(const Logical* a, const Logical* b) {
     auto key = [](const Logical* p) {
         return std::make_tuple(p->layer < 0 ? -1 : p->layer, p->expert, p->slot, p->src.name);
@@ -411,6 +227,10 @@ void usage() {
         "                       $NAME in a value is the environment's\n"
         "      --quant RULE     'PATTERN=QUANTISER:key=value,...', ahead of the recipe file's\n"
         "                       rules. Repeatable\n"
+        "      --expert-stats FILE\n"
+        "                       ranks the model's experts for a recipe's rank:LO-HI rules: the\n"
+        "                       radiance-expert-stats JSON's `decode` counts summed over layers,\n"
+        "                       rank 1 the busiest. Required when a rule names a rank\n"
         "      --list-quantizers  every quantiser loaded and the options each takes, then exit\n"
         "      --arch ID        override the architecture id from the checkpoint\n"
         "      --home DIR       $RADIANCE_HOME (kernels/, architectures/, quantizers/)\n"
@@ -422,9 +242,10 @@ void usage() {
         "                       reconstructed from a pre-tokenizer name\n"
         "      --tokenizer2 F   a second tokenizer.json, baked as the container's second vocab:\n"
         "                       a generator that reads its prompt through two tokenizers\n"
-        "      --add FILE       one more .safetensors file merged into the checkpoint, its tensor\n"
-        "                       names kept: a release shipped as separate single files (a\n"
-        "                       diffusion model, a text encoder and a VAE). Repeatable\n"
+        "      --add FILE       one more .safetensors or torch.save (.pt, .pth) file merged into\n"
+        "                       the checkpoint, its tensor names kept: a release shipped as\n"
+        "                       separate single files (a diffusion model, a text encoder and a\n"
+        "                       VAE). Repeatable\n"
         "      --config DIR     read config.json, generation_config.json and tokenizer.json from\n"
         "                       DIR, for a single-file checkpoint that ships none of them\n"
         "      --imatrix F      llama.cpp imatrix: the expert-popularity profile, the column\n"
@@ -440,11 +261,14 @@ void usage() {
         "                       stated once. Repeatable\n"
         "      --max-tok N      the max_tok declare is run at (default 8192, or a generator's\n"
         "                       largest pass)\n"
+        "      --max-seqs N     the max_seqs declare is run at (default 256), as --max-num-seqs\n"
+        "                       is on the engine: a container for a small card served at a few\n"
+        "                       sequences need not cover kernels only wider batches resolve to\n"
         "      --max-ctx N      the context bound declare is run at, as --max-model-len is on\n"
         "                       the engine. Default: the checkpoint's training context\n"
         "      --draft-model DIR  a drafter that ships as its own repository (DFlash2), merged\n"
         "                       under `draft.`\n"
-        "      --kv-cache-dtype T  bf16 | i8, the cache width declare is run at. Default: the\n"
+        "      --kv-cache-dtype T  bf16 | i8 | i6r | i4r, the cache width declare is run at. Default: the\n"
         "                       first of bf16, i8 at which every op resolves -- the container\n"
         "                       is the same at either, so this only picks the kernels it checks\n"
         "      --max-spec N     the max_spec declare is run at (default 4, or the block a\n"
@@ -461,6 +285,10 @@ void usage() {
         "                       Input is the vision safetensors with its source config. Copy all\n"
         "                       base weight planes, vocab and metadata to a new output.\n"
         "                       Supports --config, --home, --kernels and --plan-only.\n"
+        "      --replace-draft BASE.rad   replace the DFlash2 drafter weights (preserving\n"
+        "                       draft_head and all trunk weights) from a safetensors drafter\n"
+        "                       directory into a new output container.\n"
+        "                       Supports --recipe (at most one), --home, --kernels and --plan-only.\n"
         "      --reuse-only     with --reuse, refuse any weight not found with matching encoding,\n"
         "                       quantiser, options, shape and expert slot; no fresh conversion\n"
         "      --changed FILE   with --reuse: checkpoint tensors (one name a line) "
@@ -469,11 +297,21 @@ void usage() {
         "                       weight that reads one is converted; the rest are copied\n"
         "      --lora FILE|DIR  a PEFT adapter (.safetensors file or directory of them) merged\n"
         "                       into the checkpoint tensors it names before they are converted:\n"
-        "                       W + strength * (alpha/r where the adapter states one) * B @ A.\n"
+        "                       W + strength * scale * B @ A. The scale is the one the runtime\n"
+        "                       loader uses: adapter_config.json's lora_alpha / r (/ sqrt(r) with\n"
+        "                       use_rslora; rank_pattern / alpha_pattern per module); without\n"
+        "                       one, a .alpha tensor or __metadata__ alpha over r, else 1.\n"
+        "                       Any adapter_config.json in a FILE's own directory applies to it,\n"
+        "                       an unrelated one too: keep single-file adapters apart from it.\n"
         "                       Repeatable, merged in the order given; each merged tensor joins\n"
-        "                       the --changed set, so --reuse never copies an unmerged weight\n"
+        "                       the --changed set, so --reuse never copies an unmerged weight.\n"
+        "                       A PEFT adapter on a fused MoE layer's stacked experts (its\n"
+        "                       adapter_config.json lists them in target_parameters) merges into\n"
+        "                       each expert of that [E, N, K] tensor\n"
         "      --lora-strength F\n"
-        "                       the strength of every --lora (default 1)\n"
+        "                       the strength of every --lora (default 1), a multiplier on\n"
+        "                       the adapter's own scale (1 merges it as PEFT and the runtime\n"
+        "                       loader apply it)\n"
         "      --lora-map FILE  with --lora: a JSON map for adapters trained on module names this\n"
         "                       checkpoint does not use. {\"strip\": [\"prefix\", ...], "
         "\"modules\":\n"
@@ -558,7 +396,8 @@ int for_row_pieces(int64_t n, bool parallel, std::string* why, F fn) {
 }  /* namespace */
 
 int main(int argc, char** argv) {
-    std::string in, out, arch_override, home = rad_home(), tokjson, imat_path, draft_dir, chat_tmpl;
+    std::string in, out, arch_override, home = rad_home(), tokjson, imat_path, draft_dir, chat_tmpl,
+                expert_stats;
     std::string tokjson2, config_dir;
     std::vector<std::string> add_files;
     std::vector<std::string> hierarchy = rad_hierarchy_from_env();
@@ -566,6 +405,7 @@ int main(int argc, char** argv) {
     int64_t  max_tok = 8192;
     bool     max_tok_given = false;
     int64_t  max_ctx = 0;            /* 0: the checkpoint's training context */
+    int64_t  max_seqs = 256;
     static const int kMaxSpecDefault = 4;
     int      max_spec = kMaxSpecDefault;
     bool     max_spec_given = false;
@@ -574,7 +414,7 @@ int main(int argc, char** argv) {
     bool     verbose = false, plan_only = false, list_quant = false;
     int      resume_mode = 0;        /* --resume / --no-resume; 0 = by the journal's presence */
     int64_t  checkpoint_at = -1;     /* --checkpoint-at N: keep the files after N large weights */
-    std::string reuse_path, changed_path, vision_base, sources_path, dump_spec, dump_out;
+    std::string reuse_path, changed_path, vision_base, replace_draft_base, sources_path, dump_spec, dump_out;
     std::vector<std::string> reuse_more;   /* --reuse given again: more containers to copy from */
     std::vector<std::string> defer;        /* --defer: globs of the weights this run leaves out */
     std::vector<std::string> replace;      /* --replace: globs --in-place may rewrite */
@@ -601,6 +441,7 @@ int main(int argc, char** argv) {
         else if (a == "-o" || a == "--out") out = next("--out");
         else if (a == "--recipe")    recipe_files.push_back(next("--recipe"));
         else if (a == "--quant")     quant_flags.push_back(next("--quant"));
+        else if (a == "--expert-stats") expert_stats = next("--expert-stats");
         else if (a == "--list-quantizers") list_quant = true;
         else if (a == "--arch")      arch_override = next("--arch");
         else if (a == "--home")      home = next("--home");
@@ -625,6 +466,7 @@ int main(int argc, char** argv) {
             max_tok_given = true;
         }
         else if (a == "--max-ctx")   max_ctx = num("--max-ctx", 0, INT64_MAX);
+        else if (a == "--max-seqs")  max_seqs = num("--max-seqs", 1, INT32_MAX);
         else if (a == "--max-spec")  { max_spec = (int)num("--max-spec", 0, INT32_MAX);
                                        max_spec_given = true; }
         else if (a == "--draft-model") draft_dir = next("--draft-model");
@@ -635,6 +477,14 @@ int main(int argc, char** argv) {
                 return 2;
             }
             vision_base = path;
+        }
+        else if (a == "--replace-draft") {
+            const char* path = next("--replace-draft");
+            if (!*path || !replace_draft_base.empty()) {
+                RAD_ERR("--replace-draft takes one nonempty base container path");
+                return 2;
+            }
+            replace_draft_base = path;
         }
         else if (a == "--plan-only") plan_only = true;
         else if (a == "--resume")    resume_mode = 1;
@@ -688,8 +538,10 @@ int main(int argc, char** argv) {
             const std::string v = next("--kv-cache-dtype");
             if (v == "i8")        kv_dtype = RAD_I8;
             else if (v == "bf16") kv_dtype = RAD_BF16;
-            else { std::fprintf(stderr, "rad-convert: --kv-cache-dtype takes bf16 "
-                                                         "or i8, not '%s'\n", v.c_str());
+            else if (v == "i6r")  kv_dtype = RAD_I6R;
+            else if (v == "i4r")  kv_dtype = RAD_I4R;
+            else { std::fprintf(stderr, "rad-convert: --kv-cache-dtype takes bf16, i8, i6r "
+                                                         "or i4r, not '%s'\n", v.c_str());
                                     return 2; }
         }
         else if (a == "-v" || a == "--verbose") { verbose = true; log_set_level(Log::Debug); }
@@ -704,18 +556,37 @@ int main(int argc, char** argv) {
     if (!vision_base.empty()) {
         if (in.empty() || out.empty() || in_place || list_quant || !reuse_path.empty() ||
             reuse_only || !recipe_files.empty() || !quant_flags.empty() || !set_kv.empty() ||
-            !arch_override.empty() || !tokjson.empty() || !tokjson2.empty() || !chat_tmpl.empty() ||
+            !expert_stats.empty() || !arch_override.empty() || !tokjson.empty() || !tokjson2.empty() || !chat_tmpl.empty() ||
             !add_files.empty() || !draft_dir.empty() || !imat_path.empty() || !lora_paths.empty() ||
             !lora_map.empty() || lora_strength != 1.0 || !changed_path.empty() || !gpus.empty() ||
-            max_tok_given || max_ctx != 0 || max_spec_given || kv_dtype != RAD_DT_INVALID ||
+            max_tok_given || max_ctx != 0 || max_seqs != 256 || max_spec_given || kv_dtype != RAD_DT_INVALID ||
             report_n != 20) {
             RAD_ERR("--add-vision needs an input, a new -o path, and only its supported options "
                     "(see --help)");
             return 2;
         }
-        const int rc = rad_add_gemma4_vision(vision_base, in, config_dir, out, home, hierarchy,
+        const int rc = rad_add_vision(vision_base, in, config_dir, out, home, hierarchy,
                                              plan_only);
         if (rc < 0) RAD_ERR("--add-vision: %s", rad_strerror(rc));
+        return rc < 0 ? 1 : 0;
+    }
+    if (!replace_draft_base.empty()) {
+        if (in.empty() || out.empty() || recipe_files.size() > 1 || in_place || list_quant ||
+            !reuse_path.empty() || !reuse_more.empty() || reuse_only || !quant_flags.empty() ||
+            !set_kv.empty() || !expert_stats.empty() || !arch_override.empty() ||
+            !tokjson.empty() || !tokjson2.empty() || !chat_tmpl.empty() || !add_files.empty() ||
+            !draft_dir.empty() || !imat_path.empty() || !lora_paths.empty() || !lora_map.empty() ||
+            lora_strength != 1.0 || !changed_path.empty() || !gpus.empty() || !defer.empty() ||
+            !replace.empty() || !config_dir.empty() || max_tok_given || max_ctx != 0 ||
+            max_seqs != 256 || max_spec_given || kv_dtype != RAD_DT_INVALID || report_n != 20) {
+            RAD_ERR("--replace-draft needs <draft_dir>, a new -o path, at most one --recipe, "
+                    "and only its supported options (see --help)");
+            return 2;
+        }
+        const std::string rfile = recipe_files.empty() ? std::string() : recipe_files[0];
+        const int rc = rad_replace_draft(replace_draft_base, in, rfile, out, home, hierarchy,
+                                         plan_only);
+        if (rc < 0) RAD_ERR("--replace-draft: %s", rad_strerror(rc));
         return rc < 0 ? 1 : 0;
     }
 
@@ -807,17 +678,49 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (in.empty() || out.empty()) { usage(); return 2; }
-    /* The output is opened with O_TRUNC, so it must not be the --reuse container unless
-     * --in-place is given. */
-    if (!reuse_path.empty()) {
-        struct stat so{}, sr{};
-        const bool same = ::stat(out.c_str(), &so) == 0 && ::stat(reuse_path.c_str(), &sr) == 0 &&
-                          so.st_dev == sr.st_dev && so.st_ino == sr.st_ino;
-        if (same != in_place) {
-            std::fprintf(stderr, in_place
-                ? "rad-convert: --in-place writes the --reuse container itself; -o names another\n"
-                : "rad-convert: -o is the --reuse container, and writing it would truncate the "
-                  "file its weights are read from. Pass --in-place to extend it instead\n");
+    /* The output is opened with O_TRUNC, so it must not resolve to any mmapped/read input file
+     * (except --reuse when --in-place is explicitly requested). */
+    {
+        struct stat so{};
+        const bool out_exists = ::stat(out.c_str(), &so) == 0;
+        auto same_file = [&](const std::string& p) -> bool {
+            if (!out_exists || p.empty()) return false;
+            struct stat sr{};
+            return ::stat(p.c_str(), &sr) == 0 && so.st_dev == sr.st_dev && so.st_ino == sr.st_ino;
+        };
+        if (!reuse_path.empty()) {
+            const bool same = same_file(reuse_path);
+            if (same != in_place) {
+                std::fprintf(stderr, in_place
+                    ? "rad-convert: --in-place writes the --reuse container itself; -o names another\n"
+                    : "rad-convert: -o is the --reuse container, and writing it would truncate the "
+                      "file its weights are read from. Pass --in-place to extend it instead\n");
+                return 2;
+            }
+        }
+        if (same_file(in)) {
+            std::fprintf(stderr, "rad-convert: -o resolves to the input file '%s'; refusing to "
+                                 "truncate it in place\n", in.c_str());
+            return 2;
+        }
+        for (const std::string& p : reuse_more)
+            if (same_file(p)) {
+                std::fprintf(stderr, "rad-convert: -o resolves to --reuse file '%s'\n", p.c_str());
+                return 2;
+            }
+        for (const std::string& p : add_files)
+            if (same_file(p)) {
+                std::fprintf(stderr, "rad-convert: -o resolves to --add file '%s'\n", p.c_str());
+                return 2;
+            }
+        for (const std::string& p : lora_paths)
+            if (same_file(p)) {
+                std::fprintf(stderr, "rad-convert: -o resolves to --lora file '%s'\n", p.c_str());
+                return 2;
+            }
+        if (same_file(imat_path)) {
+            std::fprintf(stderr, "rad-convert: -o resolves to --imatrix file '%s'\n",
+                         imat_path.c_str());
             return 2;
         }
     }
@@ -850,7 +753,14 @@ int main(int argc, char** argv) {
                           file_exists(in + "/rl_agent_config.json") &&
                           file_exists(in + "/encoder/config.json");
     if (laya_dir) ck.set_meta_dir(in + "/encoder");
+    /* The metadata keys the plugin reads, for the report of a GGUF's unread keys below. */
+    static std::set<std::string> meta_reads;
+    meta_record_reads(&meta_reads);
+    if (!reuse_path.empty() && !in_place) ck.set_allow_missing_shards(true);
     if (ck.open(in) < 0) return 1;
+    if (!ck.missing_shards().empty())
+        RAD_INFO("--reuse: %zu shard(s) absent from %s; untouched weights will be copied from %s",
+                 ck.missing_shards().size(), in.c_str(), reuse_path.c_str());
     if (laya_dir) ck.meta().arch = "laya";
     for (const std::string& f : add_files) {
         if (ck.add_file(f) < 0) return 1;
@@ -872,9 +782,15 @@ int main(int argc, char** argv) {
     if (const char* dt = meta.get("decision.type"); dt && !std::strcmp(dt, "clef") &&
                                                      clef_metadata(in, config_dir, ck, meta) < 0)
         return 1;
+    if (const char* dt = meta.get("decision.type"); dt && !std::strcmp(dt, "readout") &&
+                                                     readout_metadata(in, config_dir, ck, meta) < 0)
+        return 1;
     if (const char* dt = meta.get("decision.type");
         (meta.arch == "laya" || (dt && !std::strcmp(dt, "laya"))) &&
         laya_metadata(in, config_dir, meta, &tokjson) < 0)
+        return 1;
+    if (const char* dt = meta.get("decision.type"); dt && !std::strcmp(dt, "hsdecide") &&
+                                                     hsdecide_metadata(in, config_dir, meta) < 0)
         return 1;
     /* f16 to bf16 rounds, so it is a recipe's rule (spec §4.4). Every Laya checkpoint needs the
      * same rules, so they follow any the caller gave, and the container records them with the
@@ -994,6 +910,28 @@ int main(int argc, char** argv) {
         meta.finish();
     }
     Registry& reg = rad_tools_registry();
+    /* Filter device kernel plugins to one target GPU when cards are present (preferring --gpus,
+     * else the first discrete GPU, else the first non-host GPU), so sibling device plugins built
+     * for other architectures (e.g. libr2d alongside libr4d) cannot mix bands during declare. */
+    {
+        int code_dev = -1;
+        if (!gpus.empty()) {
+            RadDeviceProps dp{};
+            if (rad_dev_props(gpus.front(), &dp) == RAD_OK && !dp.is_host_backend)
+                code_dev = gpus.front();
+        } else {
+            const int nd = rad_dev_count();
+            int first_non_host = -1;
+            for (int i = 0; i < nd; ++i) {
+                RadDeviceProps dp{};
+                if (rad_dev_props(i, &dp) < 0 || dp.is_host_backend) continue;
+                if (first_non_host < 0) first_non_host = i;
+                if (!dev_integrated(i)) { code_dev = i; break; }
+            }
+            if (code_dev < 0) code_dev = first_non_host;
+        }
+        if (code_dev >= 0) reg.set_code_device(code_dev);
+    }
     if (!gpus.empty()) {
         /* Every quantiser plugin that runs on a card is handed the list (rad_quant.h,
          * RadQuantDevicesFn); a plugin without the hook stays on the host. */
@@ -1018,6 +956,33 @@ int main(int argc, char** argv) {
         }
     }
     std::deque<CompiledRule> compiled;
+    /* A `rank:LO-HI` rule orders the model's experts the way a served model routes them: the
+     * radiance-expert-stats JSON's per-layer decode shares, summed per expert -- the operator's
+     * "busiest N" and "coldest M" are places in that order, and one expert keeps one width in
+     * every layer, so a rate's cohort count is the same count in every layer (serve wants it
+     * even; the plan prints what each range decides). */
+    bool rank_rules = false;
+    for (const RecipeRule& r : recipe.rules())
+        if (is_rank_pattern(r.pattern)) rank_rules = true;
+    if (rank_rules && expert_stats.empty()) {
+        RAD_ERR("the recipe has rank: rules; --expert-stats FILE gives the order they rank in");
+        return 2;
+    }
+    if (!expert_stats.empty()) {
+        std::vector<RadFileProfile> prof;
+        int32_t n_trunk = -1;
+        if (xs_profile_load(expert_stats, &prof, &n_trunk) < 0) return 2;   /* names the file */
+        if (!rank_rules) RAD_WARN("--expert-stats is given but the recipe has no rank: rules");
+        /* The drafter's layers are not the trunk's traffic, and every expert of the model is
+         * in the order the rules cut: what has no rank takes the fallback, which is the
+         * HIGHER rate when the ranges price down. */
+        int32_t best = -1;
+        const size_t n_exp = meta.m.n_expert > 0 ? (size_t)meta.m.n_expert : 0;
+        const int64_t n_rank = recipe.set_ranks_from_traffic(prof, n_trunk, n_exp, &best);
+        RAD_INFO("ranks    %lld expert(s) by %s, busiest first%s", (long long)n_rank,
+                 expert_stats.c_str(), best >= 0 ? fmt(", rank 1 is expert %d", best).c_str() : "");
+    }
+
     std::map<const RecipeRule*, const CompiledRule*> by_rule;
     std::map<const RecipeRule*, ImportForm> import_forms;
     for (const RecipeRule& r : recipe.rules()) {
@@ -1049,7 +1014,7 @@ int main(int argc, char** argv) {
     ctx.max_tok = max_tok;
     /* The context bound is a declare input: an architecture whose graph depends on it (e.g.
      * Qwen3.8-Flash-Next's QSA, dense up to its indexer budget) may refuse some values. */
-    ctx.max_seqs = 256;
+    ctx.max_seqs = max_seqs;
     ctx.max_ctx = max_ctx > 0 ? max_ctx : meta.m.n_ctx_train;
     ctx.scope = "";
     RadArchProbe probe{};
@@ -1078,9 +1043,26 @@ int main(int argc, char** argv) {
     ctx.max_audio_frames = probe.audio_frames > 0 ? probe.audio_frames : 0;
 
     /* Each weight's planned encoding, answered to declare via rad_weight_encoding: the recipe's
-     * when a rule matches, else the checkpoint's own when trivial. Answers are memoised, except
-     * not-found names, which declare may map later. */
+     * when a rule matches, else the checkpoint's own when trivial, or a --reuse container's entry
+     * when its checkpoint shard was skipped. Answers are memoised, except not-found names, which
+     * declare may map later. */
     std::map<std::string, Logical> logical;
+    auto norm_calib_opts = [](std::string_view s) {
+        std::string out;
+        out.reserve(s.size());
+        size_t pos = 0;
+        while (pos <= s.size()) {
+            const size_t comma = s.find(',', pos);
+            const std::string_view tok =
+                comma == std::string_view::npos ? s.substr(pos) : s.substr(pos, comma - pos);
+            if (!out.empty()) out.push_back(',');
+            if (tok.size() > 6 && tok.substr(0, 6) == "calib=") out += "calib=*";
+            else out.append(tok.data(), tok.size());
+            if (comma == std::string_view::npos) break;
+            pos = comma + 1;
+        }
+        return out;
+    };
     auto plan_weight = [&](const std::string& name, const Program& prog, bool optional,
                            Logical** out) -> int {
         auto it = logical.find(name);
@@ -1088,6 +1070,48 @@ int main(int argc, char** argv) {
         CkptWeight cw;
         std::string why;
         const int rc = ckpt_resolve(ck, prog, name, optional, &cw, &why);
+        if (rc == RAD_E_NOTFOUND && reuse.is_open() && !ck.missing_shards().empty()) {
+            const RadNameMap* nm_hit = nullptr;
+            for (const auto& nm : prog.name_map)
+                if (nm.declared && name == nm.declared) { nm_hit = &nm; break; }
+            const RadFileEntry* re = nm_hit ? reuse.find(name) : nullptr;
+            if (re) {
+                bool is_changed = false;
+                if (!changed.empty())
+                    for (int k = 0; k < nm_hit->n_src; ++k)
+                        if (nm_hit->src[k] && changed.count(nm_hit->src[k])) {
+                            changed_read.insert(nm_hit->src[k]);
+                            is_changed = true;
+                        }
+                if (!is_changed) {
+                    Logical L;
+                    L.reused_stub = true;
+                    L.reuse_entry = re;
+                    L.enc = reuse.encoding(*re);
+                    L.src.name = name;
+                    L.src.rank = re->rank;
+                    for (uint32_t i = 0; i < RAD_MAX_RANK; ++i) L.src.shape[i] = re->shape[i];
+                    rad_enc_view(L.src.rank, L.src.shape, &L.src.rows, &L.src.cols);
+                    L.src.imported = true;
+                    if (const RecipeRule* r = recipe.match(name)) {
+                        const std::string rq = reuse.str(re->quantizer);
+                        const std::string ro = reuse.str(re->options);
+                        if (r->quantizer != rq ||
+                            norm_calib_opts(r->options_text()) != norm_calib_opts(ro)) {
+                            L.status = RAD_E_NOTFOUND;
+                            L.why = "checkpoint shard is absent, and recipe rule '" + r->quantizer +
+                                    " " + r->options_text() + "' does not match --reuse entry '" +
+                                    rq + " " + ro + "'";
+                        } else {
+                            L.rule = by_rule[r];
+                        }
+                    }
+                    auto ins = logical.emplace(name, std::move(L)).first;
+                    *out = &ins->second;
+                    return ins->second.status;
+                }
+            }
+        }
         if (rc == RAD_E_NOTFOUND) return rc;
         Logical L;
         L.src = std::move(cw);
@@ -1160,6 +1184,9 @@ int main(int argc, char** argv) {
     auto dead_ops = [](const Program& p) {
         size_t n = 0;
         for (size_t i = 1; i < p.ops.size(); ++i) {
+            /* Never handed to the plugin, so never issued (core/build/startup.cpp): an optional
+             * probe that did not resolve falls back to the ops declared beside it. */
+            if (p.ops[i].lora_declined || p.ops[i].optional_declined) continue;
             bool any = false;
             for (const Band& bd : p.ops[i].bands)
                 for (int d = 0; d < RAD_N_DOMAINS && !any; ++d) if (bd.dom[d]) any = true;
@@ -1173,7 +1200,9 @@ int main(int argc, char** argv) {
     const std::vector<int> widths = kv_dtype != RAD_DT_INVALID
                                         ? std::vector<int>{ kv_dtype }
                                         : std::vector<int>{ RAD_BF16, RAD_I8 };
-    auto width_name = [](int dt) { return dt == RAD_I8 ? "i8" : "bf16"; };
+    auto width_name = [](int dt) {
+        return dt == RAD_I8 ? "i8" : dt == RAD_I6R ? "i6r" : dt == RAD_I4R ? "i4r" : "bf16";
+    };
     Program prog;
     size_t dead = 0;
     for (size_t k = 0; k < widths.size(); ++k) {
@@ -1273,18 +1302,82 @@ int main(int argc, char** argv) {
     }
 
     {
-        int64_t n_q = 0, n_kept = 0, n_imp = 0;
-        for (const Logical* L : plan) (L->rule ? n_q : L->src.imported ? n_imp : n_kept)++;
-        RAD_INFO("plan     %zu weight(s): %lld quantised by the recipe, %lld kept as the "
-                 "checkpoint holds them%s", plan.size(), (long long)n_q, (long long)n_kept,
+        /* A `cast` rule re-types a weight and changes none of its values; counting it with the
+         * quantisers' made every recipe that casts a router or a bias report it as quantised. */
+        int64_t n_q = 0, n_cast = 0, n_kept = 0, n_imp = 0;
+        std::set<std::string> cast_to;
+        for (const Logical* L : plan) {
+            if (!L->rule) { (L->src.imported ? n_imp : n_kept)++; continue; }
+            if (!is_cast_rule(L->rule)) { ++n_q; continue; }
+            ++n_cast;
+            for (size_t i = 0; i < L->rule->keys.size() && i < L->rule->vals.size(); ++i)
+                if (L->rule->keys[i] == "dtype") cast_to.insert(L->rule->vals[i]);
+        }
+        std::string casts;
+        for (const std::string& d : cast_to) casts += (casts.empty() ? "" : ", ") + d;
+        RAD_INFO("plan     %zu weight(s): %lld quantised by the recipe, %s%lld kept as the "
+                 "checkpoint holds them%s", plan.size(), (long long)n_q,
+                 n_cast ? fmt("%lld cast by the recipe (to %s), ", (long long)n_cast,
+                              casts.c_str()).c_str() : "",
+                 (long long)n_kept,
                  n_imp ? fmt(", %lld imported from its packed codes", (long long)n_imp).c_str()
                        : "");
         for (const auto& c : compiled) {
             int64_t n = 0;
             for (const Logical* L : plan) if (L->rule == &c) ++n;
-            if (n == 0)
+            if (n == 0) {
                 RAD_WARN("%s: rule '%s %s' matches no weight", c.rule->origin.c_str(),
                          c.rule->pattern.c_str(), c.rule->quantizer.c_str());
+                continue;
+            }
+            if (!is_rank_pattern(c.rule->pattern)) continue;
+            /* What a rank range decides, in experts: the operator weighing the rates wants
+             * these numbers, and serve's parity contract wants each rate's count even. */
+            std::set<long long> experts;
+            for (const auto& [name, L] : logical)
+                if (L.declared && L.status == RAD_OK && L.rule == &c &&
+                    recipe_rank_expert(name) >= 0)
+                    experts.insert(recipe_rank_expert(name));
+            RAD_INFO("plan     '%s' decides %zu expert(s) at %s", c.rule->pattern.c_str(),
+                     experts.size(), c.rule->quantizer.c_str());
+            if (experts.size() % 2)
+                RAD_WARN("'%s' decides an odd expert count: a rate is served as two equal "
+                         "tables unless the model runs four classes (ff_lo4); move the range's "
+                         "end unless it does", c.rule->pattern.c_str());
+        }
+        /* What the model's experts ended up at, by rate and by layer: serve's parity contract
+         * wants each layer's rate cohorts even, so the layer is part of the count -- a set of
+         * expert ids over the whole model would let a uniform draft stage's 512 hide the
+         * trunk's 384-at-u4. A rate is the width, not the quantiser family: two rules of one
+         * family at different code widths are two rates the layer serves separately (a
+         * mixed-rate MoE), and keying by the family alone printed the ERNIE keeper as
+         * "512 gptq". */
+        {
+            std::map<std::string, std::map<int, std::set<long long>>> per_layer;
+            for (const auto& [name, L] : logical) {
+                if (!L.declared || L.status != RAD_OK) continue;
+                const long long e = recipe_rank_expert(name);
+                if (e < 0) continue;
+                std::string key = L.rule ? L.rule->rule->quantizer : std::string("kept");
+                if (L.rule)
+                    for (const auto& [k, v] : L.rule->rule->options)
+                        if (k == "codes") { key += " codes=" + v; break; }
+                /* The layer from the declaration: re-reading it from the name with sscanf would
+                 * collapse any prefix it does not spell (draft.blk.*) into -1. */
+                per_layer[key][L.layer].insert(e);
+            }
+            std::string line;
+            for (const auto& [rate, layers] : per_layer) {
+                /* One entry per distinct per-layer count: 43 layers at 128, 3 at 512. */
+                std::map<size_t, int> cohorts;
+                for (const auto& [layer, es] : layers) cohorts[es.size()]++;
+                for (const auto& [n, layers_at] : cohorts) {
+                    if (!line.empty()) line += ", ";
+                    line += std::to_string(n) + " " + rate + " in " +
+                            std::to_string(layers_at) + " layer(s)";
+                }
+            }
+            if (!line.empty()) RAD_INFO("plan     experts by rate: %s", line.c_str());
         }
         /* The import rules: what each re-expressed, and every scale its dtype rounded. */
         for (const auto& [r, f] : import_forms) {
@@ -1383,6 +1476,13 @@ int main(int argc, char** argv) {
                 return 1;
             }
             const CkptWeight& c = it->second.src;
+            if (r0 < 0 || nr < 0 || r0 > c.rows || nr > c.rows - r0 ||
+                (c.cols > 0 && (uint64_t)nr > (uint64_t)SIZE_MAX / (uint64_t)c.cols)) {
+                RAD_ERR("--dump-f32: '%s' rows [%lld, +%lld) out of range (rows=%lld)",
+                        nm.c_str(), (long long)r0, (long long)nr, (long long)c.rows);
+                std::fclose(of);
+                return 1;
+            }
             buf.resize((size_t)(nr * c.cols));
             std::string why;
             if (ckpt_rows_f32(c, r0, nr, buf.data(), &why) != RAD_OK) {
@@ -1520,12 +1620,17 @@ int main(int argc, char** argv) {
     int64_t n_replaced = 0, replaced_dead = 0;
 
     /* What the writer is told of a logical weight. */
-    auto weight_of = [](const Logical& L) {
+    auto weight_of = [&](const Logical& L) {
         RadWriter::Weight ww;
         ww.name = L.src.name;
         const RecipeRule* rr = L.rule ? L.rule->rule : L.import_rule;
-        ww.quantizer = rr ? rr->quantizer : "";
-        ww.options = rr ? rr->options_text() : "";
+        if (rr) {
+            ww.quantizer = rr->quantizer;
+            ww.options = rr->options_text();
+        } else if (L.reused_stub && L.reuse_entry) {
+            ww.quantizer = reuse.str(L.reuse_entry->quantizer);
+            ww.options = reuse.str(L.reuse_entry->options);
+        }
         ww.enc = L.enc;
         ww.rank = L.src.rank;
         for (uint32_t i = 0; i < RAD_MAX_RANK; ++i) ww.shape[i] = L.src.shape[i];
@@ -1536,10 +1641,15 @@ int main(int argc, char** argv) {
     };
     /* Whether container R holds `ww` as entry `e` with the planes this run would write: the same
      * encoding, quantiser, options and shape, and for an expert the same place in its layer. */
-    auto held_same = [](const RadFile& R, const RadFileEntry& e, const RadWriter::Weight& ww) {
+    auto held_same = [&](const RadFile& R, const RadFileEntry& e, const RadWriter::Weight& ww,
+                         bool norm_calib = true) {
         const bool expert = ww.expert >= 0 || e.expert >= 0;
+        const std::string_view cur_opt = R.str(e.options);
+        const bool opts_same = norm_calib
+            ? norm_calib_opts(ww.options) == norm_calib_opts(cur_opt)
+            : ww.options == cur_opt;
         bool same = rad_enc_equal(&R.encoding(e), &ww.enc) && ww.quantizer == R.str(e.quantizer) &&
-                    ww.options == R.str(e.options) && e.rank == ww.rank &&
+                    opts_same && e.rank == ww.rank &&
                     (!expert || (e.layer == ww.layer && e.expert == ww.expert &&
                                  e.slot == ww.slot));
         for (uint32_t i = 0; same && i < RAD_MAX_RANK; ++i)
@@ -1551,20 +1661,49 @@ int main(int argc, char** argv) {
             if (recipe_glob(g.c_str(), name.c_str())) return true;
         return false;
     };
-    /* The layers whose experts --replace writes again: a layer's experts sit at one stride, so the
-     * ones whose rule did not change move with the ones whose did, their planes copied. */
+    /* The layers whose experts --replace writes again: a layer is kept whole or written whole, so
+     * the ones whose rule did not change move with the ones whose did, their planes copied. */
     std::unordered_set<int32_t> moved_layers;
     if (in_place && !replace.empty())
         for (const Logical* Lp : plan) {
             if (Lp->expert < 0) continue;
             const RadWriter::Weight ww = weight_of(*Lp);
             const RadFileEntry* re = reuse.find(ww.name);
-            if (re && !held_same(reuse, *re, ww) && replace_names(ww.name))
+            if (re && replace_names(ww.name) && !held_same(reuse, *re, ww, false))
                 moved_layers.insert(ww.layer);
         }
     int64_t n_moved = 0, moved_bytes = 0;
     /* Written past the end of an --in-place container from another --reuse container's planes. */
     int64_t n_from_other = 0, other_bytes = 0;
+    /* Whether `a` and `b` are written as the same bytes: the same checkpoint tensors read the same
+     * way into the same encoding, kept as they are or cast (which reads nothing but the values).
+     * A tied output head and the embedding table are: the head reads the table. A quantiser that
+     * may read the name (a Hessian, an imatrix row) is never taken as giving the same bytes. */
+    auto same_bytes = [](const Logical& a, const Logical& b) {
+        const CkptWeight &x = a.src, &y = b.src;
+        if (a.expert >= 0 || b.expert >= 0 || x.pieces.empty()) return false;
+        const auto cast = [](const CompiledRule* r) { return is_cast_rule(r); };
+        const bool kept = !a.rule && !b.rule;
+        const bool cast_alike = cast(a.rule) && cast(b.rule) && a.rule->keys == b.rule->keys &&
+                                a.rule->vals == b.rule->vals;
+        if ((!kept && !cast_alike) || a.import_rule != b.import_rule ||
+            !rad_enc_equal(&a.enc, &b.enc))
+            return false;
+        if (x.pieces != y.pieces || x.scales != y.scales || x.levels != y.levels ||
+            x.concat_dim != y.concat_dim || x.rank != y.rank || x.rows != y.rows ||
+            x.cols != y.cols || x.imported != y.imported || x.ggml_blocks != y.ggml_blocks ||
+            x.padded != y.padded)
+            return false;
+        for (uint32_t i = 0; i < RAD_MAX_RANK; ++i)
+            if (x.shape[i] != y.shape[i]) return false;
+        /* Values computed at resolve, or laid out from tables of their own: not compared. */
+        return !(x.paro || y.paro || x.wnorm || y.wnorm || !x.derived.empty() || !y.derived.empty());
+    };
+    /* Weights reserved with planes of their own, which a later one may share; and the pairs that
+     * do (the sharer, the weight it shares). */
+    std::vector<std::pair<const Logical*, int64_t>> own_planes;
+    std::vector<std::pair<Logical*, const Logical*>> sharers;
+    int64_t shared_bytes = 0;
 
     for (Logical* Lp : plan) {
         Logical& L = *Lp;
@@ -1585,27 +1724,36 @@ int main(int argc, char** argv) {
         /* --- Reused: the same encoding, quantiser, options and shape in the --reuse container give
          * the same planes, assuming the same checkpoint (the operator's responsibility; neither
          * container records e.g. a Hessian's contents). */
-        const RadFileEntry* re = reuse.is_open() ? reuse.find(ww.name) : nullptr;
+        const RadFileEntry* re =
+            L.reused_stub ? L.reuse_entry : (reuse.is_open() ? reuse.find(ww.name) : nullptr);
         const bool reads_changed =
-            !changed.empty() && ckpt_reads_any(L.src, changed, &changed_read);
+            !L.reused_stub && !changed.empty() && ckpt_reads_any(L.src, changed, &changed_read);
         if (re && reads_changed) {
             re = nullptr;
             ++n_changed;
         }
+        if (L.reused_stub && (!re || !held_same(reuse, *re, ww, true))) {
+            RAD_ERR("'%s': source shard is absent and --reuse entry does not match declared "
+                    "shape/encoding/group", ww.name.c_str());
+            w.abort();
+            return 1;
+        }
         if (re) {
-            /* The movement group is the declaration's either way (add_weight and add_existing
-             * record ww's), so a plugin that regroups a weight still reuses its planes; only an
-             * expert's layer, index and slot say where its planes sit in a stride table. */
-            const bool same = held_same(reuse, *re, ww);
+            bool rep = false;
             if (in_place) {
                 /* --replace: the weight is written again past the end and the old planes are
                  * left behind. Every glob that matches counts, as --defer's do. */
-                bool rep = false;
                 for (size_t d = 0; d < replace.size(); ++d)
                     if (recipe_glob(replace[d].c_str(), ww.name.c_str())) {
                         ++replace_hits[d];
                         rep = true;
                     }
+            }
+            /* The movement group is the declaration's either way (add_weight and add_existing
+             * record ww's), so a plugin that regroups a weight still reuses its planes; only an
+             * expert's layer, index and slot say where its planes sit in a stride table. */
+            const bool same = held_same(reuse, *re, ww, !(in_place && rep));
+            if (in_place) {
                 if (!same && !rep) {
                     RAD_ERR("--in-place: '%s' is in %s as %s by '%s %s', and this run would write "
                             "it as %s by '%s %s'. Name it with --replace to write it again past "
@@ -1621,6 +1769,7 @@ int main(int argc, char** argv) {
                  * planes, copied past the end (the job below reads them from the container). */
                 const bool moved = same && ww.expert >= 0 && moved_layers.count(ww.layer) != 0;
                 if (same && !moved) {
+                    ww.options = reuse.str(re->options);
                     if (w.add_existing(ww, reuse, *re) < 0) { w.abort(); return 1; }
                     reused_inplace += (int64_t)re->bytes;
                     ++n_inplace;
@@ -1643,6 +1792,26 @@ int main(int argc, char** argv) {
                 if (in_place) { ++n_from_other; other_bytes += (int64_t)e->bytes; }
             }
         }
+        if (re && rf) ww.options = rf->str(re->options);
+        /* --- The same bytes as a weight reserved before it: one copy of the planes, named by
+         * both entries. */
+        if (!re && !in_place) {
+            const std::pair<const Logical*, int64_t>* twin = nullptr;
+            for (const auto& o : own_planes)
+                if (same_bytes(*o.first, L)) { twin = &o; break; }
+            if (twin) {
+                if (w.add_same_as(ww, twin->second) < 0) { w.abort(); return 1; }
+                sharers.emplace_back(Lp, twin->first);
+                shared_bytes += plane_total;
+                std::string from;
+                for (const SrcTensor* t : L.src.pieces) from += (from.empty() ? "" : ", ") + t->name;
+                RAD_INFO("'%s' is written as '%s' is, from the same checkpoint tensor (%s), so "
+                         "the container holds those %s once and names them twice",
+                         ww.name.c_str(), twin->first->src.name.c_str(), from.c_str(),
+                         humanb(plane_total).c_str());
+                continue;
+            }
+        }
         if (reuse_only && !re) {
             RAD_ERR("--reuse-only: no matching source for '%s'; refusing fresh conversion",
                     ww.name.c_str());
@@ -1652,6 +1821,7 @@ int main(int argc, char** argv) {
         const int64_t idx = w.add_weight(ww);
         if (idx < 0) { w.abort(); return 1; }
         jobs.push_back(Job{ Lp, idx, re, rf, plane_total });
+        if (!re && !in_place && ww.expert < 0) own_planes.emplace_back(Lp, idx);
     }
     /* A --replace glob no weight of the container matches is a typo too. */
     for (size_t d = 0; d < replace.size(); ++d)
@@ -1669,34 +1839,8 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-    /* The journal describes the plan: a missing or mismatched one is refused, not resumed over
-     * planes from another recipe. A fresh write creates it before the first band. */
-    if (!in_place) {
-        std::vector<std::string> jnames, jencs;
-        std::vector<int64_t> jbytes;
-        for (const Job& j : jobs) {
-            jnames.push_back(j.L->src.name);
-            jbytes.push_back(j.bytes);
-            jencs.push_back(enc_name(j.L->enc));
-        }
-        jfp = journal_fingerprint(in, out, recipe.text(), jnames, jbytes, jencs);
-        if (resuming) {
-            std::string fp;
-            if (!journal_read(jpath, &fp, &jdone) || fp != jfp) {
-                RAD_ERR("%s: the journal does not describe this plan (fingerprint %s, wanted %s); "
-                        "use --no-resume to write it from the start", jpath.c_str(), fp.c_str(),
-                        jfp.c_str());
-                w.abort();
-                return 1;
-            }
-            RAD_INFO("resume   %zu large weight(s) kept from the journal, the rest written",
-                     jdone.size());
-        } else {
-            if (!journal_reset(jpath, "RADJOURNAL 1 " + jfp + " " + out + "\n"))
-                RAD_WARN("resume   cannot write %s; a kill will restart from the beginning",
-                         jpath.c_str());
-        }
-    }
+    /* The journal fingerprint is validated/created right after w.seal() below so it binds the
+     * sealed data_off and all weight-affecting CLI inputs (lora/imatrix/add/changed). */
     /* A --changed name no weight reads is a typo or an unconverted tensor; refuse it. */
     if (!changed.empty()) {
         std::vector<std::string> unread;
@@ -1724,8 +1868,10 @@ int main(int argc, char** argv) {
     sink.w = &w;
 
     VocabBuild vb;
+    const bool use_post_processor_ids = uses_qwen3_embedding_tokenizer(meta.m) ||
+                                        uses_modernbert_tokenizer(meta.m);
     if (!tokjson.empty()) {
-        if (parse_tokenizer_json(tokjson.c_str(), vb) < 0) { w.abort(); return 1; }
+        if (parse_tokenizer_json(tokjson.c_str(), vb, use_post_processor_ids) < 0) { w.abort(); return 1; }
     } else if (ck.is_gguf()) {
         /* GGUF has no declared chain, only the pre-tokeniser name llama.cpp derived by hashing the
          * original tokenizer.json. core/text reconstructs from the name where it can and refuses
@@ -1742,7 +1888,13 @@ int main(int argc, char** argv) {
     } else if (file_exists(ck.tok_dir() + "/tokenizer.json")) {
         const std::string tj = ck.tok_dir() + "/tokenizer.json";
         RAD_INFO("vocab    %s", tj.c_str());
-        if (parse_tokenizer_json(tj.c_str(), vb) < 0) { w.abort(); return 1; }
+        if (parse_tokenizer_json(tj.c_str(), vb, use_post_processor_ids) < 0) { w.abort(); return 1; }
+    } else if (reuse.is_open() && reuse.vocab()) {
+        RAD_INFO("vocab    copied from %s", reuse_path.c_str());
+        if (vocab_deserialize(reuse.base(), (uint64_t)reuse.size(), reuse.vocab().h, vb) < 0) {
+            w.abort();
+            return 1;
+        }
     } else {
         RAD_ERR("a safetensors checkpoint carries no vocab and there is no tokenizer.json beside "
                 "it. Pass --tokenizer tokenizer.json.");
@@ -1765,13 +1917,42 @@ int main(int argc, char** argv) {
     if (!tokjson2.empty()) {
         VocabBuild vb2;
         RAD_INFO("vocab 2  %s", tokjson2.c_str());
-        if (parse_tokenizer_json(tokjson2.c_str(), vb2) < 0) { w.abort(); return 1; }
+        /* The second vocab's whole job is the specials the reference stack's encode() adds, and
+         * T5-family tokenizer.json files state the rule only in post_processor (TemplateProcessing
+         * `<Sequence> <SpecialToken </s>>`). Without use_post_processor_ids the flags are read but
+         * the id is not, eos stays -1, and Tokenizer::encode(add_special) drops the trailing </s> --
+         * Anima's LLMAdapter amplifies that one missing row into a ~50% conditioning divergence
+         * encoder relies on seeing the trailing EOS token. Read the ids too. */
+        if (parse_tokenizer_json(tokjson2.c_str(), vb2, /*use_post_processor_ids=*/true) < 0) {
+            w.abort();
+            return 1;
+        }
         std::vector<uint8_t> blob2;
         if (vocab_serialize(vb2, sink, 0, blob2) < 0 ||
             w.set_aux_vocab_section(blob2.data(), (int64_t)blob2.size()) < 0) {
             w.abort();
             return 1;
         }
+    } else if (reuse.is_open() && reuse.aux_vocab()) {
+        VocabBuild vb2;
+        std::vector<uint8_t> blob2;
+        if (vocab_deserialize(reuse.base(), (uint64_t)reuse.size(), reuse.aux_vocab().h, vb2) < 0 ||
+            vocab_serialize(vb2, sink, 0, blob2) < 0 ||
+            w.set_aux_vocab_section(blob2.data(), (int64_t)blob2.size()) < 0) {
+            w.abort();
+            return 1;
+        }
+    }
+    /* Every key of a GGUF is read by the reader, read by the plugin from the copy the reader
+     * passes on, or named here, so a key the conversion has no use for is seen rather than
+     * dropped unnoticed. (A key outside tokenizer.* is still kept in the container as stored.) */
+    meta_record_reads(nullptr);
+    if (ck.is_gguf()) {
+        size_t n = 0;
+        const std::string unread = ck.gguf().unread_summary(meta_reads, &n);
+        if (n)
+            RAD_INFO("%s: %zu metadata key(s) read by neither the reader nor the plugin: %s",
+                     in.c_str(), n, log_sanitize(unread).c_str());
     }
 
     /* ---------------------------------------------------------------- expert profile */
@@ -1807,7 +1988,49 @@ int main(int argc, char** argv) {
     /* All tables are complete, so seal: the blob is then written in its final place rather than
      * spilled and copied at the end (RadWriter::seal). An extended container already writes in
      * place. */
+    /* The count of calibrated weights that found no Hessian is only known after the write, but
+     * a key added after seal() changes the layout and finish() discards the container. Reserve
+     * it here and set its value below. */
+    if (!in_place) w.meta_i("radiance.rtn-without-calib", 0);
     if (!in_place && w.seal() < 0) { w.abort(); return 1; }
+    auto abort_write = [&] {
+        w.abort();
+        if (!in_place && !resuming && !jpath.empty()) ::unlink(jpath.c_str());
+    };
+    if (!in_place) {
+        std::vector<std::string> jnames, jencs;
+        std::vector<int64_t> jbytes;
+        for (const Job& j : jobs) {
+            jnames.push_back(j.L->src.name);
+            jbytes.push_back(j.bytes);
+            jencs.push_back(enc_name(j.L->enc));
+        }
+        std::string extra_fp = "data_off=" + std::to_string(w.data_offset()) +
+                               ";imat=" + imat_path + ";lmap=" + lora_map +
+                               ";lstr=" + std::to_string(lora_strength);
+        for (const auto& s : add_files) extra_fp += ";add=" + s;
+        for (const auto& s : lora_paths) extra_fp += ";lora=" + s;
+        std::vector<std::string> sorted_changed(changed.begin(), changed.end());
+        std::sort(sorted_changed.begin(), sorted_changed.end());
+        for (const auto& s : sorted_changed) extra_fp += ";chg=" + s;
+        jfp = journal_fingerprint(in, out, recipe.text() + "\n" + extra_fp, jnames, jbytes, jencs);
+        if (resuming) {
+            std::string fp;
+            if (!journal_read(jpath, &fp, &jdone) || fp != jfp) {
+                RAD_ERR("%s: the journal does not describe this plan (fingerprint %s, wanted %s); "
+                        "use --no-resume to write it from the start", jpath.c_str(), fp.c_str(),
+                        jfp.c_str());
+                w.abort();
+                return 1;
+            }
+            RAD_INFO("resume   %zu large weight(s) kept from the journal, the rest written",
+                     jdone.size());
+        } else {
+            if (!journal_reset(jpath, "RADJOURNAL 1 " + jfp + " " + out + "\n"))
+                RAD_WARN("resume   cannot write %s; a kill will restart from the beginning",
+                         jpath.c_str());
+        }
+    }
 
     std::atomic<int64_t> written{0}, reused{reused_inplace}, n_reused{n_inplace};
 
@@ -1854,9 +2077,13 @@ int main(int argc, char** argv) {
             for (int k = 0; k < L.enc.n_planes; ++k) {
                 const std::vector<const SrcTensor*>& src = k == 0 ? L.src.pieces : L.src.scales;
                 const int64_t pb = w.plane_bytes(idx, k);
-                /* An imported weight is re-laid row by row (ckpt_plane_rows); its bytes are not
-                 * the plane's. */
-                if (!L.src.imported && (L.src.concat_dim == 0 || src.size() == 1)) {
+                /* An imported, padded, or LoRA-adapted weight is re-laid / padded / patched row by
+                 * row (ckpt_plane_rows); its raw bytes are not the plane's. */
+                const bool has_lora =
+                    k == 0 && std::any_of(src.begin(), src.end(),
+                                          [](const SrcTensor* s) { return s && !s->loras.empty(); });
+                if (!L.src.imported && !L.src.padded && !has_lora &&
+                    (L.src.concat_dim == 0 || src.size() == 1)) {
                     /* Pieces that share one scale tensor (shards under `X.weight_scale`) have
                      * that one plane, written once. */
                     const bool shared = k > 0 && std::all_of(src.begin(), src.end(),
@@ -2049,7 +2276,8 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 ++done_large;
-                if (!jpath.empty() && !journal_write(jpath, "DONE " + j.L->src.name + "\n")) {
+                if (!in_place && !jpath.empty() &&
+                    (w.sync() < 0 || !journal_write(jpath, "DONE " + j.L->src.name + "\n"))) {
                     static std::mutex mw;
                     std::lock_guard<std::mutex> lm(mw);
                     std::fprintf(stderr, "rad-convert: the journal at %s cannot be written; a kill "
@@ -2080,14 +2308,49 @@ int main(int argc, char** argv) {
     }
     beat_stop.store(true);
     beat.join();
-    if (failed.load() != RAD_OK) { w.abort(); return 1; }
+    if (failed.load() != RAD_OK) { abort_write(); return 1; }
     RAD_INFO("weights  %zu written in %.0f s: %zu a thread each, %zu across every thread",
              jobs.size(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
                               .count(), small.size(), large.size());
+    /* A weight that shares another's planes has the error they were written with. */
+    for (auto& [sharer, of] : sharers) {
+        sharer->err = of->err;
+        sharer->err_imp = of->err_imp;
+    }
+
+    /* What the calibratable fits could not calibrate: those weights rounded to nearest, one line
+     * per stem somewhere in this run's stderr (rad_quant.h, RadQuantCalibMissesFn). Total and
+     * names are reported after the seal and put in the container, so a convert whose log was
+     * lost still tells the tale. */
+    int64_t rtn_missing = 0;
+    std::vector<std::string> rtn_names;
+    for (const Plugin& p : reg.plugins()) {
+        if (p.kind != RAD_PLUGIN_QUANT || !p.handle) continue;
+        const auto fn = (RadQuantCalibMissesFn)dlsym(p.handle, "rad_quant_calib_misses");
+        if (!fn) continue;
+        const char* nm[16] = {};
+        int got = 0;
+        const int t = fn(nm, 16, &got);
+        if (t < 0) continue;
+        rtn_missing += t;
+        for (size_t i = 0; i < (size_t)got && rtn_names.size() < sizeof nm / sizeof nm[0]; ++i)
+            rtn_names.emplace_back(nm[i]);
+    }
+    if (rtn_missing) {
+        if (in_place) w.meta_i("radiance.rtn-without-calib", rtn_missing);
+        else if (w.meta_set_i("radiance.rtn-without-calib", rtn_missing) < 0) {
+            RAD_ERR("radiance.rtn-without-calib was not reserved before seal()");
+            w.abort();
+            return 1;
+        }
+    }
 
     const auto tf = std::chrono::steady_clock::now();
-    if (w.finish() < 0) return 1;
-    if (!jpath.empty()) ::unlink(jpath.c_str());   /* sealed: no resume is needed */
+    if (w.finish() < 0) {
+        if (!in_place && !resuming && !jpath.empty()) ::unlink(jpath.c_str());
+        return 1;
+    }
+    if (!in_place && !jpath.empty()) ::unlink(jpath.c_str());   /* sealed: no resume is needed */
     RAD_INFO("finish   %.0f s", std::chrono::duration<double>(std::chrono::steady_clock::now() - tf)
                                     .count());
 
@@ -2095,6 +2358,9 @@ int main(int argc, char** argv) {
     RAD_INFO("wrote %s: %lld weight(s), %s of weights, %u vocab token(s)", out.c_str(),
              (long long)w.weight_count(), humanb(written.load()).c_str(),
              (unsigned)vb.tokens.size());
+    if (!sharers.empty())
+        RAD_INFO("shared   %zu weight(s) name another's planes, %s not written twice",
+                 sharers.size(), humanb(shared_bytes).c_str());
     if (in_place) {
         RAD_INFO("--in-place: %lld weight(s), %s, kept where they were in %s; %lld added past "
                  "its end", (long long)(n_reused.load() - n_moved - n_from_other),
@@ -2114,6 +2380,20 @@ int main(int argc, char** argv) {
         RAD_INFO("--reuse: %lld weight(s), %s, copied from %s; the other %lld were written",
                  (long long)n_reused.load(), humanb(reused.load()).c_str(), reuse_path.c_str(),
                  (long long)(w.weight_count() - n_reused.load()));
+
+    if (rtn_missing) {
+        std::string listed;
+        for (size_t i = 0; i < rtn_names.size(); ++i) {
+            if (i) listed += ", ";
+            listed += rtn_names[i];
+        }
+        RAD_WARN("calibration: %lld weight(s) whose quantiser asked for calib= found no Hessian "
+                 "and rounded to the nearest value (every stem is named by a 'no calibration "
+                 "for' line above; the count is in the container as radiance.rtn-without-calib): "
+                 "%s%s",
+                 (long long)rtn_missing, listed.c_str(),
+                 rtn_missing > (int64_t)rtn_names.size() ? ", ..." : "");
+    }
 
     if (n_deferred)
         RAD_WARN("--defer: %lld weight(s) left out. The container does not load until --in-place "

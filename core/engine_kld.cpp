@@ -4,12 +4,17 @@
 #include "kld.h"
 
 #include "device/device.h"
+#include "mm/media.h"
+#include "mm/processor.h"
 #include "server/sink.h"
+#include "text/tokenizer.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -35,18 +40,33 @@ int Engine::run_docs(std::vector<std::unique_ptr<Request>>& reqs,
     std::vector<int64_t> len(n);
     for (size_t d = 0; d < n; ++d) len[d] = (int64_t)reqs[d]->prompt.size() + kSlack;
     std::vector<char> live(n, 0);
+    auto drain_live = [&] {
+        for (size_t d = 0; d < n; ++d)
+            if (live[d] && sinks[d] && !sinks[d]->done()) sched_.cancel(sinks[d]->id);
+        for (size_t d = 0; d < n; ++d) {
+            if (!live[d] || !sinks[d]) continue;
+            while (!sinks[d]->done() && loop_status_.load(std::memory_order_acquire) >= 0)
+                sinks[d]->wait(200);
+            sched_.reap(sinks[d]->id);
+            sinks[d].reset();
+            live[d] = 0;
+        }
+    };
     size_t next = 0, n_live = 0, finished = 0;
     int64_t held = 0;
     if (!fit_pool) {
         std::vector<int> rc(n, RAD_OK);
         sched_.add_all(reqs.data(), n, rc.data());
+        int err = RAD_OK;
         for (size_t d = 0; d < n; ++d) {
-            if (rc[d] >= 0) continue;
-            RAD_ERR("%s: the scheduler refused document %zu (%zu tokens): %s", tag, d,
-                    (size_t)(len[d] - kSlack), rad_strerror(rc[d]));
-            return rc[d];
+            if (rc[d] >= 0) { live[d] = 1; continue; }
+            if (err == RAD_OK) {
+                RAD_ERR("%s: the scheduler refused document %zu (%zu tokens): %s", tag, d,
+                        (size_t)(len[d] - kSlack), rad_strerror(rc[d]));
+                err = rc[d];
+            }
         }
-        std::fill(live.begin(), live.end(), 1);
+        if (err < 0) { drain_live(); return err; }
         next = n_live = n;
     }
     const auto t0 = std::chrono::steady_clock::now();
@@ -58,6 +78,7 @@ int Engine::run_docs(std::vector<std::unique_ptr<Request>>& reqs,
             if (rc < 0) {
                 RAD_ERR("%s: the scheduler refused document %zu (%zu tokens): %s", tag, next,
                         (size_t)(len[next] - kSlack), rad_strerror(rc));
+                drain_live();
                 return rc;
             }
             live[next] = 1;
@@ -66,7 +87,7 @@ int Engine::run_docs(std::vector<std::unique_ptr<Request>>& reqs,
             ++next;
         }
         const int ls = loop_status_.load(std::memory_order_acquire);
-        if (ls < 0) return ls;
+        if (ls < 0) { drain_live(); return ls; }
         size_t oldest = 0;
         while (oldest < next && !live[oldest]) ++oldest;
         sinks[oldest]->wait(200);
@@ -102,6 +123,7 @@ int Engine::run_kld() {
     const int64_t nv = meta_.n_vocab;
     kld_vocab0_.clear();
     kld_width_.clear();
+    kld_pitch_.clear();
     for (const auto& rk : ranks_) {
         const Program& p = rk->program;
         if (p.logits_buf == RAD_NULL_HANDLE || (size_t)p.logits_buf >= p.buffers.size()) {
@@ -123,10 +145,12 @@ int Engine::run_kld() {
             if (!kld_width_.empty()) continue;
             kld_vocab0_.push_back(0);
             kld_width_.push_back(nv);
+            kld_pitch_.push_back(w);
             continue;
         }
         kld_vocab0_.push_back(rk->sampler.config().vocab_off);
         kld_width_.push_back(w);
+        kld_pitch_.push_back(w);
     }
     int64_t cover = 0;
     for (int64_t w : kld_width_) cover += w;
@@ -146,7 +170,63 @@ int Engine::run_kld() {
         }
     }
 
+    /* Pictures in the corpus (core/kld.h): with the tower on the card (--mm-max-patches > 0),
+     * the container's processor as the server builds it, the pixel bands from the flags. */
+    std::unique_ptr<mm::Processor> mm_proc;
+    std::shared_ptr<Tokenizer> mm_tok;
     auto kld = std::make_unique<Kld>();
+    const RadEncoderDecl& encd = ranks_[0]->program.encoder;
+    if (cfg_.mm_max_patches > 0 && (encd.modalities & RAD_MM_IMAGE)) {
+        mm::VisionConfig vc;
+        std::string why;
+        if (vc.from_meta(meta_, &why) < 0) {
+            RAD_ERR("kld: the '%s' encoder has no processor: %s",
+                    ranks_[0]->program.encoder_name.c_str(), why.c_str());
+            return RAD_E_INVAL;
+        }
+        vc.max_patches = encd.max_patches;
+        if (vc.family != mm::Family::QwenVL) {
+            RAD_ERR("kld: media in the KL mode is the Qwen-VL processor's only");
+            return RAD_E_UNSUPPORTED;
+        }
+        if (cfg_.image_min_pixels) vc.image_min_pixels = *cfg_.image_min_pixels;
+        if (cfg_.image_max_pixels) vc.image_max_pixels = *cfg_.image_max_pixels;
+        if (cfg_.media_flags_set() && vc.check(&why) < 0) {
+            RAD_ERR("kld: the media flags and what the container states disagree: %s", why.c_str());
+            return RAD_E_INVAL;
+        }
+        if (vc.patch_dim() != encd.patch_dim || (int64_t)vc.merge * vc.merge != encd.merge) {
+            RAD_ERR("kld: the container's processor and the '%s' encoder disagree on the patch",
+                    ranks_[0]->program.encoder_name.c_str());
+            return RAD_E_INVAL;
+        }
+        if (!mm::decoder_available()) {
+            RAD_ERR("kld: this build has no media decoder (RAD_WITH_FFMPEG)");
+            return RAD_E_UNSUPPORTED;
+        }
+        mm_tok = std::make_shared<Tokenizer>();
+        RAD_TRY(mm_tok->init(vocab_));
+        mm_proc = std::make_unique<mm::Processor>();
+        RAD_TRY(mm_proc->init(
+            vc,
+            [tok = mm_tok](const std::string& t) {
+                std::vector<int32_t> ids;
+                (void)tok->encode(t, ids, false, false);
+                return ids;
+            },
+            [this](const std::string& t) { return vocab_->find(t); }));
+        const mm::Processor* proc = mm_proc.get();
+        kld->set_media([proc](const std::string& path, std::shared_ptr<mm::Item>* out, std::string* why) {
+            std::ifstream in(path, std::ios::binary);
+            if (!in) { *why = "cannot read the file"; return (int)RAD_E_IO; }
+            const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                                             std::istreambuf_iterator<char>());
+            return proc->image(bytes.data(), bytes.size(), 0, out, why);
+        });
+        RAD_INFO("kld: pictures through '%s', resized to %lld..%lld pixels",
+                 ranks_[0]->program.encoder_name.c_str(), (long long)vc.image_min_pixels,
+                 (long long)vc.image_max_pixels);
+    }
     RAD_TRY(kld->open(cfg_, vocab_, nv, cfg_.model));
     /* Published before add_all takes the scheduler's lock; the step loop reads it only on steps
      * planned under that lock afterwards. */
@@ -190,6 +270,16 @@ int Engine::run_kld() {
         RAD_INFO("kld: scoring through the runtime LoRA adapter '%s' (slot %d)", cfg_.kld_lora.c_str(),
                  lora_slot);
 
+    /* With control-vector slots, a default-on run scores through the `default` slot. */
+    CvecSlots::Lease cvec;
+    if (cvec_slotted() && cvec_default_on()) {
+        std::string why;
+        if (cvec_acquire(kCvecDefaultSlot, &cvec, &why) != RAD_OK) {
+            RAD_ERR("kld: --control-vector on: %s", why.c_str());
+            return RAD_E_NOTFOUND;
+        }
+    }
+
     std::vector<std::unique_ptr<server::Sink>> sinks(n);
     std::vector<std::unique_ptr<Request>> reqs(n);
     for (size_t d = 0; d < n; ++d) {
@@ -197,12 +287,18 @@ int Engine::run_kld() {
         auto r = std::make_unique<Request>();
         r->id         = d + 1;
         r->prompt     = kld_->tokens(d);
+        r->media      = kld_->media(d);
         r->max_tokens = 1;
         r->ignore_eos = true;
         r->sp.temp    = 0.0f;
         r->score      = true;
         /* A loaded control vector scores at the deployment's default (--control-vector on|off). */
         r->sp.use_control_vector = cvec_default_on();
+        r->cvec_offset = cvec.offset;
+        r->cvec_salt   = cvec.salt;
+        r->cvec_add    = cvec_default_on() &&
+                         (cvec_slotted() ? cvec.mode == CvecMode::Add : cvec_.mode == CvecMode::Add);
+        r->cvec_hold   = cvec.hold;
         /* --kld-lora-sources: the other documents run as the base, in the same steps. */
         const bool via = cfg_.kld_lora_sources.empty() ||
                          kld_->source(d).rfind(cfg_.kld_lora_sources, 0) == 0;
@@ -305,19 +401,35 @@ int Engine::score_rows(const RadBatch* b, const StepOut& so) {
                 (long long)row);
         return RAD_E_STATE;
     }
+    size_t queued = 0;
+    int copy_rc = RAD_OK;
     for (size_t r = 0; r < kld_width_.size(); ++r) {
         Rank& rk = *ranks_[r];
-        RAD_TRY(rad_dev_set(rk.device));
+        if (const int rc = rad_dev_set(rk.device); rc < 0) { copy_rc = rc; break; }
         const auto* src = static_cast<const float*>(rk.ctx.buf_ptr(rk.program.logits_buf));
-        if (!src) return RAD_E_STATE;
-        RAD_TRY(rad_memcpy_async(kld_host_[r], src + (int64_t)so.n_rows * kld_width_[r],
-                                 n * kld_width_[r] * (int64_t)sizeof(float), rk.ctx.stream()));
+        if (!src) { copy_rc = RAD_E_STATE; break; }
+        const float* row_src = src + (int64_t)so.n_rows * kld_pitch_[r];
+        const int64_t row_bytes = kld_width_[r] * (int64_t)sizeof(float);
+        const int rc = kld_pitch_[r] == kld_width_[r]
+            ? rad_memcpy_async(kld_host_[r], row_src, n * row_bytes, rk.ctx.stream())
+            : rad_memcpy_2d_async(kld_host_[r], row_bytes, row_src,
+                                  kld_pitch_[r] * (int64_t)sizeof(float), row_bytes, n,
+                                  rk.ctx.stream());
+        if (rc < 0) { copy_rc = rc; break; }
+        queued = r + 1;
     }
-    for (size_t r = 0; r < kld_width_.size(); ++r) {
-        RAD_TRY(rad_dev_set(ranks_[r]->device));
-        RAD_TRY(rad_stream_sync(ranks_[r]->ctx.stream()));
+    int sync_rc = RAD_OK;
+    for (size_t r = 0; r < queued; ++r) {
+        if (const int rc = rad_dev_set(ranks_[r]->device); rc < 0 && sync_rc == RAD_OK) sync_rc = rc;
+        if (const int rc = rad_stream_sync(ranks_[r]->ctx.stream()); rc < 0 && sync_rc == RAD_OK)
+            sync_rc = rc;
     }
-    RAD_TRY(rad_dev_set(ranks_[0]->device));
+    if (sync_rc < 0)
+        fatal("kld: logits readback stream did not drain (%s); refusing to leave kld_host_ DMA in "
+              "flight", rad_strerror(sync_rc));
+    const int bind_rc = rad_dev_set(ranks_[0]->device);
+    if (copy_rc < 0) return copy_rc;
+    if (bind_rc < 0) return bind_rc;
     std::vector<KldShard> shards(kld_width_.size());
     for (size_t r = 0; r < shards.size(); ++r)
         shards[r] = { kld_host_[r], kld_vocab0_[r], kld_width_[r] };

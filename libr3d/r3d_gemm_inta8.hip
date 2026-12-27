@@ -45,6 +45,10 @@
 #include "r3d_codecs.h"
 #include "r3d_launch.h"
 #include "r3d_args.h"
+#include <map>
+#include <mutex>
+#include <cstdlib>
+#include <atomic>
 
 /* The wave-matrix arm's launcher, in r3d_gemm_inta8_wmma.hip: the row's `impl` point 1. */
 extern "C" int r3d_gemm_nt_q_w8a8_m16_wmma(long a, long a_scale, long b, long b_scale, long y,
@@ -113,17 +117,123 @@ __device__ __forceinline__ float dot4_f16x4(uint32_t a0, uint32_t a1, uint32_t b
     return acc;
 }
 
+/* One chunk of K for the kernel below. TAIL is the short last chunk, gc < CG groups: K need only be
+ * a multiple of 128, so the last chunk may hold fewer groups than 2048 / MT codes (Gemma 4 31B's
+ * K = 5376 is 2.625 chunks at MT 1). The full chunks carry no bounds checks; only the tail
+ * instance pays for them. */
+template <int MT, int CDT, bool TAIL>
+__device__ __forceinline__ void gemm_inta8_chunk(const int8_t* __restrict__ a, const uint8_t* __restrict__ b,
+                                                 const uint16_t* __restrict__ sb, int sb_rb, int M, int chunk,
+                                                 int a_pitch, int ch, int gc, int n, bool live, int warp,
+                                                 int m, int kl, int row_bytes, int cq,
+                                                 uint2* sA, float* sT, const float* sSa, float& acc,
+                                                 float* __restrict__ part, int N)
+{
+    constexpr int CG = (2048 / MT) / kGroup;          /* groups per chunk: 16 / MT */
+    constexpr int CL = 64;                            /* codes per lane per chunk */
+    constexpr int NLOAD = (CL * CDT) / 128;           /* 16-byte loads: the lane's window */
+    const int kc4 = (gc * kGroup) >> 2;               /* the tail's staged cells per row */
+    (void)kc4;
+    /* Stage the chunk's activation rows, widened and step-unpermuted. Cells are four codes:
+     * MT * CHUNK/4 = 512 at every MT, two per thread. */
+    for (int i = threadIdx.x; i < MT * (chunk >> 2); i += kBlockThreads) {
+        const int r = i / (chunk >> 2), c = i % (chunk >> 2);
+        uint32_t w = 0;
+        if (r < M && (!TAIL || c < kc4))
+            w = *(const uint32_t*)(a + (long long)r * a_pitch +
+                                   dword_pos((int64_t)ch * (chunk >> 2) + c));
+        const int q = r * (chunk >> 2) + c;
+        uint32_t lo, hi;
+        i8x4_to_f16x2(w, lo, hi);
+        sA[p_ix(q)] = make_uint2(lo, hi);
+    }
+    __syncthreads();
+
+    /* In the short last chunk a k-lane whose group lies past K reads its pair's slot in the
+     * chunk's first group, which is in bounds, and takes a zero scale: the loads stay
+     * unconditional and the pair still folds. */
+    const bool kin = !TAIL || (kl >> 1) < gc;
+    const int klx = (!TAIL || kin) ? kl : (kl & 1);
+    if (live) {
+        /* 64 codes: 32 bytes at I4, 64 at I8, starting at code kl * 64 of the chunk. The
+         * row pitch keeps every 16-byte load aligned. */
+        const uint8_t* bp = b + (long long)n * row_bytes + (int64_t)ch * cq +
+                            klx * (CL / 2) * (CDT / 4);
+        uint4 qw[NLOAD];
+#pragma unroll
+        for (int L = 0; L < NLOAD; ++L)
+            __builtin_memcpy(&qw[L], bp + 16 * L, 16);
+        /* One value per quad: at I4 the two-byte window as a 16-bit element, at I8 the dword.
+         * The I4 window is read as a 16-bit element at its own address, because shifting a
+         * dword array by a byte amount miscompiles on the gfx1102 backend. */
+        uint32_t wd[(CL >> 2)];
+        if (CDT == 4) {
+            uint16_t wq[CL / 2];
+#pragma unroll
+            for (int L = 0; L < NLOAD; ++L)
+                __builtin_memcpy(&wq[8 * L], &qw[L], 16);
+#pragma unroll
+            for (int v = 0; v < (CL >> 2); ++v)
+                wd[v] = wq[v];
+        } else {
+#pragma unroll
+            for (int L = 0; L < NLOAD; ++L)
+                { wd[4 * L + 0] = qw[L].x; wd[4 * L + 1] = qw[L].y;
+                  wd[4 * L + 2] = qw[L].z; wd[4 * L + 3] = qw[L].w; }
+        }
+
+        const int qb = m * (chunk >> 2) + kl * (CL >> 2);
+        /* 16 quads, decoded before the dot. */
+        uint32_t cb[(CL >> 2)][2];
+#pragma unroll
+        for (int v = 0; v < (CL >> 2); ++v) {
+            if (CDT == 4) i4x4_to_f16x2(wd[v] & 0xFFFFu, cb[v][0], cb[v][1]);
+            else           i8x4_to_f16x2(wd[v], cb[v][0], cb[v][1]);
+        }
+        float p = 0.0f;                            /* the lane's half-group, an exact integer */
+#pragma unroll
+        for (int v = 0; v < (CL >> 2); ++v) {
+            const uint2 av = sA[p_ix(qb + v)];
+            p = dot4_f16x4(av.x, av.y, cb[v][0], cb[v][1], p);
+        }
+
+        /* Fold the pair: lanes l and l^MT are the same row, the two halves of one group. */
+        const float isg = p + __shfl_xor(p, MT);
+
+        const int g = ch * CG + (kl >> 1);
+        const float sc = kin ? f16_to_f32(sb[(long long)n * sb_rb + g]) : 0.0f;
+        const float term = (isg * sSa[m]) * sc;    /* the reference's parentheses */
+        /* One slot per (row, group-in-chunk); MT*CG is 16 at every MT. Both half-lanes of
+         * a group write the same folded value. */
+        sT[warp * 16 + m * CG + (kl >> 1)] = term;
+    }
+    __syncthreads();
+    /* The chunk's groups in ascending g, into the row's owner lane: f32 adds are not
+     * associative and the reference walks g ascending. */
+    if (live && kl == 0) {
+        if (part) {
+#pragma unroll
+            for (int j = 0; j < CG; ++j)
+                if (m < M && (!TAIL || j < gc))
+                    part[((long long)(ch * CG + j) * M + m) * N + n] = sT[warp * 16 + m * CG + j];
+        } else {
+#pragma unroll
+            for (int j = 0; j < CG; ++j)
+                if (m < M && (!TAIL || j < gc)) acc += sT[warp * 16 + m * CG + j];
+        }
+    }
+    __syncthreads();
+}
+
 template <int MT, int CDT>
 __global__ void __launch_bounds__(kBlockThreads) R3D_WAVES(2)
 gemm_inta8_kernel(const int8_t* __restrict__ a, const float* __restrict__ sa,
                   const uint8_t* __restrict__ b, int b_rb, const uint16_t* __restrict__ sb,
                   int sb_rb, uint16_t* __restrict__ y, int M, int N, int K, int chunk,
-                  int a_pitch, int y_pitch)
+                  int a_pitch, int y_pitch, float* __restrict__ part)
 {
     constexpr int KL = kWave / MT;                    /* k-lanes per activation row */
     constexpr int CG = (2048 / MT) / kGroup;          /* groups per chunk: 16 / MT */
-    constexpr int CL = 64;                            /* codes per lane per chunk */
-    constexpr int NLOAD = (CL * CDT) / 128;           /* 16-byte loads: the lane's window */
 
     __shared__ __align__(16) uint2 sA[kTileQuads];    /* MT rows x CHUNK/4 f16, swizzled */
     __shared__ float sT[kWaves * 16];                 /* warp*16 + m*CG + j */
@@ -139,93 +249,45 @@ gemm_inta8_kernel(const int8_t* __restrict__ a, const float* __restrict__ sa,
     const int kl = lane / MT;
     const int row_bytes = b_rb;                     /* the codes' byte pitch, from the shim */
     const int cq = (CDT == 4) ? (chunk >> 1) : chunk;   /* the chunk's code bytes */
-    const int nchunk = K / chunk;
+    const int nchunk = K / chunk;                   /* the full chunks; a short one may follow */
 
     if (lane < MT) sSa[lane] = lane < M ? sa[lane] : 0.0f;
     __syncthreads();
 
     float acc = 0.0f;
-    for (int ch = 0; ch < nchunk; ++ch) {
-        /* Stage the chunk's activation rows, widened and step-unpermuted. Cells are four codes:
-         * MT * CHUNK/4 = 512 at every MT, two per thread. */
-        for (int i = threadIdx.x; i < MT * (chunk >> 2); i += kBlockThreads) {
-            const int r = i / (chunk >> 2), c = i % (chunk >> 2);
-            uint32_t w = 0;
-            if (r < M)
-                w = *(const uint32_t*)(a + (long long)r * a_pitch +
-                                       dword_pos((int64_t)ch * (chunk >> 2) + c));
-            const int q = r * (chunk >> 2) + c;
-            uint32_t lo, hi;
-            i8x4_to_f16x2(w, lo, hi);
-            sA[p_ix(q)] = make_uint2(lo, hi);
+    if (part) {
+        const int ch = blockIdx.y;
+        if (ch < nchunk) {
+            gemm_inta8_chunk<MT, CDT, false>(a, b, sb, sb_rb, M, chunk, a_pitch, ch, CG, n, live, warp,
+                                             m, kl, row_bytes, cq, sA, sT, sSa, acc, part, N);
+        } else if (ch == nchunk) {
+            const int gt = (K - nchunk * chunk) / kGroup;
+            if (gt == 0) return;
+            gemm_inta8_chunk<MT, CDT, true>(a, b, sb, sb_rb, M, chunk, a_pitch, nchunk, gt, n, live, warp,
+                                            m, kl, row_bytes, cq, sA, sT, sSa, acc, part, N);
         }
-        __syncthreads();
-
-        if (live) {
-            /* 64 codes: 32 bytes at I4, 64 at I8, starting at code kl * 64 of the chunk. The
-             * row pitch keeps every 16-byte load aligned. */
-            const uint8_t* bp = b + (long long)n * row_bytes + (int64_t)ch * cq +
-                                kl * (CL / 2) * (CDT / 4);
-            uint4 qw[NLOAD];
-#pragma unroll
-            for (int L = 0; L < NLOAD; ++L)
-                __builtin_memcpy(&qw[L], bp + 16 * L, 16);
-            /* One value per quad: at I4 the two-byte window as a 16-bit element, at I8 the dword.
-             * The I4 window is read as a 16-bit element at its own address, because shifting a
-             * dword array by a byte amount miscompiles on the gfx1102 backend. */
-            uint32_t wd[(CL >> 2)];
-            if (CDT == 4) {
-                uint16_t wq[CL / 2];
-#pragma unroll
-                for (int L = 0; L < NLOAD; ++L)
-                    __builtin_memcpy(&wq[8 * L], &qw[L], 16);
-#pragma unroll
-                for (int v = 0; v < (CL >> 2); ++v)
-                    wd[v] = wq[v];
-            } else {
-#pragma unroll
-                for (int L = 0; L < NLOAD; ++L)
-                    { wd[4 * L + 0] = qw[L].x; wd[4 * L + 1] = qw[L].y;
-                      wd[4 * L + 2] = qw[L].z; wd[4 * L + 3] = qw[L].w; }
-            }
-
-            const int qb = m * (chunk >> 2) + kl * (CL >> 2);
-            /* 16 quads, decoded before the dot. */
-            uint32_t cb[(CL >> 2)][2];
-#pragma unroll
-            for (int v = 0; v < (CL >> 2); ++v) {
-                if (CDT == 4) i4x4_to_f16x2(wd[v] & 0xFFFFu, cb[v][0], cb[v][1]);
-                else           i8x4_to_f16x2(wd[v], cb[v][0], cb[v][1]);
-            }
-            float p = 0.0f;                            /* the lane's half-group, an exact integer */
-#pragma unroll
-            for (int v = 0; v < (CL >> 2); ++v) {
-                const uint2 av = sA[p_ix(qb + v)];
-                p = dot4_f16x4(av.x, av.y, cb[v][0], cb[v][1], p);
-            }
-
-            /* Fold the pair: lanes l and l^MT are the same row, the two halves of one group. */
-            const float isg = p + __shfl_xor(p, MT);
-
-            const int g = ch * CG + (kl >> 1);
-            const float sc = f16_to_f32(sb[(long long)n * sb_rb + g]);
-            const float term = (isg * sSa[m]) * sc;    /* the reference's parentheses */
-            /* One slot per (row, group-in-chunk); MT*CG is 16 at every MT. Both half-lanes of
-             * a group write the same folded value. */
-            sT[warp * 16 + m * CG + (kl >> 1)] = term;
-        }
-        __syncthreads();
-        /* The chunk's groups in ascending g, into the row's owner lane: f32 adds are not
-         * associative and the reference walks g ascending. */
-        if (live && kl == 0) {
-#pragma unroll
-            for (int j = 0; j < CG; ++j)
-                if (m < M) acc += sT[warp * 16 + m * CG + j];
-        }
-        __syncthreads();
+        return;
     }
+    for (int ch = 0; ch < nchunk; ++ch)
+        gemm_inta8_chunk<MT, CDT, false>(a, b, sb, sb_rb, M, chunk, a_pitch, ch, CG, n, live, warp,
+                                         m, kl, row_bytes, cq, sA, sT, sSa, acc, nullptr, N);
+    if (const int gt = (K - nchunk * chunk) / kGroup)
+        gemm_inta8_chunk<MT, CDT, true>(a, b, sb, sb_rb, M, chunk, a_pitch, nchunk, gt, n, live, warp,
+                                        m, kl, row_bytes, cq, sA, sT, sSa, acc, nullptr, N);
 
     if (live && kl == 0 && m < M) y[(long long)m * y_pitch + n] = f32_to_bf16(acc);
+}
+
+__global__ void gemm_inta8_reduce_kernel(const float* __restrict__ part, uint16_t* __restrict__ y,
+                                         int M, int N, int G, int y_pitch)
+{
+    const int n = blockIdx.x * blockDim.x + threadIdx.x;
+    const int m = blockIdx.y;
+    if (n < N && m < M) {
+        float acc = 0.0f;
+        for (int g = 0; g < G; ++g) acc += part[((long long)g * M + m) * N + n];
+        y[(long long)m * y_pitch + n] = f32_to_bf16(acc);
+    }
 }
 
 int mt_for(int M)
@@ -235,12 +297,46 @@ int mt_for(int M)
     return mt;
 }
 
+static std::mutex s_intapart_mu;
+static std::map<std::pair<int, long>, float*> s_intapart;
+static std::atomic<int> s_inta8_split_on{1};
+/* Test hook, found by the selftest with dlsym: 0 forces the unsplit launch so the split path can be
+ * compared with it bit for bit; 1 (the default) leaves the choice to the shape. */
+extern "C" void r3d_inta8_set_split(int on) { s_inta8_split_on.store(on); }
+
+static float* inta8_part(long stream)
+{
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return nullptr;
+    /* the default stream names a different queue on each device, so the stream alone is not a key */
+    std::lock_guard<std::mutex> lk(s_intapart_mu);
+    const std::pair<int, long> key(dev, stream);
+    auto it = s_intapart.find(key);
+    if (it != s_intapart.end()) return it->second;
+    float* p = nullptr;
+    if (hipMalloc(&p, (size_t)1 << 20) != hipSuccess) return nullptr;
+    s_intapart.emplace(key, p);
+    return p;
+}
+
 #define R3D_INTA8_LAUNCH(MT, CDT)                                                                                  \
     do {                                                                                                           \
         const dim3 grid((N + kWaves - 1) / kWaves), block(kBlockThreads);                                          \
         R3D_KLAUNCH(R3D_KNAME((gemm_inta8_kernel<MT, CDT>)), grid, block, (hipStream_t)stream,                     \
                     (const int8_t*)a, (const float*)a_scale, (const uint8_t*)b, (int)b_rb, (const uint16_t*)b_scale, \
-                    (int)sb_rb, (uint16_t*)y, M, N, K, chunk, a_ld, y_ld);                                          \
+                    (int)sb_rb, (uint16_t*)y, M, N, K, chunk, a_ld, y_ld, nullptr);                                \
+    } while (0)
+
+#define R3D_INTA8_SPLIT(MT, CDT)                                                                                   \
+    do {                                                                                                           \
+        const int _nch = K / chunk;                                                                                \
+        const dim3 grid((N + kWaves - 1) / kWaves, _nch + ((K - _nch * chunk) ? 1 : 0));                           \
+        const dim3 block(kBlockThreads);                                                                           \
+        R3D_KLAUNCH(R3D_KNAME((gemm_inta8_kernel<MT, CDT>)), grid, block, (hipStream_t)stream,                     \
+                    (const int8_t*)a, (const float*)a_scale, (const uint8_t*)b, (int)b_rb, (const uint16_t*)b_scale, \
+                    (int)sb_rb, (uint16_t*)y, M, N, K, chunk, a_ld, y_ld, part);                                   \
+        R3D_KLAUNCH(gemm_inta8_reduce_kernel, dim3((N + 255) / 256, M), dim3(256), (hipStream_t)stream,            \
+                    (const float*)part, (uint16_t*)y, M, N, K / kGroup, y_ld);                                     \
     } while (0)
 
 extern "C" int r3d_gemm_nt_q_w4a8_m16(long a, long a_scale, long b, long b_scale, long y,
@@ -252,8 +348,7 @@ extern "C" int r3d_gemm_nt_q_w4a8_m16(long a, long a_scale, long b, long b_scale
     if (M > kMTMax) return -2;
     if (K % kGroup) return -2;
     const int mt = mt_for(M);
-    const int chunk = 2048 / mt;
-    if (K % chunk) return -2;
+    const int chunk = 2048 / mt;                  /* a short last chunk is served */
     if (!a_ld) a_ld = K;
     if (!y_ld) y_ld = N;
     if (a_ld % 4) return -3;
@@ -284,8 +379,7 @@ extern "C" int r3d_gemm_nt_q_w8a8_m16(long a, long a_scale, long b, long b_scale
     if (M > kMTMax) return -2;
     if (K % kGroup) return -2;
     const int mt = mt_for(M);
-    const int chunk = 2048 / mt;
-    if (K % chunk) return -2;
+    const int chunk = 2048 / mt;                  /* a short last chunk is served */
     if (!a_ld) a_ld = K;
     if (!y_ld) y_ld = N;
     if (a_ld % 4) return -3;
@@ -297,16 +391,31 @@ extern "C" int r3d_gemm_nt_q_w8a8_m16(long a, long a_scale, long b, long b_scale
     if (sb_rb < K / kGroup) return -3;
     if (((uintptr_t)a & 3u) || ((uintptr_t)b & 15u)) return -5;
 
-    switch (mt) {
-        case 1:  R3D_INTA8_LAUNCH(1, 8);  break;
-        case 2:  R3D_INTA8_LAUNCH(2, 8);  break;
-        case 4:  R3D_INTA8_LAUNCH(4, 8);  break;
-        case 8:  R3D_INTA8_LAUNCH(8, 8);  break;
-        default: R3D_INTA8_LAUNCH(16, 8); break;
+    float* part = nullptr;
+    if (s_inta8_split_on.load() && N <= 1024 && (size_t)M * N * (K / kGroup) * sizeof(float) <= ((size_t)1 << 20))
+        part = inta8_part(stream);
+
+    if (part) {
+        switch (mt) {
+            case 1:  R3D_INTA8_SPLIT(1, 8);  break;
+            case 2:  R3D_INTA8_SPLIT(2, 8);  break;
+            case 4:  R3D_INTA8_SPLIT(4, 8);  break;
+            case 8:  R3D_INTA8_SPLIT(8, 8);  break;
+            default: R3D_INTA8_SPLIT(16, 8); break;
+        }
+    } else {
+        switch (mt) {
+            case 1:  R3D_INTA8_LAUNCH(1, 8);  break;
+            case 2:  R3D_INTA8_LAUNCH(2, 8);  break;
+            case 4:  R3D_INTA8_LAUNCH(4, 8);  break;
+            case 8:  R3D_INTA8_LAUNCH(8, 8);  break;
+            default: R3D_INTA8_LAUNCH(16, 8); break;
+        }
     }
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 #undef R3D_INTA8_LAUNCH
+#undef R3D_INTA8_SPLIT
 
 /* ================================================================== the shims
  *

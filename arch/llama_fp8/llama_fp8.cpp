@@ -7,6 +7,13 @@
  * 5e6, an untied 130560-row head, and no biases. Every layer is full attention; unlike
  * arch/qwen35_fp8 there is no gated delta net, layer schedule, output gate or per-head q/k norm.
  *
+ * `model_type: mistral` (`MistralForCausalLM`, as Mistral 7B ships) is the same graph with an
+ * optional `head_dim` and one more key, `sliding_window`: each query attends to at most that many
+ * positions. This plugin attends to every position, which is the same thing only while the
+ * context is no longer than the window, so a window shorter than the context bound declare runs
+ * at is refused by name (check_window); `null`, as Mistral 7B v0.2 and later ship it, is a full
+ * window.
+ *
  * ============================== TWO CHECKPOINT FORMATS, ONE GRAPH ==============================
  *
  * The selection key is the (architecture, quantisation) pair (spec §2.4) and one .so claims one
@@ -50,12 +57,14 @@
 #define LLAMA_QUANT "fp8_e4m3"
 #endif
 
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
 #include <arch/rad_arch.h>
 #include <arch/rad_block_attn_q.h>
-#include <arch/rad_block_dspark.h>
+#include <arch/rad_block_dflash1.h>
+#include <arch/rad_block_dflash2.h>
 #include <arch/rad_block_mlp_q.h>
 
 namespace LLAMA_NS {
@@ -71,7 +80,10 @@ struct Model {
     Names   nm{""};
     Geom    g{};
     int64_t n_rot = 0;
+    int64_t n_phys = 0;
+    int64_t n_loops = 1;
     int64_t n_main = 0;
+    bool    loop_final_norm = false;
 
     rad_kvgroup kv_full = 0;
 
@@ -104,38 +116,50 @@ struct Model {
     /* The drafter, declared only when the container carries one and this serve speculates. Its
      * layers get absolute indices after the trunk's, so the KV group's layer_slot lookup finds
      * them and its weights land in layer groups of their own. */
-    Dspark       ds{};
-    Dspark::Wire dsw{};
-    rad_kvgroup  kv_draft = 0;
-    bool         have_ds = false;
+    Dspark        ds{};
+    Dspark::Wire  dsw{};
+    Dflash2       df{};
+    Dflash2::Wire dfw{};
+    rad_kvgroup   kv_draft = 0;
+    bool          have_ds = false;
+    bool          have_df = false;
 
     rad_weight w_tok = 0, w_out_norm = 0, w_lm_head = 0;
-    rad_op op_embed = 0, op_embed_ar = 0, op_final_norm = 0, op_gather = 0, op_logits = 0;
+    rad_op op_embed = 0, op_embed_ar = 0, op_final_norm = 0, op_loop_copy = 0,
+           op_gather = 0, op_logits = 0;
 
     std::vector<Layer> layers;
 };
 
 static Model g_model[MAX_SLOTS];
 
+/* A Mistral config's sliding window against the context this build serves: attention over every
+ * earlier position equals attention over the last `sliding_window` of them while the context is no
+ * longer than the window. A longer bound would serve a different model without a word, so it is
+ * refused with the bound that fits. Only model_type mistral: transformers' Llama attention reads
+ * no such key, whatever a llama config carries. */
+static int check_window(const RadModelMeta* meta, const Geom& g) {
+    if (!meta->arch_id || std::strcmp(meta->arch_id, "mistral") != 0) return RAD_OK;
+    const long long win = rad_meta_geti(meta, "sliding_window", 0);
+    if (win <= 0 || g.max_ctx <= win) return RAD_OK;
+    fprintf(stderr, "radiance: llama: this checkpoint attends over a sliding window of %lld "
+                    "positions (sliding_window), and this plugin over every position, which is the "
+                    "same only up to %lld positions of context; it is declared for %lld. Convert "
+                    "with --max-ctx %lld and serve with --max-model-len %lld or less\n",
+            win, win, (long long)g.max_ctx, win, win);
+    return RAD_E_UNSUPPORTED;
+}
+
 /* The quantisation descriptor is the selection key but is checked anyway: `--arch` can override
  * the architecture id at convert time, and a plugin handed the wrong checkpoint should say which
  * half disagrees rather than fail at a name map. */
 static int check_format(const RadModelMeta* meta) {
     const char* q = meta->quant ? meta->quant : "";
-#if LLAMA_DENSE_SRC
-    if (*q) {
-        fprintf(stderr, "radiance: llama_dense_fp8 serves an unquantised checkpoint and this one "
-                        "declares '%s'; llama_fp8 serves it\n", q);
+    if (*q && std::strncmp(q, "fp8", 3) != 0) {
+        fprintf(stderr, "radiance: llama_fp8 serves an unquantised or block-scaled fp8 checkpoint "
+                        "and this one declares '%s'\n", q);
         return RAD_E_UNSUPPORTED;
     }
-#else
-    if (std::strncmp(q, "fp8", 3) != 0) {
-        fprintf(stderr, "radiance: llama_fp8 serves a block-scaled fp8 checkpoint and this one "
-                        "declares '%s'; llama_dense_fp8 serves a dense bf16 one\n",
-                *q ? q : "(unquantised)");
-        return RAD_E_UNSUPPORTED;
-    }
-#endif
     if (meta->n_expert > 0) {
         fprintf(stderr, "radiance: llama has no routed feed-forward and this checkpoint declares "
                         "%lld experts\n", (long long)meta->n_expert);
@@ -163,6 +187,7 @@ static int declare_dspark(RadBuilder* b, const RadModelMeta* meta, const RadBuil
     RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DSpark"));
 
     Dspark::Config dc{};
+    dc.sample_from_anchor = true;
     dc.n_taps = m.n_taps;
     dc.rank   = rad_meta_geti(meta, "draft.markov_rank", 0);
     dc.causal = rad_meta_geti(meta, "draft.is_causal", 0) ? 1 : 0;
@@ -336,6 +361,34 @@ static int declare_dspark(RadBuilder* b, const RadModelMeta* meta, const RadBuil
     return RAD_OK;
 }
 
+/* The DFlash2 drafter (rad_block_dflash2.h): grouped convolutions + low-rank candidate selector
+ * over a block of 1 anchor + (block_size - 1) mask tokens, tapping the trunk's residual stream. */
+static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
+                           Model& m, int base_layer) {
+    Dflash2MetaOpts o{};
+    o.tag          = "llama DFlash2";
+    o.log_prefix   = "radiance: llama";
+    o.ck_head      = rad_meta_geti(meta, "tie_word_embeddings", 0)
+                         ? "model.embed_tokens.weight" : "lm_head.weight";
+    o.base_layer   = base_layer;
+    o.n_taps       = m.n_taps;
+    o.trained_blk  = dflash_block(meta);
+    o.src_buf      = m.b_dfsrc;
+    o.tok_embd     = m.w_tok;
+    o.head_w       = m.w_lm_head;
+    o.rerank_bf16  = true;
+    o.kv_repl_ok   = true;
+    o.check_embd   = true;
+    o.probe_i8     = true;
+    o.short_block  = true;
+    o.allow_couple = true;
+    o.allow_logits = true;
+    RAD_ARCH_TRY(declare_dflash2_from_meta(b, m.nm, meta, ctx, m.g, o, &m.df, &m.dfw,
+                                           &m.kv_draft));
+    m.have_df = true;
+    return RAD_OK;
+}
+
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
     if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
@@ -347,10 +400,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(check_format(meta));
     /* "bf16" is the activation dtype: everything but the two GEMM operands runs at it. */
     RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16));
+    RAD_ARCH_TRY(check_window(meta, m.g));
 
     Geom&  g  = m.g;
     Names& nm = m.nm;
-    m.n_main  = g.n_layer;
+    m.n_phys  = g.n_layer;
+    m.n_loops = rad_meta_geti(meta, "num_loops", 1);
+    if (m.n_loops < 1) {
+        fprintf(stderr, "radiance: llama: invalid num_loops %lld\n", (long long)m.n_loops);
+        return RAD_E_INVAL;
+    }
+    m.n_main          = m.n_phys * m.n_loops;
+    m.loop_final_norm = m.n_loops > 1 && !rad_meta_geti(meta, "skip_loop_final_norm", 0);
 
     /* The rotary width is the whole head unless `partial_rotary_factor` says otherwise (Phi-style
      * models set it). A config that states nothing means the full head. */
@@ -364,7 +425,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "%lld\n", (long long)m.n_rot, (long long)g.head_dim);
         return RAD_E_INVAL;
     }
-    RAD_ARCH_TRY(yarn_from(g, meta, "", m.n_rot));
+    /* Llama 3.1-3.3's rope_type llama3 too: every rotary this plugin declares (AttnQ's `rope`)
+     * goes through decl_rotary, which passes it. */
+    RAD_ARCH_TRY(yarn_from(g, meta, "", m.n_rot, /*llama3_ok=*/true));
 
     /* ---- the KV cache. One group: every layer is full attention. */
     RadKVGroupDecl fd{};
@@ -381,8 +444,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * maps the weight through the layer's own LinearQ, which then does not map it again; the
      * resize before the layer loop keeps the layers sized here. */
     const int64_t q_dim = g.q_dim(), kv_dim = g.kv_dim();
-    m.layers.resize((size_t)m.n_main);
-    if (m.n_main > 0) {
+    m.layers.resize((size_t)m.n_phys);
+    if (m.n_phys > 0) {
         const char* pre = "model.layers";
         RAD_ARCH_TRY(m.layers[0].attn.qkv.probe(
             b, nm, g, nm.f("blk.0.attn_qkv"),
@@ -491,10 +554,28 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     MlpQ::Wire mw{};
     mw.x = m.b_x; mw.h = m.a_h; mw.gate_up = m.b_gate_up; mw.ffn = m.a_ffn;
 
-    for (int64_t l = 0; l < m.n_main; ++l) {
+    /* Bind every logical layer (loop * n_phys + phys) to the full KV group so looped models
+     * (Nanbeige4.3-3B: 22 physical x 2 loops = 44 KV slots) keep distinct caches per loop while
+     * sharing the physical weights declared below. */
+    for (int64_t logical = 0; logical < m.n_main; ++logical)
+        RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)logical, m.kv_full));
+
+    /* When looping, map logical taps onto physical layer indices so every physical layer tapped
+     * in any loop writes back a complete residual stream, and keep embed_ar standalone so layer 0
+     * never all-reduces `b_x` a second time on subsequent loops. */
+    int tap_phys[Model::MAX_TAPS] = {};
+    int n_tap_phys = 0;
+    for (int t = 0; t < m.n_taps; ++t) {
+        const int p = m.n_phys > 0 ? (m.tap_layer[t] % (int)m.n_phys) : m.tap_layer[t];
+        if (std::find(tap_phys, tap_phys + n_tap_phys, p) == tap_phys + n_tap_phys)
+            tap_phys[n_tap_phys++] = p;
+    }
+
+    for (int64_t l = 0; l < m.n_phys; ++l) {
         Layer& lay = m.layers[(size_t)l];
         /* Residual fold and collective placement: rad_linear.h, layer_fold. */
-        const LayerFold f = layer_fold(g, l, m.n_main, m.tap_layer, m.n_taps, m.op_embed_ar != 0);
+        const LayerFold f = layer_fold(g, l, m.n_phys, tap_phys, n_tap_phys,
+                                       m.n_loops == 1 && m.op_embed_ar != 0);
 
         const char* pre = "model.layers";
         AttnQ::Src as{};
@@ -503,7 +584,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         as.k    = nm.ckpt("%s.%lld.self_attn.k_proj.weight", pre, (long long)l);
         as.v    = nm.ckpt("%s.%lld.self_attn.v_proj.weight", pre, (long long)l);
         as.o    = nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l);
-        RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_full));
         RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv_full, m.n_rot, aw, as,
                                       f.mix_fold, false, f.mix_ar_in, f.mix_ar_out));
 
@@ -522,6 +602,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                         RAD_STR("dtype", g.dtype)),
                              RAD_WEIGHTS(m.w_out_norm)),
                          {m.b_x}, {m.a_h.x});
+    if (m.loop_final_norm)
+        m.op_loop_copy = cast_op(b, g.max_tok, g.n_embd, g.dtype, g.dtype, m.a_h.x, m.b_x);
     m.op_gather = rw(b, RAD_OP(b, "gather_rows",
                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
                                     RAD_INT("n", g.n_embd), RAD_STR("dtype", g.dtype)),
@@ -546,28 +628,34 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * before the clobber) but every draft is rejected. The op oracle cannot see it, since device
      * and host compute the same wrong answer from a clobbered input. It can also depend on world
      * size, because sharding changes buffer sizes and so the packer's offsets. */
-    if (m.n_taps > 0)
-        RAD_ARCH_TRY(declare_dspark(b, meta, ctx, m, (int)m.n_main));
+    if (m.n_taps > 0) {
+        if (dflash_kind(meta) == 2)
+            RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m, (int)m.n_main));
+        else
+            RAD_ARCH_TRY(declare_dspark(b, meta, ctx, m, (int)m.n_main));
+    }
 
-    rad_note(b, "rank %d/%d: %lld layers, all full attention; n_head=%lld n_head_kv=%lld "
-                "head_dim=%lld rot=%lld n_ff=%lld vocab=[%lld,%lld)",
-             g.rank, g.world, (long long)m.n_main, (long long)g.n_head, (long long)g.n_head_kv,
+    rad_note(b, "rank %d/%d: %lld layers (%lld physical x %lld loop%s), all full attention; "
+                "n_head=%lld n_head_kv=%lld head_dim=%lld rot=%lld n_ff=%lld vocab=[%lld,%lld)",
+             g.rank, g.world, (long long)m.n_main, (long long)m.n_phys, (long long)m.n_loops,
+             m.n_loops == 1 ? "" : "s", (long long)g.n_head, (long long)g.n_head_kv,
              (long long)g.head_dim, (long long)m.n_rot, (long long)g.n_ff,
              (long long)g.vocab_off, (long long)(g.vocab_off + g.n_vocab));
-#if LLAMA_DENSE_SRC
-    if (m.trunk_i8)
-        rad_note(b, "a dense bf16 checkpoint, every linear quantised by the recipe to rotated "
-                    "int8 with one scale a [1 x %lld] of K, read against int8 activations with a "
-                    "scale per (token, %lld)", (long long)m.trunk_g8, (long long)m.trunk_g8);
-    else
-    rad_note(b, "a dense bf16 checkpoint, every linear quantised by the recipe to E4M3 with a "
-                "bf16 [N/%d,K/%d] scale plane (scale = block amax / 448, rounded to bf16)",
-             RAD_SCALE_GROUP, RAD_SCALE_GROUP);
-#else
-    rad_note(b, "weights are block-scaled fp8: E4M3 [N,K] with a bf16 [N/%d,K/%d] scale plane, "
-                "one stored weight taken by gemm_nt_q as two operands",
-             RAD_SCALE_GROUP, RAD_SCALE_GROUP);
-#endif
+    const bool dense_src = !meta->quant || !meta->quant[0];
+    if (dense_src) {
+        if (m.trunk_i8)
+            rad_note(b, "a dense bf16 checkpoint, every linear quantised by the recipe to rotated "
+                        "int8 with one scale a [1 x %lld] of K, read against int8 activations with a "
+                        "scale per (token, %lld)", (long long)m.trunk_g8, (long long)m.trunk_g8);
+        else
+            rad_note(b, "a dense bf16 checkpoint, every linear quantised by the recipe to E4M3 with a "
+                        "bf16 [N/%d,K/%d] scale plane (scale = block amax / 448, rounded to bf16)",
+                     RAD_SCALE_GROUP, RAD_SCALE_GROUP);
+    } else {
+        rad_note(b, "weights are block-scaled fp8: E4M3 [N,K] with a bf16 [N/%d,K/%d] scale plane, "
+                    "one stored weight taken by gemm_nt_q as two operands",
+                 RAD_SCALE_GROUP, RAD_SCALE_GROUP);
+    }
     rad_note(b, "bf16 in the checkpoint: every norm, the embedding and the lm_head, which is "
                 "declared at what the container holds");
     if (m.n_taps > 0) {
@@ -583,6 +671,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     rad_note(b, "q, k and v are one fused [%lld, %lld] projection, rotated in place by `rope` "
                 "(q heads, then k heads); no per-head q/k norm and no output gate",
              (long long)(q_dim + 2 * kv_dim), (long long)g.n_embd);
+    if (g.llama3.factor != 0.0f)
+        rad_note(b, "rotary theta %g with llama3 frequency scaling: factor %g, low_freq_factor "
+                    "%g, high_freq_factor %g, original context %g",
+                 (double)g.theta, (double)g.llama3.factor, (double)g.llama3.low,
+                 (double)g.llama3.high, (double)g.llama3.orig);
     return RAD_OK;
 }
 
@@ -592,32 +685,45 @@ static void step(RadCtx* c, const RadBatch* batch) {
      * block at once; negative is the context pass, turning the tokens the trunk just committed
      * into the drafter's own K and V. Zero is a trunk step. */
     if (batch->draft_pass != 0) {
-        if (!m.have_ds) {
-            rad_step_fail(c, "the batch asks for a drafter pass and no drafter is declared: the "
-                             "container carries no `draft.` block, or declare ran at max_spec 0");
+        if (m.have_df) {
+            if (batch->draft_pass > 0) m.df.step(c, batch);
+            else                       m.df.context(c, batch);
             return;
         }
-        if (batch->draft_pass > 0) m.ds.step(c, batch);
-        else                       m.ds.context(c, batch);
+        if (m.have_ds) {
+            if (batch->draft_pass > 0) m.ds.step(c, batch);
+            else                       m.ds.context(c, batch);
+            return;
+        }
+        rad_step_fail(c, "the batch asks for a drafter pass and no drafter is declared: the "
+                         "container carries no `draft.` block, or declare ran at max_spec 0");
         return;
     }
 
     RAD_ISSUE(c, m.op_embed,
               praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok),
               brows(m.b_x, batch->n_tok));
-    if (m.op_embed_ar && !ar_wire_is_exact(m.g, batch->n_tok))
+    if (m.op_embed_ar && (m.n_loops > 1 || !ar_wire_is_exact(m.g, batch->n_tok)))
         RAD_ISSUE_N(c, m.op_embed_ar, (int64_t)batch->n_tok * m.g.n_embd,
                     brows(m.b_x, batch->n_tok), RAD_NONE);
 
-    for (size_t li = 0; li < m.layers.size(); ++li) {
-        m.layers[li].attn.step(c, batch);
-        m.layers[li].mlp.step(c, batch);
-        /* The tap, into its column slice. Runs on prefill and decode alike: the drafter
-         * conditions on every committed token's residual stream. */
-        for (int t = 0; t < m.n_taps; ++t) {
-            if (m.tap_layer[t] != (int)li) continue;
-            RAD_ISSUE(c, m.op_tap, brows(m.b_x, batch->n_tok),
-                      bcol(m.b_dfsrc, (int64_t)t * m.g.n_embd, m.g.n_embd, batch->n_tok));
+    for (int64_t loop = 0; loop < m.n_loops; ++loop) {
+        for (size_t li = 0; li < m.layers.size(); ++li) {
+            const int logical = (int)(loop * m.n_phys + (int64_t)li);
+            m.layers[li].attn.step(c, batch, logical);
+            m.layers[li].mlp.step(c, batch);
+            /* The tap, into its column slice. Runs on prefill and decode alike: the drafter
+             * conditions on every committed token's residual stream. */
+            for (int t = 0; t < m.n_taps; ++t) {
+                if (m.tap_layer[t] != logical) continue;
+                RAD_ISSUE(c, m.op_tap, brows(m.b_x, batch->n_tok),
+                          bcol(m.b_dfsrc, (int64_t)t * m.g.n_embd, m.g.n_embd, batch->n_tok));
+            }
+        }
+        if (m.loop_final_norm && loop + 1 < m.n_loops) {
+            RAD_ISSUE(c, m.op_final_norm,
+                      brows(m.b_x, batch->n_tok), RAD_W(m.w_out_norm), brows(m.a_h.x, batch->n_tok));
+            RAD_ISSUE(c, m.op_loop_copy, brows(m.a_h.x, batch->n_tok), brows(m.b_x, batch->n_tok));
         }
     }
 
@@ -635,25 +741,31 @@ static void step(RadCtx* c, const RadBatch* batch) {
 }
 
 /* The speculation depth this container supports: zero for a plain llama container (no MTP head
- * in this family), or the trained block length of a DSpark drafter added with `--draft-model`.
+ * in this family), or the trained depth of a drafter added with `--draft-model`:
  *
- * `draft_depth` is `block_size`, not `block_size - 1` as in arch/qwen35_fp8: DSpark's anchor row
- * predicts too. `draft_depth_fixed` forbids any other depth, since the drafter was trained for
+ *   DFlash2  `block_size - 1` (the anchor row conditions the block and predicts nothing).
+ *   DSpark   `block_size` (the anchor row predicts too).
+ *
+ * `draft_depth_fixed` forbids any other depth, since a block-diffusion drafter is trained for
  * exactly one block length. */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->draft_depth = 0;
-#if LLAMA_DENSE_SRC
-    /* Chained launches pay on an IQ8R trunk with and without its drafter: libr4d's
-     * rad_kernel_chain holds the IQ8R decode rows. MiniCPM5-2B on one R9700, ms a decode step
-     * unchained / chained: 5.57 / 5.17 at one sequence and 6.09 / 5.71 at eight without a drafter,
-     * and with DSpark 7.32 / 6.87 at one and 8.15 / 7.92 at four. A block-fp8 trunk gains less
-     * and loses nowhere: 5.45 / 5.40 and 5.92 / 5.89 without, 7.14 / 7.12 and 8.17 / 8.16 with. */
-    out->chain_pays = RAD_CHAIN_ALWAYS;
-#endif
+    if (!meta->quant || !meta->quant[0]) {
+        /* Chained launches pay on an IQ8R trunk with and without its drafter. */
+        out->chain_pays = RAD_CHAIN_ALWAYS;
+    }
+    if (dflash_kind(meta) == 2) {
+        const long long bs = dflash_block(meta);
+        if (bs > 1) {
+            out->draft_depth       = (int)(bs - 1);
+            out->draft_depth_fixed = 1;
+        }
+        return RAD_OK;
+    }
     const char* da = rad_meta_gets(meta, "draft.architectures", "");
     if (da && (std::strstr(da, "DSpark") || std::strstr(da, "DFlash"))) {
-        const long long bs = rad_meta_geti(meta, "draft.block_size", 0);
+        const long long bs = dflash_block(meta);
         if (bs > 1) {
             out->draft_depth       = (int)bs;
             out->draft_depth_fixed = 1;
@@ -665,20 +777,17 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 }  /* namespace LLAMA_NS */
 
 #ifndef RAD_ARCH_NO_EXPORTS
-/* One more level of expansion so `#NS` sees the expanded namespace. */
-#define LLAMA_PROBE_X(NS)        RAD_ARCH_PROBE(NS)
-#define LLAMA_PLUGIN_X(NS, ...)  RAD_ARCH_PLUGIN(NS, __VA_ARGS__)
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
-LLAMA_PROBE_X(LLAMA_NS)
-#if LLAMA_DENSE_SRC
-LLAMA_PLUGIN_X(LLAMA_NS, "llama", LLAMA_QUANT, "0.1.0",
-               "LLaMA-shaped decoders (MiniCPM5, Llama 3, and every derivative that reports "
-               "model_type llama) from a dense bf16 checkpoint, made block-scaled fp8 by a recipe "
-               "at convert time and served fp8 weights / fp8 activations")
-#else
-LLAMA_PLUGIN_X(LLAMA_NS, "llama", LLAMA_QUANT, "0.1.0",
-               "LLaMA-shaped decoders (MiniCPM5, Llama 3, and every derivative that reports "
-               "model_type llama), block-scaled fp8 weights and fp8 activations")
-#endif
+RAD_ARCH_PROBE(llama_fp8)
+RAD_ARCH_PLUGIN_CLAIMS(llama_fp8, "0.1.0",
+                       "LLaMA-shaped decoders (MiniCPM5, Llama 3, Mistral, Nanbeige, and every "
+                       "derivative that reports model_type llama, mistral or nanbeige), dense bf16 "
+                       "or block-scaled fp8 weights",
+                       { "llama",    "fp8_e4m3", 0, 0 },
+                       { "llama",    "",         0, 0 },
+                       { "mistral",  "fp8_e4m3", 0, 0 },
+                       { "mistral",  "",         0, 0 },
+                       { "nanbeige", "fp8_e4m3", 0, 0 },
+                       { "nanbeige", "",         0, 0 })
 #endif

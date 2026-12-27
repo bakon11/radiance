@@ -159,10 +159,13 @@ GgufFile::~GgufFile() { close(); }
 
 void GgufFile::close() {
     if (base_) {
-        ::munmap(const_cast<uint8_t*>(base_), (size_t)file_bytes_);
+        if (owned_.empty()) ::munmap(const_cast<uint8_t*>(base_), (size_t)file_bytes_);
         base_ = nullptr;
     }
+    owned_.clear();
+    owned_.shrink_to_fit();
     kv_.clear();
+    read_.clear();
     tensors_.clear();
     kv_index_.clear();
     tensor_index_.clear();
@@ -197,7 +200,25 @@ int GgufFile::open(const char* path) {
     }
     base_ = static_cast<const uint8_t*>(m);
     file_bytes_ = (uint64_t)st.st_size;
-    /* Every refusal from here on unmaps the file. */
+    return parse();
+}
+
+int GgufFile::open_memory(std::vector<uint8_t> bytes, const std::string& label,
+                          bool require_tensor_alignment) {
+    close();
+    path_ = label;
+    if (bytes.empty()) {
+        RAD_ERR("gguf: %s is empty", path_.c_str());
+        return RAD_E_IO;
+    }
+    owned_ = std::move(bytes);
+    base_ = owned_.data();
+    file_bytes_ = owned_.size();
+    return parse(require_tensor_alignment);
+}
+
+int GgufFile::parse(bool require_tensor_alignment) {
+    /* Every refusal releases the bytes. */
     auto fail = [this] {
         close();
         return RAD_E_FORMAT;
@@ -285,6 +306,7 @@ int GgufFile::open(const char* path) {
         if (!kv_index_.count(e.key)) kv_index_[e.key] = kv_.size();
         kv_.push_back(std::move(e));
     }
+    read_ = std::vector<std::atomic<bool>>(kv_.size());
 
     /* general.alignment moves the data section, so it is read before the directory's offsets.
      * The format's default is 32. A value that is not one integer power of two is refused, as
@@ -373,7 +395,7 @@ int GgufFile::open(const char* path) {
      * start on the file's alignment, as ggml's reader requires, so those pointers are aligned
      * for the vector loads of whatever reads them. */
     for (const GgufTensor& ti : tensors_) {
-        if (ti.offset % alignment_ != 0) {
+        if (require_tensor_alignment && ti.offset % alignment_ != 0) {
             RAD_ERR("gguf: %s: tensor '%s' starts at +%llu, off the file's %llu-byte alignment",
                     path_.c_str(), ti.name.c_str(), (unsigned long long)ti.offset,
                     (unsigned long long)alignment_);
@@ -397,7 +419,32 @@ int GgufFile::open(const char* path) {
 /* ------------------------------------------------------------------ lookup */
 const GgufKV* GgufFile::find(std::string_view key) const {
     auto it = kv_index_.find(std::string(key));
-    return it == kv_index_.end() ? nullptr : &kv_[it->second];
+    if (it == kv_index_.end()) return nullptr;
+    if (it->second < read_.size()) read_[it->second].store(true, std::memory_order_relaxed);
+    return &kv_[it->second];
+}
+
+std::string GgufFile::unread_summary(const std::set<std::string>& also, size_t* n) const {
+    std::vector<std::pair<std::string, std::string>> groups;   /* prefix, names */
+    size_t count = 0;
+    for (size_t i = 0; i < kv_.size(); ++i) {
+        const std::string& k = kv_[i].key;
+        if ((i < read_.size() && read_[i].load(std::memory_order_relaxed)) || also.count(k))
+            continue;
+        ++count;
+        const size_t dot = k.rfind('.');
+        const std::string prefix = dot == std::string::npos ? std::string() : k.substr(0, dot);
+        const std::string name = dot == std::string::npos ? k : k.substr(dot + 1);
+        auto g = std::find_if(groups.begin(), groups.end(),
+                              [&](const auto& e) { return e.first == prefix; });
+        if (g == groups.end()) groups.push_back({ prefix, name });
+        else g->second += ", " + name;
+    }
+    std::string s;
+    for (const auto& [prefix, names] : groups)
+        s += (s.empty() ? "" : "; ") + (prefix.empty() ? names : prefix + ": " + names);
+    if (n) *n = count;
+    return s;
 }
 
 const GgufTensor* GgufFile::tensor(std::string_view name) const {

@@ -40,6 +40,7 @@
 #include <functional>
 #include <limits>
 #include <random>
+#include <thread>
 
 using namespace rad;
 

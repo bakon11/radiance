@@ -1,7 +1,3 @@
-/* Derived from libr4d/r4d_common.h by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. Op schemas, row names and stored weight layouts are
- * shared with libr4d by design. Everything else in this file is libhalo's own
- * and diverges as it is measured on gfx1151. */
 // Shared device-side machinery for Halo. The layout algebra here was verified on hardware with
 // targeted probes; do not "fix" it from a vendor doc.
 #pragma once
@@ -12,6 +8,25 @@
 // a disagreement would be silently wrong, not a link error. halo_gemm_args.h restates it and checks
 // it against the layout constant.
 #define HALO_GEMM_W4A8_GROUP 128      // K per scale
+
+// Streamed KV store claim (banked QFN cd7ecdb3): claim the block's identity slot on its first row.
+__device__ __forceinline__ bool halo_kv_stream_first(const int32_t* __restrict__ slot,
+                                                     uint32_t tok, int32_t s, uint32_t off) {
+    return off == 0u || (tok >= off && slot[tok - off] == s - (int32_t)off);
+}
+
+__device__ __forceinline__ int32_t halo_kv_stream_claim(int32_t* __restrict__ res,
+                                                        int32_t* __restrict__ slot_block,
+                                                        uint32_t blk, uint32_t slots, int32_t rs,
+                                                        bool first) {
+    if (!slot_block || !first || (rs >= 0 && (uint32_t)rs < slots) || blk >= slots) return rs;
+    const int32_t own = atomicCAS(&slot_block[blk], -1, (int32_t)blk);
+    if (own != -1 && own != (int32_t)blk) return rs;
+    const int32_t r = atomicCAS(&res[blk], -1, (int32_t)blk);
+    if (r == -1 || r == (int32_t)blk) return (int32_t)blk;
+    if (own == -1) atomicCAS(&slot_block[blk], (int32_t)blk, -1);
+    return r;
+}
 
 // ---- ragged query batches ----------------------------------------------------------------------
 // A paged-attention batch may have a different query length per sequence (HaloArgs::cu_q in halo.h).
@@ -119,6 +134,18 @@ __device__ __forceinline__ float bf16w_hi(uint32_t w) { return __uint_as_float(w
 typedef __attribute__((address_space(1))) const uint16_t* halo_gu16;
 __device__ __forceinline__ uint32_t ldg_u16(const uint16_t* p) { return *(halo_gu16)p; }
 
+// Load through the global address space (global_load_*, not flat_load_*): flat loads count on
+// lgkmcnt as well as vmcnt, stalling scalar/LDS waits behind global fetches. The pointer must
+// address global memory. On host emulation (tests/halo_emu), falls back to a normal dereference.
+template <class T>
+__device__ __forceinline__ T halo_ldg(const T* p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return *(__attribute__((address_space(1))) const T*)p;
+#else
+    return *p;
+#endif
+}
+
 // `lane ^ N` without the LDS pipe. `__shfl_xor` lowers to `ds_bpermute_b32` plus `s_wait_dscnt`,
 // an LDS round trip that dominates a dependency chain (e.g. a dot product closed in a token loop).
 // gfx10+ DPP16 has ROW_XMASK (0x160 | N), so for N < 16 the partner read is a modifier on the
@@ -176,6 +203,11 @@ __device__ __forceinline__ float halo_wave_sum(float v) {
     v = halo_dpp_xor_add<0x161>(v);         /* xor  1 */
     return v;
 }
+
+// `x` where `c`, else `y`, by value: a conditional over two elements of one array is an lvalue, which
+// the compiler turns into one indexed read and then into a compare and select per element. (libr4d's
+// r4d_pick; halo_attn_rel.hip's decode reduction uses it.)
+__device__ __forceinline__ float halo_pick(bool c, float x, float y) { return c ? x : y; }
 
 // The same butterfly over a group of W lanes (W a power of two up to the wave): the exchanges of
 // `for (o = W / 2; o; o >>= 1) v = op(v, __shfl_xor(v, o))`, in its order, so bit-identical to
@@ -322,4 +354,22 @@ __host__ __device__ __forceinline__ uint32_t halo_cliff_rows(uint32_t rows, uint
     (void)per_row;
     (void)waves;
     return rows;
+}
+
+constexpr uint32_t kHaloSumLanes = 256;
+
+template <typename T, typename F>
+__device__ __forceinline__ float halo_lanes_sumsq(const T* row, uint32_t n, F f) {
+    float ss = 0.0f;
+    if (threadIdx.x >= kHaloSumLanes) return ss;
+    uint32_t i = threadIdx.x;
+    for (; i + 7 * kHaloSumLanes < n; i += 8 * kHaloSumLanes) {
+        float v[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) v[k] = f(row[i + k * kHaloSumLanes]);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) ss += v[k] * v[k];
+    }
+    for (; i < n; i += kHaloSumLanes) { const float v = f(row[i]); ss += v * v; }
+    return ss;
 }

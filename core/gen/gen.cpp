@@ -10,56 +10,55 @@
 namespace rad {
 namespace gen {
 
-/* ================================================================== the ticket */
-void Ticket::push(Image&& im) {
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        q_.push_back(std::move(im));
-    }
-    cv_.notify_all();
-}
-
-void Ticket::finish(int status, const std::string& why) {
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (done_) return;
-        done_ = true;
-        status_ = status;
-        why_ = why;
-    }
-    cv_.notify_all();
-}
-
-bool Ticket::next(Image* out, int ms, bool* timed_out) {
-    std::unique_lock<std::mutex> lk(mu_);
-    if (timed_out) *timed_out = false;
-    if (q_.empty() && !done_)
-        cv_.wait_for(lk, std::chrono::milliseconds(ms), [this] { return !q_.empty() || done_; });
-    if (!q_.empty()) {
-        *out = std::move(q_.front());
-        q_.pop_front();
-        return true;
-    }
-    if (!done_ && timed_out) *timed_out = true;
-    return false;
-}
-
-bool Ticket::finished() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return done_ && q_.empty();
-}
-
-int Ticket::status() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return status_;
-}
-
-std::string Ticket::why() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return why_;
-}
-
 /* ================================================================== the schedule */
+/* The standard normal's quantile in f64, as torch.special.ndtri: Acklam's rational
+ * approximation (relative error 1.2e-9), then one Halley step on erfc, which takes it to the
+ * last few ulps. -inf at 0, +inf at 1. */
+double ndtri(double p) {
+    if (!(p > 0.0)) return -HUGE_VAL;
+    if (!(p < 1.0)) return HUGE_VAL;
+    static const double a[] = { -3.969683028665376e+01, 2.209460984245205e+02,
+                                -2.759285104469687e+02, 1.383577518672690e+02,
+                                -3.066479806614716e+01, 2.506628277459239e+00 };
+    static const double b[] = { -5.447609879822406e+01, 1.615858368580409e+02,
+                                -1.556989798598866e+02, 6.680131188771972e+01,
+                                -1.328068155288572e+01 };
+    static const double c[] = { -7.784894002430293e-03, -3.223964580411365e-01,
+                                -2.400758277161838e+00, -2.549732539343734e+00,
+                                4.374664141464968e+00, 2.938163982698783e+00 };
+    static const double e[] = { 7.784695709041462e-03, 3.224671290700398e-01,
+                                2.445134137142996e+00, 3.754408661907416e+00 };
+    const double lo = 0.02425;
+    double x;
+    if (p < lo || p > 1.0 - lo) {
+        const double q = std::sqrt(-2.0 * std::log(p < lo ? p : 1.0 - p));
+        x = (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) /
+            ((((e[0] * q + e[1]) * q + e[2]) * q + e[3]) * q + 1.0);
+        if (p > 1.0 - lo) x = -x;
+    } else {
+        const double q = p - 0.5, r = q * q;
+        x = (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q /
+            (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0);
+    }
+    const double err = 0.5 * std::erfc(-x / std::sqrt(2.0)) - p;
+    const double u = err * 2.5066282746310002 /* sqrt(2 pi) */ * std::exp(0.5 * x * x);
+    return x - u / (1.0 + 0.5 * x * u);
+}
+
+/* diffusers' FLUX.2 compute_empirical_mu: two fits of mu against the image's token count, at 10
+ * and at 200 steps, interpolated linearly in the step count; past 4300 tokens the 200-step fit
+ * alone. */
+double empirical_mu(int64_t tokens, int32_t steps) {
+    const double a1 = 8.73809524e-05, b1 = 1.89833333;
+    const double a2 = 0.00016927, b2 = 0.45666666;
+    const double m200 = a2 * (double)tokens + b2;
+    if (tokens > 4300) return m200;
+    const double m10 = a1 * (double)tokens + b1;
+    const double a = (m200 - m10) / 190.0;
+    const double b = m200 - 200.0 * a;
+    return a * (double)steps + b;
+}
+
 /* diffusers' FlowMatchEulerDiscreteScheduler.set_timesteps with explicit sigmas, as the pipeline
  * calls it and at its precision: the sigmas are f32 and every shift is numpy f32 arithmetic, with
  * the Python scalars (exp(mu), the shift, the terminal) taking the array's type. */
@@ -68,6 +67,24 @@ std::vector<float> schedule(const RadGeneratorDecl& d, const std::vector<double>
     std::vector<float> s;
     if (!fixed.empty()) {
         for (double v : fixed) s.push_back((float)v);
+    } else if (d.ln_std > 0.0) {
+        /* Ideogram46Pipeline's _logit_normal_sigmas at _resolution_aware_mu, in f64, the sigmas
+         * then f32 (the scheduler's unit shift leaves them as they are). Step i reads the
+         * quantile at s = 1 - i / n: sigma = 1 - t, t = 1 - expit(mu + std ndtri(s)), clamped. */
+        const int32_t n = steps > 0 ? steps : (int32_t)d.default_steps;
+        const double px = (double)tokens * (double)(d.latent_scale * d.latent_scale);
+        const double mu = d.ln_mu + d.ln_alpha * std::log(px / (double)d.ln_base_px);
+        const double t_min = 1.0 / (1.0 + std::exp(0.5 * d.ln_logsnr_max));
+        const double t_max = 1.0 / (1.0 + std::exp(0.5 * d.ln_logsnr_min));
+        for (int32_t i = 0; i < n; ++i) {
+            const double sk = (double)(n - i) / (double)n;
+            const double y = mu + d.ln_std * ndtri(sk);
+            double t = 1.0 - 1.0 / (1.0 + std::exp(-y));
+            t = t < t_min ? t_min : t > t_max ? t_max : t;
+            s.push_back((float)(1.0 - t));
+        }
+        s.push_back(0.0f);
+        return s;
     } else if (d.sigma_grid > 0) {
         /* ComfyUI's `simple` scheduler: the model's table holds t = k / N for k = 1..N (an f32
          * quotient), and step i reads entry N - 1 - floor(i N / n), the floor of a Python float. */
@@ -80,26 +97,124 @@ std::vector<float> schedule(const RadGeneratorDecl& d, const std::vector<double>
         }
     } else {
         const int32_t n = steps > 0 ? steps : (int32_t)d.default_steps;
-        /* np.linspace(1.0, 1 / n, n) in f64, then astype(f32). */
-        const double lo = 1.0 / (double)n;
+        /* np.linspace(1.0, 1 / n, n) in f64, then astype(f32) -- or, with `sigma_lower` > 0, the
+         * schedule's own lower bound (MOSSImageScheduler: shift / (train_steps + shift - 1),
+         * so the last sigma is the same for every step count). */
+        const double lo = d.sigma_lower > 0.0 ? d.sigma_lower : 1.0 / (double)n;
         for (int32_t i = 0; i < n; ++i) {
             const double v = n == 1 ? 1.0 : 1.0 + (lo - 1.0) * (double)i / (double)(n - 1);
             s.push_back((float)v);
         }
     }
-    if (d.dyn_shift) {
-        const double m = (d.max_shift - d.base_shift) / (double)(d.max_seq - d.base_seq);
-        const double b = d.base_shift - m * (double)d.base_seq;
-        const double mu = (double)tokens * m + b;
-        const float  e = d.shift_exp ? (float)std::exp(mu) : (float)mu;
-        for (float& t : s) t = e / (e + (1.0f / t - 1.0f));
-    } else {
-        const float sh = (float)d.shift;
-        for (float& t : s) t = sh * t / (1.0f + (sh - 1.0f) * t);
+    if (fixed.empty()) {
+        if (d.dyn_shift) {
+            const double m = (d.max_shift - d.base_shift) / (double)(d.max_seq - d.base_seq);
+            const double b = d.base_shift - m * (double)d.base_seq;
+            const double mu = d.shift_empirical_mu ? empirical_mu(tokens, (int32_t)s.size())
+                                                   : (double)tokens * m + b;
+            const float  e = d.shift_exp ? (float)std::exp(mu) : (float)mu;
+            for (float& t : s) t = e / (e + (1.0f / t - 1.0f));
+        } else {
+            const float sh = (float)d.shift;
+            for (float& t : s) t = sh * t / (1.0f + (sh - 1.0f) * t);
+        }
+        if (d.shift_terminal > 0 && d.shift_terminal < 1.0 && !s.empty() && s.back() < 1.0f) {
+            const float scale = (1.0f - s.back()) / (float)(1.0 - d.shift_terminal);
+            for (float& t : s) t = 1.0f - ((1.0f - t) / scale);
+        }
     }
-    if (d.shift_terminal > 0 && !s.empty()) {
-        const float scale = (1.0f - s.back()) / (float)(1.0 - d.shift_terminal);
-        for (float& t : s) t = 1.0f - ((1.0f - t) / scale);
+    s.push_back(0.0f);
+    return s;
+}
+
+/* ================================================================== the beta schedule */
+/* The regularized incomplete beta I_x(a, b) in f64, as scipy's betainc: Numerical Recipes' Lentz
+ * continued fraction (betacf) under the symmetry I_x(a, b) = 1 - I_(1-x)(b, a) past the mode. */
+static double betacf(double a, double b, double x) {
+    const int maxit = 500;
+    const double eps = 3.0e-16, fpmin = 1.0e-300;
+    const double qab = a + b, qap = a + 1.0, qam = a - 1.0;
+    double c = 1.0;
+    double d = 1.0 - qab * x / qap;
+    if (std::fabs(d) < fpmin) d = fpmin;
+    d = 1.0 / d;
+    double h = d;
+    for (int m = 1; m <= maxit; ++m) {
+        const double m2 = 2.0 * m;
+        double aa = m * (b - m) * x / ((qam + m2) * (a + m2));
+        d = 1.0 + aa * d; if (std::fabs(d) < fpmin) d = fpmin;
+        c = 1.0 + aa / c; if (std::fabs(c) < fpmin) c = fpmin;
+        d = 1.0 / d; h *= d * c;
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2));
+        d = 1.0 + aa * d; if (std::fabs(d) < fpmin) d = fpmin;
+        c = 1.0 + aa / c; if (std::fabs(c) < fpmin) c = fpmin;
+        d = 1.0 / d;
+        const double del = d * c;
+        h *= del;
+        if (std::fabs(del - 1.0) < eps) break;
+    }
+    return h;
+}
+
+static double beta_inc(double a, double b, double x) {
+    if (!(x > 0.0)) return 0.0;
+    if (!(x < 1.0)) return 1.0;
+    const double bt = std::exp(std::lgamma(a + b) - std::lgamma(a) - std::lgamma(b) +
+                               a * std::log(x) + b * std::log1p(-x));
+    if (x < (a + 1.0) / (a + b + 2.0)) return bt * betacf(a, b, x) / a;
+    return 1.0 - bt * betacf(b, a, 1.0 - x) / b;
+}
+
+/* The beta(a, b) quantile in f64, as scipy.stats.beta.ppf: bisection on the monotone CDF. The
+ * pdf diverges at both ends for the beta(0.6, 0.6) the beta scheduler reads, so Newton's method
+ * is left alone; a hundred halvings reach adjacent f64 values. */
+static double beta_ppf(double u, double a, double b) {
+    if (!(u > 0.0)) return 0.0;
+    if (!(u < 1.0)) return 1.0;
+    double lo = 0.0, hi = 1.0;
+    for (int it = 0; it < 100; ++it) {
+        const double mid = 0.5 * (lo + hi);
+        if (mid == lo || mid == hi) break;
+        if (beta_inc(a, b, mid) < u) lo = mid; else hi = mid;
+    }
+    return 0.5 * (lo + hi);
+}
+
+/* ComfyUI's ModelSamplingDiscreteFlow.percent_to_sigma: time_snr_shift(shift, 1 - percent), in
+ * f64 (Python floats) as the pipeline computes it, then f32 -- the schedule stores f32. The two
+ * guards are ComfyUI's too (percent <= 0 gives 1.0, percent >= 1 gives 0.0); without them a
+ * percent past 1 takes t negative, where the denominator can vanish and the sigma come out
+ * negative -- which er_lambda's sigma / (1 - sigma) and the noise term's sqrt would then be asked
+ * to take. */
+float flow_percent_to_sigma(double shift, double percent) {
+    if (percent <= 0.0) return 1.0f;
+    if (percent >= 1.0) return 0.0f;
+    const double t = 1.0 - percent;
+    return (float)(shift == 1.0 ? t : shift * t / (1.0 + (shift - 1.0) * t));
+}
+
+/* ComfyUI's beta_scheduler over the decl's table: ts_i = rint(ppf(1 - i / steps, 0.6, 0.6) *
+ * (N - 1)), consecutive repeats dropped, the table read at each index. The table is
+ * ModelSamplingDiscreteFlow's: entry k at time_snr_shift(shift, (k + 1) / N), every product and
+ * quotient f32 -- the (k + 1) / N * N / N round trip ComfyUI's set_parameters goes through is
+ * exact for k + 1 <= N, so the entry is the shift of (k + 1) / N in f32, as the `simple`
+ * schedule's table is. */
+std::vector<float> schedule_flow_beta(const RadGeneratorDecl& d, int32_t steps) {
+    const int32_t n = steps > 0 ? steps : (int32_t)d.default_steps;
+    const int64_t N = d.sigma_grid > 0 ? d.sigma_grid : 1000;
+    const double total = (double)(N - 1);
+    const float sh = (float)d.shift;
+    std::vector<float> s;
+    s.reserve((size_t)n + 1);
+    int64_t last = -1;
+    for (int32_t i = 0; i < n; ++i) {
+        /* numpy.linspace(0, 1, steps, endpoint=False) at i, in f64: i * (1 / steps). */
+        const double u = 1.0 - (double)i * (1.0 / (double)n);
+        const int64_t t = (int64_t)std::rint(beta_ppf(u, 0.6, 0.6) * total);
+        if (t == last) continue;
+        last = t;
+        const float arg = (float)(t + 1) / (float)N;
+        s.push_back(sh * arg / (1.0f + (sh - 1.0f) * arg));
     }
     s.push_back(0.0f);
     return s;
@@ -206,9 +321,10 @@ std::vector<float> schedule_discrete(const RadGeneratorDecl& d, const DiscreteTa
 }
 
 namespace {
-const char* const kSamplers[RAD_GEN_SAMPLER_COUNT] = { "euler", "euler_ancestral", "dpmpp_2m" };
+const char* const kSamplers[RAD_GEN_SAMPLER_COUNT] = { "euler", "euler_ancestral", "dpmpp_2m",
+                                                       "er_sde" };
 const char* const kScheds[RAD_GEN_SCHED_COUNT] = { "normal", "karras", "exponential",
-                                                   "sgm_uniform", "simple" };
+                                                   "sgm_uniform", "simple", "beta" };
 }  /* namespace */
 
 const char* sampler_name(int32_t id) {
@@ -218,7 +334,10 @@ const char* scheduler_name(int32_t id) {
     return id >= 0 && id < RAD_GEN_SCHED_COUNT ? kScheds[id] : "";
 }
 int32_t sampler_id(const std::string& name) {
-    for (int32_t i = 0; i < RAD_GEN_SAMPLER_COUNT; ++i) if (name == kSamplers[i]) return i;
+    /* euler_ancestral's A1111 / Fooocus spelling, which this API also takes; ComfyUI itself has
+     * only euler_ancestral. */
+    const std::string n = name == "euler_a" ? "euler_ancestral" : name;
+    for (int32_t i = 0; i < RAD_GEN_SAMPLER_COUNT; ++i) if (n == kSamplers[i]) return i;
     return -1;
 }
 int32_t scheduler_id(const std::string& name) {
@@ -250,14 +369,37 @@ void grid_rope_f(double hw_scale, float l, int32_t h, int32_t w, float* planes, 
         }
 }
 
-int build_joint_layout(const Branch& b, int32_t pad_multiple, double hw_scale, bool text_l,
+void qwen_grid_rope_f(float base, int32_t h, int32_t w, float* planes, int64_t n_total) {
+    int64_t k = 0;
+    for (int32_t r = 0; r < h; ++r)
+        for (int32_t c = 0; c < w; ++c, ++k) {
+            planes[k] = base;
+            planes[n_total + k] = base + (float)r;
+            planes[2 * n_total + k] = base + (float)c;
+            planes[3 * n_total + k] = 0.0f;
+        }
+}
+
+int build_joint_layout(const Branch& b, const JointLayoutOpts& opt,
                        const std::vector<std::pair<int32_t, int32_t>>& ref_hw, Layout* out,
-                       std::string* why, bool grounded, int32_t target_h, int32_t target_w,
-                       const Request::Outfill& outfill) {
+                       std::string* why) {
+    const int32_t pad_multiple = opt.pad_multiple;
+    const double hw_scale = opt.hw_scale;
+    const bool text_l = opt.text_l;
+    const bool grounded = opt.grounded;
+    const int32_t target_h = opt.target_h;
+    const int32_t target_w = opt.target_w;
+    const Request::Outfill& outfill = opt.outfill;
+    const int32_t rope_scheme = opt.rope_scheme;
+    const double ref_t_stride = opt.ref_t_stride;
     *out = Layout{};
     const int64_t T = (int64_t)b.tokens.size();
     if (b.n_drop < 0 || b.n_drop >= T) {
         if (why) *why = "the conditioning prompt is no longer than its fixed prefix";
+        return RAD_E_INVAL;
+    }
+    if (rope_scheme == RAD_GEN_ROPE_QWEN && (grounded || outfill.w)) {
+        if (why) *why = "Qwen-VL positions place no grounded or outfilled pictures";
         return RAD_E_INVAL;
     }
     if (b.media && !grounded) {
@@ -279,18 +421,35 @@ int build_joint_layout(const Branch& b, int32_t pad_multiple, double hw_scale, b
     out->n_pad = (int32_t)(padded - text);
     out->src.resize((size_t)rows);
     out->rope_f.assign((size_t)(4 * rows), 0.0f);
+    const bool qwen = rope_scheme == RAD_GEN_ROPE_QWEN;
     for (int64_t i = 0; i < padded; ++i) {
         out->src[(size_t)i] = (int32_t)(b.n_drop + i);
-        if (text_l) out->rope_f[(size_t)(3 * rows + i)] = (float)i;
+        if (qwen)
+            for (int cc = 0; cc < 3; ++cc) out->rope_f[(size_t)(cc * rows + i)] = (float)i;
+        else if (text_l)
+            out->rope_f[(size_t)(3 * rows + i)] = (float)i;
     }
     out->seg.push_back(0);
     out->bidi.push_back(0);
     int64_t row = padded, lat = 0;
+    /* Qwen-VL: each picture's grid starts one past the previous one's block (its vision_start
+     * token's position), the first right after the text. */
+    int64_t qbase = padded;
     for (size_t k = 0; k < ref_hw.size(); ++k) {
         const int32_t h = ref_hw[k].first, w = ref_hw[k].second;
         const int64_t n = (int64_t)h * w;
         std::vector<float> pl((size_t)(4 * n));
-        grid_rope_f(hw_scale, grounded ? 0.0f : -(float)(1 + k), h, w, pl.data(), n);
+        const bool on_t = !qwen && !grounded && ref_t_stride > 0.0;
+        if (qwen) {
+            qwen_grid_rope_f((float)qbase, h, w, pl.data(), n);
+            qbase += 1 + std::max(h, w);
+        } else {
+            grid_rope_f(hw_scale, grounded || on_t ? 0.0f : -(float)(1 + k), h, w, pl.data(), n);
+            if (on_t) {
+                const float t = (float)(ref_t_stride * (double)(1 + k));
+                for (int64_t i = 0; i < n; ++i) pl[(size_t)i] = t;
+            }
+        }
         if (grounded) {
             const float dy = (float)(hw_scale * (target_h - h) / 2.0);
             const float dx = (float)(hw_scale * (target_w - w) / 2.0);
@@ -437,6 +596,8 @@ StagedMedia stage_media(const mm::PromptMedia& pm, int64_t patch_dim, uint16_t* 
             const int64_t a = it.patch_at(s), e = it.patch_at(s + 1);
             cu[st.n_seg + 1] = (int32_t)(st.n_patch + e);
             st.max_seg = std::max<int32_t>(st.max_seg, (int32_t)(e - a));
+            st.seg_h.push_back(it.seg_h(s));
+            st.seg_w.push_back(it.seg_w(s));
             ++st.n_seg;
         }
         st.n_patch += it.n_patch;

@@ -9,6 +9,7 @@
 #pragma once
 #include "mem/pools.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <vector>
@@ -44,6 +45,13 @@ class KVStreamStore {
 public:
     using Map = RadKVStream;
 
+    KVStreamStore() {
+        for (auto& x : cov_gate_)  x.store(0, std::memory_order_relaxed);
+        for (auto& x : cov_ident_) x.store(1, std::memory_order_relaxed);
+        for (auto& x : cov_pr_)    x.store(0, std::memory_order_relaxed);
+    }
+    ~KVStreamStore();
+
     /* The tokens of `group`'s context its device pool backs; 0 (the default) is all of it. Only the
      * named group: its neighbours (an indexer's block keys, read over the whole history) stay
      * resident. */
@@ -56,9 +64,17 @@ public:
     /* The window in whole blocks; at least one, since a pool that holds nothing cannot run. */
     int64_t resident_blocks(const KVGroupPlan& p) const;
 
-    /* Blocks the group's context addresses (kv_context_blocks). The block table is already pitched
-     * for them, whether the pool backs them or not. */
+    /* Blocks the group's ids run over (kvstream_id_blocks): its context, or the host token budget
+     * when that is smaller. A block table is pitched for one sequence's context whatever this is;
+     * the ids it names are below it. Also the dense-read floor of a streamed group's sibling
+     * (kvstream/carve.h), so both run out at the same token count. */
     int64_t context_blocks(const KVGroupPlan& p, int64_t max_ctx, int64_t max_seqs) const;
+
+    /* --kv-host-tokens: the tokens every sequence together keeps in the streamed groups' mirrors
+     * (and in the dense-read floor beside them); 0, the default, is every sequence at full length.
+     * Set by KVManager::plan_groups. */
+    void    set_host_tokens(int64_t tokens) { host_tokens_ = tokens > 0 ? tokens : 0; }
+    int64_t host_tokens() const { return host_tokens_; }
 
     void set_map(int32_t group, const Map& m);
     const Map* map(int32_t group) const;
@@ -86,6 +102,18 @@ public:
 
     KVStreamStats stats(const std::vector<KVGroupPlan>& plans) const;
 
+    /* Covered mode (docs/KV-STREAMING.md §3.10), per-group host verdicts: gate (opened by an
+     * identity hand-off fill, closed when a trunk stage pass builds or a draft stage pass runs),
+     * identity latch (broken by a past-ring resolve with misses, healed by an identity hand-off),
+     * and per-step-parity past-ring observation (ordered against look-ahead build). */
+    void set_covered_gate(int32_t group, bool open) const;
+    bool covered_gate(int32_t group) const;
+    bool identity_intact(int32_t group) const;
+    void reset_identity(int32_t group) const;
+    void note_stream_past_ring(int32_t group, int step_parity, bool past) const;
+    bool stream_past_ring(int32_t group, int step_parity) const;
+    void break_identity(int32_t group);
+
     /* Charged by the engine, which reads the resolve's counters where a step has drained. Atomic
      * (relaxed): stats() is also read by the dashboard's snapshot on an HTTP thread while a step
      * may be in flight; only the values carry meaning, not their order. */
@@ -95,10 +123,16 @@ public:
     }
 
 private:
-    std::vector<int64_t> resident_tokens_;   /* by group handle: its pool's depth in tokens */
-    std::vector<Map>     maps_;              /* set_map(), by group handle */
-    std::atomic<uint64_t> misses_{0};        /* note_traffic() */
+    std::vector<int64_t>  resident_tokens_;   /* by group handle: its pool's depth in tokens */
+    int64_t               host_tokens_ = 0;   /* set_host_tokens(); 0 is no budget */
+    std::vector<Map>      maps_;              /* set_map(), by group handle */
+    MemAllocator*         host_alloc_ = nullptr; /* allocator that backed maps_[].host */
+    std::atomic<uint64_t> misses_{0};         /* note_traffic() */
     std::atomic<uint64_t> bytes_in_{0};
+    static constexpr size_t kCovMaxGroups = 32;
+    mutable std::array<std::atomic<uint8_t>, kCovMaxGroups>     cov_gate_;  /* by group handle: 1 after identity hand-off fill */
+    mutable std::array<std::atomic<uint8_t>, kCovMaxGroups>     cov_ident_; /* by group handle: 1 while ring identity intact */
+    mutable std::array<std::atomic<uint8_t>, kCovMaxGroups * 2> cov_pr_;    /* [group*2 + (step&1)]: 1 when step went past ring */
 };
 
 }  /* namespace rad */

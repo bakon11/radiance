@@ -19,8 +19,26 @@
 #include <vector>
 
 #ifndef SCHED_FAKES_KV_ONLY
-/* Set by the fake rad_dev_alloc: a binary that reads it false runs on the real backend. */
+/* Set by the fake rad_dev_alloc: a binary that reads it false runs on the real backend.
+ * When grouped into rad_suite_sched, test TUs define SCHED_FAKES_EXTERN and sched_fakes.cpp
+ * defines SCHED_FAKES_IMPL so the weak device stubs and shared state are emitted once. */
+#if defined(SCHED_FAKES_EXTERN) && !defined(SCHED_FAKES_IMPL)
+extern bool g_fake_device;
+extern const void* g_fake_copy_fail_dst;
+extern int g_fake_stream_syncs;
+extern int (*g_fake_event_query_fn)(RadEvent);
+#else
+#ifdef SCHED_FAKES_IMPL
+bool g_fake_device = false;
+const void* g_fake_copy_fail_dst = nullptr;
+int g_fake_stream_syncs = 0;
+int (*g_fake_event_query_fn)(RadEvent) = nullptr;
+#else
 static bool g_fake_device = false;
+static const void* g_fake_copy_fail_dst = nullptr;
+static int g_fake_stream_syncs = 0;
+static int (*g_fake_event_query_fn)(RadEvent) = nullptr;
+#endif
 
 /* ================================================================== the device fakes */
 /* Weak, so a linked-in real host backend replaces them. Device memory is host memory here, so the
@@ -37,8 +55,13 @@ __attribute__((weak)) void rad_dev_free(void* p, int) { std::free(p); }
  * the linker would pull in dispatch.cpp.o, whose strong rad_dev_alloc/rad_memcpy_async would
  * replace every weak fake above and run this test on the real HIP backend with a null stream. */
 __attribute__((weak)) int rad_dev_set(int) { return RAD_OK; }
+static int g_fake_stream;
+__attribute__((weak)) int  rad_stream_create(RadStream* s, int) { *s = &g_fake_stream; return RAD_OK; }
+__attribute__((weak)) void rad_stream_destroy(RadStream) {}
+__attribute__((weak)) int  rad_stream_sync(RadStream) { ++g_fake_stream_syncs; return RAD_OK; }
 
 __attribute__((weak)) int rad_memcpy_async(void* d, const void* s, int64_t n, RadStream) {
+    if (g_fake_copy_fail_dst && d == g_fake_copy_fail_dst) return RAD_E_DEVICE;
     if (n > 0) std::memcpy(d, s, (size_t)n);
     return RAD_OK;
 }
@@ -59,6 +82,13 @@ __attribute__((weak)) int rad_memcpy_list_async(const RadCopySeg* g, int n, unsi
         if (g[i].bytes > 0) std::memcpy(g[i].dst, g[i].src, (size_t)g[i].bytes);
     return RAD_OK;
 }
+__attribute__((weak)) int rad_memcpy_list_event(const RadCopySeg* g, int n, unsigned flags,
+                                                const RadEvent*, int, const RadEvent* done,
+                                                int n_done, RadStream s) {
+    const int rc = rad_memcpy_list_async(g, n, flags, s);
+    for (int i = 0; i < n_done; ++i) rad_event_record(done[i], s);
+    return rc;
+}
 __attribute__((weak)) int rad_link_hold(RadStream, int) { return RAD_OK; }
 __attribute__((weak)) void* rad_link_gate(RadStream) { return nullptr; }
 
@@ -68,9 +98,19 @@ __attribute__((weak)) int  rad_event_create_local(RadEvent* e) { *e = &g_fake_ev
 __attribute__((weak)) int  rad_event_create_as(RadEvent* e, unsigned) { *e = &g_fake_event; return RAD_OK; }
 __attribute__((weak)) void rad_event_destroy(RadEvent) {}
 __attribute__((weak)) int  rad_event_record(RadEvent, RadStream) { return RAD_OK; }
+__attribute__((weak)) int  rad_event_query(RadEvent e) {
+    return g_fake_event_query_fn ? g_fake_event_query_fn(e) : 1;
+}
 __attribute__((weak)) int  rad_event_sync(RadEvent) { return RAD_OK; }
 
 }  /* extern "C" */
+
+namespace rad {
+/* Stubbed for the same reason as rad_dev_set above: P2PParcelArena saves/restores dev_current()
+ * and must not pull dispatch.cpp.o into sched_test. */
+__attribute__((weak)) int dev_current() { return 0; }
+}
+#endif  /* SCHED_FAKES_EXTERN */
 #endif  /* SCHED_FAKES_KV_ONLY */
 
 /* ================================================================== fake core/mem */
@@ -320,6 +360,12 @@ struct FakeKV : IKVManager {
     int64_t available_blocks(int32_t g) const override {
         return g >= 0 && g < (int32_t)freelist.size() ? (int64_t)freelist[(size_t)g].size() : 0;
     }
+    /* What an eviction could free, per paged group; negative leaves it unbounded (the default
+     * every older test was written against). */
+    int64_t cache_only = -1;
+    int64_t cache_only_blocks(int32_t) const override {
+        return cache_only < 0 ? INT64_MAX / 4 : cache_only;
+    }
 
     const std::vector<int32_t>& block_table(uint64_t id, int32_t g) const override {
         auto it = seqs.find(id);
@@ -495,6 +541,21 @@ struct FakePC : IPrefixCache {
         }
         return h;
     }
+    /* What probe() (the throughput policy's queue score) reports per request id: the attention
+     * hit and the tokens the idle tiers would restore past it. A request not named probes as no
+     * hit at all, whatever lookup() would hand an admission. */
+    std::unordered_map<uint64_t, std::pair<int32_t, int64_t>> probes;
+    mutable int64_t probe_calls = 0;
+    CacheHit probe(const Request& r, int64_t* off_device) const override {
+        ++probe_calls;
+        const auto it = probes.find(r.id);
+        CacheHit h;
+        *off_device = 0;
+        if (it == probes.end()) return h;
+        h.n_attn_tokens = h.n_linear_tokens = it->second.first;
+        *off_device = it->second.second;
+        return h;
+    }
     const std::vector<int32_t>& cached_groups() const override { return groups; }
     void set_drafter_floor(int64_t tokens) override { drafter_floor = tokens; }
 
@@ -516,6 +577,7 @@ struct FakePC : IPrefixCache {
         ++evict_calls;
         if (evict_grant <= 0) return 0;
         int64_t took = n < evict_grant ? n : evict_grant;
+        if (evict_per_call > 0 && took > evict_per_call) took = evict_per_call;
         if (evict_frees) {
             /* An entry is one block in every cached group: give that many back to the pool. */
             int64_t have = seeded.empty() ? 0 : (int64_t)seeded[0].size();
@@ -531,6 +593,9 @@ struct FakePC : IPrefixCache {
         return took;
     }
     bool evict_frees = false;    /* evict() returns the seeded blocks to the pool */
+    /* Nonzero: at most this many entries a call, as a cache whose entries are smaller than the
+     * scheduler's batch gives back (a four-token entry against kEvictBlocks). */
+    int64_t evict_per_call = 0;
     std::vector<uint64_t> holds, releases;
     void hold(const Request& r) override { holds.push_back(r.id); }
     void release(const Request& r) override { releases.push_back(r.id); }
@@ -546,9 +611,15 @@ struct FakePC : IPrefixCache {
     }
     /* What the reserve asked for, call by call. */
     std::vector<int64_t> trims;
+    struct TrimSpare { uint64_t id; int64_t n_tokens; int64_t n_entries; };
+    std::vector<TrimSpare> spared_trims;
     int64_t trim(int64_t n) override {
         trims.push_back(n);
         return 0;
+    }
+    int64_t trim_sparing(const Request& r, int64_t n_tokens, int64_t n) override {
+        spared_trims.push_back({ r.id, n_tokens, n });
+        return trim(n);
     }
     /* Cumulative, like the real cache's: the scheduler publishes it as a counter and the server
      * takes deltas, so a per-call value would read as a cache that never evicts. */
@@ -559,6 +630,15 @@ struct FakePC : IPrefixCache {
         return ((pos / interval) + 1) * interval;
     }
     std::vector<int64_t> committed;
+    int64_t begin_step_calls = 0;
+    int64_t reset_calls = 0;
+    int64_t begin_steps_at_reset = -1;
+    void begin_step() override { ++begin_step_calls; }
+    int64_t reset() override {
+        ++reset_calls;
+        begin_steps_at_reset = begin_step_calls;
+        return 0;
+    }
     void commit_checkpoint(const Request&, int64_t pos) override { committed.push_back(pos); }
     int reserve_checkpoint(const Request&, int64_t, int32_t* slot_out) override {
         ++reserved;

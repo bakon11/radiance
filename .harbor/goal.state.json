@@ -1,0 +1,9 @@
+{
+  "status": "active",
+  "digest": "bef956968534ce02",
+  "created": "2026-12-18T23:11:46.801Z",
+  "updated": "2026-12-18T23:11:46.801Z",
+  "runs": 0,
+  "doneWhen": "CHECK: bun /home/don/llms/research/harbor/workflow/src/cli.ts gate radiance-mac --repo . CHECK: scripts/mac/mac-smoke.sh",
+  "title": "Radiance serves the DeepSeek-V4.1 Flash abliterated daily on the Mac Studio (M5 Ultra, Metal) — replacing TensorFold, which stays sole Mac inference on :8000 until the parity gate passes. Line: branch mac/metal (worktree ~/llms/research/radiance-mac) from base/daily-574b1750."
+}
