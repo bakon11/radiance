@@ -102,8 +102,16 @@ window differs — not additive with the trio number). Decode track net: 149 +3.
 rebuilt on the merged tip (image:true, text smoke ok). Not run: 152 (int8 KV, optional). Next levers
 named by the slices: extend M≤6 wave/gated ops to T>6; MoE at N=4 is 49.5 ms (4.6× linear); Metal
 rows for the vision tower (`embed_attn`, `gemm_nt_bias`, `act_mul`, `add`) to cut the 374 s image
-TTFT; decode-attn key-row sharing / 16-head tile. RC2 BetterBench `--quick` on `:8020` is running
-from this tip.
+TTFT; decode-attn key-row sharing / 16-head tile. RC2 BetterBench `--quick` (run `20261227-0953-ds41-1214-macmetal-rc2`, same quick config as RC1):
+decode **58.6 tok/s** combined (RC1 55.5), update p99 76.5 ms (80.5), TTFT p50 411 ms; concurrency
+aggregate **45.6 / 49.1 / 46.9 / 45.8** at 1/2/4/8 streams (RC1 44.3/39.4/39.8/39.7), per-req at 4 =
+15.1 (12.9), 8-stream TTFT p50 4.0 s (9.8 s); prefill PP t/s **1737 / 2508 / 2581 / 2531 / 2592** at
+1.5k/5.9k/11.8k/23.5k/47.0k tokens (RC1 1422/1967/1996/1967/2001) — **≥2.5k target met, +28–30 %**.
+Per-category quick medians are noisy (5 passes): prose 46.6 (29.0), reasoning 48.1 (37.3), chat
+47.4 (55.4), code 58.4 (63.2). A first full quick run on the same binary 08:53 read 44.7 / ~1.6k —
+a degraded state (a stuck leftover `bench151` Metal process from slice 151 plus cold memory
+bookkeeping); after killing it the rerun read the numbers above. Read any sudden uniform −20 % as
+that state, not the build.
 
 
 **Known issue (2026-12-27 08:37):** the first RC2 BetterBench attempt took one `EXC_BAD_ACCESS` in
