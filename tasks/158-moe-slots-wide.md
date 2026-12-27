@@ -79,3 +79,48 @@ degradation).**
 - `fork` = GitHub (main repo); askpass handles github.com. Commit early; push with
   `GIT_ASKPASS=$HOME/.config/codeberg/git-askpass.sh GIT_TERMINAL_PROMPT=0`, verify ls-remote ==
   rev-parse HEAD. Artifacts under `~/m158/` on the Mac.
+
+## Result
+
+**Verdict: met (bars and stretch); gate-scope note: slot band widened to 64 token rows inside
+`T < 4*ne`, not the literal full `T < 4*ne`.** `libr4d/r4d_ds41_ggml_metal.mm` moved the sparse
+slot GEMV gate before the NAX prefill tile and widened it from `T <= 6*top_k` (36) to
+`T <= 64*top_k` (384; 64 token rows, still `T < 4*ne`, `T < 0x10000` for the 16-bit slot-list
+packing); `RADIANCE_MOE_SLOTS_WIDE=0` restores the old gate, `RADIANCE_MOE_SLOTS=0` still
+disables slot-list compaction (smoke 4 concurrent requests clean). No kernel change needed
+(`multi` already handles cnt>4); `libr4d/r4d_ds41_ggml.inc` `moe_gemm_ggml_dec256` M 1..6 → 1..64.
+
+- **Live proof:** `RADIANCE_MOE_SLOTS_DBG=1` on the quiet `:8020` A/B new arm logged slot path
+  `list=1` for **T=48 (4×), T=96 (6×), T=192 (3×)** (plus T=24/72/102/120/126/132/144/168/252/
+  264/270); base arm (`WIDE=0`) logged only T=24. T=192 = 8-stream M=4 verify (32 rows×6).
+- **Row bench `tools/bench158.mm`** (medians 7×12, same weights; slot `gg_dec_moe_slg(g)`
+  indirect grid.z vs base scalar at T=48 / NAX 64-tile at T=96/192; DS41 down 5120×2304,
+  gate_up 4608×5120, iq2/iq3): down_iq2 1.079× / **3.188×** / **2.886×** (T=48/96/192),
+  down_iq3 1.055× / **3.306×** / **2.990×**, gate_up_iq2 1.121× / **3.517×** / **3.293×**,
+  gate_up_iq3 1.089× / **3.656×** / **3.348×**; rel_l2 vs base 2e-5–6e-5 at T=48 (scalar f32
+  order) and 8.7e-4–3.2e-3 at T=96/192 (NAX half-staged tile), maxabs up to 32, bitdiff stated
+  sum-order+half drift, nonfinite 0. Context T=384 2.47–2.98×, T=768 uniform 1.85–2.22×.
+- **Quiet `:8020` paired A/B** (same binary/config: `max-num-seqs: 8` in both arms, greedy
+  128-tok, `WIDE=0` vs default, one boot/arm, 3 rounds): **N=4 per-req 9.39→13.58 tok/s
+  (+44.6 %), agg 34.74→49.98 (+43.9 %)**; **N=8 per-req 5.52→6.88 (+24.5 %), agg 41.85→51.77
+  (+23.7 %)** (bars ≥+10 % and stretch met). **N=1 step 48.68→48.77 ms (+0.19 %, within ±1 %)**;
+  tok/s 37.92→39.03 (+2.9 %, draft acceptance drift on same prompt, path unchanged).
+  prompt_ms N=4 309.0→309.4 (+0.15 %), N=8 375.9→375.9 (+0.01 %), N=1 243.2→167.3 (−31 %);
+  TTFT N=4 546.0→471.2 (−13.7 %), N=8 651.6→666.5 (+2.3 % median, tail max 720.1→666.7
+  −7.4 %; arrival-batch 1+7 vs 2+6 split). Outputs coherent; no cross-arm md5 matches (stated
+  slot sum-order token drift). One transient retried N=4 r2 round in arm B (engine restart).
+- **Why cap 64 token rows:** uncapped `T < 4*ne` first A/B regressed N=8 7-request prompt
+  prefill (T~954, skewed routing) prompt_ms 503 vs 376 (+34 %) — `multi` re-decodes a hot
+  expert per 4-token chunk while NAX skips empty experts; cap restores prompt parity and still
+  gives N=2..8 M=4 decode 2× margin (up to N=8 M=8).
+- **kbench:** `data/kbench_rows/rec158_slots_wide.rkb` + `.md` (+ coverage ratchets
+  `kbench_rows_rec158_slots_wide_{libr4d,libref}.txt`), 4 cases T=48/96/192 iq2/iq3 token +
+  sorted drop4: **14 checked, 14 passed, worst rel_l2 3.491e-05** (tol 3e-2), reached
+  `moe_gemm_ggml_dec256`; rec116 8/8 7.785e-5, rec113 8/8 1.652e-5, rec97 4/4 1.886e-2.
+- Report `docs/reports/158-moe-slots-wide.md`; artifacts `~/m158/` on the Mac; fork
+  `night/158-moe-slots-wide`; **no merge**; `:8020` killed, `:8000` daily left down (parent
+  restarts), `:8010` untouched.
+- **Gate:** `radiance-mac` **PASS `c7cb49ed9ad7cbe9`** on `fd8a5721` (build-host 197 tests /
+  2 skipped after ccache `__FILE__` trap objects rebuilt with `CCACHE_DISABLE=1`, build-mac,
+  smoke-mac `radiance-on-mac-ok`); docs commit after it edits only report/task/MEMORY and is
+  re-gated on the final tip.
