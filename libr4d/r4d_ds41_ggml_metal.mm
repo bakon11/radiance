@@ -1094,7 +1094,7 @@ int gg_moe_m(const RadArgs* a, RadStream s, bool gated = false) {
         const long long nbc = K / 128;
         const int ks = (nbc % 8 == 0) ? 8 : ((nbc % 6 == 0) ? 6 : 8);
         if (mtg < 0 || !g_pipe_gated[mtg] || (K % 128) || nb > 0x7fffffffLL) return RAD_E_SHAPE;
-        if (moe_slots && g_pipe_sl && g_pipe_slgg[mtg])
+        if (moe_slots && g_pipe_sl && g_pipe_slgg[mtg] && T > 3LL * (long)top_k)
             return gg_slg_launch(s, g_pipe_slgg[mtg], bufs, offs, &ma, (long)nb, (long)T, 32 * ks);
         return metal_launch("moe_gemm_ggml", g_pipe_gated[mtg], s, bufs, offs, 6, &ma, sizeof ma,
                             (int)nb, (int)T, true, 32 * ks);
@@ -1208,7 +1208,7 @@ int gg_moe_m(const RadArgs* a, RadStream s, bool gated = false) {
         const long long nbc = K / 128;
         const int ks = (nbc % 8 == 0) ? 8 : ((nbc % 6 == 0) ? 6 : 8);
         if (nb <= 0x7fffffffLL && g_pipe_slot[mt]) {
-            if (moe_slots && g_pipe_sl && g_pipe_slg[mt])
+            if (moe_slots && g_pipe_sl && g_pipe_slg[mt] && T > 3LL * (long)top_k)
                 return gg_slg_launch(s, g_pipe_slg[mt], bufs, offs, &ma, (long)nb, (long)T, 32 * ks);
             return metal_launch("moe_gemm_ggml", g_pipe_slot[mt], s, bufs, offs, 6, &ma, sizeof ma,
                                 (int)nb, (int)T, true, 32 * ks);
