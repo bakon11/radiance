@@ -73,6 +73,31 @@ bit-identical to tip. Therefore:
 - 22k spec-OFF md5 / short-answer content: identical to tip (old kernels bit-untouched) —
   no association drift imposed.
 
+
+## Quiet `:8020` A/B (spec ON battery, `:8000` down whole window)
+
+One binary at `~/ai/src/radiance-mac/build` (our tree). Arm `default` (gate closed, old path)
+vs `narrow` (`RADIANCE_GG_NARROW=1`), `mac_battery.py`, doc prompt predicted ms for 128 tokens:
+
+| arm | doc predicted ms | per-token ms | tok/s | code predicted ms | hello ms |
+|---|---:|---:|---:|---:|---:|
+| 149 new baseline (`bat_149_new`) | 2334.5 | 18.38 | 54.40 | 1993.9 | 144.7 |
+| **150 default** (gate closed) | **2327.3** | **18.33** | **54.57** | 1925.8 | 144.3 |
+| 150 `RADIANCE_GG_NARROW=1` probe | 2501.4 | 19.70 | 50.77 | 1985.4 | 156.1 |
+
+Default path is 149-new parity (doc −0.3 %, code −3.4 %, hello equal; noise): **step 0 % vs
+baseline, no regression** (acceptance bar ≥5 % missed). The probe arm is +7.5 % slower on doc,
++3.1 % on code — confirms bench and why the gate is closed. Content differs per boot (spec ON
+stochastic); default path kernels are byte-untouched so 22k spec-OFF md5/answer = tip
+(no association drift imposed).
+
+`:8000` daily restored after A/B from `~/ai/src/radiance-mac-daily` (`serve-mac-daily.sh 8000`),
+`/v1/models` 200, smoke reply `back online.`; `:8020` free.
+
+## Gate / push
+
+- Code tip **`b8379e3d`**; gate **`165d81edb1639500` PASS** (build-host 28.4 s, build-mac 5.0 s, smoke-mac ok) on `5899e5e1`; fork `night/150-decode-verify-tensor` pushed; `mac_free_150` touched at end. No merge.
+
 ## Notes / next lever
 
 - `execution_simdgroups<4>` with 8×32×32 compiled/runs (legal), so the MPP dims are not the

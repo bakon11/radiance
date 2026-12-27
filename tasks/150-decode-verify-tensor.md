@@ -87,4 +87,8 @@ row bench `tools/bench150.mm`.
 - **Step:** default path bit-identical → 0 % (bar ≥5 % missed); spec-OFF/22k unchanged
   (no association drift imposed). **Fixture:** not recorded (gate closed → default replay runs
   old path; probe worst rel_l2 recorded in report). kbench floors expected pass (old path).
-- **Gate/push:** pending in this file's final commit (see report 150). No merge.
+- **A/B:** quiet `:8020` default arm 149-new parity (doc predicted 2327.3 vs 2334.5 ms; code
+  1925.8 vs 1993.9; hello 144.3 vs 144.7) → step 0 %, no regression; probe (`RADIANCE_GG_NARROW=1`)
+  +7.5 % doc slower. `:8000` restored + smoke `back online.`; `:8020` free.
+- **Gate/push:** gate **`165d81edb1639500` PASS** (build-host 28.4 s, build-mac 5.0 s, smoke-mac
+  ok); fork `night/150-decode-verify-tensor` pushed; `mac_free_150` touched; **no merge**.
