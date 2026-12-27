@@ -1277,12 +1277,14 @@ template <> inline void gg_grid_f<6>(const thread uint* r, int G, thread float* 
 }
 
 #define GG_SLOT_FF(U, XP) { \
-    const device ushort* q = (XP) + off; \
+    const uint4 xv = *(const device uint4*)((XP) + off); /* 8 bf16, 16B-aligned (off multiple of 8, row 128-al) */ \
+    const float x0 = as_type<float>(xv.x << 16), x1 = as_type<float>(xv.x & 0xffff0000u); \
+    const float x2 = as_type<float>(xv.y << 16), x3 = as_type<float>(xv.y & 0xffff0000u); \
+    const float x4 = as_type<float>(xv.z << 16), x5 = as_type<float>(xv.z & 0xffff0000u); \
+    const float x6 = as_type<float>(xv.w << 16), x7 = as_type<float>(xv.w & 0xffff0000u); \
     float a = 0.0f; \
-    a += wv[0] * gg_bf2f(q[0]); a += wv[1] * gg_bf2f(q[1]); \
-    a += wv[2] * gg_bf2f(q[2]); a += wv[3] * gg_bf2f(q[3]); \
-    a += wv[4] * gg_bf2f(q[4]); a += wv[5] * gg_bf2f(q[5]); \
-    a += wv[6] * gg_bf2f(q[6]); a += wv[7] * gg_bf2f(q[7]); \
+    a += wv[0] * x0; a += wv[1] * x1; a += wv[2] * x2; a += wv[3] * x3; \
+    a += wv[4] * x4; a += wv[5] * x5; a += wv[6] * x6; a += wv[7] * x7; \
     U += a; }
 
 /* One lane's K-range [bc0, bc1) of 128-col chunks for one output row and NT tokens. */
@@ -1513,6 +1515,98 @@ GG_SLOT_KERNEL(gg_dec_moe_slots_iq2, 4, false)
 GG_SLOT_KERNEL(gg_dec_moe_slots_iq3, 6, false)
 GG_SLOT_KERNEL(gg_dec_moe_gated_iq2, 4, true)
 GG_SLOT_KERNEL(gg_dec_moe_gated_iq3, 6, true)
+
+/* ---- Slice 149: per-expert slot list, grid over a slot ------------------------------- */
+/* The scatter's off[] prefix is compacted into slots[k] = (expert<<32)|(start<<16)|cnt by one
+ * thread and the GEMV grid becomes (ceil(N/16), 1, nslots) over grid.z = slot (indirect
+ * dispatch): no routed-row line idles, no binary search, one weight decode per expert slot
+ * shared by its cnt tokens exactly as slice 116's emit bodies. Same arithmetic order as
+ * gg_dec_moe_slots_* (one emit call per slot with the same args) -> bit-identical outputs. */
+struct GgSlArgs { long tiles; long ne; };
+
+[[kernel]] void gg_dec_moe_slotlist(device const int* off [[buffer(0)]],
+                                    device ulong* slots [[buffer(1)]],
+                                    device uint* ind [[buffer(2)]],
+                                    constant GgSlArgs* a [[buffer(3)]],
+                                    uint tid [[thread_index_in_threadgroup]]) {
+    /* 32 threads, one chunk of experts each: chunk counts into shared, prefix, then emit. */
+    const int ne = (int)a->ne;
+    threadgroup int cnt[32];
+    const int ce = (ne + 31) / 32;
+    const int e0 = (int)tid * ce, e1 = min(e0 + ce, ne);
+    int c = 0;
+    for (int e = e0; e < e1; ++e) c += (off[e + 1] > off[e]) ? 1 : 0;
+    cnt[tid] = c;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int base = 0, total = 0;
+    for (int j = 0; j < 32; ++j) {
+        if (j < (int)tid) base += cnt[j];
+        total += cnt[j];
+    }
+    int k = base;
+    for (int e = e0; e < e1; ++e) {
+        const int st = off[e], en = off[e + 1];
+        if (en > st) slots[k++] = ((ulong)e << 32) | ((ulong)st << 16) | (ulong)(en - st);
+    }
+    if (tid == 0) {
+        /* MTLDispatchThreadgroupsIndirectArguments: threadgroupsPerGrid[3]. */
+        ind[0] = (uint)a->tiles;
+        ind[1] = 1u;
+        ind[2] = (uint)total;
+    }
+}
+
+template <int T, bool G>
+static inline void gg_slg_moe(device const ushort* x, device const uchar* w,
+                              device const ulong* wtab, device const ulong* slots,
+                              device const int* sorted, device ushort* y,
+                              constant GgMoeArgs* a, threadgroup float4* sh,
+                              uint tile_r, uint slot_id, uint tid) {
+    const ulong sl = slots[slot_id];
+    const long e = (long)(sl >> 32);
+    const long start = (long)((sl >> 16) & 0xffffu);
+    const int cnt = (int)(sl & 0xffffu);
+    const uint sg = tid >> 5, lane = tid & 31u, p = lane & 1u;
+    const int rit = (int)(lane >> 1);
+    const int n_out = (int)tile_r * 16 + rit;
+    const bool valid = n_out < (G ? (int)a->nn : (int)a->N);
+    const int nrow = valid ? n_out : 0;
+    const device uchar* wb = a->table ? (const device uchar*)(ulong)wtab[e]
+                                      : w + e * a->w_es;
+    const int n_bc = (int)(a->K >> 7);
+    const int ks = ((n_bc & 7) == 0) ? 8 : (((n_bc % 6) == 0) ? 6 : 8);
+    const int bc_per = (n_bc + ks - 1) / ks;
+    const int bc0 = (int)sg * bc_per;
+    const int bc1 = min(bc0 + bc_per, n_bc);
+    if constexpr (G) {
+        if (cnt == 1)      gg_slot_gated_emit<T, 1>(x, sorted, a, y, sh, wb, nrow, start, 1, valid, rit, sg, p, bc0, bc1, ks);
+        else if (cnt == 2) gg_slot_gated_emit<T, 2>(x, sorted, a, y, sh, wb, nrow, start, 2, valid, rit, sg, p, bc0, bc1, ks);
+        else if (cnt == 3) gg_slot_gated_emit<T, 3>(x, sorted, a, y, sh, wb, nrow, start, 3, valid, rit, sg, p, bc0, bc1, ks);
+        else               gg_slot_gated_emit<T, 4>(x, sorted, a, y, sh, wb, nrow, start, cnt, valid, rit, sg, p, bc0, bc1, ks);
+    } else {
+        if (cnt == 1)      gg_slot_emit<T, 1>(x, sorted, a, y, sh, wb, nrow, start, 1, valid, rit, sg, p, bc0, bc1, ks);
+        else if (cnt == 2) gg_slot_emit<T, 2>(x, sorted, a, y, sh, wb, nrow, start, 2, valid, rit, sg, p, bc0, bc1, ks);
+        else if (cnt == 3) gg_slot_emit<T, 3>(x, sorted, a, y, sh, wb, nrow, start, 3, valid, rit, sg, p, bc0, bc1, ks);
+        else               gg_slot_emit<T, 4>(x, sorted, a, y, sh, wb, nrow, start, cnt, valid, rit, sg, p, bc0, bc1, ks);
+    }
+}
+
+#define GG_SLG_KERNEL(NAME, TY, G)                                                            \
+[[kernel]] void NAME(device const ushort* x [[buffer(0)]], device const uchar* w [[buffer(1)]], \
+                     device const ulong* wtab [[buffer(2)]],                                   \
+                     device const int* sorted [[buffer(3)]],                                   \
+                     device const ulong* slots [[buffer(4)]], device ushort* y [[buffer(5)]],  \
+                     constant GgMoeArgs* a [[buffer(6)]],                                      \
+                     uint3 tg [[threadgroup_position_in_grid]],                                \
+                     uint tid [[thread_index_in_threadgroup]]) {                               \
+    threadgroup float4 sh[16 * 16];                                                            \
+    gg_slg_moe<TY, G>(x, w, wtab, slots, sorted, y, a, sh, tg.x, tg.z, tid);                   \
+}
+
+GG_SLG_KERNEL(gg_dec_moe_slg_iq2, 4, false)
+GG_SLG_KERNEL(gg_dec_moe_slg_iq3, 6, false)
+GG_SLG_KERNEL(gg_dec_moe_slgg_iq2, 4, true)
+GG_SLG_KERNEL(gg_dec_moe_slgg_iq3, 6, true)
 
 /* ---- Slice 120: down_reduce_combpost ------------------------------------------------ */
 /* moe_gather (+ the shared expert fold) followed by mhc_post + collapse + rmsnorm (the next

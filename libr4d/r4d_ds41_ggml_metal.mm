@@ -91,6 +91,10 @@ static id<MTLComputePipelineState> g_pipe_dec[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_col[5] = {};  /* slice 112 dense column GEMV, M 2..6 */
 static id<MTLComputePipelineState> g_pipe_slot[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_gated[2] = {nil, nil};
+/* Slice 149: slot-list build + slot-grid GEMV (grid.z = slot, indirect dispatch). */
+static id<MTLComputePipelineState> g_pipe_sl = nil;
+static id<MTLComputePipelineState> g_pipe_slg[2] = {nil, nil};
+static id<MTLComputePipelineState> g_pipe_slgg[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_cp = nil;
 static id<MTLComputePipelineState> g_pipe_warr[5][2] = {};
 static id<MTLComputePipelineState> g_pipe_g8[5] = {};
@@ -262,7 +266,12 @@ static void metal_init() {
                                                @"gg_dec_moe_slots_%s", tn[t]]);
                     g_pipe_gated[t] = make_pipe_dec(dev, [NSString stringWithFormat:
                                                @"gg_dec_moe_gated_%s", tn[t]]);
+                    g_pipe_slg[t] = make_pipe_dec(dev, [NSString stringWithFormat:
+                                               @"gg_dec_moe_slg_%s", tn[t]]);
+                    g_pipe_slgg[t] = make_pipe_dec(dev, [NSString stringWithFormat:
+                                               @"gg_dec_moe_slgg_%s", tn[t]]);
                 }
+                g_pipe_sl = make_pipe_dec(dev, @"gg_dec_moe_slotlist");
                 g_pipe_cp = make_pipe_dec(dev, @"gg_dec_down_combpost");
                 g_pipe_mma_q8 = make_pipe_dec(dev, @"gg_mmawk8_q8_bf16");
             }
@@ -364,6 +373,79 @@ static int metal_launch(const char* who, id<MTLComputePipelineState> pipe, RadSt
                                       (uint32_t)gx, (uint32_t)gy, (uint32_t)tpt, groups ? 1 : 0);
     if (rc < 0) std::fprintf(stderr, "[libr4d metal] %s: launch %s\n", who, rad_strerror(rc));
     return rc;
+}
+
+/* Slice 149: per-stream scratch for the compact slot list and its indirect grid args (a few
+ * hundred bytes; no free -- shortcut: streams are few and the max T is small). */
+struct GgMoeSlScr { void* slots = nullptr; long scap = 0; void* ind = nullptr; long icap = 0; };
+static std::map<RadStream, GgMoeSlScr> g_slscr;
+static std::mutex g_slscr_mu;
+
+static void* gg_sl_buf(void** slot, long* cap, long need) {
+    if (*slot && *cap >= need) return *slot;
+    id<MTLDevice> d = (__bridge id<MTLDevice>)rad_metal_device();
+    if (!d) return nullptr;
+    const long len = (need + 255) & ~255L;
+    id<MTLBuffer> b = nil;
+    @autoreleasepool {
+        b = [d newBufferWithLength:(NSUInteger)len options:MTLResourceStorageModeShared];
+    }
+    if (!b) return nullptr;
+    *slot = (void*)CFBridgingRetain(b);
+    *cap = need;
+    return *slot;
+}
+
+struct GgSlArgsM { long tiles; long ne; };
+
+/* One kernel dispatch with a GPU-written grid (MTLDispatchThreadgroupsIndirectArguments at
+ * indbuf): the slot count is only known on the device, so grid.z = nslots comes from the
+ * build kernel in the same encoder. */
+static int metal_launch_indirect(const char* who, id<MTLComputePipelineState> pipe, RadStream s,
+                                 void** bufs, const int64_t* offs, int nb, const void* args,
+                                 size_t args_sz, void* indbuf, int tpt) {
+    if (!pipe) {
+        std::fprintf(stderr, "[libr4d metal] %s: Metal pipelines unavailable\n", who);
+        return RAD_E_DEVICE;
+    }
+    id<MTLComputeCommandEncoder> enc =
+        (__bridge id<MTLComputeCommandEncoder>)rad_metal_encoder(s);
+    if (!enc) return RAD_E_DEVICE;
+    @autoreleasepool {
+        [enc setComputePipelineState:pipe];
+        for (int i = 0; i < nb; ++i)
+            [enc setBuffer:(__bridge id<MTLBuffer>)bufs[i] offset:(NSUInteger)offs[i]
+                    atIndex:(NSUInteger)i];
+        if (args_sz) [enc setBytes:args length:args_sz atIndex:(NSUInteger)nb];
+        [enc dispatchThreadgroupsWithIndirectBuffer:(__bridge id<MTLBuffer>)indbuf
+                             indirectBufferOffset:0
+                              threadsPerThreadgroup:MTLSizeMake((NSUInteger)tpt, 1, 1)];
+    }
+    return RAD_OK;
+}
+
+/* Build slots[] from the scatter's off[] prefix, then launch the slot-grid GEMV: grid
+ * (tiles, 1, nslots) with grid.z = slot. bufs[4] is the off[] (build input); the GEMV gets the
+ * slots buffer at the same index. Same arithmetic as the routed-row slot kernel -> bit-identical. */
+static int gg_slg_launch(RadStream s, id<MTLComputePipelineState> pipe, void** bufs,
+                         const int64_t* offs, const GgMoeArgsM* ma, long tiles, long T, int tpt) {
+    void *slb = nullptr, *indb = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_slscr_mu);
+        GgMoeSlScr& sc = g_slscr[s];
+        slb = gg_sl_buf(&sc.slots, &sc.scap, T * 8);
+        indb = gg_sl_buf(&sc.ind, &sc.icap, 64);
+    }
+    if (!slb || !indb) return RAD_E_DEVICE;
+    const GgSlArgsM sa{tiles, ma->ne};
+    void* sb[3] = {bufs[4], slb, indb};
+    int64_t so[3] = {offs[4], 0, 0};
+    const int rc = metal_launch("moe_slotlist", g_pipe_sl, s, sb, so, 3, &sa, sizeof sa,
+                                1, 1, true, 32);
+    if (rc != RAD_OK) return rc;
+    void* nb[6] = {bufs[0], bufs[1], bufs[2], bufs[3], slb, bufs[5]};
+    int64_t no[6] = {offs[0], offs[1], offs[2], offs[3], 0, offs[5]};
+    return metal_launch_indirect("moe_gemm_ggml", pipe, s, nb, no, 6, ma, sizeof *ma, indb, tpt);
 }
 
 /* The weight operand: native blocks (u8, [N,K] declared or [N, row bytes]) or the float logical
@@ -998,6 +1080,12 @@ int gg_moe_m(const RadArgs* a, RadStream s, bool gated = false) {
     GgMoeArgsM ma{(long)x_ld, (long)w_ld, (long)w_es, (long)y_ld, (long)T, (long)N, (long)K,
                   (long)ne, (long)top_k, (long)(a_sorted ? 1 : 0), (long)AR, (long)ty, (long)(table ? 1 : 0),
                   (long)((T + 31) / 32 + ne), (long)Yw, (float)r4d_getf(a, "limit", 0.0)};
+    /* Slice 149: compact slot list + grid.z = slot (indirect dispatch); RADIANCE_MOE_SLOTS=0
+     * rolls back to the slice-120/116 routed-row grids. */
+    static const bool moe_slots = [] {
+        const char* e = std::getenv("RADIANCE_MOE_SLOTS");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
     /* Slice 120: gate_up with the clamped SwiGLU epilogue (gg_dec_moe_gated_iq2/iq3) -- the
      * arch issues this op only inside the 116 sparse decode band and only for iq2/iq3 experts. */
     if (gated) {
@@ -1006,6 +1094,8 @@ int gg_moe_m(const RadArgs* a, RadStream s, bool gated = false) {
         const long long nbc = K / 128;
         const int ks = (nbc % 8 == 0) ? 8 : ((nbc % 6 == 0) ? 6 : 8);
         if (mtg < 0 || !g_pipe_gated[mtg] || (K % 128) || nb > 0x7fffffffLL) return RAD_E_SHAPE;
+        if (moe_slots && g_pipe_sl && g_pipe_slgg[mtg] && T > 3LL * (long)top_k)
+            return gg_slg_launch(s, g_pipe_slgg[mtg], bufs, offs, &ma, (long)nb, (long)T, 32 * ks);
         return metal_launch("moe_gemm_ggml", g_pipe_gated[mtg], s, bufs, offs, 6, &ma, sizeof ma,
                             (int)nb, (int)T, true, 32 * ks);
     }
@@ -1117,9 +1207,12 @@ int gg_moe_m(const RadArgs* a, RadStream s, bool gated = false) {
         const long long nb = (N + 15) / 16;
         const long long nbc = K / 128;
         const int ks = (nbc % 8 == 0) ? 8 : ((nbc % 6 == 0) ? 6 : 8);
-        if (nb <= 0x7fffffffLL && g_pipe_slot[mt])
-            return metal_launch("moe_gemm_ggml", g_pipe_slot[mt], s, bufs, offs, 6, &ma,
-                                sizeof ma, (int)nb, (int)T, true, 32 * ks);
+        if (nb <= 0x7fffffffLL && g_pipe_slot[mt]) {
+            if (moe_slots && g_pipe_sl && g_pipe_slg[mt] && T > 3LL * (long)top_k)
+                return gg_slg_launch(s, g_pipe_slg[mt], bufs, offs, &ma, (long)nb, (long)T, 32 * ks);
+            return metal_launch("moe_gemm_ggml", g_pipe_slot[mt], s, bufs, offs, 6, &ma, sizeof ma,
+                                (int)nb, (int)T, true, 32 * ks);
+        }
     }
     /* Decode-band tensor GEMV (slices 109/113), fallback when the slot kernels are unavailable:
      * iq2/iq3 experts, M<=6 tokens (T <= 6*top_k), dense routing (T >= 4*n_expert) and wide N
