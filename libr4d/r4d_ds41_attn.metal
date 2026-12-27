@@ -3525,6 +3525,274 @@ struct DsEmbA { long ts, rb, sp, ss, xp, V, voff, M; u32 cdt, sdt, tdt; int E, G
     x[m * a->xp + i] = ds_bf16(val);
 }
 
+/* ========================= slice 155: the vision tower's four missing rows =====================
+ * gemm_nt_bias (the tower's stem/qkv/out/mergers), embed_attn (whole noncausal segments),
+ * act_mul (silu) and add. Each follows libref's rounding steps: every intermediate result is a
+ * bf16 round trip, as the unfused chain of tensors the op replaces would hold. */
+
+/* ---- gemm_nt_bias: C = res + act(bf16(A @ W^T + bias)), four columns a warp, MT rows a tile --- */
+struct DsGemmBiasA {
+    long x_ld, w_ld, y_ld, r_ld, M, N, K;
+    long xoff, woff, yoff, boff, roff;
+    int act;
+    int has_res;
+};
+
+static inline float ds41_gemm_act(int act, float x) {
+    if (act == 1) return 0.5f * x * (1.0f + erf(x * 0.70710678118654752f));
+    if (act == 2) {
+        const float k0 = 0.7978845608028654f, k1 = 0.044715f;
+        return 0.5f * x * (1.0f + tanh(k0 * (x + k1 * x * x * x)));
+    }
+    if (act == 3) return x < 0.0f ? 0.2f * x : x;
+    if (act == 4) {
+        const float sp = x > 20.0f ? x : precise::log(1.0f + precise::exp(x));
+        return x * tanh(sp);
+    }
+    if (act == 5) return 1.0f / (1.0f + precise::exp(-x));
+    if (act == 6) return x < 0.0f ? 0.01f * x : x;
+    return x;
+}
+
+template <int MT>
+static inline void ds41_gemm_bias_body(device const uchar* xb, device const uchar* wb,
+                                       device uchar* yb, device const uchar* bb,
+                                       device const uchar* rb, constant DsGemmBiasA* a,
+                                       uint2 grp, uint tid) {
+    const device ushort* x = (const device ushort*)(xb + a->xoff);
+    const device ushort* w = (const device ushort*)(wb + a->woff);
+    device ushort* y = (device ushort*)(yb + a->yoff);
+    const device ushort* bias = (const device ushort*)(bb + a->boff);
+    const device ushort* res = (const device ushort*)(rb + a->roff);
+    const long n0 = (long)grp.x * 16 + (long)(tid >> 5) * 4;
+    if (n0 >= a->N) return;
+    const long m0 = (long)grp.y * MT;
+    const long cnt = a->M - m0 < MT ? a->M - m0 : MT;
+    if (cnt <= 0) return;
+    const uint lane = tid & 31u;
+    const long K = a->K, x_ld = a->x_ld, w_ld = a->w_ld;
+    const bool ok1 = n0 + 1 < a->N, ok2 = n0 + 2 < a->N, ok3 = n0 + 3 < a->N;
+    const device ushort* w0p = w + (n0 + 0) * w_ld;
+    const device ushort* w1p = w + (ok1 ? n0 + 1 : n0) * w_ld;
+    const device ushort* w2p = w + (ok2 ? n0 + 2 : n0) * w_ld;
+    const device ushort* w3p = w + (ok3 ? n0 + 3 : n0) * w_ld;
+    float acc[4 * MT];
+#pragma unroll
+    for (int t = 0; t < 4 * MT; ++t) acc[t] = 0.0f;
+    for (long k = (long)lane; k < K; k += 32) {
+        float xv[MT];
+#pragma unroll
+        for (int j = 0; j < MT; ++j)
+            xv[j] = (long)j < cnt ? ds_bf(x[(m0 + j) * x_ld + k]) : 0.0f;
+        const float wv0 = ds_bf(w0p[k]);
+        const float wv1 = ok1 ? ds_bf(w1p[k]) : 0.0f;
+        const float wv2 = ok2 ? ds_bf(w2p[k]) : 0.0f;
+        const float wv3 = ok3 ? ds_bf(w3p[k]) : 0.0f;
+#pragma unroll
+        for (int j = 0; j < MT; ++j) {
+            acc[0 * MT + j] = fma(xv[j], wv0, acc[0 * MT + j]);
+            acc[1 * MT + j] = fma(xv[j], wv1, acc[1 * MT + j]);
+            acc[2 * MT + j] = fma(xv[j], wv2, acc[2 * MT + j]);
+            acc[3 * MT + j] = fma(xv[j], wv3, acc[3 * MT + j]);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        if (c == 0 || (c == 1 ? ok1 : (c == 2 ? ok2 : ok3))) {
+            const float bv = ds_bf(bias[n0 + c]);
+#pragma unroll
+            for (int j = 0; j < MT; ++j) {
+                if ((long)j < cnt) {
+                    const float s = ds_wave_sum(acc[c * MT + j]);
+                    if (lane == 0) {
+                        float v = ds_round_bf16(s + bv);
+                        if (a->act) v = ds_round_bf16(ds41_gemm_act(a->act, v));
+                        const long idx = (m0 + j) * a->y_ld + (n0 + c);
+                        if (a->has_res) v = ds_round_bf16(ds_bf(res[(m0 + j) * a->r_ld + (n0 + c)]) + v);
+                        y[idx] = ds_bf16(v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+[[kernel]] void ds41_gemm_nt_bias_bf16(device const uchar* x [[buffer(0)]],
+                                       device const uchar* w [[buffer(1)]],
+                                       device uchar* y [[buffer(2)]],
+                                       device const uchar* bias [[buffer(3)]],
+                                       device const uchar* res [[buffer(4)]],
+                                       constant DsGemmBiasA* a [[buffer(5)]],
+                                       uint2 grp [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]]) {
+    ds41_gemm_bias_body<8>(x, w, y, bias, res, a, grp, tid);
+}
+
+/* ---- act_mul (silu): y = bf16(bf16(silu(a)) * b), row pitches honoured ------------------------ */
+struct DsActMulA { long ap, bp, yp, M, n; };
+[[kernel]] void ds41_act_mul_bf16(device const ushort* g [[buffer(0)]],
+                                  device const ushort* u [[buffer(1)]],
+                                  device ushort* y [[buffer(2)]],
+                                  constant DsActMulA* a [[buffer(3)]],
+                                  uint2 grp [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]]) {
+    const long r = (long)grp.y, i = (long)grp.x * 256 + (long)tid;
+    if (r >= a->M || i >= a->n) return;
+    const float v = ds_bf(g[r * a->ap + i]);
+    const float s = ds_round_bf16(v * (1.0f / (1.0f + precise::exp(-v))));
+    y[r * a->yp + i] = ds_bf16(s * ds_bf(u[r * a->bp + i]));
+}
+
+/* ---- add: y = a + b (b one row broadcasts); with div, rd(rd(a + b) / div) -------------------- */
+struct DsAddA { long ap, bp, yp, b_last, M, n; float div; int bcast; };
+[[kernel]] void ds41_add_bf16(device const ushort* x [[buffer(0)]],
+                              device const ushort* b [[buffer(1)]],
+                              device ushort* y [[buffer(2)]],
+                              constant DsAddA* a [[buffer(3)]],
+                              uint2 grp [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]]) {
+    const long r = (long)grp.y, i = (long)grp.x * 256 + (long)tid;
+    if (r >= a->M || i >= a->n) return;
+    const float u = ds_bf(x[r * a->ap + i]);
+    const float v = ds_bf(b[(a->bcast ? 0 : r * a->bp) + i * a->b_last]);
+    float s = u + v;
+    if (a->div != 1.0f) s = ds_round_bf16(s) / a->div;
+    y[r * a->yp + i] = ds_bf16(s);
+}
+
+/* ---- embed_attn: whole noncausal segments, head_dim 64, bf16, one warp a query --------------
+ * Eight warps of a threadgroup take eight consecutive queries of one head and share the staged
+ * K/V tiles when they lie in one segment; a tile that straddles a boundary reads straight from
+ * the device. Two passes: the first finds the softmax maximum and sum (online, f32), the second
+ * rounds each probability to bf16 and accumulates V in ascending key order, as libref does. */
+struct DsEmbedAttnA {
+    long qp, kp, vp, op, M, qu;
+    int H, G, S;
+    float scale;
+};
+[[kernel]] void ds41_embed_attn_bf16(device const ushort* q [[buffer(0)]],
+                                     device const ushort* k [[buffer(1)]],
+                                     device const ushort* v [[buffer(2)]],
+                                     device const int* cu [[buffer(3)]],
+                                     device ushort* out [[buffer(4)]],
+                                     constant DsEmbedAttnA* a [[buffer(5)]],
+                                     uint2 grp [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup ushort sk[32 * 64];
+    threadgroup ushort sv[32 * 64];
+    threadgroup long t_beg[8], t_end[8];
+    threadgroup long sh_beg, sh_end;
+    threadgroup int sh_flag;
+    const uint w = tid >> 5, lane = tid & 31u;
+    const long qi = (long)grp.x * 8 + (long)w;
+    const int h = (int)grp.y, H = a->H, G = a->G;
+    const int kh = h / G;
+    const bool active = qi < a->M && h < H;
+    long begin = 0, end = 0;
+    if (active) {
+        const int s = ds_seq_of_row(cu, a->qu, a->S, qi);
+        begin = (long)cu[(long)s * a->qu];
+        end = (long)cu[(long)(s + 1) * a->qu];
+        if (begin < 0) begin = 0;
+        if (end > a->M) end = a->M;
+        if (end < begin) end = begin;
+    }
+    t_beg[w] = begin;
+    t_end[w] = end;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        long b0 = 0, e0 = 0;
+        bool have = false, same = true;
+        for (int i = 0; i < 8; ++i) {
+            if ((long)grp.x * 8 + i >= a->M) continue;
+            if (!have) { b0 = t_beg[i]; e0 = t_end[i]; have = true; }
+            else if (t_beg[i] != b0 || t_end[i] != e0) { same = false; break; }
+        }
+        sh_beg = b0;
+        sh_end = e0;
+        sh_flag = (have && same) ? 1 : 0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool shared = sh_flag != 0;
+    const long qrow = qi * a->qp + (long)h * 64;
+    const float q0 = active ? ds_bf(q[qrow + (long)lane]) : 0.0f;
+    const float q1 = active ? ds_bf(q[qrow + (long)lane + 32]) : 0.0f;
+    const long kho = (long)kh * 64;
+    float mx = -INFINITY, sum = 0.0f;
+    if (shared) {
+        for (long j0 = sh_beg; j0 < sh_end; j0 += 32) {
+            const int nk = (int)((sh_end - j0 < 32) ? (sh_end - j0) : 32);
+            for (int idx = (int)tid; idx < nk * 64; idx += 256) {
+                const int kk = idx >> 6, dd = idx & 63;
+                sk[idx] = k[(j0 + kk) * a->kp + kho + dd];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (active) {
+                for (int kk = 0; kk < nk; ++kk) {
+                    float dot = q0 * ds_bf(sk[kk * 64 + (int)lane]) +
+                                q1 * ds_bf(sk[kk * 64 + (int)lane + 32]);
+                    dot = ds_wave_sum(dot);
+                    const float sc = ds_round_bf16(ds_round_bf16(dot) * a->scale);
+                    if (mx == -INFINITY) { mx = sc; sum = 1.0f; }
+                    else if (sc > mx) { sum = sum * precise::exp(mx - sc) + 1.0f; mx = sc; }
+                    else sum += precise::exp(sc - mx);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else if (active) {
+        for (long j = begin; j < end; ++j) {
+            const device ushort* kr = k + j * a->kp + kho;
+            float dot = q0 * ds_bf(kr[(int)lane]) + q1 * ds_bf(kr[(int)lane + 32]);
+            dot = ds_wave_sum(dot);
+            const float sc = ds_round_bf16(ds_round_bf16(dot) * a->scale);
+            if (mx == -INFINITY) { mx = sc; sum = 1.0f; }
+            else if (sc > mx) { sum = sum * precise::exp(mx - sc) + 1.0f; mx = sc; }
+            else sum += precise::exp(sc - mx);
+        }
+    }
+    float acc0 = 0.0f, acc1 = 0.0f;
+    if (shared) {
+        for (long j0 = sh_beg; j0 < sh_end; j0 += 32) {
+            const int nk = (int)((sh_end - j0 < 32) ? (sh_end - j0) : 32);
+            for (int idx = (int)tid; idx < nk * 64; idx += 256) {
+                const int kk = idx >> 6, dd = idx & 63;
+                const long j = j0 + kk;
+                sk[idx] = k[j * a->kp + kho + dd];
+                sv[idx] = v[j * a->vp + kho + dd];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (active) {
+                for (int kk = 0; kk < nk; ++kk) {
+                    float dot = q0 * ds_bf(sk[kk * 64 + (int)lane]) +
+                                q1 * ds_bf(sk[kk * 64 + (int)lane + 32]);
+                    dot = ds_wave_sum(dot);
+                    const float sc = ds_round_bf16(ds_round_bf16(dot) * a->scale);
+                    const float p = ds_round_bf16(precise::exp(sc - mx) / sum);
+                    acc0 += p * ds_bf(sv[kk * 64 + (int)lane]);
+                    acc1 += p * ds_bf(sv[kk * 64 + (int)lane + 32]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else if (active) {
+        for (long j = begin; j < end; ++j) {
+            const device ushort* kr = k + j * a->kp + kho;
+            const device ushort* vr = v + j * a->vp + kho;
+            float dot = q0 * ds_bf(kr[(int)lane]) + q1 * ds_bf(kr[(int)lane + 32]);
+            dot = ds_wave_sum(dot);
+            const float sc = ds_round_bf16(ds_round_bf16(dot) * a->scale);
+            const float p = ds_round_bf16(precise::exp(sc - mx) / sum);
+            acc0 += p * ds_bf(vr[(int)lane]);
+            acc1 += p * ds_bf(vr[(int)lane + 32]);
+        }
+    }
+    if (active) {
+        out[qi * a->op + (long)h * 64 + (long)lane] = ds_bf16(acc0);
+        out[qi * a->op + (long)h * 64 + (long)lane + 32] = ds_bf16(acc1);
+    }
+}
+
 /* ========================= slice 90: attn_sparse_sink over HG heads sharing one KV read ========= */
 /* The latent KV vector of a (layer, token) is one 512-value vector read by every query head, and a
  * row's key set (window + top-k) is the same for all heads. One threadgroup now owns (row, HG

@@ -122,6 +122,10 @@ struct DsPostMixA {
     float eps, wadd, mult, heps;
 };
 struct DsSwiA { long gp, yp; int n; float limit; };
+struct DsGemmBiasA { int64_t x_ld, w_ld, y_ld, r_ld, M, N, K; int64_t xoff, woff, yoff, boff, roff; int32_t act, has_res; };
+struct DsActMulA { int64_t ap, bp, yp, M, n; };
+struct DsAddA { int64_t ap, bp, yp, b_last, M, n; float div; int32_t bcast; };
+struct DsEmbedAttnA { int64_t qp, kp, vp, op, M, qu; int32_t H, G, S; float scale; };
 struct WalkA {
     int64_t lpitch, astride, ppitch, kpitch, tpitch;
     int32_t S, step, steps, R, V, N, voff, succ_voff, world, has_mm;
@@ -132,7 +136,7 @@ struct WalkA {
 enum { P_SCORE, P_CAND, P_TOPK, P_ATTN, P_ATTN_S, P_ATTN_MH, P_ATTN_MH8, P_ROPE, P_ROPE_RT, P_POOL, P_COLLAPSE, P_MIX,
        P_NORM, P_QUANT, P_POST, P_POSTN, P_WALK, P_TOKMAP, P_GATE, P_QRT, P_ENTB, P_ENTF, P_RTR,
        P_VIT, P_PACK, P_SPAN, P_EMB, P_SWIGLU, P_MIX_PART, P_MIX_PART_Q, P_MIX_FIN, P_MIX2,
-       P_MIX_QF, P_CNORM, P_PCN_MIX, P_PCN_MIX_QF, P_NRR, P_NRS, P_TOPK_PART, P_TOPK_MERGE, P_SCORE_Q4, P_COUNT };
+       P_MIX_QF, P_CNORM, P_PCN_MIX, P_PCN_MIX_QF, P_NRR, P_NRS, P_TOPK_PART, P_TOPK_MERGE, P_SCORE_Q4, P_GBIAS, P_EMBED_ATTN, P_ACT_MUL, P_ADD, P_COUNT };
 static const char* const kPipeNames[P_COUNT] = {
     "ds_index_score", "ds_index_candidates", "ds_index_topk", "ds_attn_sparse_sink",
     "ds_attn_sparse_sink_768", "ds_attn_sparse_sink_mh4_768", "ds_attn_sparse_sink_mh8_640", "ds_rope_rows", "ds_rope_rows_roundtrip", "ds_softmax_pool",
@@ -147,6 +151,7 @@ static const char* const kPipeNames[P_COUNT] = {
     "ds_pcn_mix_qf",
     "ds_norm_rope_rows_roundtrip", "ds_norm_rope_store",
     "ds_index_topk_part", "ds_index_topk_merge", "ds_index_score_q4",
+    "ds41_gemm_nt_bias_bf16", "ds41_embed_attn_bf16", "ds41_act_mul_bf16", "ds41_add_bf16",
 };
 
 static id<MTLLibrary> g_lib = nil;
@@ -2203,6 +2208,202 @@ int swiglu_m75(const RadArgs* a, RadStream s) {
                 (uint32_t)y->shape[0], 1, 256);
 }
 
+/* ---------------------------------------------------------------- slice 155: vision tower rows */
+
+/* gemm_nt_bias: C = res + act(bf16(A @ W^T + bias)); bf16 A / W / bias / C / res. */
+int gemm_bias_m75(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 5 || !a->t) return RAD_E_INVAL;
+    const RadTensor *x = r4d_opt(a, 0), *w = r4d_opt(a, 1), *bias = r4d_opt(a, 2),
+                    *res = r4d_opt(a, 3), *y = r4d_opt(a, 4);
+    if (!x || !w || !bias || !y || !x->data || !w->data || !bias->data || !y->data)
+        return RAD_E_INVAL;
+    if (x->dtype != RAD_BF16 || w->dtype != RAD_BF16 || bias->dtype != RAD_BF16 ||
+        y->dtype != RAD_BF16)
+        return RAD_E_DTYPE;
+    const RadTensor* rv = (res && res->data) ? res : nullptr;
+    if (rv && rv->dtype != RAD_BF16) return RAD_E_DTYPE;
+    const long long N = r4d_geti_or(a, "N", w->rank == 2 ? w->shape[0] : 0);
+    const long long K = r4d_geti_or(a, "K", w->rank == 2 ? w->shape[1] : 0);
+    if (N < 1 || K < 1 || N > INT_MAX || K > INT_MAX || w->rank != 2 ||
+        w->shape[0] != N || w->shape[1] != K)
+        return RAD_E_SHAPE;
+    static const char* const kActs[7] = { "none", "gelu", "gelu_tanh", "lrelu", "mish",
+                                          "sigmoid", "lrelu001" };
+    int act = 0;
+    if (const char* as = r4d_gets(a, "act")) {
+        act = -1;
+        for (int i = 0; i < 7; ++i)
+            if (!std::strcmp(as, kActs[i])) { act = i; break; }
+        if (act < 0) return RAD_E_INVAL;
+    }
+    if (bias->rank != 1 || bias->stride[0] != 1 || rad_tensor_numel(bias) < N)
+        return RAD_E_SHAPE;
+    long long M = 0, Mx = 0, Mb = 0, Mr = 0;
+    const long long y_ld = r4d_rows_pitch(y, N, &M);
+    const long long x_ld = r4d_rows_pitch(x, K, &Mx);
+    const long long w_ld = r4d_rows_pitch(w, K, &Mb);
+    if (y_ld < 0 || x_ld < 0 || w_ld < 0) return RAD_E_STRIDE;
+    if (M < 1 || M > INT_MAX || Mx < M || Mb < N || x_ld < K || y_ld < N || w_ld < K)
+        return RAD_E_SHAPE;
+    long long r_ld = y_ld;
+    if (rv) {
+        r_ld = r4d_rows_pitch(rv, N, &Mr);
+        if (r_ld < 0) return RAD_E_STRIDE;
+        if (Mr < M || r_ld < N) return RAD_E_SHAPE;
+    }
+    void* bufs[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    int64_t offs[5] = {0, 0, 0, 0, 0};
+    if (!mslice_t(x, &bufs[0], &offs[0], "gemm_nt_bias x") ||
+        !mslice_t(w, &bufs[1], &offs[1], "gemm_nt_bias w") ||
+        !mslice_t(y, &bufs[2], &offs[2], "gemm_nt_bias y") ||
+        !mslice_t(bias, &bufs[3], &offs[3], "gemm_nt_bias bias"))
+        return RAD_E_STRIDE;
+    bufs[4] = bufs[2];
+    offs[4] = offs[2];
+    if (rv && !mslice_t(rv, &bufs[4], &offs[4], "gemm_nt_bias res")) return RAD_E_STRIDE;
+    DsGemmBiasA args{};
+    args.x_ld = x_ld; args.w_ld = w_ld; args.y_ld = y_ld; args.r_ld = r_ld;
+    args.M = M; args.N = N; args.K = K;
+    args.xoff = offs[0]; args.woff = offs[1]; args.yoff = offs[2];
+    args.boff = offs[3]; args.roff = offs[4];
+    offs[0] = offs[1] = offs[2] = offs[3] = offs[4] = 0;
+    args.act = act;
+    args.has_res = rv ? 1 : 0;
+    const long long nx = (N + 15) / 16, ny = (M + 7) / 8;
+    if (nx < 1 || ny < 1 || nx > UINT32_MAX || ny > UINT32_MAX) return RAD_E_SHAPE;
+    return mrun(P_GBIAS, "gemm_nt_bias", s, bufs, offs, 5, &args, sizeof args, true,
+                (uint32_t)nx, (uint32_t)ny, 128);
+}
+
+/* embed_attn: whole noncausal segments, head_dim 64 bf16, no mask. */
+int embed_attn_m75(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 5 || !a->t) return RAD_E_INVAL;
+    const RadTensor *q = r4d_opt(a, 0), *k = r4d_opt(a, 1), *v = r4d_opt(a, 2),
+                    *cu = r4d_opt(a, 3), *out = r4d_opt(a, 4);
+    if (!q || !k || !v || !cu || !out || !q->data || !k->data || !v->data || !cu->data ||
+        !out->data)
+        return RAD_E_INVAL;
+    const long long D = r4d_geti_or(a, "head_dim", 0), G = r4d_geti_or(a, "gqa", 1);
+    if (D != 64) return RAD_E_UNSUPPORTED;
+    if (r4d_geti_or(a, "causal", 0) != 0) return RAD_E_UNSUPPORTED;
+    if (q->rank != 2 || k->rank != 2 || v->rank != 2 || out->rank != 2 || cu->rank != 1)
+        return RAD_E_SHAPE;
+    const long long M = q->shape[0], Wq = q->shape[1];
+    if (M < 1 || M > INT_MAX || Wq < D || Wq % D) return RAD_E_SHAPE;
+    const long long H = Wq / D;
+    if (H < 1 || H > INT_MAX || G < 1 || G > H || H % G) return RAD_E_SHAPE;
+    const long long Kw = (H / G) * D;
+    if (k->shape[0] != M || v->shape[0] != M || out->shape[0] != M || k->shape[1] != Kw ||
+        v->shape[1] != Kw || out->shape[1] != Wq)
+        return RAD_E_SHAPE;
+    if (q->dtype != RAD_BF16 || k->dtype != RAD_BF16 || v->dtype != RAD_BF16 ||
+        out->dtype != RAD_BF16 || cu->dtype != RAD_I32)
+        return RAD_E_DTYPE;
+    const double scd = r4d_getf(a, "scale", 1.0 / std::sqrt((double)D));
+    if (!std::isfinite(scd) || scd <= 0.0) return RAD_E_INVAL;
+    long long Mq = 0, Mk = 0, Mv = 0, Mo = 0;
+    const long long qp = r4d_rows_pitch(q, Wq, &Mq);
+    const long long kp = r4d_rows_pitch(k, Kw, &Mk);
+    const long long vp = r4d_rows_pitch(v, Kw, &Mv);
+    const long long op = r4d_rows_pitch(out, Wq, &Mo);
+    if (qp < 0 || kp < 0 || vp < 0 || op < 0) return RAD_E_STRIDE;
+    if (Mq < M || Mk < M || Mv < M || Mo < M || qp < Wq || kp < Kw || vp < Kw || op < Wq)
+        return RAD_E_SHAPE;
+    const long long ncu = (long long)rad_tensor_numel(cu), qu = cu->stride[0];
+    if (ncu < 2 || ncu - 1 > INT_MAX || qu < 1) return RAD_E_SHAPE;
+    void* bufs[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    int64_t offs[5] = {0, 0, 0, 0, 0};
+    if (!mslice_t(q, &bufs[0], &offs[0], "embed_attn q") ||
+        !mslice_t(k, &bufs[1], &offs[1], "embed_attn k") ||
+        !mslice_t(v, &bufs[2], &offs[2], "embed_attn v") ||
+        !mslice_t(cu, &bufs[3], &offs[3], "embed_attn cu") ||
+        !mslice_t(out, &bufs[4], &offs[4], "embed_attn out"))
+        return RAD_E_STRIDE;
+    DsEmbedAttnA args{};
+    args.qp = qp; args.kp = kp; args.vp = vp; args.op = op; args.M = M; args.qu = qu;
+    args.H = (int32_t)H; args.G = (int32_t)G; args.S = (int32_t)(ncu - 1);
+    args.scale = (float)scd;
+    const long long nx = (M + 7) / 8;
+    if (nx < 1 || nx > UINT32_MAX || H > UINT32_MAX) return RAD_E_SHAPE;
+    return mrun(P_EMBED_ATTN, "embed_attn", s, bufs, offs, 5, &args, sizeof args, true,
+                (uint32_t)nx, (uint32_t)H, 256);
+}
+
+/* act_mul: silu(a) rounded, times b, rounded. */
+int act_mul_m75(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 3 || !a->t) return RAD_E_INVAL;
+    const RadTensor *g = r4d_opt(a, 0), *u = r4d_opt(a, 1), *y = r4d_opt(a, 2);
+    if (!g || !u || !y || !g->data || !u->data || !y->data) return RAD_E_INVAL;
+    const char* ac = r4d_gets(a, "act");
+    if (!ac || std::strcmp(ac, "silu")) return RAD_E_UNSUPPORTED;
+    if (g->dtype != RAD_BF16 || u->dtype != RAD_BF16 || y->dtype != RAD_BF16)
+        return RAD_E_DTYPE;
+    const long long n = r4d_geti_or(a, "n", 0);
+    if (n < 1 || n > INT_MAX) return RAD_E_SHAPE;
+    long long M = 0, Mg = 0, Mu = 0;
+    const long long yp = r4d_rows_pitch(y, n, &M);
+    const long long gp = r4d_rows_pitch(g, n, &Mg);
+    const long long up = r4d_rows_pitch(u, n, &Mu);
+    if (yp < 0 || gp < 0 || up < 0) return RAD_E_STRIDE;
+    if (M < 1 || M > UINT32_MAX || Mg < M || Mu < M || yp < n || gp < n || up < n)
+        return RAD_E_SHAPE;
+    void* bufs[3] = {nullptr, nullptr, nullptr};
+    int64_t offs[3] = {0, 0, 0};
+    if (!mslice_t(g, &bufs[0], &offs[0], "act_mul a") ||
+        !mslice_t(u, &bufs[1], &offs[1], "act_mul b") ||
+        !mslice_t(y, &bufs[2], &offs[2], "act_mul y"))
+        return RAD_E_STRIDE;
+    DsActMulA args{};
+    args.ap = gp; args.bp = up; args.yp = yp; args.M = M; args.n = n;
+    const long long gx = (n + 255) / 256;
+    if (gx < 1 || gx > UINT32_MAX) return RAD_E_SHAPE;
+    return mrun(P_ACT_MUL, "act_mul", s, bufs, offs, 3, &args, sizeof args, true,
+                (uint32_t)gx, (uint32_t)M, 256);
+}
+
+/* add: y = a + b, one-row broadcast and `div` honoured. */
+int add_m75(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 3 || !a->t) return RAD_E_INVAL;
+    const RadTensor *A = r4d_opt(a, 0), *B = r4d_opt(a, 1), *Y = r4d_opt(a, 2);
+    if (!A || !B || !Y || !A->data || !B->data || !Y->data) return RAD_E_INVAL;
+    if (A->dtype != RAD_BF16 || B->dtype != RAD_BF16 || Y->dtype != RAD_BF16)
+        return RAD_E_DTYPE;
+    const long long n = r4d_geti_or(a, "n", 0);
+    const double div = r4d_getf(a, "div", 1.0);
+    if (n < 1 || n > INT_MAX) return RAD_E_SHAPE;
+    if (!std::isfinite(div) || div == 0.0) return RAD_E_INVAL;
+    long long M = 0, Ma = 0;
+    const long long yp = r4d_rows_pitch(Y, n, &M);
+    const long long ap = r4d_rows_pitch(A, n, &Ma);
+    if (yp < 0 || ap < 0) return RAD_E_STRIDE;
+    if (M < 1 || M > UINT32_MAX || Ma < M || yp < n || ap < n) return RAD_E_SHAPE;
+    long long bp = 0, bls = 1;
+    int bcast = 0;
+    if ((long long)rad_tensor_numel(B) == n && M > 1) {
+        bcast = 1;
+        bls = B->rank >= 1 ? B->stride[B->rank - 1] : 1;
+        if (bls < 1) return RAD_E_STRIDE;
+    } else {
+        long long Mb = 0;
+        bp = r4d_rows_pitch(B, n, &Mb);
+        if (bp < 0) return RAD_E_STRIDE;
+        if (Mb < M || bp < n) return RAD_E_SHAPE;
+    }
+    void* bufs[3] = {nullptr, nullptr, nullptr};
+    int64_t offs[3] = {0, 0, 0};
+    if (!mslice_t(A, &bufs[0], &offs[0], "add a") ||
+        !mslice_t(B, &bufs[1], &offs[1], "add b") ||
+        !mslice_t(Y, &bufs[2], &offs[2], "add y"))
+        return RAD_E_STRIDE;
+    DsAddA args{};
+    args.ap = ap; args.bp = bp; args.yp = yp; args.b_last = bls; args.M = M; args.n = n;
+    args.div = (float)div; args.bcast = bcast;
+    const long long gx = (n + 255) / 256;
+    if (gx < 1 || gx > UINT32_MAX) return RAD_E_SHAPE;
+    return mrun(P_ADD, "add", s, bufs, offs, 3, &args, sizeof args, true,
+                (uint32_t)gx, (uint32_t)M, 256);
+}
+
 }  // namespace
 
 extern "C" int r4d_rad_token_map(const RadArgs* a, RadStream s) { return token_map_m75(a, s); }
@@ -2216,6 +2417,10 @@ extern "C" int r4d_rad_ds41_pack3x3(const RadArgs* a, RadStream s) { return pack
 extern "C" int r4d_rad_ds41_span_rows(const RadArgs* a, RadStream s) { return span_rows_m75(a, s); }
 extern "C" int r4d_rad_embed_lookup_planes(const RadArgs* a, RadStream s) { return embed_planes_m75(a, s); }
 extern "C" int r4d_rad_swiglu_clamped(const RadArgs* a, RadStream s) { return swiglu_m75(a, s); }
+extern "C" int r4d_rad_gemm_nt_bias(const RadArgs* a, RadStream s) { return gemm_bias_m75(a, s); }
+extern "C" int r4d_rad_embed_attn(const RadArgs* a, RadStream s) { return embed_attn_m75(a, s); }
+extern "C" int r4d_rad_act_mul(const RadArgs* a, RadStream s) { return act_mul_m75(a, s); }
+extern "C" int r4d_rad_add(const RadArgs* a, RadStream s) { return add_m75(a, s); }
 
 /* Slice 87: compile the attention MSL library at plugin open (load) rather than on the first prefill. */
 extern "C" void r4d_ds41_metal_warm_attn(void) { if (rad_metal_device()) metal_init(); }

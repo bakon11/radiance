@@ -110,6 +110,21 @@ static const RadConstraint cMetalGemmNt[] = {
 static const RadConstraint cMetalGemmNtF32[] = {
     C_GE("M", 1), C_GE("N", 1), C_GE("K", 1), C_IN("dtype", "bf16"),
 };
+/* Slice 155: the vision tower's four ref ops as Metal rows (r4d_ds41_attn.metal). */
+static const RadConstraint cMetalGemmBias[] = {
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 1), C_IN("dtype", "bf16"),
+    C_IN("act", "none gelu gelu_tanh lrelu mish sigmoid lrelu001"),
+};
+static const RadConstraint cMetalEmbedAttn[] = {
+    C_GE("M", 1), C_LE("M", 2147483647), C_EQ("head_dim", 64), C_EQ("causal", 0),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalActMul[] = {
+    C_GE("M", 1), C_GE("n", 1), C_IN("act", "silu"), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalAdd[] = {
+    C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cMetalRmsnorm[] = {
     C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
 };
@@ -430,6 +445,30 @@ static const RadKernelInfo kKernels[] = {
         "bf16 A / W / C, f32 accumulate",
         R4D_PRIO_ONLY, cMetalGemmNt, r4d_rad_gemm_nt_bf16, nullptr, nullptr, nullptr,
         r4d_shape_gemm_nt),
+    ROW_DEV_NOTUNE("gemm_bf16_nt_bias", "gemm_nt_bias", "gemm",
+        "C = res + act(bf16(A @ W^T + bias)): four columns a warp over 8-row tiles",
+        "any M, N, K; bf16 A / W / bias / C / res; res may be the output itself",
+        "bf16 operands, f32 accumulate, one bf16 rounding after bias, act and residual each",
+        R4D_PRIO_ONLY, cMetalGemmBias, r4d_rad_gemm_nt_bias, nullptr, nullptr, nullptr,
+        r4d_shape_gemm_nt_bias),
+    ROW_DEV_NOTUNE("embed_attn_h64_bf16", "embed_attn", "attn",
+        "whole noncausal segments, QK and probabilities rounded to bf16, head_dim 64",
+        "head_dim 64, any M and head count, gqa dividing it; eight queries a threadgroup share staged K/V in one segment",
+        "bf16 q / k / v / out, i32 cu_seqlens, f32 accumulate",
+        R4D_PRIO_ONLY, cMetalEmbedAttn, r4d_rad_embed_attn, nullptr, nullptr, nullptr,
+        nullptr),
+    ROW_DEV_NOTUNE("act_mul_bf16", "act_mul", "elem",
+        "y = bf16(bf16(silu(a)) * b), row pitches honoured",
+        "any M and n; silu only; a and b may be column slices of one fused row",
+        "bf16 in and out, f32 arithmetic",
+        R4D_PRIO_ONLY, cMetalActMul, r4d_rad_act_mul, nullptr, nullptr, nullptr,
+        r4d_shape_binary),
+    ROW_DEV_NOTUNE("add_bf16", "add", "elem",
+        "y = a + b, the one-row broadcast form, with `div` dividing the rounded sum",
+        "any M and n; bf16 only",
+        "bf16 in and out, f32 arithmetic",
+        R4D_PRIO_ONLY, cMetalAdd, r4d_rad_add, nullptr, nullptr, nullptr,
+        r4d_shape_binary),
     ROW_DEV_NOTUNE("gemm_nt_ggml2_qk256_bf16", "gemm_nt_ggml2", "gemm",
         "two gemm_nt_ggml of one M, K and type in one launch, each slice its own N, over the 256-value block types",
         "M 2..6, K a multiple of 256; N0, N1 row counts; bf16 out",
