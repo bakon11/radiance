@@ -2,7 +2,9 @@
 
 The `mac/metal` branch runs DeepSeek‑V4.1‑Flash (1214, iq2xxs/iq3xxs) on a single Apple Silicon Mac
 with the Metal device backend (`libr4d` Metal rows + `libref` fallback + `spechub` speculative rows).
-Reference machine: M5 Ultra (512 GB unified RAM), macOS; needs only Apple clang (Xcode CLT) + Metal — no Python, no extra deps. Numbers below are from that machine (`docs/reports/141..144`).
+Reference machine: M5 Ultra (512 GB unified RAM), macOS; needs only Apple clang (Xcode CLT) + Metal — no Python, no extra deps. Numbers below are from that machine (`docs/reports/141..144`); current release numbers are in [`docs/plans/rc2-roadmap.md`](plans/rc2-roadmap.md).
+
+**Agents (and contributors):** read [`docs/AGENT-CONTRIBUTING.md`](AGENT-CONTRIBUTING.md) before touching a kernel — the slice loop (profile → row bench → paired :8020 A/B → kbench → report), the kernel-tuning map for DeepSeek‑V4.1‑Flash, the env rollback flags and the measurement rules.
 
 ## 1. Clone and build
 
