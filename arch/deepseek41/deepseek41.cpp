@@ -2214,13 +2214,23 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             /* One index_score a run of rows (index_runs()): run p scores step rows [p R, p R + R)
              * into the score plane's first R rows. */
             const char* ikf = kv_fmt_name(kv_fmt(m.idx_kvf, c.idim, r));
+            const bool uses = c.cand >= 0 && c.cand < l;
+            if (uses && (!m.keep || c.ratio[(size_t)c.cand] != r)) {
+                fprintf(stderr, "radiance: deepseek41: layer %d reads the candidate layer's blocks at "
+                                "another ratio (%lld) or there are none\n", l, (long long)r);
+                return RAD_E_UNSUPPORTED;
+            }
+            const bool gather = uses && m.keep && c.cand_block == 8 && c.cand_blocks <= 2048;
             for (int64_t p = 0; p < m.iparts; ++p) {
                 std::vector<RadParam> ps = { RAD_RANGE("M", 1, IR), RAD_INT("heads", c.ih), RAD_INT("dim", c.idim),
                                              RAD_INT("ratio", r), RAD_INT("width", width),
                                              RAD_F64("wscale", 1.0 / std::sqrt((double)c.idim * (double)c.ih)),
                                              RAD_STR("dtype", "bf16"), RAD_INT("row_part", p) };
                 if (ikf) ps.push_back(RAD_STR("key_format", ikf));
-                const rad_op h = op(b, "index_score", ps, {}, { m.iq, m.iw }, { m.score });
+                if (gather) ps.push_back(RAD_INT("block", c.cand_block));
+                const rad_op h = gather
+                    ? op(b, "index_score", ps, {}, { m.iq, m.iw, m.keep }, { m.score })
+                    : op(b, "index_score", ps, {}, { m.iq, m.iw }, { m.score });
                 if (!h) return RAD_E_INVAL;
                 L.i_runs.push_back(h);
             }
@@ -2233,12 +2243,6 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                                 RAD_INT("ratio", r) },
                               {}, { m.score }, { m.keep });
                 if (!L.i_cand) return RAD_E_INVAL;
-            }
-            const bool uses = c.cand >= 0 && c.cand < l;
-            if (uses && (!m.keep || c.ratio[(size_t)c.cand] != r)) {
-                fprintf(stderr, "radiance: deepseek41: layer %d reads the candidate layer's blocks at "
-                                "another ratio (%lld) or there are none\n", l, (long long)r);
-                return RAD_E_UNSUPPORTED;
             }
             std::vector<RadParam> tp = { RAD_RANGE("M", 1, IR), RAD_INT("width", width),
                                          RAD_INT("topk", c.itopk), RAD_INT("ratio", r) };
@@ -3986,6 +3990,7 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
                         g.max_ctx / r + 1, ((int64_t)batch->max_ctx_len + batch->max_q_len) / r + 1);
                     const int64_t kw = keep_words(live, c.cand_block);
                     const bool uses = c.cand >= 0 && c.cand < l;
+                    const bool cand_gather = uses && m.keep && c.cand_block == 8 && c.cand_blocks <= 2048;
                     /* Run by run (index_runs()): score R rows into the plane, then select from them
                      * before the next run overwrites it. Rows are independent, so each row's score,
                      * candidates and selection are the whole step's. */
@@ -3996,7 +4001,8 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
                         RAD_ISSUE_N(x, L.i_runs[(size_t)p], R, brows(m.iq, T), brows(m.iw, T),
                                     kv_cache(m.index[r], src),
                                     praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch), pos, cu,
-                                    bcol(m.score, 0, live, R));
+                                    bcol(m.score, 0, live, R),
+                                    cand_gather ? bcol_at(m.keep, Rb, m.kwords, 0, kw, T) : RAD_NONE);
                         if (L.i_cand)
                             RAD_ISSUE_N(x, L.i_cand, rows, bcol(m.score, 0, live, rows), prow,
                                         bcol_at(m.keep, Rb + r0, m.kwords, 0, kw, rows));
@@ -4540,6 +4546,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
                     g.max_ctx / r + 1, ((int64_t)batch->max_ctx_len + batch->max_q_len) / r + 1);
                 const int64_t kw = keep_words(live, c.cand_block);
                 const bool uses = c.cand >= 0 && c.cand < l;
+                const bool cand_gather = uses && m.keep && c.cand_block == 8 && c.cand_blocks <= 2048;
                 /* Run by run (index_runs()): score R rows into the plane, then select from them
                  * before the next run overwrites it. Rows are independent, so each row's score,
                  * candidates and selection are the whole step's. */
@@ -4550,7 +4557,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
                     RAD_ISSUE_N(x, L.i_runs[(size_t)p], R, brows(m.iq, T), brows(m.iw, T),
                                 kv_cache(m.index[r], src),
                                 praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch), pos, cu,
-                                bcol(m.score, 0, live, R));
+                                bcol(m.score, 0, live, R),
+                                cand_gather ? bcol_at(m.keep, 0, m.kwords, 0, kw, T) : RAD_NONE);
                     if (L.i_cand)
                         RAD_ISSUE_N(x, L.i_cand, rows, bcol(m.score, 0, live, rows), prow,
                                     bcol_at(m.keep, r0, m.kwords, 0, kw, rows));

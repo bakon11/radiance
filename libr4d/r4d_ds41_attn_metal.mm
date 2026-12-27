@@ -30,6 +30,8 @@ struct ScoreA {
     int32_t nbt, S, M, Mv, C, H, ratio, slot, kf8;
     float wscale;
     int32_t parts;
+    int32_t block, bshift, has_keep, pad;
+    int64_t kr, kcs;
 };
 struct CandA {
     int64_t sr, scs, ps, kr, kcs;
@@ -368,6 +370,17 @@ static bool index_score_q4_on() {
     return on;
 }
 
+/* Slice 145: candidate-block gather on the candidate-consuming indexer layers (block 8, H 32,
+ * kf8, live width >= 32768): only kept blocks are dotted, bit-exact at every kept position.
+ * RADIANCE_INDEX_KEEP=0 disables it (A/B arm and rollback): the full scan runs with block 0. */
+static bool index_keep_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_INDEX_KEEP");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    return on;
+}
+
 int index_score_m(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 7 || !a->t) return RAD_E_INVAL;
     const RadTensor *q = r4d_opt(a, 0), *w = r4d_opt(a, 1), *kc = r4d_opt(a, 2),
@@ -377,6 +390,8 @@ int index_score_m(const RadArgs* a, RadStream s) {
     const long long H = r4d_geti_or(a, "heads", 0), Dm = r4d_geti_or(a, "dim", 0);
     const long long ratio = r4d_geti_or(a, "ratio", 0);
     const long long part = r4d_geti_or(a, "row_part", -1);
+    const long long block = r4d_geti_or(a, "block", 0);
+    const RadTensor* keep = (a->n_t > 7 && a->t && a->t[7].data) ? &a->t[7] : nullptr;
     const float wscale = (float)r4d_getf(a, "wscale", 0.0);
     const int kf = rad_kvf_parse(r4d_gets(a, "key_format"));
     if (kf != RAD_KVF_BF16 && kf != RAD_KVF_E4M3_UE8M0_32) return RAD_E_UNSUPPORTED;
@@ -394,6 +409,13 @@ int index_score_m(const RadArgs* a, RadStream s) {
         kc->dtype != (kf8 ? RAD_F8E4M3 : RAD_BF16) || bt->dtype != RAD_I32 ||
         pos->dtype != RAD_I32 || cu->dtype != RAD_I32)
         return RAD_E_DTYPE;
+    if (block > 0) {
+        const long long words = ((sc->shape[1] + block - 1) / block + 31) / 32;
+        if (block != 8 || !keep || keep->dtype != RAD_I32 || keep->rank != 2 ||
+            keep->shape[0] != q->shape[0] || keep->shape[1] != words ||
+            keep->stride[1] != 1 || keep->stride[0] < words)
+            return RAD_E_SHAPE;
+    }
     if (Dm != 128 || ratio > 16 || (kf8 && !r4d_contig(kc))) return RAD_E_UNSUPPORTED;
     const long long ps = lin_stride_sparse(pos), cs = lin_stride_sparse(cu);
     if (ps < 0 || cs < 0 || q->stride[1] != 1 || (q->stride[0] & 1) ||
@@ -418,6 +440,13 @@ int index_score_m(const RadArgs* a, RadStream s) {
         !mslice_t(cu, &bufs[5], &offs[5], "index_score cu") ||
         !mslice_t(sc, &bufs[6], &offs[6], "index_score sc"))
         return RAD_E_STRIDE;
+    if (keep) {
+        if (!mslice_adj(keep, r0 * keep->stride[0], &bufs[7], &offs[7], "index_score keep"))
+            return RAD_E_STRIDE;
+    } else {
+        bufs[7] = bufs[6];
+        offs[7] = offs[6];   /* unused slot: block 0 never reads it */
+    }
     ScoreA args{};
     args.qr = q->stride[0]; args.wr = w->stride[0]; args.wc = w->stride[1];
     args.btr = bt->stride[0]; args.btc = bt->stride[1];
@@ -427,6 +456,13 @@ int index_score_m(const RadArgs* a, RadStream s) {
     args.M = (int32_t)sc->shape[0]; args.Mv = (int32_t)Mv; args.C = (int32_t)sc->shape[1];
     args.H = (int32_t)H; args.ratio = (int32_t)ratio; args.slot = (int32_t)(kslots / ratio);
     args.kf8 = kf8 ? 1 : 0; args.wscale = wscale;
+    /* Gather runs only on the long-reach, H=32 kf8, block-8 band; every other call keeps block 0
+     * (full scan, block-0 path untouched). The launcher validates keep already. */
+    const bool gather = block == 8 && keep && kf8 && H == 32 && sc->shape[1] >= 32768 &&
+                        index_score_q4_on() && index_keep_on();
+    args.block = gather ? (int32_t)block : 0;
+    args.bshift = 3; args.has_keep = gather ? 1 : 0; args.pad = 0;
+    args.kr = keep ? keep->stride[0] : 0; args.kcs = keep ? keep->stride[1] : 1;
     /* Split each row's reach over extra threadgroups (grid.y): few rows (decode) and the prefill
      * runs' 256-row plane alike, so the reach is shared while the grid has headroom. Every column
      * is written by one part, so the score is the single-group kernel's bit for bit. 128 parts
@@ -448,7 +484,7 @@ int index_score_m(const RadArgs* a, RadStream s) {
     if (parts > cols) parts = cols;
     if (parts < 1) parts = 1;
     args.parts = parts;
-    return mrun(index_score_q4_on() ? P_SCORE_Q4 : P_SCORE, "index_score", s, bufs, offs, 7, &args,
+    return mrun(index_score_q4_on() ? P_SCORE_Q4 : P_SCORE, "index_score", s, bufs, offs, 8, &args,
                 sizeof args, true, M, (uint32_t)parts, 256);
 }
 

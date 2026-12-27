@@ -2504,7 +2504,7 @@ void usage() {
         "      --report FILE  write the markdown report: a summary of every loaded library, the\n"
         "                     op-by-library completeness matrix, every case and its error, the\n"
         "                     speed table, and every skip named\n"
-        "      --kv-cache-dtype T  bf16 | i8, the cache width declare is run at, as it is on the\n"
+        "      --kv-cache-dtype T  bf16 | i8 | fp8, the cache width declare is run at, as it is on the\n"
         "                     engine: an architecture whose attention kernels serve "
         "only one width\n"
         "                     declares no attention at the other. Default bf16\n"
@@ -2642,8 +2642,9 @@ int main(int argc, char** argv) {
         else if (a == "--kv-cache-dtype") {
             const std::string v = next("--kv-cache-dtype");
             if (v == "i8")        kv_dtype = RAD_I8;
+            else if (v == "fp8")  kv_dtype = RAD_F8E4M3;
             else if (v != "bf16") { std::fprintf(stderr, "rad-kbench: --kv-cache-dtype takes bf16 "
-                                                         "or i8, not '%s'\n", v.c_str());
+                                                         "or i8 or fp8, not '%s'\n", v.c_str());
                                     return 2; }
         }
         else if (a == "-v" || a == "--verbose") { verbose = true; log_set_level(Log::Debug); }

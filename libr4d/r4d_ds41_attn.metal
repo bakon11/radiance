@@ -192,11 +192,15 @@ struct DsScoreA {
     int nbt, S, M, Mv, C, H, ratio, slot, kf8;
     float wscale;
     int parts;
+    /* Slice 145: candidate-block gather. block 0 = full scan; block 8 = score only kept blocks. */
+    int block, bshift, has_keep, pad;
+    long kr, kcs;
 };
 [[kernel]] void ds_index_score(device const ushort* q [[buffer(0)]], device const ushort* w [[buffer(1)]],
                                device const ushort* kc [[buffer(2)]], device const int* bt [[buffer(3)]],
                                device const int* pos [[buffer(4)]], device const int* cu [[buffer(5)]],
-                               device float* sc [[buffer(6)]], constant DsScoreA* a [[buffer(7)]],
+                               device float* sc [[buffer(6)]], device const int* keep [[buffer(7)]],
+                               constant DsScoreA* a [[buffer(8)]],
                                uint2 row [[threadgroup_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]]) {
     const long m = (long)row.x;
@@ -342,7 +346,8 @@ struct DsScoreA {
 [[kernel]] void ds_index_score_q4(device const ushort* q [[buffer(0)]], device const ushort* w [[buffer(1)]],
                                device const ushort* kc [[buffer(2)]], device const int* bt [[buffer(3)]],
                                device const int* pos [[buffer(4)]], device const int* cu [[buffer(5)]],
-                               device float* sc [[buffer(6)]], constant DsScoreA* a [[buffer(7)]],
+                               device float* sc [[buffer(6)]], device const int* keep [[buffer(7)]],
+                               constant DsScoreA* a [[buffer(8)]],
                                uint2 row [[threadgroup_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]]) {
     const long m = (long)row.x;
@@ -372,6 +377,85 @@ struct DsScoreA {
                 wh[tid] = ds_round_bf16(ds_bf(wrow[(long)tid * a->wc]) * a->wscale);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (a->block == 8) {
+                /* Slice 145: candidate-block gather on the candidate-block layers. Split the row's
+                 * blocks over grid.y parts; each part lists its kept blocks (<= topk_blocks <= 2048,
+                 * bits set by index_candidates), writes -inf for its unkept blocks and dots only
+                 * the kept ones with the same per-d fma order: bit-exact at every kept position. */
+                const long nb = (limit + 7) / 8;
+                const long b0 = (nb * (long)row.y) / parts;
+                const long b1 = (nb * ((long)row.y + 1)) / parts;
+                threadgroup ushort blist[2048];
+                threadgroup atomic_uint cnt;
+                if (tid == 0) atomic_store_explicit(&cnt, 0u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const device int* krow = keep + m * a->kr;
+                for (long b = b0 + (long)tid; b < b1; b += 256) {
+                    const u32 bit = ((u32)krow[(b >> 5) * a->kcs] >> (b & 31)) & 1u;
+                    if (bit) {
+                        const u32 pos = atomic_fetch_add_explicit(&cnt, 1u, memory_order_relaxed);
+                        if (pos < 2048u) blist[pos] = (ushort)b;
+                    } else {
+                        for (int u = 0; u < 8; ++u) {
+                            const long j = b * 8 + u;
+                            if (j < limit) srow[j * a->scs] = -INFINITY;
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const u32 ns = atomic_load_explicit(&cnt, memory_order_relaxed);
+                for (u32 q = tid >> 3; q < ns; q += 32u) {
+                    const long j = (long)blist[q] * 8 + (long)(tid & 7);
+                    if (j >= limit) continue;
+                    const long col = (j * a->ratio) / a->cbs;
+                    device const ushort* kp = nullptr;
+                    if (col < a->nbt) {
+                        const long blk = bt[(long)s * a->btr + col * a->btc];
+                        if (blk >= 0 && blk < a->nblk) {
+                            const long off = (blk * a->cbs + (j * a->ratio) % a->cbs) * (long)a->slot;
+                            kp = (const device ushort*)((const device uchar*)kc + off);
+                        }
+                    }
+                    if (!kp) { srow[j * a->scs] = -INFINITY; continue; }
+                    const device uchar* b = (const device uchar*)kp;
+                    const u32 s4 = ((const device u32*)(b + 128))[0];
+                    float d[32];
+#pragma unroll
+                    for (int e = 0; e < 32; ++e) d[e] = 0.0f;
+                    for (int i0 = 0; i0 < 64; i0 += 4) {
+                        const uint2 kw = ((const device uint2*)(b + 2 * i0))[0];
+                        const float scv = ds_ue8m0(s4 >> (8 * (i0 >> 4)));
+                        const float k0a = e4[kw.x & 255u] * scv;
+                        const float k1a = e4[(kw.x >> 8) & 255u] * scv;
+                        const float k0b = e4[(kw.x >> 16) & 255u] * scv;
+                        const float k1b = e4[(kw.x >> 24) & 255u] * scv;
+                        const float k0c = e4[kw.y & 255u] * scv;
+                        const float k1c = e4[(kw.y >> 8) & 255u] * scv;
+                        const float k0d = e4[(kw.y >> 16) & 255u] * scv;
+                        const float k1d = e4[(kw.y >> 24) & 255u] * scv;
+#pragma unroll
+                        for (int e = 0; e < 32; ++e) {
+                            const uint4 qv = q4[e * 16 + (i0 >> 2)];
+                            d[e] = fma(ds_bf_lo(qv.x), k0a, d[e]);
+                            d[e] = fma(ds_bf_hi(qv.x), k1a, d[e]);
+                            d[e] = fma(ds_bf_lo(qv.y), k0b, d[e]);
+                            d[e] = fma(ds_bf_hi(qv.y), k1b, d[e]);
+                            d[e] = fma(ds_bf_lo(qv.z), k0c, d[e]);
+                            d[e] = fma(ds_bf_hi(qv.z), k1c, d[e]);
+                            d[e] = fma(ds_bf_lo(qv.w), k0d, d[e]);
+                            d[e] = fma(ds_bf_hi(qv.w), k1d, d[e]);
+                        }
+                    }
+                    float acc = 0.0f;
+#pragma unroll
+                    for (int e = 0; e < 32; ++e) {
+                        const float dot = ds_round_bf16(d[e]);
+                        const float c = ds_round_bf16((dot < 0.0f ? 0.0f : dot) * wh[e]);
+                        acc = acc + c;
+                    }
+                    srow[j * a->scs] = ds_round_bf16(acc);
+                }
+            } else {
             for (long j = jbeg + (long)tid; j < jend; j += 256) {
                 const long col = (j * a->ratio) / a->cbs;
                 device const ushort* kp = nullptr;
@@ -423,6 +507,7 @@ struct DsScoreA {
                     acc = acc + c;
                 }
                 srow[j * a->scs] = ds_round_bf16(acc);
+            }
             }
         } else {
             for (long j = jbeg + (long)tid; j < jend; j += 256) {
