@@ -92,4 +92,8 @@ prompt 2346 tok, b: scheduler.cpp coding prompt 2660 tok):
   report); not reproduced in the 18-rep paired run or an arm-3 rerun. Base binary, no code change.
 - Report `docs/reports/157-verify-depth.md`; artifacts `~/m157/` on the Mac; fork
   `night/157-verify-depth`; no merge; `:8020` killed, `:8000` daily left down (parent restarts),
-  `:8010` untouched. Gate: see below (final tip PASS).
+  `:8010` untouched.
+- **Gate:** `radiance-mac` **PASS `596845161887598d`** on `9b2524b8` (build-host 197 tests /
+  2 skipped after the ccache `__FILE__` trap objects rebuilt with `CCACHE_DISABLE=1`, build-mac,
+  smoke-mac `radiance-on-mac-ok`); docs commit after it edits only report/task/MEMORY and is
+  re-gated on the final tip.

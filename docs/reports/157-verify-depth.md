@@ -99,9 +99,12 @@ in the base `77d81cd5` binary, and this slice changes no code. Flagged as a risk
 
 ## Gate
 
-`radiance-mac` — see Result in `tasks/157-verify-depth.md` (gate digest and tip filled on the
-final commit). No kernel change; yaml untouched (NO-CHANGE); no merge; `:8020` killed, `:8000`
-daily left down (parent restarts), `:8010` untouched.
+`radiance-mac` **PASS digest `596845161887598d`** on `9b2524b8` (build-host 197 tests / 2 skipped,
+22.5 s after rebuilding the ccache `__FILE__` trap objects `text_test`/`quant_test`/`recipe_test`
+with `CCACHE_DISABLE=1`; build-mac 5.1 s; smoke-mac `radiance-on-mac-ok`). The commit after the
+gate edits only this report, the task Result and the MEMORY line (re-gated on the final tip).
+No kernel change; yaml untouched (NO-CHANGE); no merge; `:8020` killed, `:8000` daily left down
+(parent restarts), `:8010` untouched.
 
 ## Artifacts (Mac `~/m157/`)
 
