@@ -1,6 +1,6 @@
 # 151 — decode: sparse-attention simdgroup + glue wave fusion
 
-**Status:** open · **Size:** M–L · **Base:** `mac/metal` @ `21e556af` (+ rebase before Mac turn) · **Branch:** `night/151-decode-attn-glue`
+**Status:** done — bar missed: row bench decode attn −3.4 % (M=4 0.0617→0.0596 ms, M=1 0.0542→0.0525), bit-exact; step Δ ~0.1 %, ≥8 % target not met · **Size:** M–L · **Base:** `mac/metal` @ `21e556af` (+ rebase before Mac turn) · **Branch:** `night/151-decode-attn-glue`
 
 ## What
 
@@ -71,3 +71,19 @@ glue chain that the profile shows is a top-5 family (e.g. swiglu + act quant + n
   starts after 04:00, do the smallest complete lever; if the flag hasn't arrived by 04:30, note
   blocked, touch your flag, report.**
 - Do NOT cite TensorFold. Commit early.
+
+## Result
+
+**Bar missed (step).** Rebased clean onto `mac/metal` @ `3de70453` (no conflict; tip `2ed6e046` + docs).
+Profile at tip: `attn_sparse_sink_fold` 2.0–2.75 ms/step / 43 calls; classic glue families ~0 delta
+(already folded by 138/141/149), so lever = decode attn SGMM f32x2 split-part I/O
+(`libr4d/r4d_ds41_attn.metal`, `libr4d/r4d_ds41_attn_metal.mm`), rollback `RADIANCE_ATTN_DEC_VEC=0`
+default on. Row bench (committed `.metal`, `bench151.mm`, same-process old/new, M5U):
+M=4 s16 of=1 0.0617→0.0596 ms (**0.966×**), M=1 s16 of=1 0.0542→0.0525 (**0.969×**), bitdiff
+0 / M·H·D elements (vec=1 vs base and vec=0 vs base). Quiet `:8020` spec-ON doc A/B (daily `:8000`
+down while `:8020` up): VEC0 predicted_ms 158.79 attn first table 2.282 ms; VEC1 159.78 / 2.047 ms
+(profile-perturbed; spec-ON content boot-dependent). 22k spec-OFF md5 not run (deadline); kbench
+rec140 12/12 5.307e-05, rec121 8/8 5.307e-05 + rec78/93b/97/113/116/122/138/141/145 pass. Full
+detail `docs/reports/151-decode-attn-glue.md`. `:8000` daily restored once + smoke `back online.`;
+`:8020` dead; lease `mac_free_151` touched; gate PASS on pushed fork `night/151-decode-attn-glue`;
+no merge.
