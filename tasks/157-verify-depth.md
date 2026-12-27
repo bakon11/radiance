@@ -65,3 +65,31 @@ cheap?** If yes, the daily config changes to the winning depth; if no, record NO
 - `fork` is GitHub (main repo); `~/.config/codeberg/git-askpass.sh` answers github.com too.
   Commit early; push `fork` with `GIT_ASKPASS=$HOME/.config/codeberg/git-askpass.sh
   GIT_TERMINAL_PROMPT=0`, verify `ls-remote fork refs/heads/night/157-verify-depth` == `rev-parse HEAD`.
+
+## Result
+
+**Verdict: NO-CHANGE** — `deploy/mac/mac-daily.yaml` stays `draft-depth-lawless: 3` (M=4 verify rows);
+yaml untouched. On the merged `77d81cd5` build (156 h16 tile), `:8020`, same window, fresh prefix
+cache per rep (`cache_n = 0` on all 18 reps), 3 greedy 120-token reps per arm × 2 probes (a: doc
+prompt 2346 tok, b: scheduler.cpp coding prompt 2660 tok):
+
+| probe | arm (lawless, M) | tok/s median | paired tok/s median Δ | step ms | tok/step | prompt_ms |
+|---|---|---:|---:|---:|---:|---:|
+| a | base (3, M=4) | 52.25 | — | 51.0 | 2.67 | 1294.5 |
+| a | law4 (4, M=5) | 52.57 | **−0.02 %** (−2.68/+0.84/−0.02) | 55.7 | 2.93 | 1330.2 |
+| a | law5 (5, M=6) | 47.50 | **−9.01 %** | 60.2 | 2.86 | 1337.7 |
+| b | base (3, M=4) | 43.95 | — | 50.6 | 2.22 | 1444.0 |
+| b | law4 (4, M=5) | 41.27 | **−6.25 %** (−11.97/−6.25/−4.33) | 56.1 | 2.31 | 1443.9 |
+| b | law5 (5, M=6) | 38.22 | **−11.41 %** | 60.6 | 2.31 | 1467.4 |
+
+- **Bar (≥ 3 % paired decode tok/s better) MISSED** by every arm on both probes (law4 block-median
+  +0.60 % on a, −6.09 % on b; law5 −9.10 % / −13.03 %). Arm 6 not run (5 not winning). Step time
+  rises +9.8–10.9 % at M=5 and +17.9–19.9 % at M=6 while tok/step gains only +3.9–9.8 % (M=5) /
+  +5.8–7.1 % (M=6); prompt_ms flat (paired medians −0.18…+3.35 %); greedy outputs all coherent
+  English (samples in the report).
+- **One pre-existing crash observed:** an exploratory arm-3 boot segfaulted in `rad::adv_row` via
+  `issue_ahead` (`radiance-2026-12-27-164144.ips`, same `adv_row` frame as the earlier 08:37
+  report); not reproduced in the 18-rep paired run or an arm-3 rerun. Base binary, no code change.
+- Report `docs/reports/157-verify-depth.md`; artifacts `~/m157/` on the Mac; fork
+  `night/157-verify-depth`; no merge; `:8020` killed, `:8000` daily left down (parent restarts),
+  `:8010` untouched. Gate: see below (final tip PASS).
