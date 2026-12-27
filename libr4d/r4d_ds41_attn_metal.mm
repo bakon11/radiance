@@ -970,6 +970,31 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
     if (small && q->shape[0] < 64 && (H % 8) == 0 && (!lf8 || (args.cslot & 15) == 0)) {
         /* Slice 156: the row-shared decode kernel (S == 1 single-sequence band, M 2..6). */
         if (attn_dec_row_on() && g_pipe_dec_rows && q->shape[0] >= 2 && q->shape[0] <= 6 && S == 1) {
+            /* Attribution probe (RADIANCE_ATTN_DEC_ROW_DBG=1): how often the verify rows' selection
+             * lists agree, which decides whether the selected sweep takes the shared-key path. */
+            static const bool row_dbg = [] {
+                const char* e = std::getenv("RADIANCE_ATTN_DEC_ROW_DBG");
+                return e && *e && e[0] != '0';
+            }();
+            if (row_dbg && comp && sel) {
+                static long dbg_calls = 0;
+                if (dbg_calls < 64) {
+                    const int topk = args.nk - args.win;
+                    const int* sp = (const int*)sel->data;
+                    int eq = 0;
+                    if (rad_stream_sync(s) == RAD_OK && sp && topk > 0) {
+                        for (long long r = 1; r < q->shape[0]; ++r) {
+                            bool same = true;
+                            for (long long k = 0; k < topk && same; ++k)
+                                same = sp[k * args.selc] == sp[r * args.selr + k * args.selc];
+                            eq += same ? 1 : 0;
+                        }
+                    }
+                    std::fprintf(stderr, "[libr4d metal] dec rows sel: M=%lld rows-equal=%d of %lld\n",
+                                 (long long)q->shape[0], eq, (long long)q->shape[0] - 1);
+                }
+                ++dbg_calls;
+            }
             const uint64_t groups = (uint64_t)((q->shape[0] + 3) / 4) * (uint64_t)(H / 8);
             if (groups > UINT32_MAX || H > INT32_MAX / 4) return RAD_E_SHAPE;
             int splits = attn_dec_row_splits(H);
