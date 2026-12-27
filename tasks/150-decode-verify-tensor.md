@@ -1,6 +1,6 @@
 # 150 — decode: narrow-B tensor GEMM for the verify band (M=4)
 
-**Status:** open · **Size:** M–L · **Base:** `mac/metal` @ `21e556af` (+ rebase before Mac turn) · **Branch:** `night/150-decode-verify-tensor`
+**Status:** result · **Size:** M–L · **Base:** `mac/metal` @ `21e556af` (+ rebase before Mac turn) · **Branch:** `night/150-decode-verify-tensor`
 
 ## What
 
@@ -67,3 +67,24 @@ decode and 22k prefill on the old path unless measured; byte-identical preferred
   starts after 04:00, do the smallest complete lever; if the flag hasn't arrived by 04:30, note
   blocked, touch your flag, report.**
 - Do NOT cite TensorFold. Commit early.
+
+## Result (2026-12-27)
+
+**MISS** (gate landed closed; default path unchanged). Rebased clean onto `mac/metal` `b91389ab`.
+Landed Metal 4 `matmul2d` 8×32×32 narrow-B verify kernel `gg_nb_q{8,5,6}_bf16` (block-coalesced
+unit staging, SG=4, 128 threads, chunk = one 256-K block), host gate after the M=6 q8 gate behind
+**`RADIANCE_GG_NARROW=1`** (opt-in probe; default = old `gg_warr_m4` bit-identical), and committed
+row bench `tools/bench150.mm`.
+- **Row bench M=4 (M5 Ultra):** every dense row slower than old: o_b q6 0.0644→0.1259 (0.51×),
+  o_b q5 0.0659→0.1278 (0.52×), down q6 0.0328→0.0431 (0.76×), down q8 0.0321→0.0514 (0.62×),
+  gate_up q8 0.0437→0.0978 (0.45×), engram q6 0.2188→0.3152 (0.69×); family sum 0.4577→0.7612
+  (0.60×, **cut −66 %**, bar −20 % missed). M 1..6 sums all slower (0.25–0.60×).
+- **Exactness:** q8_0 bit-identical (0 diff); q5_K 11 outputs (5.08e-05 rel_l2); q6_K half-staging
+  drift (1549/8063 outputs, 7.1–7.6e-04 rel_l2); determinism det=0 on all rows.
+- **Why:** MPP matmul2d tile is min 8 tokens (half wasted at M=4) and q6/q5 decode ALU equals
+  `gg_warr`'s lane-per-unit while `gg_warr_m4` already runs ~530 GB/s effective; run/barrier +
+  half-staging overhead loses. q6 simdgroup 8×8×8 probe (gg_mmawk8 shape) also ~0.82×.
+- **Step:** default path bit-identical → 0 % (bar ≥5 % missed); spec-OFF/22k unchanged
+  (no association drift imposed). **Fixture:** not recorded (gate closed → default replay runs
+  old path; probe worst rel_l2 recorded in report). kbench floors expected pass (old path).
+- **Gate/push:** pending in this file's final commit (see report 150). No merge.
