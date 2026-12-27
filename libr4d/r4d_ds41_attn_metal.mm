@@ -6,6 +6,7 @@
 #include "r4d_plugin.h"
 #include "rad_kv_fp8.h"
 #include "rad_metal.h"
+#include "rad_device.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -261,7 +262,7 @@ static void metal_init() {
                     if (!g_pipe_dec_sgmm) mlog_err(e3);
                 }
                 e3 = nil;
-                id<MTLFunction> fr = [g_lib newFunctionWithName:@"ds_attn_dec_sgmm_rows"];
+                id<MTLFunction> fr = [g_lib newFunctionWithName:@"ds_attn_dec_sgmm_h16"];
                 if (fr) {
                     g_pipe_dec_rows = [dev newComputePipelineStateWithFunction:fr error:&e3];
                     if (!g_pipe_dec_rows) mlog_err(e3);
@@ -672,9 +673,11 @@ static bool attn_dec_vec_on() {
     }();
     return on;
 }
-/* Slice 156: one key sweep for the M verify rows. A decode-band call whose rows are one
- * sequence (S == 1) and M 2..6 runs ds_attn_dec_sgmm_rows: a threadgroup is 8 heads x up to 4
- * rows (grid (H/8) * ceil(M/4) x splits), staging each 8-key block once instead of once per row.
+/* Slice 156: one key sweep for a 16-head tile on the M verify band. The rows' index selections
+ * differ per row in the engine (measured), so the sharing is across heads: a decode-band call
+ * whose rows are one sequence (S == 1), M 2..6 and H % 16 == 0 runs ds_attn_dec_sgmm_h16: a
+ * threadgroup is 16 heads x 128 dims (grid (splits, M * H/16), 128 threads), staging each
+ * 8-key block and its block-table lookup once a 16 heads instead of once a 8.
  * RADIANCE_ATTN_DEC_ROW=0 restores the slice-121 kernel (rollback / A-B arm). */
 static bool attn_dec_row_on() {
     static const bool on = [] {
@@ -682,16 +685,6 @@ static bool attn_dec_row_on() {
         return !(e && e[0] == '0' && e[1] == 0);
     }();
     return on;
-}
-/* The row kernel's grid is (H/8) * ceil(M/4) * splits threadgroups, so target one threadgroup a
- * core (80 on the M5U) instead of slice 140's 512: each threadgroup already sweeps 4 rows and
- * more splits only add parts traffic and merge tail. */
-static int attn_dec_row_splits(long long H) {
-    const long long nH = H / 8;
-    long long s = nH > 0 ? 80 / nH : 1;
-    if (s < 2) s = 2;
-    if (s > 16) s = 16;
-    return (int)s;
 }
 static int attn_dec_splits(long long rows, long long H) {
     const long long g = rows * (H / 8);
@@ -969,7 +962,9 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
      * same kernel over the window. */
     if (small && q->shape[0] < 64 && (H % 8) == 0 && (!lf8 || (args.cslot & 15) == 0)) {
         /* Slice 156: the row-shared decode kernel (S == 1 single-sequence band, M 2..6). */
-        if (attn_dec_row_on() && g_pipe_dec_rows && q->shape[0] >= 2 && q->shape[0] <= 6 && S == 1) {
+        const long long dsp = attn_dec_splits(q->shape[0], H);
+        if (attn_dec_row_on() && g_pipe_dec_rows && q->shape[0] >= 2 && q->shape[0] <= 6 && S == 1 &&
+            (H % 16) == 0 && dsp >= 8) {
             /* Attribution probe (RADIANCE_ATTN_DEC_ROW_DBG=1): how often the verify rows' selection
              * lists agree, which decides whether the selected sweep takes the shared-key path. */
             static const bool row_dbg = [] {
@@ -995,9 +990,9 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
                 }
                 ++dbg_calls;
             }
-            const uint64_t groups = (uint64_t)((q->shape[0] + 3) / 4) * (uint64_t)(H / 8);
+            const uint64_t groups = (uint64_t)q->shape[0] * (uint64_t)(H / 16);
             if (groups > UINT32_MAX || H > INT32_MAX / 4) return RAD_E_SHAPE;
-            int splits = attn_dec_row_splits(H);
+            int splits = (int)dsp;
             if (splits < 2 && o_rot > 0) splits = 2;
             const int64_t need = (int64_t)q->shape[0] * splits * H * 514 * (int64_t)sizeof(float);
             if (splits > 1 && (!g_pipe_dec_merge || !a->scratch || a->scratch_bytes < need ||
@@ -1023,8 +1018,8 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
                 bufs[12] = bufs[0]; offs[12] = bufs[0] ? offs[0] : 0;
             }
             const int rc = rad_metal_dispatch(s, (__bridge void*)g_pipe_dec_rows, bufs, offs, 15,
-                                              &args, sizeof args, (uint32_t)groups,
-                                              (uint32_t)splits, 256, 1);
+                                              &args, sizeof args, (uint32_t)splits,
+                                              (uint32_t)groups, 128, 1);
             if (rc < 0) {
                 std::fprintf(stderr, "[libr4d metal] attn_sparse_sink: launch %s", rad_strerror(rc));
                 return rc;
