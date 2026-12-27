@@ -104,4 +104,11 @@ decode steps are not blocked behind 100k prefills.**
   N=4 aggregate med 32.1 → **39.1** (+21.8 %). (RC1's 12.9/39.8 were temp-0.7 noisy.)
 - **Misses:** aggregate ≥45 (39.1), per-req ≥30 (10.75); 8-stream TTFT ≤3 s not re-measured; kbench
   floors not run; outputs not shown bit-identical (gg_warr tree vs gg_dense scalar at M>6).
-- **Gate/push:** see final gate line below / report `docs/reports/153-concurrency.md`.
+- **kbench:** rec78 40/40, rec93b 16/16, rec97 4/4, rec113 8/8, rec116 8/8, rec121 8/8,
+  rec122 64/64, rec138_fuse 14/14, rec138_pcn_hc3 4/4, rec140 12/12, rec141 14/14,
+  rec145_index_gather 80/80; `data/kernels.rkb` 821/824 (same 3 pre-existing); rows_ggml /
+  rec91c / m3 / rec74 fixtures not in this tree.
+- **Gate/push:** gate **`0bd00228dcc29793` PASS** on `f6873a46` (build-host, build-mac 5.05 s,
+  smoke-mac ok); fork `night/153-concurrency` `ls-remote` == `rev-parse` = `f6873a46`; report
+  `docs/reports/153-concurrency.md`; `:8020` killed, `:8000` daily restored + smoke `back online.`;
+  lease `mac_free_153` touched; **no merge**.

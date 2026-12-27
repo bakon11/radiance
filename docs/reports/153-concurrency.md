@@ -76,7 +76,12 @@ traffic ~6× but adds 3 launches per call (476 → ~1904 launches) → ~22–27 
 - N=1 not worse >2 %: **pass** within noise (42.7 vs 43.55; M ≤ 6 path unchanged).
 - Per-sequence outputs exact vs base N=2/4: **not verified bit-identical** (`gg_warr` tree vs
   `gg_dense` scalar association; greedy text compared informally only).
-- kbench floors: **not run this window**.
+- kbench (built .so on the Mac, `rad-kbench --all-rows`): rec78 40/40, rec93b_prefill 16/16
+  (1.886e-2), rec97_nax_i8 4/4, rec113_dec256 8/8, rec116_slots 8/8, rec121_attn_dec 8/8,
+  rec122_glue 64/64, rec138_fuse 14/14, rec138_pcn_hc3 4/4, rec140_attn_dec 12/12 (2 vacuous),
+  rec141_fuse 14/14, rec145_index_gather 80/80 exact; `data/kernels.rkb` 824 checked 821 passed
+  (the same 3 pre-existing: rope_table_f32, sample_penalties ×2); rows_ggml / rec91c_attn / m3 /
+  rec74 fixtures not in this tree (as 149).
 
 ## Next levers (not taken; time)
 
@@ -87,3 +92,12 @@ traffic ~6× but adds 3 launches per call (476 → ~1904 launches) → ~22–27 
 3. 8-stream TTFT: admit 8 (max-num-seqs) / chunked-prefill fairness.
 
 Files: `libr4d/r4d_ds41_ggml_metal.mm` (only code file changed).
+
+
+## Gate + push
+
+Gate **`0bd00228dcc29793` PASS** on `f6873a46` (`radiance-mac` 677.7 s: build-host 202 tests,
+build-mac 5.05 s, smoke-mac `radiance-on-mac-ok`; evidence `2026-12-27T11-02-58-571Z-radiance-mac-0bd00228dcc29793.json`).
+Fork `night/153-concurrency` pushed so `ls-remote` == `rev-parse` = `f6873a46` (the old stale ref
+`4af0ce11` was deleted and re-created, no `-f`). `:8020` killed, `:8000` daily restored once from
+`~/ai/src/radiance-mac-daily` + smoke `back online.`, lease `mac_free_153` touched. **No merge.**
