@@ -1814,6 +1814,178 @@ static inline void gg_q128_pair(device signed char* xq, const device float* xs,
 #undef GG_Q128P_ST
 }
 
+/* Slice 146: 64-col warp-active Q128 tile ("wide" NAX MoE, mlx-serve gather_qmm_int8_nax
+ * layout: SM=16, BN=64, GS=128, execution_simdgroup). A 256-thread threadgroup owns one
+ * 64-col weight panel and walks an expert's rows in 128-row chunks; each of the 8 warps
+ * runs its OWN 16x64x128 int8 matmul2d (warp-uniform `m < rows` guard) on the shared
+ * decoded panel, so idle warps skip the MMA while still staging the panel. That cuts the
+ * padded-MMA waste of the 8-warp cooperative tile from ceil(rows/64) ops down to
+ * ceil(rows/16) warp tiles (row granularity 16, no tail padding past 128 except 16-row),
+ * with the same staged bytes: panels are 64 cols x 128 K (8 KB) and are double-buffered,
+ * one barrier per 128-K block (staging of block bc+1 overlaps MMA of block bc in the
+ * inactive warps). Destination layout (verified from the mlx-serve M5 NAX kernel):
+ *   fm = ((lane>>1)&3) + (lane>>4)*4;  fn = (lane&1) + 2*((lane>>3)&1);
+ *   C[i] with i = c*8 + r*4 is a float4 over cols d=4*fn+16*c + j (j=0..3) at row fm+8*r.
+ * Same q128 requant/multiply order as slice 137 -> bit-identical to gg_q128_* (int32 MMA
+ * is exact integer; float fma chain per 128-K block is bc=0..n_bc-1). RADIANCE_MOE_Q128W=0
+ * rolls back to the slice-137 q128 kernel. Requires N % 64 == 0 and K % 128 == 0. */
+#define Q128W_PITCH 144  /* 128 K bytes + 16 pad (mlx-serve bank-conflict pitch) */
+
+template <int T>
+static inline void gg_q128_stage64(const device uchar* wb, const device uchar* w,
+                                   constant GgMoeArgs* a, threadgroup signed char* sm_b,
+                                   threadgroup float* sm_wsc, int n0, int c0, int tid) {
+    const int rw = tid >> 2, par = (tid >> 1) & 1, hf = tid & 1;
+    threadgroup signed char* brow = sm_b + rw * Q128W_PITCH;
+    const int u0 = 2 * par;
+    threadgroup signed char* dst = brow + 32 * u0;
+    const long b = (long)(c0 / 256);
+    const int bu = (c0 % 256) / 32 + u0;
+    const device uchar* blk = wb + (long)(n0 + rw) * a->w_ld + b * ((T == 4) ? 66 : 98);
+    const uint d = gg_ld16(blk);
+    uint raw[2][4];
+    int du_d[2];
+#pragma unroll
+    for (int du = 0; du < 2; ++du) {
+        const int u = bu + du;
+        raw[du][0] = d;
+        raw[du][1] = gg_ld32(blk + 2 + 8 * u);
+        raw[du][2] = gg_ld32(blk + 6 + 8 * u);
+        if constexpr (T != 4) raw[du][3] = gg_ld32(blk + 66 + 4 * u);
+        if constexpr (T == 4) du_d[du] = (int)(raw[du][2] >> 28);
+        else du_d[du] = (int)(raw[du][3] >> 28);
+    }
+    int mx = du_d[0] > du_d[1] ? du_d[0] : du_d[1];
+    const int om = (int)simd_shuffle_xor((uint)mx, 2u);  /* other parity pair (lanes tid^2) */
+    if (om > mx) mx = om;
+    if ((tid & 3) == 0)
+        sm_wsc[rw] = gg_h2f(d) * (0.5f + (float)mx) * ((T == 4) ? 0.25f : 0.5f);
+#pragma unroll
+    for (int du = 0; du < 2; ++du) {
+        const int rid = (int)kRqR8[(du_d[du] << 4) | mx];
+        threadgroup signed char* d2 = dst + 32 * du;
+        for (int G = 2 * hf; G < 2 * hf + 2; ++G)
+            *(threadgroup uint2*)(d2 + 8 * G) = gg_q128_grp<T>(raw[du], G, rid);
+    }
+}
+
+template <int T>
+static inline void gg_q128_w_chunk(device signed char* xq, const device float* xs,
+                                   const device uchar* w, const device ulong* wtab,
+                                   device ushort* y, constant GgMoeArgs* a,
+                                   threadgroup signed char* sm_b, threadgroup float* sm_xsc,
+                                   threadgroup float* sm_wsc, uint tid, uint sg, uint lane,
+                                   uint gn, uint e, long m0, int rows) {
+    const int K = (int)a->K;
+    const int n0 = (int)gn * 64;
+    const int n_bc = K / 128;
+    const device uchar* wb = a->table ? (const device uchar*)(ulong)wtab[e]
+                                      : w + (long)e * a->w_es;
+    using namespace mpp::tensor_ops;
+    const int m = (int)sg * 16;
+    const bool active = m < rows;  /* warp-uniform: idle warps skip MMA only */
+    const uint fm = ((lane >> 1) & 3) + (lane >> 4) * 4;
+    const uint fn = (lane & 1) + 2 * ((lane >> 3) & 1);
+    constexpr auto D = matmul2d_descriptor(16, 64, 128, false, true, false,
+                                           matmul2d_descriptor::mode::multiply);
+    matmul2d<D, execution_simdgroup> op;
+    float4 acc[2][4];
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) acc[r][c] = float4(0.0f);
+    if ((int)tid < 128)
+        sm_xsc[tid] = ((int)tid < rows) ? xs[(long)(m0 + tid) * n_bc] : 0.0f;
+    gg_q128_stage64<T>(wb, w, a, sm_b, sm_wsc, n0, 0, (int)tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int bc = 0; bc < n_bc; ++bc) {
+        const int cur = bc & 1, nxt = cur ^ 1;
+        if (active) {
+            threadgroup signed char* bbuf = sm_b + cur * 64 * Q128W_PITCH;
+            auto tA = tensor(xq + (long)(m0 + m) * K + bc * 128, dextents<int32_t, 2>(128, 16),
+                             array<int, 2>{1, K});
+            auto tB = tensor(bbuf, dextents<int32_t, 2>(128, 64), array<int, 2>{1, Q128W_PITCH});
+            auto cg = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
+            op.run(tA, tB, cg);
+            const threadgroup float* wsc = sm_wsc + cur * 64;
+            const threadgroup float* xsc = sm_xsc + cur * 128;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const float4 wv = *(threadgroup const float4*)(wsc + 4 * (int)fn + 16 * c);
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const float xsr = xsc[m + (int)fm + 8 * r];
+                    const int i = c * 8 + r * 4;
+                    const float4 dot = float4((float)cg[i], (float)cg[i + 1],
+                                              (float)cg[i + 2], (float)cg[i + 3]);
+                    acc[r][c] = fma(dot, wv * xsr, acc[r][c]);
+                }
+            }
+        }
+        if (bc + 1 < n_bc) {
+            if ((int)tid < 128)
+                sm_xsc[nxt * 128 + tid] = ((int)tid < rows)
+                    ? xs[(long)(m0 + tid) * n_bc + bc + 1] : 0.0f;
+            gg_q128_stage64<T>(wb, w, a, sm_b + nxt * 64 * Q128W_PITCH,
+                               sm_wsc + nxt * 64, n0, (bc + 1) * 128, (int)tid);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (active) {
+        device bfloat* yb = (device bfloat*)y;
+        const int y_ld = (int)a->y_ld;
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int rowlocal = m + (int)fm + 8 * r;
+            if (rowlocal < rows) {
+                const long row = (long)(m0 + rowlocal) * y_ld + n0;
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const int d = 4 * (int)fn + 16 * c;
+                    const float4 v = acc[r][c];
+                    if ((y_ld & 3) == 0) {
+                        uint2 w2 = { (uint)gg_bf16(v.x) | ((uint)gg_bf16(v.y) << 16),
+                                     (uint)gg_bf16(v.z) | ((uint)gg_bf16(v.w) << 16) };
+                        *(device uint2*)(yb + row + d) = w2;
+                    } else {
+                        yb[row + d + 0] = bfloat(v.x);
+                        yb[row + d + 1] = bfloat(v.y);
+                        yb[row + d + 2] = bfloat(v.z);
+                        yb[row + d + 3] = bfloat(v.w);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#define GG_NAX_MOE_DEV_Q128W_KERNEL(NAME, T)                                                  \
+[[kernel]] void NAME(device signed char* xq [[buffer(0)]],                                  \
+                     device const float* xs [[buffer(1)]],                                   \
+                     const device uchar* w [[buffer(2)]],                                    \
+                     const device ulong* wtab [[buffer(3)]],                                 \
+                     const device int* off [[buffer(4)]], device ushort* y [[buffer(5)]],    \
+                     constant GgMoeArgs* a [[buffer(6)]],                                    \
+                     uint2 tg [[threadgroup_position_in_grid]],                              \
+                     uint tid [[thread_index_in_threadgroup]],                               \
+                     uint sg [[simdgroup_index_in_threadgroup]],                             \
+                     uint lane [[thread_index_in_simdgroup]]) {                              \
+    threadgroup signed char sm_b[2 * 64 * Q128W_PITCH];                                     \
+    threadgroup float sm_xsc[2 * 128];                                                       \
+    threadgroup float sm_wsc[2 * 64];                                                        \
+    const long hrows = ((int)tg.y < (int)a->ne) ? (off[tg.y + 1] - off[tg.y]) : 0;           \
+    long m0 = off[tg.y < (int)a->ne ? (int)tg.y : 0];                                        \
+    long rem = hrows;                                                                        \
+    while (rem > 0) {                                                                        \
+        const int rows = rem > 128 ? 128 : (int)rem;                                         \
+        gg_q128_w_chunk<T>(xq, xs, w, wtab, y, a, sm_b, sm_xsc, sm_wsc,                       \
+                           tid, sg, lane, tg.x, tg.y, m0, rows);                             \
+        m0 += rows; rem -= rows;                                                             \
+    }                                                                                        \
+}
+GG_NAX_MOE_DEV_Q128W_KERNEL(gg_nax_moe_dev_iq2_q128w, 4)
+GG_NAX_MOE_DEV_Q128W_KERNEL(gg_nax_moe_dev_iq3_q128w, 6)
+
 #define GG_NAX_MOE_DEV_Q128_KERNEL(NAME, T)                                                 \
 [[kernel]] void NAME(device signed char* xq [[buffer(0)]],                                 \
                      device const float* xs [[buffer(1)]],                                  \

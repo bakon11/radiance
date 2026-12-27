@@ -1,6 +1,6 @@
 # 146 — long-context prefill: MoE wide tiles / expert-slot grouping
 
-**Status:** open · **Size:** M–L · **Base:** `mac/metal` @ `21e556af` (+145 rebase if it landed) · **Branch:** `night/146-prefill-moe`
+**Status:** done — 130k `moe_gemm_ggml` family −15.96 % (goal ≥15 % met; stretch ≥25 % missed), 22k −5.22 % (no regression), 130k `prompt_ms` 65.56 → 62.50 s (−4.67 %) · **Size:** M–L · **Base:** `mac/metal` @ `4059db1e` (145 merged; rebased from `21e556af`) · **Branch:** `night/146-prefill-moe`
 
 ## What
 
@@ -73,3 +73,41 @@ the biggest piece.** Profile first; re-measure, do not trust a stale row.
   restored) `touch /home/don/.hermes/cache/scratch/mac_free_146`.** If slice 145 landed on
   `mac/metal` before your Mac turn, `git -C <your worktree> rebase mac/metal` (clean tree) first.
 - Commit early, push `fork night/146-prefill-moe`, gate, no merge.
+
+## Result (146)
+
+- **Lever landed:** 64-column warp-active Q128 tile for the i8 MoE prefill band
+  (`gg_nax_moe_dev_iq2/iq3_q128w` in `libr4d/r4d_ds41_ggml_i8.metal`): a 256-thread threadgroup
+  owns one 64-col weight panel and walks an expert's rows in 128-row chunks; each of the 8 warps
+  runs its own `16×64×128` int8 `matmul2d` (`execution_simdgroup`) on the shared decoded panel,
+  and a warp-uniform `m < rows` guard lets idle warps skip the MMA (they still stage the panel).
+  Double-buffered panel + scale staging (`pitch 144`, one barrier per 128-K block); destination
+  layout from mlx-serve `gather_qmm_int8_nax` (SM=16, BN=64, GS=128). Same q128 requant/fma order
+  → expected bit-identical arithmetic. Rollback `RADIANCE_MOE_Q128W=0` (default on; requires
+  `N%64==0 && K%128==0`); `RADIANCE_MOE_Q128=0`/`HOT=0`/`M2=0` still reach 131/134/127.
+  Files: `libr4d/r4d_ds41_ggml_i8.metal` (sha256 `375cc4ed…ef97`), `libr4d/r4d_ds41_ggml_metal.mm`,
+  `tasks/146-prefill-moe.md`, `docs/reports/146-prefill-moe.md`, `MEMORY.md`.
+- **Result:** 130k quiet `:8020` profile row (base arm vs default arm, same binary,
+  `RADIANCE_MOE_Q128W=0/1`): `moe_gemm_ggml` family **833.1 → 700.1 ms per 6 144-token chunk
+  (−133.0 ms, −15.96 %)** (goal ≥15 % met; stretch ≥25 % missed). Hot row was gate_up iq2
+  (517.7 ms, 36 calls, 14.38 ms/call): 517.7 → 435.0 (−15.98 %); down iq2 250.2 → 213.9
+  (−14.51 %); gate_up iq3 43.7 → 34.3 (−21.51 %); down iq3 21.6 → 16.9 (−21.76 %). Unprofiled
+  paired 130k `prompt_ms` 65 562.3 → 62 498.4 (**−4.67 %**; batch1 65 348.6 → 62 490.1, −4.37 %),
+  on-arm 62.50 s (stretch ≤63 s met on this window's 65.6 s base, which already included 145's
+  indexer win from 73.7 s); 22k `prompt_ms` 10 928.2 → 10 356.9 (**−5.22 %**; on arm stable
+  10 373/10 357) — no >2 % regression.
+- **Exactness/kbench:** rec93b_prefill **16/16**, rec97_nax_i8 **4/4** at worst rel_l2
+  **1.886e-2** (same as slice-137 q128; moe tol 3e-2) — the existing prefill fixtures run the i8
+  MoE row (no new `.rkb` needed). Floors: rows_ggml 22/22 1.824e-6, rec78 40/40 4.418e-5,
+  rec91c_attn_m3 56/56 1.404e-4, rec91c_attn 144/144 4.236e-4, rec74 29/30 (pre-existing mhc_mix
+  exact fail, same with `Q128W=0`/`Q128=0`) + `--op index` 10/10 exact, rec113 8/8 1.652e-5,
+  rec116 8/8 7.785e-5, rec121 8/8 5.307e-5, rec140 12/12 5.307e-5, rec141 14/14 1.952e-4.
+  Determinism: spec-ON greedy content md5 varies per fresh boot (established 132/135/138/145;
+  here same-env off arm gave `b4892c85…` vs `cc6c3a48…` at 130k across two boots); in batch 2
+  both arms matched 22k `b4892c858d370a8376d9c5674ed8e573` and 130k
+  `cc6c3a485fa86b62502238edffc13963`; batch 1 matched 22k `757acf6a6c24448cfc3037589952e11d`,
+  130k differed. No `tools/bench146.mm`; real-shape row evidence is the committed `.metal` + the
+  engine per-op profile row (commands in the report).
+- **Gate:** pending → filled after gate (see MEMORY.md / report).
+- Mac state left: `:8020` dead, `:8000` daily restored and smoked, shared tree built from branch,
+  lease `mac_free_146` touched; no merge; fork pushed without `-f`.
