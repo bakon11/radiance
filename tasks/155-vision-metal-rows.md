@@ -115,3 +115,38 @@ TTFT drops from 373.61 s to seconds. libref stays the oracle.**
   push -u fork night/155-vision-metal-rows`), verify `git ls-remote fork refs/heads/night/155-vision-metal-rows`.
 - Host box: `~/llms/models/research/radiance-mac/.worktrees/night/155-vision-metal-rows`; host
   build `./build.sh --no-hip -b build-host` as the gate does. Do not touch `:8010` (AMD daily).
+
+## Result (155)
+
+- **Met (+stretch):** Metal device rows for `gemm_nt_bias`, `embed_attn`, `act_mul` and `add` are
+  registered in `libr4d` (`r4d_ds41_attn.metal` / `r4d_ds41_attn_metal.mm` /
+  `r4d_ds41_ggml_metal_rows.cpp`; `r4d_ds41_elem.h` declarations). On a quiet `:8020` (built from
+  this branch, `radiance-mac`), the same 64x64 red PNG probe as 154 answers **"Red"**,
+  `finish=stop`, `prompt=199 gen=2 reason=0 ttft=2.44s 112.9 tok/s` (**was 373.61 s**; repeated
+  identical payload `ttft=1.03–1.16s`) — stretch <5 s met. Text smoke `Reply with exactly: back
+  online.` → `back online.`, `finish=stop`, `ttft=0.16s`, unchanged. 2048x2048 red PNG (1009
+  prompt tokens) → `Red`, `finish=stop`, `ttft=13.09s` (stretch quote).
+- **Evidence:** `--profile-ops` probe shows 32 device calls each of `embed_attn` (~8.8 ms each,
+  283.5 ms), `act_mul`, `add n=1024 bf16` and 67 device `gemm_nt_bias` (stem 1269.9 ms
+  first-touch, 32 qkv ~2.9 ms, 32 out, merger1 3.9 ms, merger2); startup selection lists
+  `embed_attn -> embed_attn_h64_bf16`, ref-op warning 21→18 distinct ops (i32 text `add` stays
+  ref). MSL has no `erf` (A&S 7.1.26 used) and its `tanh` NaNs past |x|~44 (clamped at 20; fixed
+  10 `gelu_tanh` failures in `data/kernels.rkb`, now op replay 140/140, worst 1.724e-04).
+- **Fixtures:** `data/kbench_rows/rec155_{gemm_nt_bias,embed_attn,act_mul,add}.rkb` (+ `.md`
+  manifests + per-fixture `kbench_rows_rec155_*_{libr4d,libref}.txt` + regenerated
+  `kbench_rows_kernels_libr4d.txt`), recorded from the model's graph at `--max-tok 1521
+  --mm-max-patches 1521 --max-cases 1`; replay `rad-kbench --home build/radiance_home --fixture
+  data/kbench_rows/rec155_<name>.rkb --all-rows --coverage data/kbench_rows`: **gemm_nt_bias
+  156/156 worst 2.440e-04; embed_attn 48/48 1.702e-04; act_mul 48/48 exact; add 55/55 exact**
+  (combined 307/307, worst 2.440e-04). Shapes listed in the report; `embed_attn` fixture is H=1
+  (libref shape hook uses `gqa*head_dim`), H=16 covered by the serve probe/profile.
+- **Gate:** PASS **`235550da19ab52c7`** on code+fixtures commit `787b4793` (build-host 27.7 s,
+  build-mac 5.1 s, smoke-mac 0.14 s; docs+Result+MEMORY commit on top, no source change after
+  gate). No tests/recipes/protect paths edited.
+- **Mac state:** `:8000` left DOWN, `:8020` killed, `:8010` untouched; report
+  `docs/reports/155-vision-metal-rows.md`; fork `night/155-vision-metal-rows`; no merge.
+- **Not checked:** multi-segment `embed_attn` `cu` (kernel has a device-direct fallback);
+  `act_mul` non-silu acts and `add` non-bf16 fall to libref (row constraints); `gemm_nt_bias`
+  mish/lrelu/sigmoid acts untested; a `--profile-ops` serve answered garbled content
+  (`Red: red = …`, `finish=length`) while every unprofiled run gave `Red`/`stop` — treated as the
+  documented profile-ops perturbation, not bisected.

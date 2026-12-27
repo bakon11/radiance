@@ -54,6 +54,9 @@ The minimal build carries the image codecs only (image2/image2pipe/gif/apng + th
 demuxers and their png/mjpeg/jpegls/webp/gif/apng/tiff/bmp/qoi/pgm/ppm/pbm/pam decoders; no
 video containers or audio demuxers yet, so video/audio parts are refused). It is enough for the
 vision tower on images; see `docs/reports/154-vision-tower.md` for the smoke and startup lines.
+Slice 155 put the tower's `gemm_nt_bias`, `embed_attn`, `act_mul` and `add` on Metal rows: the
+64x64 red-PNG probe now answers `Red` at `ttft=2.44s` (was 373.61 s; repeat 1.03 s), 2048x2048 at
+13.09 s; see `docs/reports/155-vision-metal-rows.md`.
 
 ## 2. Config + model
 
