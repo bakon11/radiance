@@ -1277,12 +1277,14 @@ template <> inline void gg_grid_f<6>(const thread uint* r, int G, thread float* 
 }
 
 #define GG_SLOT_FF(U, XP) { \
-    const device ushort* q = (XP) + off; \
+    const uint4 xv = *(const device uint4*)((XP) + off); /* 8 bf16, 16B-aligned (off multiple of 8, row 128-al) */ \
+    const float x0 = as_type<float>(xv.x << 16), x1 = as_type<float>(xv.x & 0xffff0000u); \
+    const float x2 = as_type<float>(xv.y << 16), x3 = as_type<float>(xv.y & 0xffff0000u); \
+    const float x4 = as_type<float>(xv.z << 16), x5 = as_type<float>(xv.z & 0xffff0000u); \
+    const float x6 = as_type<float>(xv.w << 16), x7 = as_type<float>(xv.w & 0xffff0000u); \
     float a = 0.0f; \
-    a += wv[0] * gg_bf2f(q[0]); a += wv[1] * gg_bf2f(q[1]); \
-    a += wv[2] * gg_bf2f(q[2]); a += wv[3] * gg_bf2f(q[3]); \
-    a += wv[4] * gg_bf2f(q[4]); a += wv[5] * gg_bf2f(q[5]); \
-    a += wv[6] * gg_bf2f(q[6]); a += wv[7] * gg_bf2f(q[7]); \
+    a += wv[0] * x0; a += wv[1] * x1; a += wv[2] * x2; a += wv[3] * x3; \
+    a += wv[4] * x4; a += wv[5] * x5; a += wv[6] * x6; a += wv[7] * x7; \
     U += a; }
 
 /* One lane's K-range [bc0, bc1) of 128-col chunks for one output row and NT tokens. */
@@ -1527,17 +1529,31 @@ struct GgSlArgs { long tiles; long ne; };
                                     device uint* ind [[buffer(2)]],
                                     constant GgSlArgs* a [[buffer(3)]],
                                     uint tid [[thread_index_in_threadgroup]]) {
-    if (tid != 0) return;
+    /* 32 threads, one chunk of experts each: chunk counts into shared, prefix, then emit. */
     const int ne = (int)a->ne;
-    uint k = 0;
-    for (int e = 0; e < ne; ++e) {
+    threadgroup int cnt[32];
+    const int ce = (ne + 31) / 32;
+    const int e0 = (int)tid * ce, e1 = min(e0 + ce, ne);
+    int c = 0;
+    for (int e = e0; e < e1; ++e) c += (off[e + 1] > off[e]) ? 1 : 0;
+    cnt[tid] = c;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int base = 0, total = 0;
+    for (int j = 0; j < 32; ++j) {
+        if (j < (int)tid) base += cnt[j];
+        total += cnt[j];
+    }
+    int k = base;
+    for (int e = e0; e < e1; ++e) {
         const int st = off[e], en = off[e + 1];
         if (en > st) slots[k++] = ((ulong)e << 32) | ((ulong)st << 16) | (ulong)(en - st);
     }
-    /* MTLDispatchThreadgroupsIndirectArguments: threadgroupsPerGrid[3]. */
-    ind[0] = (uint)a->tiles;
-    ind[1] = 1u;
-    ind[2] = k;
+    if (tid == 0) {
+        /* MTLDispatchThreadgroupsIndirectArguments: threadgroupsPerGrid[3]. */
+        ind[0] = (uint)a->tiles;
+        ind[1] = 1u;
+        ind[2] = (uint)total;
+    }
 }
 
 template <int T, bool G>

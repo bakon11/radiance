@@ -28,7 +28,7 @@ static void fill_bf(id<MTLBuffer>b,size_t n,unsigned seed){ unsigned short*p=(un
 static id<MTLComputePipelineState> pipe(id<MTLLibrary> lib,const char* name){ id<MTLFunction> fn=[lib newFunctionWithName:[NSString stringWithUTF8String:name]]; if(!fn){printf("missing %s\n",name);exit(1);} NSError*e=nil; id<MTLComputePipelineState> p=[dev newComputePipelineStateWithFunction:fn error:&e]; if(!p){printf("pipe err %s %s\n",name,e.localizedDescription.UTF8String);exit(1);} return p; }
 static long bitdiff_u16(id<MTLBuffer>a,id<MTLBuffer>b,size_t n){ unsigned short*x=(unsigned short*)[a contents],*y=(unsigned short*)[b contents]; long d=0; for(size_t i=0;i<n;i++) if(x[i]!=y[i]) d++; return d; }
 static double rel_l2_bf(id<MTLBuffer>a,id<MTLBuffer>b,size_t n){ unsigned short*x=(unsigned short*)[a contents],*y=(unsigned short*)[b contents]; double num=0,den=0;
-  for(size_t i=0;i<n;i++){ unsigned ua=x[i], ub=y[i]; float fa, fb; memcpy(&fa,&ua,2); memcpy(&fb,&ub,2); double da=(double)fa-(double)fb; num+=da*da; den+=(double)fb*(double)fb; } return den>0?sqrt(num/den):sqrt(num); }
+  for(size_t i=0;i<n;i++){ unsigned ua=(unsigned)x[i]<<16, ub=(unsigned)y[i]<<16; float fa, fb; memcpy(&fa,&ua,4); memcpy(&fb,&ub,4); double da=(double)fa-(double)fb; num+=da*da; den+=(double)fb*(double)fb; } return den>0?sqrt(num/den):sqrt(num); }
 
 int main(int argc,char**argv){ @autoreleasepool{
   setbuf(stdout,NULL); keep=[NSMutableArray new]; dev=MTLCreateSystemDefaultDevice(); q=[dev newCommandQueue];
