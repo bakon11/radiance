@@ -80,3 +80,21 @@ then 149 → 150 → 151 → 153; 152 only if a quality gate passes. Every slice
 Working rules: `scripts/mac/mac-build.sh` daily copy after merges (radiance-home sed), kbench
 fixtures for new kernels, tools/bench_<family>.mm committed for step benches, no TensorFold
 references, gate applies to all slices.
+
+## Outcome (2026-12-27 ~05:45 CST) — `mac/metal` = `e74cf192` (merges 145, 146, 147, 154, 149, 153)
+
+| slice | lever | 130k family | whole / step | bar |
+|---|---|---|---|---|
+| 145 | index_score candidate-block gather (ratio-1 CED layers, kept ≤2048 blocks) | 16 867 → 12 385 ms **−26.6 %** (row −28.95 %) | prompt_ms 69 676 → 65 199 (−6.4 %) | ≥25 % **met**; stretch 40 missed |
+| 146 | 64-col warp-active q128 MoE tile (idle warps skip MMA) | 833.1 → 700.1 ms **−16.0 %** | 65 562 → 62 498 (−4.7 %) | ≥15 % **met**; stretch 25 missed |
+| 147 | `lf8_ws` single-pass bf16 PV sparse-sink wide kernel | 8 627.8 → 6 367.6 ms **−26.2 %** | 62 785 → 60 298 (−4.0 %) | ≥20 % **met**; stretch 30 missed |
+| 149 | decode MoE slot-list compaction + indirect grid (M≥4) | row bench −4…−10 % | step 52.3 → 50.9 ms (−2.8 %), battery 53.9 → 55.6 tok/s (+3.2 %) | ≥25 % **missed** (116 already had slot grouping) |
+| 153 | M 7..63 dense band row-chunked onto M≤6 shared-weight kernels | — | N=4 per-req 8.8 → 10.75 (+22 %), aggregate 32.1 → 39.1 tok/s (+21.8 %); N=1 −2 % (noise) | agg ≥45 / per-req ≥30 **missed** (partial) |
+| 154 | vision tower on: FFmpeg 7.1.1 + pkgconf in `~/ff`, `RAD_WITH_FFMPEG=AUTO` | — | `/v1/models` image:true; image request answered; text 333 tok/s unchanged | **done** (image TTFT ~374 s — tower ops still libref) |
+
+Prefill trio cumulative at 130k: `prompt_ms` 69 676 → 60 298 ms = **−13.5 %** (1.89k → ≈2.16k tok/s; 22k
+unchanged −4…−5 %). All slices gate-PASS, pushed, merged; daily `:8000` rebuilt on the merged tip
+(image:true, text smoke ok). Not run tonight: 148 (dense prefill), 150 (verify-band GEMM), 151
+(decode glue), 152 (int8 KV). Next levers named by 153/154: extend M≤6 wave/gated ops to T>6;
+MoE at N=4 is 49.5 ms (4.6× linear); Metal rows for the vision tower (`embed_attn`, `gemm_nt_bias`,
+`act_mul`, `add`) to cut the 374 s image TTFT.
