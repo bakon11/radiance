@@ -108,6 +108,6 @@ the biggest piece.** Profile first; re-measure, do not trust a stale row.
   `cc6c3a485fa86b62502238edffc13963`; batch 1 matched 22k `757acf6a6c24448cfc3037589952e11d`,
   130k differed. No `tools/bench146.mm`; real-shape row evidence is the committed `.metal` + the
   engine per-op profile row (commands in the report).
-- **Gate:** pending → filled after gate (see MEMORY.md / report).
+- **Gate:** code commit `1a22c182` gate **`61ed0ccee8819a3a` PASS** (build-host 669.4 s (197 tests, 2 skipped); build-mac 4.97 s; smoke-mac `radiance-on-mac-ok`; evidence `2026-12-27T06-42-40-308Z-radiance-mac-61ed0ccee8819a3a.json`).
 - Mac state left: `:8020` dead, `:8000` daily restored and smoked, shared tree built from branch,
   lease `mac_free_146` touched; no merge; fork pushed without `-f`.

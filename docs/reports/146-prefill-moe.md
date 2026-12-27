@@ -155,7 +155,10 @@ pre-existing and independent of the MoE path.
   buffer `2×64×144 = 18 432 B` + scales inside the old kernel's ~17 KiB threadgroup footprint.
 - **Files:** `libr4d/r4d_ds41_ggml_i8.metal`, `libr4d/r4d_ds41_ggml_metal.mm`, `tasks/146-prefill-moe.md`,
   `docs/reports/146-prefill-moe.md`, `MEMORY.md`. Evidence host `~/.hermes/cache/scratch/m146/`
-  (`prof_base.log`, `prof_q128w.log`, `build.log`, parse script).
+  (`prof_base.log`, `prof_q128w.log`, `build.log`, `gate.log`, parse script).
+- **Gate:** code commit `1a22c182` gate **`61ed0ccee8819a3a` PASS** (`radiance-mac`, 674.5 s:
+  build-host 197 tests / 2 skipped, build-mac 4.97 s, smoke-mac `radiance-on-mac-ok`; evidence
+  `/home/don/llms/research/harbor/.harbor/evidence/2026-12-27T06-42-40-308Z-radiance-mac-61ed0ccee8819a3a.json`).
 - Mac state left: shared tree `~/ai/src/radiance-mac` synced and built with the branch
   (`libr4d.so` 00:20 UTC; `strings` has `gg_nax_moe_dev_iq2_q128w`); `:8020` dead; `:8000` daily
   restored once from `~/ai/src/radiance-mac-daily` and smoked (`back online.`); no `-f` push, no
