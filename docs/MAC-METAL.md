@@ -14,9 +14,10 @@ cd radiance
 # no git? the source snapshot works too (~90 MiB, same tree):
 #   curl -L -o mac-metal.tar.gz https://codeberg.org/bakon/radiance/archive/mac/metal.tar.gz
 
-# Apple clang, make (no ninja needed), Metal backend on, HIP/FFmpeg off
+# Apple clang, make (no ninja needed), Metal backend on, HIP off, FFmpeg AUTO
+# (text-only unless ~/ff exists -- see "Vision tower" below)
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-  -DRAD_WITH_HIP=OFF -DRAD_WITH_FFMPEG=OFF -DRAD_WITH_METAL=ON
+  -DRAD_WITH_HIP=OFF -DRAD_WITH_FFMPEG=AUTO -DRAD_WITH_METAL=ON
 cmake --build build -j8          # or: make -C build -j8   (≈3–5 min cold)
 ctest --test-dir build --output-on-failure   # 200+ host tests, no GPU needed
 build/bin/radiance --help
@@ -25,6 +26,32 @@ build/bin/radiance --help
 Build products used at serve time: `build/bin/radiance`, plugins
 `build/radiance_home/kernels/libr4d.so`, `libref.so`, `spechub.so`, and
 `build/radiance_home/architectures/deepseek41.so`.
+
+### Vision tower (images/video/audio input) — `~/ff`
+
+A build without a media decoder refuses every media part and keeps the DeepSeek-V4.1 vision tower
+off the GPU: startup prints `media: off -- the model carries a vision tower, but this build has no
+media decoder (RAD_WITH_FFMPEG) ...` and `/v1/models` reports `capabilities.image: false`. With a
+decoder present the tower loads (`--mm-max-patches auto` = 16384), `/v1/models` shows
+`image: true`, and image requests are answered.
+
+`~/ff` is a minimal CPU-only FFmpeg + pkgconf install with no Homebrew:
+
+```bash
+bash scripts/mac/build-ff.sh     # ~4 min: pkgconf + FFmpeg 7.1.1 (image demuxers/decoders, swscale, swresample)
+PKG_CONFIG_PATH=$HOME/ff/lib/pkgconfig pkg-config --modversion   libavformat libavcodec libavutil libswscale libswresample
+```
+
+When `$HOME/ff` exists `scripts/mac/mac-build.sh` exports `PATH=$HOME/ff/bin:$PATH`,
+`PKG_CONFIG_PATH=$HOME/ff/lib/pkgconfig` and `-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath,$HOME/ff/lib`,
+then passes `-DRAD_WITH_FFMPEG=AUTO` (so CMake finds libavformat/libavcodec/libavutil/libswscale/
+libswresample and the exe finds `~/ff/lib/libav*.dylib` at runtime). Without `~/ff` the same
+command stays text-only (`AUTO` finds nothing → OFF); set `RAD_WITH_FFMPEG=OFF` to force text-only.
+
+The minimal build carries the image codecs only (image2/image2pipe/gif/apng + the `image_*_pipe`
+demuxers and their png/mjpeg/jpegls/webp/gif/apng/tiff/bmp/qoi/pgm/ppm/pbm/pam decoders; no
+video containers or audio demuxers yet, so video/audio parts are refused). It is enough for the
+vision tower on images; see `docs/reports/154-vision-tower.md` for the smoke and startup lines.
 
 ## 2. Config + model
 
@@ -48,7 +75,8 @@ RADIANCE_BIN=$PWD/build/bin/radiance scripts/mac/serve-mac-daily.sh 8020
 
 `scripts/mac/mac-build.sh` / `mac-smoke.sh` are the lab's remote-Mac gate (rsync to
 `$MAC_HOST:~/ai/src/radiance-mac` then build) — set `MAC_HOST`, `MAC_KEY`, `MAC_SRC` or ignore them
-for a local Mac.
+for a local Mac. `mac-build.sh` uses `~/ff` (and `-Wl,-rpath,$HOME/ff/lib`) when it exists, so the
+same gate builds the vision tower on a Mac that ran `build-ff.sh` and stays text-only elsewhere.
 
 The served model ids are `DeepSeek-V4.1-Flash` plus the aliases
 `DeepSeek-V4.1-Flash-1214-mlx`, `DeepSeek-V4.1-Flash-1214-abliterated-release`.

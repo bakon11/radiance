@@ -13,5 +13,11 @@ rsync -a --delete -e "ssh -i $KEY -o BatchMode=yes" \
 "${SSH[@]}" "set -e
   export PATH=\"\$HOME/ai/tools/cmake/CMake.app/Contents/bin:\$PATH\"
   cd ~/$SRC
-  cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DRAD_WITH_HIP=OFF -DRAD_WITH_FFMPEG=OFF -DRAD_WITH_METAL=ON
+  FF=
+  if [ -d \"\$HOME/ff\" ]; then
+    export PATH=\"\$HOME/ff/bin:\$PATH\"
+    export PKG_CONFIG_PATH=\"\$HOME/ff/lib/pkgconfig\${PKG_CONFIG_PATH:+:\$PKG_CONFIG_PATH}\"
+    FF=\"-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath,\$HOME/ff/lib\"
+  fi
+  cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DRAD_WITH_HIP=OFF -DRAD_WITH_FFMPEG=\"\${RAD_WITH_FFMPEG:-AUTO}\" -DRAD_WITH_METAL=ON \$FF
   make -C build -j8 -k"
