@@ -700,12 +700,22 @@ static int attn_dec_splits(long long rows, long long H) {
 /* Largest parts buffer any decode-band launch of `rows_cap` rows and `H` heads needs. The scratch
  * hook sees the band's upper bound (RAD_RANGE M), so it sizes for every row count the gate admits
  * (M < 64); the launcher falls back to one split, which needs no parts, if its live M overruns. */
+/* Slice 156: the h16 row kernel wants twice the slice-121 split count (same threadgroups and
+ * warps per head as the 8-head kernel, 16 heads a threadgroup), capped at 16. Sizing must
+ * cover whichever kernel the live row count selects. */
+static int attn_dec_h16_splits(long long rows, long long H) {
+    if (rows < 2 || rows > 6 || (H % 16) != 0) return 1;
+    const long long s = 2 * (long long)attn_dec_splits(rows, H);
+    return (int)(s > 16 ? 16 : s);
+}
 static int64_t attn_dec_parts_max(long long rows_cap, long long H) {
     if (H < 8 || (H % 8) != 0 || rows_cap < 1) return 0;
     if (rows_cap > 63) rows_cap = 63;
     long long best = 0;
     for (long long r = 1; r <= rows_cap; ++r) {
-        const long long s = attn_dec_splits(r, H);
+        long long s = attn_dec_splits(r, H);
+        const long long s2 = attn_dec_h16_splits(r, H);
+        if (s2 > s) s = s2;
         if (s > 1 && r * s > best) best = r * s;
     }
     return best * H * 514 * (long long)sizeof(float);
@@ -962,9 +972,9 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
      * same kernel over the window. */
     if (small && q->shape[0] < 64 && (H % 8) == 0 && (!lf8 || (args.cslot & 15) == 0)) {
         /* Slice 156: the row-shared decode kernel (S == 1 single-sequence band, M 2..6). */
-        const long long dsp = attn_dec_splits(q->shape[0], H);
+        const long long dsp = attn_dec_h16_splits(q->shape[0], H);
         if (attn_dec_row_on() && g_pipe_dec_rows && q->shape[0] >= 2 && q->shape[0] <= 6 && S == 1 &&
-            (H % 16) == 0 && dsp >= 8) {
+            dsp >= 8) {
             /* Attribution probe (RADIANCE_ATTN_DEC_ROW_DBG=1): how often the verify rows' selection
              * lists agree, which decides whether the selected sweep takes the shared-key path. */
             static const bool row_dbg = [] {

@@ -1,6 +1,6 @@
 # 156 — decode verify attention: share the key sweep across the M verify rows
 
-**Status:** ready · **Size:** M · **Base:** `mac/metal` @ `f3ae9dcd` (after 155) · **Branch:** `night/156-decode-attn-verify`
+**Status:** done (partial — M=4 bar missed) · **Size:** M · **Base:** `mac/metal` @ `f3ae9dcd` (after 155) · **Branch:** `night/156-decode-attn-verify`
 
 ## What
 
@@ -93,3 +93,35 @@ gain and exact-enough outputs. Stretch: ≥ 2× attention, step ≥ 4 %.**
   --max-cases 1 --record …` (model `/Users/hlabs1/ai/models/radiance-ds41/ds41-1214-iq2xxs-iq3xxs36-39-atomic-uncensored.rad`).
 - Commit early and often; push `fork night/156-decode-attn-verify` with askpass
   (`GIT_ASKPASS=$HOME/.config/codeberg/git-askpass.sh GIT_TERMINAL_PROMPT=0`), verify ls-remote.
+
+## Result
+
+**Verdict: PARTIAL — M=4 ≥ 1.35× and step ≥ 2 % MISSED; kernel bit-exact, default on behind
+`RADIANCE_ATTN_DEC_ROW=0`, M=5/M=6 1.31–1.55×.**
+
+- **Premise corrected by probe.** `RADIANCE_ATTN_DEC_ROW_DBG=1` prints the verify rows' topk
+  equality on live `:8020` requests: `M=4 rows-equal=0 of 3` / `1 of 3` on 64/64 calls — the
+  rows' selections differ, so the row-shared selected sweep never shares. A row-sharing kernel
+  (`ds_attn_dec_sgmm_rows`, 4 rows × 8 heads, 256 threads) measured **0.60–0.80×** in
+  `tools/bench156.mm` and was dropped for the head tile.
+- **Shipped:** `ds_attn_dec_sgmm_h16` (16 heads per 128-thread / 4-simdgroup threadgroup, one key
+  sweep + block-table lookup per 16 heads, shared key-matrix and V loads, split's key offsets
+  precomputed in threadgroup memory — key+koff were 42 % of the slice-121 kernel), parts layout
+  and fold merge unchanged, host gate S==1 M 2..6 H%16==0 splits=min(16, 2·slice-121)≥8,
+  rollback `RADIANCE_ATTN_DEC_ROW=0` (default-on path proven by the DBG probe on `:8020`).
+- **Row bench** (`tools/bench156.mm`, base sha `e3a7c183…` vs tip `ec0864dc…`, M=4 H=64
+  win=128 topk=512 ratio=2 lf8=1 s16, medians 5×20):
+  M=4 FOLD 0.0590→0.0565 ms **1.043×**, UNFUSED 0.0568→0.0551 **1.031×**, KERNEL
+  0.0447→0.0433 **1.032×**, bitdiff **0/131072**; band M=2/3 ~1.03×, **M=5 FOLD 0.0776→0.0592
+  1.31× (KERNEL 1.39×)**, **M=6 FOLD 0.0900→0.0626 1.44× (KERNEL 1.55×)**, bitdiff 0 all rows.
+  Ablations on base: no key 0.819×, no koff 1.18×, no QK 0.86×, no PV 0.81×; h16's 2× per-warp
+  chain + half the threadgroups eat the key+koff save at M=4 (~1.03× ceiling in this shape).
+- **Quiet `:8020` A/B** (same build, `RADIANCE_ATTN_DEC_ROW=0` vs default, 4×120 greedy tokens,
+  daily `:8000` down): old 2.752–2.761 s, new 2.752–2.761 s (43.60 tok/s), **content md5
+  `4a205da2d96f7a8742c0b16ebf7bdbe3` identical both arms**; step Δ **0.0 %** (misses ≥2 %).
+- **kbench:** `data/kbench_rows/rec156_attn_dec_h16.rkb` (+ `.md`, 74 cases, libref oracle),
+  replay libr4d+libref **144/144 pass, worst rel_l2 4.236e-04**; coverage ratchets committed,
+  kernel ratchet unchanged; rec140 still 12/12 (5.307e-05).
+- **Gate:** radiance-mac PASS — see MEMORY line for digest/sha.
+- Report `docs/reports/156-decode-attn-verify.md`; fork `night/156-decode-attn-verify`; no merge;
+  `:8020` killed, `:8000` left down, `:8010` untouched.
