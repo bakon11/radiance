@@ -1238,6 +1238,45 @@ int gg_moe_m(const RadArgs* a, RadStream s, bool gated = false) {
                                 (int)nb, (int)ne, true, 256);
         }
     }
+    /* Slice 158: widen the sparse slot band from T <= 6*top_k (single-stream M<=6: 36 on DS41)
+     * to 64 token rows (T <= 64*top_k = 384), still inside the sparse routing region T < 4*ne.
+     * Multi-stream decode N=2..8 at M=4 verify is T=48/96/192 on DS41 and now keeps per-expert
+     * shared-weight slots. Checked before the NAX prefill tile (T >= 16*top_k previously caught
+     * T=96/192 here). The 64-row cap keeps skewed multi-request prompt prefill (T~950, >64 rows)
+     * on the NAX 64-row tile, which skips empty experts and measured 34 % faster prompt_ms there;
+     * the T=768 uniform row bench still favours the slot GEMV, so the cap is the skewed-routing
+     * crossover, not the uniform one. T < 0x10000 keeps the 16-bit slot-list start/cnt packing
+     * valid. RADIANCE_MOE_SLOTS_WIDE=0 restores the old T <= 6*top_k gate. */
+    static const bool moe_slots_wide = [] {
+        const char* e = std::getenv("RADIANCE_MOE_SLOTS_WIDE");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    static const bool moe_slots_dbg = [] {
+        const char* e = std::getenv("RADIANCE_MOE_SLOTS_DBG");
+        return e && e[0] == '1' && e[1] == 0;
+    }();
+    if (mt >= 0 && T < 4LL * ne && T < 0x10000LL &&
+        (moe_slots_wide ? T <= 64LL * top_k : T <= 6LL * top_k)) {
+        const long long nb = (N + 15) / 16;
+        const long long nbc = K / 128;
+        const int ks = (nbc % 8 == 0) ? 8 : ((nbc % 6 == 0) ? 6 : 8);
+        if (nb <= 0x7fffffffLL && g_pipe_slot[mt]) {
+            const bool list = moe_slots && g_pipe_sl && g_pipe_slg[mt] &&
+                              T > 3LL * (long)top_k;
+            if (moe_slots_dbg) {
+                static long shown = -1;
+                if (T != shown) {
+                    shown = T;
+                    std::fprintf(stderr, "[libr4d metal] moe_gemm_ggml slot path T=%lld ne=%lld "
+                                 "list=%d (slice 158 wide gate)\n", T, ne, list ? 1 : 0);
+                }
+            }
+            if (list)
+                return gg_slg_launch(s, g_pipe_slg[mt], bufs, offs, &ma, (long)nb, (long)T, 32 * ks);
+            return metal_launch("moe_gemm_ggml", g_pipe_slot[mt], s, bufs, offs, 6, &ma, sizeof ma,
+                                (int)nb, (int)T, true, 32 * ks);
+        }
+    }
     if (mt >= 0 && T >= 16LL * top_k) {
         const long long nb = (N + 127) / 128;
         id<MTLComputePipelineState> pn = metal_pipe(49 + mt);
@@ -1247,23 +1286,6 @@ int gg_moe_m(const RadArgs* a, RadStream s, bool gated = false) {
         if (ma.nslots * nb <= 0x7fffffffLL)
             return metal_launch("moe_gemm_ggml", metal_pipe(28 + mt), s, bufs, offs, 6, &ma,
                                 sizeof ma, (int)(ma.nslots * nb), 1, true, 256);
-    }
-    /* Sparse decode-band slot GEMV (slice 116): iq2/iq3 experts, M<=6 tokens (T <= 6*top_k) and
-     * sparse routing (T < 4*n_expert: DS41 decode is T=36, ne=384). TF-style slot grid: 16
-     * output rows per 32-lane simdgroup (2 lanes a row), KS=8/6 in-threadgroup split-K, grid =
-     * (ceil(N/16), T) where grid.y is a routed-row slot (off[e] == slot owns rows
-     * [slot, off[e+1])); the kernel dispatches the m1/m2/m23/multi cnt template at runtime;
-     * rows past off[ne] (dropped slots) are zeroed. Dense routing keeps the 109 tensor path. */
-    if (mt >= 0 && T <= 6LL * top_k && T < 4LL * ne) {
-        const long long nb = (N + 15) / 16;
-        const long long nbc = K / 128;
-        const int ks = (nbc % 8 == 0) ? 8 : ((nbc % 6 == 0) ? 6 : 8);
-        if (nb <= 0x7fffffffLL && g_pipe_slot[mt]) {
-            if (moe_slots && g_pipe_sl && g_pipe_slg[mt] && T > 3LL * (long)top_k)
-                return gg_slg_launch(s, g_pipe_slg[mt], bufs, offs, &ma, (long)nb, (long)T, 32 * ks);
-            return metal_launch("moe_gemm_ggml", g_pipe_slot[mt], s, bufs, offs, 6, &ma, sizeof ma,
-                                (int)nb, (int)T, true, 32 * ks);
-        }
     }
     /* Decode-band tensor GEMV (slices 109/113), fallback when the slot kernels are unavailable:
      * iq2/iq3 experts, M<=6 tokens (T <= 6*top_k), dense routing (T >= 4*n_expert) and wide N
