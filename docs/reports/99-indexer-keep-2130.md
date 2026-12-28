@@ -170,6 +170,17 @@ cites a nonexistent test case. **Review verdict: merge.**
 - `libr3d` is not built by the gfx1201 gate; its edited unit was compiled
   manually with the same HIP clang++ for `gfx1100` (`R3D_COMPILE_OK`).
 
+### GPU A/B — 2026-12-28 (RDNA 4×R9700)
+
+**Result: target missed.** 130k `index_score` family **−14.09 %** (target ≥25 %; Mac 145 −26.57 %); 130k unprofiled `prompt_ms` **−4.19 %**; 22k **−0.48 %** (flat); spec-OFF same-prompt content bit-identical at 22k and 130k. Daily left on v2130 (`ds41-1214-v2130-moe-gemm-20261223`); no promote.
+
+- Harness: `radiance/a-b-99/` (`run-window.sh`, `run-prof.sh`, `run-exact.sh`); baseline = CURRENT v2130 freeze; candidate = `night/99` build (`cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DRAD_GPU_TARGETS=gfx1201`, `-j8`, clean worktree); both on `:8011`, same copied `daily-host.yaml` (only `host`/`port` changed), separate HOME. Daily stopped before each arm; restored after.
+- 130k cold prompt (130,019 tokens, cached 0, 3 reps, spec ON): baseline median **32,397.6 ms** (32,278.5–32,511.3), candidate median **31,038.9 ms** (30,858.6–31,158.5) = **−4.19 %**; same output text hash `b344d80e24a3…`.
+- 22k-row regression (19,218 tokens, cached 0, 3 reps, spec ON): baseline **3,829.9 ms**, candidate **3,811.7 ms** = **−0.48 %** (within noise; gate off below 32,768); same output text hash.
+- Profile family (`profile-ops: true`, `POST /admin/models/DeepSeek-V4.1-Flash/unload` to flush; 4-rank sum): baseline **35,754.8 ms** (27.66 % share; `index_score` 31,717.8, `index_topk`+`index_candidates` 4,037.0) → candidate **30,717.5 ms** (24.78 % share; `index_score` 26,754.1, `index_topk`+`index_candidates` 3,963.4) = **−14.09 % family**, `index_score` **−15.65 %**; per-rank totals 129,287.1 → 123,971.3 ms (−4.11 %, matching prompt drop). Tables sync-biased; totals/family sums are not wall time, but both arms were profiled identically in the same window.
+- Fixed-prompt spec-OFF exactness (identical `req_sha256`, cached 0, `num-speculative-tokens: 0`): 22k tokens 19,213, 4,096.9 → 4,086.2 ms (−0.26 %), text sha `ff4bad565851cbeb…` equal; 130k tokens 130,013, 32,356.8 → 31,074.8 ms (−3.96 %), same text sha equal. The first exact pair accidentally used different timestamp salts and was discarded; rerun with fixed prompts is the proof above.
+- Daily after window: `:8010` resident, answers `OK`/`391`, `serve-watchdog.timer` active, `CURRENT` still v2130.
+
 ## Files touched
 
 - `abi/rad_op_schemas.h`
