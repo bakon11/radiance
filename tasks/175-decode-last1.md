@@ -1,6 +1,6 @@
 # 175 — land the last decode 1 %: fold split-pcn (170 prototype) + 16-head decode TG (172 candidate)
 
-**Status:** ready · **Size:** M · **Base:** `main` @ `c50d6b52` (rc4 + 167..174 + 165b) · **Branch:** `night/175-decode-last1`
+**Status:** merged (review reject → 175b) · **Size:** M · **Base:** `main` @ `c50d6b52` (rc4 + 167..174 + 165b) · **Branch:** `night/175-decode-last1` (tip `cbdf04fb`, merged `9bda7a45`, gate `f52a05fba3ccb5c7`; review reject: `tg[16]` OOB write + rstd/slice-done race → fixed in 175b)
 
 ## What
 

@@ -1,6 +1,6 @@
 # 165c — close the 165b review reject: the missing `persistent` arm + the honesty nits
 
-**Status:** ready · **Size:** S · **Base:** `main` @ `c45b7e29` (rc4 + 167..174 + 165b) · **Branch:** `night/165c-persistent`
+**Status:** merged · **Size:** S · **Base:** `main` @ `c45b7e29` (rc4 + 167..174 + 165b) · **Branch:** `night/165c-persistent` (tip `51147d48`, review merge, merged `5fee3613`, gate `d51b7285f13488b4`)
 
 ## Why (165b review reject, `h165b_review.json`)
 
