@@ -6439,6 +6439,68 @@ TEST(op_ngram_ids_ds41_verify_m3) {
     }
 }
 
+/* The 8-slot verify geometry: 7 decode sequences share one M=32 call (rows 6,5,5,4,4,4,4), the
+ * state window is [max-num-seqs=8, 1, conv_width-1+n_spec=8] and every row fits the window
+ * (ctx - 1 + T <= 8, T <= 6). The refusal seen with 8 slots arrived at this shape with a garbled
+ * cu operand, not this geometry; this pins the geometry itself. */
+TEST(op_ngram_ids_ds41_verify_m32) {
+    const int64_t kHeads = 24, kPer = 8, kNgram = 4, kCtx = 3, kEos = 2, kW = 8;
+    const int64_t mult[4] = { 23703573157769LL, 20109073645365LL, 8052911324071LL,
+                              12345678901234LL };
+    const int rows[7] = { 6, 5, 5, 4, 4, 4, 4 };
+    const int64_t kM = 32, kS = 7;
+    int64_t vsz[kHeads], off[kHeads], acc = 0;
+    for (int64_t h = 0; h < kHeads; ++h) {
+        vsz[h] = 20000003 + 10 * h;
+        off[h] = acc;
+        acc += vsz[h];
+    }
+    T tm(RAD_I64, {4}); tm.n({ mult[0], mult[1], mult[2], mult[3] });
+    T tv(RAD_I64, {kHeads}); tv.n(std::vector<int64_t>(vsz, vsz + kHeads));
+    T to(RAD_I64, {kHeads}); to.n(std::vector<int64_t>(off, off + kHeads));
+    std::vector<int64_t> tok, cu{ 0 }, stv(8 * kW, 0);
+    for (int64_t h = 0; h < 8 * kW; ++h) stv[(size_t)h] = kEos;   /* cold window: eos */
+    std::vector<int64_t> slots, hini, nacc;
+    for (int s = 0; s < kS; ++s) {
+        for (int t = 0; t < rows[s]; ++t) tok.push_back(100 + 10 * s + t);
+        cu.push_back((int64_t)tok.size());
+        slots.push_back(s);
+        hini.push_back(1);
+        nacc.push_back(1 + (s % 5));
+    }
+    CHECK_EQ(tok.size(), (size_t)kM);
+    T tt(RAD_I32, {kM}); tt.n(tok);
+    T ts(RAD_I32, {8, 1, kW}); ts.n(stv);
+    T tc(RAD_I32, {kS + 1}); tc.n(cu);
+    T ci(RAD_I32, {kS}); ci.n(slots);
+    T hi(RAD_I32, {kS}); hi.n(hini);
+    T na(RAD_I32, {kS}); na.n(nacc);
+    T ids(RAD_I32, {kM, kHeads});
+    CHECK_OK(run("ngram_ids", A().t(tt).t(ts).t(tc).t(tm).t(tv).t(to).t(ci).t(hi).t(na).t(ids)
+                 .i("M", kM).i("heads", kHeads).i("ngram", kNgram).i("eos", kEos)));
+    auto floor_mod = [](int64_t a, int64_t b) { int64_t r = a % b; return r < 0 ? r + b : r; };
+    for (int s = 0; s < kS; ++s) {
+        for (int64_t t = 0; t < rows[s]; ++t) {
+            const int64_t r = cu[(size_t)s] + t;
+            auto token = [&](int64_t p) -> int64_t {
+                return p < kCtx ? kEos : tok[(size_t)(cu[(size_t)s] + p - kCtx)];
+            };
+            for (int64_t b = 0; b < kNgram - 1; ++b) {
+                int64_t sh[4], mixed = 0;
+                for (int64_t k = 0; k < kNgram; ++k) sh[k] = t + kCtx - k < 0 ? kEos : token(t + kCtx - k);
+                for (int64_t k = 0; k <= b + 1; ++k) {
+                    const int64_t term = (int64_t)((uint64_t)sh[k] * (uint64_t)mult[k]);
+                    mixed = k == 0 ? term : (mixed ^ term);
+                }
+                for (int64_t j = 0; j < kPer; ++j) {
+                    const int64_t h = b * kPer + j;
+                    CHECK_EQ(ids.iat(r * kHeads + h), floor_mod(mixed, vsz[h]) + off[h]);
+                }
+            }
+        }
+    }
+}
+
 /* ============================================================ the PLE windows across a verify
  *
  * Definition: a step's outputs depend only on the committed history and its own tokens. So row t

@@ -802,6 +802,31 @@ int gg_gemm_m(const RadArgs* a, RadStream s, const char* nN, const char* nK, boo
         const char* e = std::getenv("RADIANCE_GG_BATCH");
         return !(e && e[0] == '0' && e[1] == 0);
     }();
+    /* Slice 168: the 8-slot verify band (M 17..63 dense GEMVs) takes the tiled kernels when the
+     * grid is wide enough to fill the card (N >= 16384, or the vocab head): one weight pass a
+     * 128-column tile instead of the ceil(M/6) chunk launches below (M=32 reads a dense weight
+     * six times; the N=1024/5120/1280 bands lose on the tiled grid's TG count, so they keep the
+     * chunks: slot 168 profile). M <= 16 keeps the existing fast path. The partial-last-tile rows
+     * are the prefill M>=64 path's own tail case. RADIANCE_GG_TILED_M=0 rolls back. */
+    static const bool gg_tiled_m = [] {
+        const char* e = std::getenv("RADIANCE_GG_TILED_M");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    if (gg_tiled_m && M >= 17 && M <= 63 && K <= 8192 && (K % 32) == 0 &&
+        ((!logits && ty >= 0 && ty <= 2 && N >= 16384) || (logits && ty == 2))) {
+        const int which = ty == 0 ? 24 : ty == 1 ? 25 : (logits ? 27 : 26);
+        const int nax = ty == 0 ? 0 : ty == 1 ? 1 : (logits ? 3 : 2);
+        const long long nm = (M + 63) / 64, nb = (N + 127) / 128;
+        if (nax >= 0 && nm * nb <= 0x7fffffffLL) {
+            id<MTLComputePipelineState> pn = metal_pipe(45 + nax);
+            if (pn)
+                return metal_launch("gemm_nt_ggml", pn, s, bufs, offs, 3, &ma, sizeof ma,
+                                    (int)nm, (int)nb, true, 128);
+        }
+        if (which >= 0 && nm * nb <= 0x7fffffffLL)
+            return metal_launch("gemm_nt_ggml", metal_pipe(which), s, bufs, offs, 3, &ma,
+                                sizeof ma, (int)(nm * nb), 1, true, 512);
+    }
     if (gg_batch && M >= 7 && M <= 63 && K <= 8192 && ty >= 0 && ty <= 6) {
         long long r0 = 0;
         while (r0 < M) {

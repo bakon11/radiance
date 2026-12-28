@@ -211,6 +211,16 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
         const int64_t tmax = rad_gdn_anchor_tmax(hk, hv);
         if (tmax > 0 && tmax < verify_rows_) verify_rows_ = (int)tmax;
     }
+    /* A RAD_KV_CONV group's window is conv_width - 1 + n_spec entries ("entries"), and a verify's
+     * query length is entries - (conv_width - 2) = 1 + n_spec rows (conv_window_entries): a wider
+     * verify would not fit the window's shifted write-back, so the chain is cut to the window as
+     * the anchor states above. */
+    for (const KVGroupInfo& gi : prog.kv_groups) {
+        const RadKVGroupDecl& d = gi.decl;
+        if (d.kind != RAD_KV_CONV || d.conv_width <= 0) continue;
+        const int64_t rows = conv_window_entries(d, cfg.n_spec) - (d.conv_width - 2);
+        if (rows > 0 && rows < verify_rows_) verify_rows_ = (int)rows;
+    }
     const int req_spec = std::max(cfg_.n_spec, cfg_.draft_suffix ? cfg_.draft_suffix_max : 0);
     if (req_spec + 1 > verify_rows_)
         RAD_WARN("speculation: a gated-delta-net state keeps replay records for %d verified row(s) "
