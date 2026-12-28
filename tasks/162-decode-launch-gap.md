@@ -1,6 +1,6 @@
 # 162 — decode launch gap: why 941 launches cost 35.5 ms, then cut it
 
-**Status:** ready · **Size:** M/L · **Base:** `main` @ `b24294cc` · **Branch:** `night/162-decode-launch-gap`
+**Status:** merged · **Size:** M/L · **Base:** `main` @ `b24294cc` · **Branch:** `night/162-decode-launch-gap` (NO-CHANGE + instrumentation; tip `6d87898f`, review `2026-12-28T05-29-31-058Z-night-162-decode-launch-gap-1798434808999.json` merge, merged `70433cb2`, gate `27b93ee3c34a4591`)
 
 ## What
 
