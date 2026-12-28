@@ -74,5 +74,5 @@ four things to fix in place (small, direct edits — no redesign):
   on reps 2–3, rep 1 differed only in adaptive draft-depth segmentation (47 vs 45 steps, same
   md5; median tok/step 2.553 both).
 - **Report** `docs/reports/163b-haz-fix.md`; artifacts `~/m163b/`; `:8020` killed, `:8000` left
-  down, `:8010` untouched. Gate `radiance-mac` **PASS __GATE__** on `__TIP__` (docs re-gated on
-  final tip). Fork `night/163b-haz-fix` pushed; no merge.
+  down, `:8010` untouched. Gate `radiance-mac` **PASS `d676023f457c0c4b`** on `c9c1d55d` (docs
+  re-gated on the final tip). Fork `night/163b-haz-fix` pushed; no merge.
