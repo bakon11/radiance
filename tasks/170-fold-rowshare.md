@@ -1,6 +1,6 @@
 # 170 — decode kernel: row-shared `mhc_post_collapse_rmsnorm_fold` (4 rows share one `fn` read)
 
-**Status:** ready · **Size:** M/L · **Base:** `main` @ `6f9355bd` (rc4 + 167 + 168 + 168b + 169) · **Branch:** `night/170-fold-rowshare`
+**Status:** merged · **Size:** M/L · **Base:** `main` @ `6f9355bd` (rc4 + 167 + 168 + 168b + 169) · **Branch:** `night/170-fold-rowshare` (NO-CHANGE map, tip `64d1ea33`, review merge, merged `5588d82f`, gate `43431258838cd613`)
 
 ## What
 
