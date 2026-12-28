@@ -157,6 +157,44 @@ curl -sf -m 5 http://127.0.0.1:8010/health
 systemctl --user is-active serve-watchdog.timer -> active
 ```
 
+## GPU A/B — 2026-12-28 (`a-b-100`, 09:41–09:56)
+
+Window on :8011 owned by `a-b-100/run-all100.sh` (daily down once, restored
+09:56:22; same `arm.yaml` as 99; 3 cold reps, salted prompts, `cache=0`).
+Baseline is the daily freeze `ds41-1214-v2130-moe-gemm-20261223`; candidate is
+`cand/radiance` built from `night/100-indexer-block-skip` `a984ebd8`
+(sha256 `b06288a274bdc2d3…`).
+
+| prompt | base ×3 median | cand100 ×3 median | delta |
+|---|---:|---:|---:|
+| 22k (`19218` tok) | 3841.5 ms | 3814.7 ms | **−0.70%** |
+| 130k (`130019` tok) | 32488.3 ms | 30501.4 ms | **−6.12%** (−1987 ms) |
+
+Spec-off fixed-prompt exactness (`arm-exact.yaml`, no timestamp salt):
+22k/130k `req_sha256` and `text_sha256` are identical across base and cand
+(`ff4bad565851cbeb…`; `19213`/`130013` tok, 16 completion tokens). Prompt time
+130k base 32384.2 → cand 30528.7 ms (−5.73%); 22k 4084.8 → 4092.2 ms (+0.18%,
+noise).
+
+Same-binary profiles (`arm-prof.yaml`, `RADIANCE_PROFILE_EVERY=1`, cold 130k
+prefill, one request; 4 ranks summed; unload-flushed):
+
+| | KEEP=0 | KEEP=1 (default) | delta |
+|---|---:|---:|---:|
+| `index_score` | 31745.5 ms | 24388.1 ms | **−23.18%** |
+| family (`score+topk+candidates`) | 35782.9 ms | 28386.8 ms | **−20.67%** |
+| family share | 27.60% | 23.28% | −4.32 pp |
+| all-op table total | 129638.0 ms | 121959.2 ms | −5.92% |
+
+So the block-plan path lifts the 99 same-binary family gain from **−16.11%**
+to **−20.67%** (+4.56 pp) and the 130k end-to-end prompt from 99's −4.19% to
+**−6.12%**. The no-keep specialization restores the 99 off-arm overhead:
+`KEEP=0` family 35782.9 ms vs base 35754.8 ms (+0.08%, noise; 99 off was
+36663.5 ms). The ≥25% family target is still missed by 4.33 pp (above the 20%
+park floor); 22k is flat, exactness holds, and the 130k e2e prompt clears the
+~5% daily bar. Candidate is eligible for the daily gauntlet; no freeze or
+CURRENT change yet.
+
 ## Self-review
 
 A fresh sub-agent reviewed the branch diff and returned **verdict: merge** with no
