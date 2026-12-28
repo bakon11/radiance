@@ -36,6 +36,48 @@ attn SGMM counters race). Dropping the route-count blits: −0.7 %. Daily decode
   line, gate PASS on final tip, push fork `night/163-decode-barriers` (own call, askpass, no -f).
   **No merge.** NO-CHANGE with the measured ceiling is valid at 80 min.
 
+**Result (bar met — paired +5.14 % median; +5.07/+5.14/+5.15 % per rep):**
+
+- **Attribution (same build, quiet `:8020`, `RADIANCE_LAUNCH_PROBE=1`):** `MTLDispatchTypeConcurrent`
+  + barrier per dispatch (`RADIANCE_DEC_CONC=2`) is **−0.80 % tok/s** vs the serial encoder
+  (step 48.16 → 48.56 ms) — an explicit `memoryBarrier` costs more than serial dispatch type, so
+  162's test-only −2.8 % arm did not reproduce; the win is only in dispatches that need no
+  barrier. Range-aware barriers cut verify-pass barriers **844 → 664** (808 launched + 36
+  indirect GEMV dispatches; pass1 117 → 98, pass−1 10 → 8), ~13 µs per avoided barrier.
+  `RADIANCE_HAZ_DUMP=1`: 806 ops/pass, 614 op_hazard barriers + 50 intra/scratch, 121 opaque
+  (`mhc_post_collapse_rmsnorm_fold` 77, `ds41_attn_sparse_sink_fold` 40, `mhc_mix` 3, fold 1).
+  Every scheduled barrier is a real operand clash (rmsnorm←gemm_nt_ggml2, rope←rmsnorm,
+  ggml8←attn_fold, gemm_nt_f32←fold, router←f32, scatter←router, gated←scatter, down←gated,
+  gather←down); unbarred dispatches are only the true branches (kv_f∥q_b+rope, shared∥routed
+  gate_up, shared∥routed down, post/cast/gemv). Un-opaquing the 3 stateful rows after noting
+  `mix_cnt_buf` cut only 3 barriers (664 → 661), so their barriers were true clashes: **ceiling =
+  this op graph/issue order (~5 % step)**. Step timing: draft 45.43 → 43.15 ms (−2.28 ms GPU),
+  ahead 2.36 → 2.47 ms (+0.11 ms host), total 48.24 → 45.91 ms.
+- **Lever (landed, default on, rollback `RADIANCE_DEC_CONC=0`):** core `haz_ranges()` shared by
+  tape `haz_note` and new `haz_live` (schema-role operand ranges + scratch; rank-2 fast path)
+  → `DeviceBackend::op_hazard` → Metal `MStream` in-flight read/write ranges, concurrent encoder
+  `computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent`, `memoryBarrierWithScope:
+  MTLBarrierScopeBuffers` only before conflicting dispatches (opaque rows barrier both sides;
+  later dispatches of one op barrier; state resets at blit/event/sync so the 41 per-layer route
+  blits are the layer group boundary). Plugin per-stream scratch noted exactly via
+  `rad_metal_op_range` (moe slot-list/indirect args, dense i8 scratch, dense NAX f32 scratch);
+  Metal row table exports `rad_kernel_concurrent` (all stateless rows; `mhc_mix`,
+  `mhc_post_collapse`, `attn_sparse_sink*` opaque). Rulers: launch-probe `barriers` counter,
+  `RADIANCE_HAZ_DUMP=1`.
+- **Paired quiet `:8020` same-build A/B (final build `6333f849`, doc probe 2346 tok greedy 120 ×
+  3 fresh reps, cache 0):** off 48.16 / 56.62 tok/s / 2.727 tok/step (medians; step 47.46/48.16/
+  48.17) vs dep 45.81 / 59.54 / 2.727 (step 45.17/45.81/45.81) → **paired tok/s +5.07/+5.14/
+  +5.15 % (med +5.14 %), block +5.15 %, step −4.82/−4.89/−4.90 %, tok/step Δ 0.00 %**, md5
+  identical each rep (97e1e109 / 53010bc8 / 53010bc8; same draft counts). every arm 48.56 /
+  56.17 (−0.80 %). Earlier 3-rep runs on intermediate builds: +5.30 / +5.02 / +4.98 % paired.
+- **Verified:** greedy coherent; smoke 4 doc prompts + 1 image (`Red`) on final build; no
+  kernel/MSL/math change → kbench untouched; gate **41f3bc45412c20f7 PASS** on `6333f849`
+  (build-host after ccache `__FILE__` trap rebuild of text/quant/recipe/trigger `.o`, build-mac,
+  smoke-mac; `tokenizer_perf_test` load-flaky under CPU-time fallback, passed on re-run); docs
+  commit re-gated on final tip. Report `docs/reports/163-decode-barriers.md`; artifacts `~/m163/`
+  (`out4/` final A/B + probe + timing); `:8020` killed, `:8000` left down, `:8010` untouched; no
+  merge.**
+
 ## Harness (same as 155–162)
 
 - Mac `hlabs@192.168.1.165`, key `~/.ssh/id_ed25519_mac`. Daily `:8000` is UP (rc3 + 162) — stop
