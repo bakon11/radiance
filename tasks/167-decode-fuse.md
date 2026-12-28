@@ -46,3 +46,41 @@ kbench + floors equal base.
   re-run once).
 - `fork` = GitHub; askpass answers github.com; verify `ls-remote fork
   refs/heads/night/167-decode-fuse` == `rev-parse HEAD`. **Hard stop 110 min.**
+
+**Result (bar missed — honest NO-CHANGE with the map; no code change):**
+
+- **Map (quiet `:8020`, doc 120, `RADIANCE_LAUNCH_PROBE=1` / `RADIANCE_METAL_CBTIME=1` /
+  `RADIANCE_STEP_TIMING=1`, `~/m167/out/map.log` + `haz.log`):** steady verify pass 0 =
+  **808 launches / 665 barriers** in 4 cb commits, 44 encoders, 41 route blits, 2 waitUntilCompleted
+  (PLE host_join drains); cb-time **11.77 ms / 259** + **24.38 ms / 520** = **36.15 ms GPU span**;
+  enqueue 2.33 ms (2.9 µs/launch); pass −1 11 launches / 8 barriers; drafter pass 1 122 launches /
+  98 barriers / 5.375 ms GPU (5.89 ms enqueue). Quiet step 45.6 ms = ~41.5 ms GPU busy (92 %) +
+  ~4 ms host/edges. 808 ops/pass = 40 × 17-op standard chain + 148 extra (13 layers q8_0 shared
+  gate_up `gemm_nt_ggml_qk32_gemv`+`swiglu_clamped`, 8 index layer pairs, 2 PLE layers, 3 early
+  `mhc_mix` layers, tail). Standard layer chain (17 launches, 14 barriers + hidden slot-list
+  barriers): pcn fold → gemm_nt_ggml2 → rmsnorm → gemm_nt_ggml_rope → (kv_fs branch) →
+  attn_sparse_sink_fold [opaque] → gemm_nt_ggml8 → gemm_nt_ggml_gemv → pcn fold [opaque] →
+  gemm_nt_f32 → router_scored_topk → moe_scatter_inv → moe_gemm_ggml_gated_dec256 ∥ shared gated →
+  moe_gemm_ggml_dec256 ∥ shared gemv → moe_gather_inv → pcn fold [opaque]. Every scheduled barrier
+  is a real clash except o_b←mhc_mix in 3 layers; opaque 122/pass (fold 77, attn_fold 40, mix 3,
+  2 others). Family times: moe gated 6.88, moe down 3.28 (~800 GB/s = memory wall), pcn fold 2.13
+  (77 calls, ~300 GB/s, 4× fn re-read), rope 1.98, attn 1.79 (~8 TFLOPS), logits 1.68, drafter
+  moe_q 1.57, dense gemms ~2.7+0.6.
+- **Four lever trials (paired quiet `:8020` same-build, doc 120 greedy × 3 fresh reps, cache 0,
+  each compiled then reverted):** (1) `RADIANCE_MOE_SLOTS=0` (80 hidden dispatch + 67 barrier
+  drop, 665→598) 45.10/45.86/45.74 → 45.43/46.12/45.89 (+0.26 ms slower, md5 identical);
+  (2) slot-list folded into MoE GEMV grid.z with off[] binary search (probe 808→728, 665→598)
+  45.18/45.86/45.69 → 45.51/46.18/46.02 (+0.33 ms slower, md5 identical); (3) dense GEMV
+  warp-batched W=4/8 columns per TG (logits 129280→16160, gemm_nt_ggml 5120→1280, ggml8 8192→1024)
+  45.09/45.76/45.57 → 45.21/45.90/45.70 (+0.13 ms slower, md5 identical) → launch/threadgroup
+  overhead is not the drain; (4) fold out-word pairing `ds_pcn_mix_qfwp` (out atomics 4× fewer)
+  44.99/45.74/45.53 → 44.79/45.19/45.46 (med −0.34 ms −0.75 %, ulp math + draft-depth md5 drift)
+  — reverted.
+- **Verdict:** +5 % needs ~2.2 ms of kernel work cut (next: row-shared fold ~1 ms, attn decode tile
+  ~0.8, drafter moe_q ~0.7), not a fused small pair (max ~0.2–0.6 ms). Base quiet final build
+  (`~/m167/out_base`): step 45.03/45.71/45.55 ms, 59.22/59.67/58.54 tok/s, tok/step
+  2.667/2.727/2.667, md5 `92257d74`/`53010bc8`/`93ae9b85`; smoke 4 doc prompts + image "Red"
+  coherent; no kernel/MSL/config change → kbench untouched; rollback none needed; `:8020` killed,
+  `:8000` down, `:8010` untouched; report `docs/reports/167-decode-fuse.md`; artifacts `~/m167/`;
+  gate PASS `<hash>` on `<sha>` (docs-only follow-up re-gated on final tip); fork
+  `night/167-decode-fuse`; no merge.
