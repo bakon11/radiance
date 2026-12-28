@@ -66,7 +66,7 @@ clash is o_b←mhc_mix in those 3 layers = 3 barriers). The 122 opaque ops/pass 
 `mhc_post_collapse_rmsnorm_fold` 77, `ds41_attn_sparse_sink_fold` 40, `mhc_mix` 3,
 `dflash_couple_propose` 1, `mhc_post_collapse_rmsnorm` 1.
 
-Per-pass launches (808): 77 fold, **69 `gemm_nt_ggml_qk256_gemv`** (o_b 40 + shared down 27 +
+Per-pass launches (808; family counts from the probe dump, overlap by layer type — not a closed sum): 77 fold, **69 `gemm_nt_ggml_qk256_gemv`** (o_b 40 + shared down 27 +
 engram 2), 44 rmsnorm, 43 `gemm_nt_f32` (router 40 + 3), 40 each of gemm_nt_ggml2,
 gemm_nt_ggml_rope, rmsnorm_rope_roundtrip_store, attn_sparse_sink_fold, gemm_nt_ggml8,
 router_scored_topk, moe_scatter_inv, moe_gemm_ggml_gated_dec256, moe_gemm_ggml_dec256,
@@ -121,10 +121,13 @@ host, forces 2 syncs/pass) — engine pipeline change.
   quantization bullets, prefix caching, MoE router one-liner) + image "Red"; caps chat/tools/
   reasoning/grammar/image/logprobs.
 - No kernel / MSL / math / engine / config change → kbench floors untouched, no rec167 fixture.
-- Rollback: none needed (code reverted to base; trial rollback flags `RADIANCE_MHC_FOLD_P2` and
-  `RADIANCE_MOE_SLOTS` remain the existing/default knobs).
+- Rollback: none needed (code reverted to base). Trial-only knobs from the reverted patches
+  (`RADIANCE_MHC_FOLD_P2`, `gg_dec_moe_slgk_*`, `gg_warrw`) do **not** exist in the tree at base
+  `bc18ec33`; the flags above are only mentioned as what the trials toggled.
 - Artifacts `~/m167/` (`out/map.log`, `haz.log`, `out_msab`, `out_scan2`, `out_w`, `out_p2`,
   `out_base`, `smoke167.log`); `:8020` killed, daily `:8000` left down, `:8010` untouched.
 - Gate: **2def1f0ab6bbc63e PASS** on `cf26d067` (build-host 198 tests / 2 skipped after the ccache
   `__FILE__` trap rebuilt text/quant/recipe/trigger `.o` with `CCACHE_DISABLE=1`, build-mac 5.2 s,
-  smoke-mac ok; docs-only follow-up `dc06f4dc` re-gated **c33450495aa8320b PASS**, final tip).
+  smoke-mac ok; docs-only follow-up `dc06f4dc` re-gated **c33450495aa8320b PASS**; final code tip `979552cf` gated
+  **259c4d00761bd260 PASS**. Review repair `17e95a91` (MEMORY.md restore, docs only): the merged tree
+  `f85491f3` gated **f6d2ea8b1b7435d1 PASS** (build-host / build-mac / smoke-mac; identical code).

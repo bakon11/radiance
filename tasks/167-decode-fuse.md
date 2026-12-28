@@ -55,10 +55,10 @@ kbench + floors equal base.
   (PLE host_join drains); cb-time **11.77 ms / 259** + **24.38 ms / 520** = **36.15 ms GPU span**;
   enqueue 2.33 ms (2.9 µs/launch); pass −1 11 launches / 8 barriers; drafter pass 1 122 launches /
   98 barriers / 5.375 ms GPU (5.89 ms enqueue). Quiet step 45.6 ms = ~41.5 ms GPU busy (92 %) +
-  ~4 ms host/edges. 808 ops/pass = 40 × 17-op standard chain + 148 extra (13 layers q8_0 shared
-  gate_up `gemm_nt_ggml_qk32_gemv`+`swiglu_clamped`, 8 index layer pairs, 2 PLE layers, 3 early
-  `mhc_mix` layers, tail). Standard layer chain (17 launches, 14 barriers + hidden slot-list
-  barriers): pcn fold → gemm_nt_ggml2 → rmsnorm → gemm_nt_ggml_rope → (kv_fs branch) →
+  ~4 ms host/edges. 808 ops/pass = a 40-layer skeleton plus 148 non-skeleton ops (13 layers q8_0
+  shared gate_up `gemm_nt_ggml_qk32_gemv`+`swiglu_clamped`, 8 index layer pairs, 2 PLE layers, 3
+  early `mhc_mix` layers, tail; per-op counts in the report are probe-dump families, not a closed
+  sum). Standard layer chain (17 launches, 14 barriers + hidden slot-list details): pcn fold → gemm_nt_ggml2 → rmsnorm → gemm_nt_ggml_rope → (kv_fs branch) →
   attn_sparse_sink_fold [opaque] → gemm_nt_ggml8 → gemm_nt_ggml_gemv → pcn fold [opaque] →
   gemm_nt_f32 → router_scored_topk → moe_scatter_inv → moe_gemm_ggml_gated_dec256 ∥ shared gated →
   moe_gemm_ggml_dec256 ∥ shared gemv → moe_gather_inv → pcn fold [opaque]. Every scheduled barrier
