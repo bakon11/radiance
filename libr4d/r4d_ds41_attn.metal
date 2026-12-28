@@ -5088,6 +5088,39 @@ inline void mma_16x32(thread frag<float>& lo, thread frag<float>& hi,
     }
 }
 
+/* Slice 164: K=32 variant of the 16x32 tile (concatenating two K=16 operand halves). The
+ * single-simdgroup 16x32x16 op runs at 92 TOPS on the M5 bf16 tensor units, 16x32x32 at 124
+ * (row bench tools/bench164.mm, micro shape sweep), and it halves the per-block MMA chain. */
+template <bool TA, bool TB>
+inline void mma_16x32_32(thread frag<float>& lo, thread frag<float>& hi,
+                         thread const frag<bfloat>& a0, thread const frag<bfloat>& a1,
+                         thread const frag<bfloat>& b00, thread const frag<bfloat>& b01,
+                         thread const frag<bfloat>& b10, thread const frag<bfloat>& b11) {
+    constexpr auto shape = matmul2d_descriptor(
+        16, 32, 32, TA, TB, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<shape, execution_simdgroup> op;
+    auto left = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto right = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto acc = op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(left)>,
+        metal::remove_addrspace_t<decltype(right)>, float>();
+    DSNX_UNROLL for (short e = 0; e < 8; ++e) {
+        left[e] = a0[e];
+        left[8 + e] = a1[e];
+        right[e] = b00[e];
+        right[8 + e] = b01[e];
+        right[16 + e] = b10[e];
+        right[24 + e] = b11[e];
+        acc[e] = lo[e];
+        acc[8 + e] = hi[e];
+    }
+    op.run(left, right, acc);
+    DSNX_UNROLL for (short e = 0; e < 8; ++e) {
+        lo[e] = acc[e];
+        hi[e] = acc[8 + e];
+    }
+}
+
 inline float row_max(float v) {
     v = max(v, simd_shuffle_xor(v, ushort(1)));
     return max(v, simd_shuffle_xor(v, ushort(8)));
@@ -5156,7 +5189,7 @@ inline bfloat4 load_key4(const device bfloat* wc_bf, const device uchar* cc8,
 
 /* P2=false: slice 147's single-pass bf16 PV (p1 only, no residual p2 MMA; numerics drift).
  * PN=false: slice 136's [s][lane][i] partial layout (the base arm and layout rollback). */
-template <bool LF8, bool KC, bool WIDE = false, bool P2 = true, bool PN = true>
+template <bool LF8, bool KC, bool WIDE = false, bool P2 = true, bool PN = true, bool K32 = false>
 inline void ds_attn_sparse_sink_nax_impl(device const ushort* q, device const ushort* wc,
     device const int* wbt, device const int* wused, device const ushort* cc,
     device const int* cbt, device const int* sel, device const int* pos,
@@ -5244,15 +5277,35 @@ inline void ds_attn_sparse_sink_nax_impl(device const ushort* q, device const us
          * 16kb + home.y (+8) = tkey[2c + {0,1}][2kb + {0,1}], so the two passes hold the same
          * values and PV's loads drop (bit-identical output). */
         bfloat4 tkey[8][4];
+        /* Slice 164: the K=32 path reads its four keys' descriptors once a block into registers
+         * (each lane only touches keys home.y + {0, 8, 16, 24}) instead of three shared loads a
+         * load_key4w call. */
+        int km4[4] = {-1, -1, -1, -1};
+        uint ko4[4] = {0, 0, 0, 0}, ks4[4] = {0, 0, 0, 0};
+        if constexpr (K32) {
+            const int kk[4] = {int(home.y), 8 + int(home.y), 16 + int(home.y), 24 + int(home.y)};
+            DSNX_UNROLL for (short j = 0; j < 4; ++j) {
+                km4[j] = kmode[kk[j]];
+                ko4[j] = koff[kk[j]];
+                if (WIDE) ks4[j] = kslot[kk[j]];
+            }
+        }
         DSNX_UNROLL for (short t = 0; t < 8; ++t) {
             const int dim = d0 + int(home.x) + 16 * t;
             const int k0 = int(home.y), k1 = 8 + int(home.y), k2 = 16 + int(home.y), k3 = 24 + int(home.y);
             bfloat4 a0, a1, a2, a3;
             if (WIDE) {
-                a0 = load_key4w(kw, wb, kslot[k0], koff[k0], kmode[k0], dim);
-                a1 = load_key4w(kw, wb, kslot[k1], koff[k1], kmode[k1], dim);
-                a2 = load_key4w(kw, wb, kslot[k2], koff[k2], kmode[k2], dim);
-                a3 = load_key4w(kw, wb, kslot[k3], koff[k3], kmode[k3], dim);
+                if constexpr (K32) {
+                    a0 = load_key4w(kw, wb, ks4[0], ko4[0], km4[0], dim);
+                    a1 = load_key4w(kw, wb, ks4[1], ko4[1], km4[1], dim);
+                    a2 = load_key4w(kw, wb, ks4[2], ko4[2], km4[2], dim);
+                    a3 = load_key4w(kw, wb, ks4[3], ko4[3], km4[3], dim);
+                } else {
+                    a0 = load_key4w(kw, wb, kslot[k0], koff[k0], kmode[k0], dim);
+                    a1 = load_key4w(kw, wb, kslot[k1], koff[k1], kmode[k1], dim);
+                    a2 = load_key4w(kw, wb, kslot[k2], koff[k2], kmode[k2], dim);
+                    a3 = load_key4w(kw, wb, kslot[k3], koff[k3], kmode[k3], dim);
+                }
                 tkey[t][0] = a0; tkey[t][1] = a1; tkey[t][2] = a2; tkey[t][3] = a3;
             } else if (KC) {
                 a0 = load_key4k<LF8>(wb, cc8, cb, koff[k0], kmode[k0], dim);
@@ -5266,9 +5319,20 @@ inline void ds_attn_sparse_sink_nax_impl(device const ushort* q, device const us
                 a2 = load_key4<LF8>(wb, cc8, cb, koff[k2], kmode[k2], dim, e4);
                 a3 = load_key4<LF8>(wb, cc8, cb, koff[k3], kmode[k3], dim, e4);
             }
-            const frag<bfloat> b0 = frag<bfloat>(a0, a1);
-            const frag<bfloat> b1 = frag<bfloat>(a2, a3);
-            mma_16x32<false, true>(lo_s, hi_s, qf[t], b0, b1);
+            if constexpr (!K32) {
+                const frag<bfloat> b0 = frag<bfloat>(a0, a1);
+                const frag<bfloat> b1 = frag<bfloat>(a2, a3);
+                mma_16x32<false, true>(lo_s, hi_s, qf[t], b0, b1);
+            }
+        }
+        if constexpr (K32) {
+            DSNX_UNROLL for (short q = 0; q < 4; ++q) {
+                const short t0 = 2 * q;
+                mma_16x32_32<false, true>(lo_s, hi_s, qf[t0], qf[t0 + 1],
+                    frag<bfloat>(tkey[t0][0], tkey[t0][1]), frag<bfloat>(tkey[t0][2], tkey[t0][3]),
+                    frag<bfloat>(tkey[t0 + 1][0], tkey[t0 + 1][1]),
+                    frag<bfloat>(tkey[t0 + 1][2], tkey[t0 + 1][3]));
+            }
         }
         /* Slice 147: partial layout [i][sgroup][lane], so 32 lanes hit 32 distinct banks on both
          * the stores and the reduction reads (was [s][lane][i]: a 16-float lane stride = 2 banks). */
@@ -5325,6 +5389,16 @@ inline void ds_attn_sparse_sink_nax_impl(device const ushort* q, device const us
                 }
             }
         }
+        if constexpr (K32) {
+            DSNX_UNROLL for (short c = 0; c < 4; ++c) {
+                const frag<bfloat> v00 = frag<bfloat>(tkey[2 * c][0], tkey[2 * c][1]);
+                const frag<bfloat> v01 = frag<bfloat>(tkey[2 * c + 1][0], tkey[2 * c + 1][1]);
+                const frag<bfloat> v10 = frag<bfloat>(tkey[2 * c][2], tkey[2 * c][3]);
+                const frag<bfloat> v11 = frag<bfloat>(tkey[2 * c + 1][2], tkey[2 * c + 1][3]);
+                mma_16x32_32<false, false>(acc[c][0], acc[c][1], p1[0], p1[1], v00, v01, v10, v11);
+                if (P2) mma_16x32_32<false, false>(acc[c][0], acc[c][1], p2[0], p2[1], v00, v01, v10, v11);
+            }
+        } else {
         DSNX_UNROLL for (short kb = 0; kb < 2; ++kb) {
             DSNX_UNROLL for (short c = 0; c < 4; ++c) {
                 bfloat4 va0, vb0, va1, vb1;
@@ -5348,6 +5422,7 @@ inline void ds_attn_sparse_sink_nax_impl(device const ushort* q, device const us
                 mma_16x32<false, false>(acc[c][0], acc[c][1], p1[kb], v0, v1);
                 if (P2) mma_16x32<false, false>(acc[c][0], acc[c][1], p2[kb], v0, v1);
             }
+        }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -5435,7 +5510,17 @@ inline void ds_attn_sparse_sink_nax_impl(device const ushort* q, device const us
     threadgroup uint koff[32];
     threadgroup uint kslot[32];
     threadgroup float e4[1];
-    ds_nax::ds_attn_sparse_sink_nax_impl<true, true, true, false, true>(q, wc, wbt, wused, cc, cbt, sel, pos, cu,
+    ds_nax::ds_attn_sparse_sink_nax_impl<true, true, true, false, true, true>(q, wc, wbt, wused, cc, cbt, sel, pos, cu,
+        sink, out, a, tg, s, lane, &partial[0][0][0], kmode, koff, e4, kw, kslot);
+}
+/* Slice 164 rollback/A-B arm (RADIANCE_ATTN_K32=0): the slice-147 K=16 kernel. */
+[[kernel, max_total_threads_per_threadgroup(128)]] void ds_attn_sparse_sink_nax_lf8_ws16(DSNX_KARGS_W) {
+    threadgroup float partial[4][32][16];
+    threadgroup int kmode[32];
+    threadgroup uint koff[32];
+    threadgroup uint kslot[32];
+    threadgroup float e4[1];
+    ds_nax::ds_attn_sparse_sink_nax_impl<true, true, true, false, true, false>(q, wc, wbt, wused, cc, cbt, sel, pos, cu,
         sink, out, a, tg, s, lane, &partial[0][0][0], kmode, koff, e4, kw, kslot);
 }
 /* Slice 147 A/B arm + rollback: slice 136's exact numerics (p1+p2 PV) and its old partial layout,
