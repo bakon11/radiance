@@ -72,7 +72,7 @@ per-head math and parts layout identical) was implemented + measured, then remov
 - Smoke (`~/m175/smoke170.py`, final build, fold on): caps chat/tools/reasoning/grammar/image/
   logprobs true; 4 docs coherent (KV cache, quantization bullets, prefix caching, MoE router) +
   image `Red`.
-- Gate: see below.
+- Gate: **40d73cb0be4845f2 PASS** on `497714fe` (build-host 70.8 s first run hit the known ccache `__FILE__` trap on text/quant/recipe_test .o; rebuilt those with `CCACHE_DISABLE=1 cmake --build build-host -j8`, re-gate 27.9 s: build-mac 5.2 s, smoke-mac `radiance-on-mac-ok`). Docs digest commit is re-gated on the final tip.
 
 ## Files changed
 

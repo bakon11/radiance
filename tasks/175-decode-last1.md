@@ -70,5 +70,5 @@ RC4's 67.2 daily). 70 needs ~0.45 ms. Two small levers already prototyped:
   1.051e-07→4.691e-03).
 - Smoke: caps chat/tools/reasoning/grammar/image/logprobs true; 4 docs coherent + image `Red`.
 - Report `docs/reports/175-decode-last1.md`; artifacts `~/m175/`; `:8020` killed, `:8000` down,
-  `:8010` untouched; fork `night/175-decode-last1`; no merge. Gate: PASS `GATE_DIGEST` on
-  `GATE_COMMIT`.
+  `:8010` untouched; fork `night/175-decode-last1`; no merge. Gate: PASS `40d73cb0be4845f2` on
+  `497714fe`.
