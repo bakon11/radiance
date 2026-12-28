@@ -69,5 +69,5 @@ gate_up 376.8→201.6 µs, down 158.8→80.8 µs, **family 1.607→0.847 ms/step
 92257d74/53010bc8/93ae9b85, draft 139/74,136/75,137/74 identical. Smoke 4 docs + image Red; no
 MSL math change → no rec174 (`kernels_moe.rkb` 816/818, 2 pre-existing rope_table/sample_penalties,
 no case reaches this row; floors untouched). Report `docs/reports/174-drafter-moeq.md`; artifacts
-`~/m174/`; `:8020` killed, `:8000` left down, `:8010` untouched. Gate PASS on final tip; fork
+`~/m174/`; `:8020` killed, `:8000` left down, `:8010` untouched. Gate 1eafe0752b34097a PASS on 9b1b64a7 (docs-only digest commit re-gated on final tip); fork
 `night/174-drafter-moeq` pushed; no merge.

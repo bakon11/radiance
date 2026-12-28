@@ -85,7 +85,7 @@ traffic (`expert 0` ablation) changed almost nothing; removing the decode cut ti
   816/818 pass, the two failures are the pre-existing `rope_table_f32` and `sample_penalties`
   rows (`data/kernels.rkb` floors not re-run: no kernel math changed; no fixture case reaches
   `moe_gemm_mxfp4a8` — `grep -c mxfp4a8 kernels_moe.rkb` = 0).
-- Gate: `<digest>` PASS on `<commit>`.
+- Gate: `1eafe0752b34097a` PASS on `9b1b64a7`.
 - `:8020` killed by PID, daily `:8000` stopped and left DOWN, `:8010` untouched. Artifacts `~/m174/`
   (`cfg_base.yaml`, `cfg_prof.yaml`, `arms_ab.json`, `out_ab`, `prof_final_{off,on}.log`,
   `prof_*.log` ablations, `smoke174.py`, `smoke_out.json`, `bench174.mm`, `k174.metal`).
