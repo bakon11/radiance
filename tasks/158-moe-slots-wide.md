@@ -1,6 +1,6 @@
 # 158 — MoE shared-weight slot GEMV past T=36: the whole sparse band, not just M≤6 single-stream
 
-**Status:** ready · **Size:** M · **Base:** `mac/metal` @ `d0eaed4b` (after 157) · **Branch:** `night/158-moe-slots-wide`
+**Status:** merged · **Size:** M · **Base:** `mac/metal` @ `d0eaed4b` (after 157) · **Branch:** `night/158-moe-slots-wide` (tip `72af35c2`, review `2026-12-28T00-16-09-522Z-night-158-moe-slots-wide-1798414436208.json` verdict merge, merged `f148312b`, gate `b0b9d0947179051b`; non-blocking note: rec158 drop4 manifest overstates the zero-row write check)
 
 ## What
 
