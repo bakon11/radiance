@@ -34,9 +34,7 @@
 #include <cstdlib>
 #include <cstdint>
 
-#if defined(RAD_WITH_METAL) && RAD_WITH_METAL
 #include "rad_metal.h"
-#endif
 
 /* RadCtx is opaque in the ABI (rad_runtime.h only forward-declares it). Completing it as an empty
  * base makes the C handle to C++ object conversion a well-defined static_cast. */
@@ -60,6 +58,13 @@ inline uint64_t probe_launches() {
     return rad_metal_launches();
 #else
     return 0;
+#endif
+}
+inline void probe_metal_stats(RadMetalStats* s) {
+#if defined(RAD_WITH_METAL) && RAD_WITH_METAL
+    rad_metal_stats(s);
+#else
+    *s = RadMetalStats{};
 #endif
 }
 

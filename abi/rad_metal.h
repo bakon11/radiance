@@ -39,6 +39,19 @@ int   rad_metal_dispatch(RadStream stream, void* pipeline, void* const* buffers,
 /* Dispatches appended through rad_metal_dispatch since process start: the host launch counter the
  * decode launch probe reads (deltas around a pass give its launch count). */
 uint64_t rad_metal_launches(void);
+/* Backend submission counters since process start (slice 162 launch-gap map): command buffers,
+ * commits, encoders, event records/waits and command-buffer waits. Deltas around a pass. */
+typedef struct RadMetalStats {
+    uint64_t command_buffers;   /* command buffers opened */
+    uint64_t commits;           /* command buffer commits */
+    uint64_t compute_encoders;  /* compute encoders created */
+    uint64_t blit_encoders;     /* blit encoders created */
+    uint64_t event_records;     /* rad_event_record calls (each ends the encoder) */
+    uint64_t event_waits;       /* rad_event_wait calls (stream-side waits) */
+    uint64_t cb_waits;          /* waitUntilCompleted calls */
+    uint64_t gates;             /* rad_stream_gate calls */
+} RadMetalStats;
+void rad_metal_stats(RadMetalStats* out);
 /* Register a callback the backend invokes for every stream it destroys, after the stream's work
  * is synced, so a kernel plugin can release per-stream Metal buffers keyed by RadStream.
  * Callbacks are process-wide and called in registration order. */
