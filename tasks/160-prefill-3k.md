@@ -60,3 +60,41 @@ the bar, deliver the profile + honest NO-CHANGE (valid result; do not fake a win
   /home/don/llms/research/harbor/workflow/src/cli.ts gate radiance-mac --repo "$PWD"`; ccache
   `__FILE__` trap: rebuild only the three failing `.o` with `CCACHE_DISABLE=1` and re-gate.
   `fork` = GitHub; askpass handles github.com. Artifacts `~/m160/`.
+
+## Result
+
+**PARTIAL — bar (+12 % prompt_ms / ≥3000 tok/s) missed; family, exactness and unchanged-path bars met.**
+Profile at 8k/16k (quiet `:8020`, `profile-ops: true`, `RADIANCE_PROFILE_EVERY=1`, fresh cold
+p8 174/p16 059 prompts): per 6 144-token chunk the top families are `moe_gemm_ggml` **714 ms
+(37.1 %)**, `gemm_nt_ggml` **385 ms (20.0 %)**, `attn_sparse_sink` 310 ms (16.1 %),
+`mhc_post_collapse_rmsnorm_fold` 165 ms (8.6 %), `gemm_nt` 102 ms (5.3 %). Row bench
+(`~/m160/bench160.mm` on the committed 146 `.metal`, real shape N=4608 K=5120 ne=384 T=36 864):
+full 12.15 ms = MMA 9.13 + staging 3.70 — `moe_gemm_ggml`'s MMA is ~75 % of the kernel and runs
+at ~190 TOPS, dense `gemm_nt_ggml` rows at 150–226 TOPS: the top two are int8-MMA bound, and a
+perfect staging overlap would be ~−8 % prompt, under the bar. Landed the two real non-MMA
+fatals instead:
+- **`gemm_nt` bf16 prefill on tensor ops** (`RADIANCE_DENSE_BF16_NAX`, default on): bf16-W
+  `gemm_nt` at M ≥ 64 (attention `q_b`/`wo_b`, indexer `q_b` N=4096 K=1280) was on the scalar c4
+  body; now reuses the 148 `ds_nax_gemm_nt_f32` kernel into a per-stream f32 scratch + new
+  `ds_cast_f32_bf16` (`r4d_ds41_dense.metal` / `_metal.mm`). Family **101.8 → 7.4 ms/chunk
+  (−92.8 %)**, `N=4096 K=1280` 91.1 → 4.9 ms.
+- **Wide-row `mhc` mix r2** (`RADIANCE_MHC_WIDE_R2`, default on, `r4d_ds41_attn_metal.mm`): rows>8
+  fold branch calls existing `ds_mhc_mix_r2` (2 rows/TG, bit-equal, no new kernel) instead of
+  `mhc_mix_part`+`fin`. Family **164.8 → 125.9 ms/chunk (−23.6 %)**.
+- Quiet `:8020` paired unprofiled same-binary A/B (rollback both flags =0 vs default, fresh
+  prompts cache 0, `:8000` down): **p8k 3532.1 → 3267.5 ms (−7.5 %, 2314 → 2502 tok/s +8.1 %)**;
+  **p16k 6359.6 → 5895.7 ms (−7.3 %, 2525 → 2724 tok/s +7.9 %)**; p1k 805.2 → 768.4 ms (−4.6 %,
+  first-boot cold outlier noted in report); decode 3356.1 → 3113.1 ms (37.8 → 40.8 tok/s,
+  path M≤6 untouched). gemm_nt-only arm −5.9 % / −5.5 %; r2 adds −1.5 %. p1k/p8k greedy md5s
+  identical across arms; p16k/decode coherent on a near-tie (md5 differs).
+- Kbench floors unchanged (rows_ggml 22/22, rec78 40/40, rec91c_m3 56/56, rec91c 144/144, rec74
+  29/30 pre-existing + index 10/10 exact, rec93b 16/16 1.886e-2, rec97 4/4, rec113/116/121/140/141
+  pass, rec138_fuse 14/14, rec138_pcn_hc3 4/4, rec145 80/80 exact, rec158 14/14, kernels.rkb
+  901/904 same 3 pre-existing). New `data/kbench_rows/rec160_gemm_nt_bf16.rkb` (+ `.md`,
+  coverage): `gemm_bf16_nt` **190 cases, 0 failed, worst rel_l2 3.607e-5** (39 other-row
+  pre-existing failures identical on rollback).
+- Report `docs/reports/160-prefill-3k.md`; artifacts `~/m160/` (Mac) and
+  `~/.hermes/cache/scratch/m160/`; `:8020` killed, `:8000` left down, `:8010` untouched; fork
+  `night/160-prefill-3k`; no merge.
+- **Gate:** see final-tip line in report/commit; `radiance-mac` PASS on the final tip (build-host
+  tests, build-mac, smoke-mac `radiance-on-mac-ok`).

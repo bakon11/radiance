@@ -377,6 +377,16 @@ kernel void ds_cast_bf16(device const ushort* x [[buffer(0)]],
     y[m * a->yp + i] = ds77_bf16(ds77_bf(x[m * a->xp + i]));
 }
 
+/* Slice 160: f32 -> bf16 store for the bf16 gemm_nt NAX path (its tensor accumulator stores f32). */
+kernel void ds_cast_f32_bf16(device const float* x [[buffer(0)]],
+                             device ushort* y [[buffer(1)]],
+                             constant DsCastA* a [[buffer(2)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+    const long m = (long)gid.y, i = (long)gid.x;
+    if (m >= a->M || i >= a->n) return;
+    y[m * a->yp + i] = ds77_bf16(x[m * a->xp + i]);
+}
+
 /* sample_argmax: greedy pick, ties to the lowest id, NaN skipped; one threadgroup per row. */
 kernel void ds_sample_argmax_f32(device const float* lg [[buffer(0)]],
                                  device int* tok [[buffer(1)]],

@@ -1,0 +1,11 @@
+# Kernel rows a replay of this fixture reaches (rad-kbench --coverage).
+# A row listed here and not reached fails the replay; regenerate with
+# --coverage-write when a row is added or deliberately retired.
+ref_gemm_nt
+ref_gemm_nt_bias
+ref_gemm_nt_f32
+ref_gemm_nt_ggml
+ref_gemm_nt_ggml2
+ref_gemm_nt_ggml8
+ref_gemm_nt_ggml_gated
+ref_gemm_nt_ggml_rope
