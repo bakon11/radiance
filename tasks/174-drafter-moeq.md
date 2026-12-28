@@ -1,6 +1,6 @@
 # 174 — drafter `moe_gemm_q` at ~340 GB/s (1.57 ms, 6 calls) → bandwidth lever
 
-**Status:** ready · **Size:** M/L · **Base:** `main` @ `6a482760` (rc4 + 167..173) · **Branch:** `night/174-drafter-moeq`
+**Status:** merged · **Size:** M/L · **Base:** `main` @ `6a482760` (rc4 + 167..173) · **Branch:** `night/174-drafter-moeq` (MET, tip `50bb16f1`, review merge, merged `efc1ac9a`, gate `93ac7d385a097bf5`)
 
 ## What
 
