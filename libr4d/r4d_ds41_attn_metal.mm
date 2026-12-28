@@ -1650,6 +1650,19 @@ int mhc_post_collapse_norm_m(const RadArgs* a, RadStream s) {
                     mi.cp = cb_out->stride[0]; mi.cs = cb_out->stride[1];
                     mi.rows = rows; mi.width = (int32_t)width;
                     mi.hc = (int32_t)hc; mi.iters = (int32_t)iters; mi.eps = eps; mi.heps = heps;
+                    /* Slice 160: the wide-row mix takes the 2-rows-per-threadgroup kernel (fn is
+                     * loaded once for two rows, same lane chains/wave order -> bit-equal), instead
+                     * of 8 warps per row re-reading fn for every row. Rollback RADIANCE_MHC_WIDE_R2=0. */
+                    static const bool mhc_wide_r2 = [] {
+                        const char* e = std::getenv("RADIANCE_MHC_WIDE_R2");
+                        return !(e && e[0] == '0' && e[1] == 0);
+                    }();
+                    if (mhc_wide_r2) {
+                        void* rb[7] = {qb[4], qb[9], qb[10], qb[11], qb[12], qb[13], qb[14]};
+                        int64_t roff[7] = {qo[4], qo[9], qo[10], qo[11], qo[12], qo[13], qo[14]};
+                        return mrun(P_MIX2, "mhc_post_collapse_rmsnorm", s, rb, roff, 7, &mi,
+                                    sizeof mi, true, (uint32_t)((rows + 1) / 2), 1, 256);
+                    }
                     void* pb[3] = {qb[4], qb[9], sbuf};
                     int64_t poff[3] = {qo[4], qo[9], soff};
                     rc = mrun(P_MIX_PART, "mhc_post_collapse_rmsnorm", s, pb, poff, 3, &mi,

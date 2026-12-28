@@ -18,6 +18,8 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include <map>
+#include <mutex>
 
 namespace {
 
@@ -38,7 +40,7 @@ enum {
     P_GB = 0, P_GB1 = 1, P_GB2 = 2, P_GB3 = 3, P_GB4 = 4, P_GB5 = 5, P_GB6 = 6,
     P_GF = 7, P_GF1 = 8, P_GF2 = 9, P_GF3 = 10, P_GF4 = 11, P_GF5 = 12, P_GF6 = 13,
     P_FT1, P_FT2, P_FT3, P_FT4, P_NORM, P_MHC, P_CAST, P_ARGMAX, P_KVSTORE, P_FILL_BF16, P_FILL_F32,
-    P_GATHER, P_CONTRACT, P_QSA_TAIL, P_QSA_WORK, P_NAX_F32,
+    P_GATHER, P_CONTRACT, P_QSA_TAIL, P_QSA_WORK, P_NAX_F32, P_CAST_F32,
     P_COUNT
 };
 static const char* const kPipeNames[P_COUNT] = {
@@ -50,7 +52,7 @@ static const char* const kPipeNames[P_COUNT] = {
     "ds_rmsnorm_bf16", "ds_mhc_post_bf16", "ds_cast_bf16", "ds_sample_argmax_f32",
     "ds_kv_store_bf16", "ds_fill_bf16", "ds_fill_f32",
     "ds_gather_rows_bf16", "ds_mhc_contract_bf16", "ds_qsa_tail_store_f32", "ds_qsa_work_f32",
-    "ds_nax_gemm_nt_f32",
+    "ds_nax_gemm_nt_f32", "ds_cast_f32_bf16",
 };
 
 static id<MTLLibrary> g_lib = nil;
@@ -101,6 +103,29 @@ static int mrun(int which, const char* who, RadStream s, void** bufs, const int6
                                       args_sz, gx, gy, tg, 1);
     if (rc < 0) std::fprintf(stderr, "[libr4d metal dense] %s: launch %s\n", who, rad_strerror(rc));
     return rc;
+}
+
+/* Slice 160: per-stream f32 output scratch for the bf16 gemm_nt NAX path (its tensor
+ * accumulator stores f32; the bf16 output is a second cast launch). Grows monotonically;
+ * shortcut: never freed (bounded by the biggest dense M*N this process sees), upgrade if
+ * streams run concurrently under tight memory accounting. */
+static std::map<RadStream, std::pair<void*, long>> g_dscr;
+static std::mutex g_dscr_mu;
+static void* dense_scr_buf(RadStream s, long need) {
+    std::lock_guard<std::mutex> lk(g_dscr_mu);
+    auto& e = g_dscr[s];
+    if (e.first && e.second >= need) return e.first;
+    id<MTLDevice> d = (__bridge id<MTLDevice>)rad_metal_device();
+    if (!d) return nullptr;
+    const long len = (need + 255) & ~255L;
+    id<MTLBuffer> b = nil;
+    @autoreleasepool {
+        b = [d newBufferWithLength:(NSUInteger)len options:MTLResourceStorageModeShared];
+    }
+    if (!b) return nullptr;
+    e.first = (void*)CFBridgingRetain(b);
+    e.second = need;
+    return e.first;
 }
 
 static int64_t tbytes_extent_d(const RadTensor* t) {
@@ -198,6 +223,38 @@ int dense_gemm_m(const RadArgs* a, RadStream s, bool f32_op) {
             if (g_ok && g_pipes[P_NAX_F32])
                 return mrun(P_NAX_F32, who, s, bufs, offs, 3, &args, sizeof args,
                             (uint32_t)nm, (uint32_t)nb, 128);
+        }
+    }
+    /* Slice 160: the plain bf16 gemm_nt (attention q_b/wo_b, indexer q_b) at prefill M >= 64 is
+     * still on the scalar c4 warp body; run it on the slice-148 tensor-op kernel with a f32
+     * scratch output and cast it to bf16. Rollback RADIANCE_DENSE_BF16_NAX=0. */
+    static const bool dense_bf16_nax = [] {
+        const char* e = std::getenv("RADIANCE_DENSE_BF16_NAX");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    if (!f32_op && dense_bf16_nax && M >= 64 && (K % 32) == 0 && y->dtype == RAD_BF16) {
+        const long long nm = (M + 63) / 64, nb = (N + 127) / 128;
+        if (nm <= UINT32_MAX && nb <= UINT32_MAX && nm * nb <= 0x7fffffffLL) {
+            if (!g_inited) metal_init();
+            void* sb = (g_ok && g_pipes[P_NAX_F32] && g_pipes[P_CAST_F32])
+                           ? dense_scr_buf(s, (long)(M * N * 4)) : nullptr;
+            if (sb) {
+                DsDenseGemmA ga = args;
+                ga.y_ld = N; ga.yoff = 0;
+                void* sbuf[3] = {bufs[0], bufs[1], sb};
+                int64_t soffs[3] = {0, 0, 0};
+                int rc = mrun(P_NAX_F32, who, s, sbuf, soffs, 3, &ga, sizeof ga,
+                              (uint32_t)nm, (uint32_t)nb, 128);
+                if (rc == RAD_OK) {
+                    DsCastA ca{N, y_ld, N, M};
+                    /* y's slice offset rode in args.yoff (the NAX scratch starts at 0) */
+                    void* cbuf[3] = {sb, bufs[2], nullptr};
+                    int64_t coffs[3] = {0, args.yoff, 0};
+                    rc = mrun(P_CAST_F32, who, s, cbuf, coffs, 2, &ca, sizeof ca,
+                              (uint32_t)((N + 255) / 256), (uint32_t)M, 256);
+                }
+                if (rc == RAD_OK) return RAD_OK;
+            }
         }
     }
     /* Row-tile bucket: M <= 6 gets its exact template, taller matrices tile 8 rows a threadgroup
