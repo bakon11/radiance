@@ -35,5 +35,10 @@ Goal: finish what RC3/RC4 chased — decode 70+, prefill 3k, 8-stream TTFT tail 
 | 4 Hygiene | **176**: `adv_row` segfault root-caused — `m_memcpy_ranges_async` shared extent → `span_of(src)` `gpuAddress` fallback blitted garbage over `cu/sid/q/rows`; fixed (separate sext/dext extents) + `n_slot` guard + host test; repro 3/9 → 0/12; 3 production `.ips` (04:23, 12:33, 13:05) all in this stack. 170/172/173/175's 16-head TG: NO-CHANGE (fold `fn` L2-resident; attn MMA-bound; split-K matmul2d under bar; 16-head TG 0 %). **RC5 cut 15:02 CST** (tag `v2.13.0-rc5` on `43485e2c`, both tarballs on GitHub). **Tarball re-baselined** quiet `:8020` (`rc5-tarball-b`, 40/40 + 48/48 ok): catmed 73.6 / pooled 67.7 / L1 72.1, prefill 2123/3241/3040/2846/2867, L8 59.8 / 21.1 p50 15.3 p99 48.3 — matches `rc5-cand-c`. |
 
 Closed 12-28 16:15: decode 70 confirmed on BB (`rc5-cand-c`), RC5 cut + tarball re-baseline done.
-Open: 8 slots on daily = user call (per-req 12.6 < 21); prefill 3k @32–64k new lever (165b/165c
-killed the old premise); cut-rc.sh nit: BODY.md inside `$OUT` is deleted by its own `rm -rf`.
+Closed 12-28 17:53: **prefill 3k @32k/64k — 177 map (per-chunk fixed cost ~0.6–0.8 s +
+`index_score` O(N^1.79)) → 178 config-only chunk 12288 + prefill-span 2 → BB `rc6-cand` prefill
+2130/3218/3654/3654/3525 (2k/8k/16k/32k/64k), decode 73.6; RC6 cut (tag `v2.13.0-rc6`, `719bd582`).**
+Open: 8-stream TTFT p99 tail (`L8 p99 47.6 s` at 4 slots) — 8 slots works on the probe (p50 0.99 /
+p99 2.85 s) but per-req decode is 12.6 vs 22.7 at 4 slots: needs a multi-row (M≤32) shared-weight
+GEMV kernel + the MoE slot loop (168b); 8 slots on daily = user call; cut-rc.sh nit: BODY.md inside
+`$OUT` is deleted by its own `rm -rf` (pass a path outside `$OUT`).
