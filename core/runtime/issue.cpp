@@ -1246,6 +1246,9 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     /* The backend needs to know which launches wait for another card (rad_dev_peer_launch). */
     const bool peer = p.collective && dom == RAD_DOMAIN_DEVICE;
     if (peer) rad_dev_peer_launch(1);
+    /* Live schedule (Metal concurrent encoder): the ranges this op reads and writes, so only
+     * its conflicts with ops in flight are barred (Ctx::haz_live). */
+    if (dom == RAD_DOMAIN_DEVICE) haz_live(p, ip, t, n_opd);
     int s;
     if (profiling_ && dom == RAD_DOMAIN_HOST) {
 
@@ -1369,6 +1372,66 @@ void* Ctx::scratch_take(int region, int64_t bytes) {
     return (char*)arena_.scratch(region) + off;
 }
 
+/* The byte ranges `p` reads and writes over its issued operands `t[0..n_opd)`: the issued
+ * operands and their schema roles (weights are never written in a pass; table entries only
+ * between played stretches); scratch is a range like any other. Returns false when the op is
+ * opaque and must stay ordered on both sides: a kernel not marked rad_kernel_concurrent, a
+ * collective (its flags are outside every operand), an op with no schema, or an operand with no
+ * extent. Shared by the recorded-pass walk (haz_note) and the live Metal schedule (haz_live). */
+static bool haz_ranges(const OpPlan& p, const IssuePlan& ip, const RadTensor* t, int n_opd,
+                       RadOpRange* rd, int* n_rd_out, RadOpRange* wr, int* n_wr_out) {
+    const RadOpSchema* sc = p.info ? p.info->schema : nullptr;
+    /* The operand counts issue_body accepts: trailing optional operands may be left out, and an
+     * absent one is a null tensor that reaches nothing (skipped below). Requiring the full count
+     * would make every issue that omits one opaque, ordered behind its neighbours. */
+    const bool count_ok = sc && n_opd <= sc->n_operands && n_opd >= p.n_opd_required;
+    bool opaque = p.collective || !count_ok || !ip.row || !ip.row->concurrent;
+    int n_rd = 0, n_wr = 0;
+    for (int i = 0; i < n_opd && !opaque; ++i) {
+        const RadTensor& tt = t[i];
+        if (!tt.data) continue;
+        const int role = sc->operands[i].role;
+        if (role == RAD_OPD_WEIGHT) continue;
+        const uintptr_t lo = (uintptr_t)tt.data;
+        if (role == RAD_OPD_WTAB) {
+            /* The pointer array itself; the experts it names are weights. */
+            if (tt.rank < 1 || tt.shape[0] <= 0) { opaque = true; break; }
+            rd[n_rd++] = { lo, lo + (uintptr_t)tt.shape[0] * sizeof(void*) };
+            continue;
+        }
+        const int bits = rad_dtype_bits(tt.dtype);
+        if (tt.rank == 0 || bits <= 0) { opaque = true; break; }
+        int64_t span = 1;
+        if (tt.rank == 2) {
+            /* The common operand shape: same checks and result as the generic loop below. */
+            if (tt.shape[0] <= 0) continue;
+            if (tt.stride[0] < 0) { opaque = true; break; }
+            if (tt.shape[1] <= 0) continue;
+            if (tt.stride[1] < 0) { opaque = true; break; }
+            span += (tt.shape[0] - 1) * tt.stride[0] + (tt.shape[1] - 1) * tt.stride[1];
+        } else {
+            bool empty = false;
+            for (uint32_t d = 0; d < tt.rank; ++d) {
+                if (tt.shape[d] <= 0) { empty = true; break; }
+                if (tt.stride[d] < 0) { opaque = true; break; }
+                span += (tt.shape[d] - 1) * tt.stride[d];
+            }
+            if (opaque) break;
+            if (empty) continue;
+        }
+        const RadOpRange r{ lo, lo + (uintptr_t)((span * bits + 7) / 8) };
+        if (role == RAD_OPD_IN || role == RAD_OPD_INOUT) rd[n_rd++] = r;
+        if (role == RAD_OPD_OUT || role == RAD_OPD_INOUT) wr[n_wr++] = r;
+    }
+    if (!opaque && ip.args.scratch_bytes > 0 && ip.args.scratch) {
+        const uintptr_t lo = (uintptr_t)ip.args.scratch;
+        rd[n_rd++] = wr[n_wr++] = { lo, lo + (uintptr_t)ip.args.scratch_bytes };
+    }
+    *n_rd_out = n_rd;
+    *n_wr_out = n_wr;
+    return !opaque;
+}
+
 /* What one device op of a pass being recorded reads and writes; see HazOp in ctx.h. */
 void Ctx::haz_note(const OpPlan& p, const IssuePlan& ip, const RadTensor* t, int n_opd, int rec0,
                    int rec1) {
@@ -1378,52 +1441,26 @@ void Ctx::haz_note(const OpPlan& p, const IssuePlan& ip, const RadTensor* t, int
     o.rec1 = rec1;
     o.op = (uint32_t)(&p - plans_.data());
     o.row = ip.row;
-    const RadOpSchema* sc = p.info ? p.info->schema : nullptr;
-    /* The operand counts issue_body accepts: trailing optional operands may be left out, and an
-     * absent one is a null tensor that reaches nothing (skipped below). Requiring the full count
-     * would make every issue that omits one opaque, ordered behind its neighbours. */
-    const bool count_ok = sc && n_opd <= sc->n_operands && n_opd >= p.n_opd_required;
-    o.opaque = p.collective || !count_ok || !ip.row || !ip.row->concurrent;
-    std::pair<uintptr_t, uintptr_t> rd[MAX_OPERANDS + 1], wr[MAX_OPERANDS + 1];
+    RadOpRange rd[MAX_OPERANDS + 1], wr[MAX_OPERANDS + 1];
     int n_rd = 0, n_wr = 0;
-    for (int i = 0; i < n_opd && !o.opaque; ++i) {
-        const RadTensor& tt = t[i];
-        if (!tt.data) continue;
-        const int role = sc->operands[i].role;
-        if (role == RAD_OPD_WEIGHT) continue;
-        const uintptr_t lo = (uintptr_t)tt.data;
-        if (role == RAD_OPD_WTAB) {
-            /* The pointer array itself; the experts it names are weights. */
-            if (tt.rank < 1 || tt.shape[0] <= 0) { o.opaque = true; break; }
-            rd[n_rd++] = { lo, lo + (uintptr_t)tt.shape[0] * sizeof(void*) };
-            continue;
-        }
-        const int bits = rad_dtype_bits(tt.dtype);
-        if (tt.rank == 0 || bits <= 0) { o.opaque = true; break; }
-        int64_t span = 1;
-        bool empty = false;
-        for (uint32_t d = 0; d < tt.rank; ++d) {
-            if (tt.shape[d] <= 0) { empty = true; break; }
-            if (tt.stride[d] < 0) { o.opaque = true; break; }
-            span += (tt.shape[d] - 1) * tt.stride[d];
-        }
-        if (o.opaque) break;
-        if (empty) continue;
-        const std::pair<uintptr_t, uintptr_t> r{ lo, lo + (uintptr_t)((span * bits + 7) / 8) };
-        if (role == RAD_OPD_IN || role == RAD_OPD_INOUT) rd[n_rd++] = r;
-        if (role == RAD_OPD_OUT || role == RAD_OPD_INOUT) wr[n_wr++] = r;
-    }
-    if (!o.opaque && ip.args.scratch_bytes > 0 && ip.args.scratch) {
-        const uintptr_t lo = (uintptr_t)ip.args.scratch;
-        rd[n_rd++] = wr[n_wr++] = { lo, lo + (uintptr_t)ip.args.scratch_bytes };
-    }
+    o.opaque = !haz_ranges(p, ip, t, n_opd, rd, &n_rd, wr, &n_wr);
     o.rd = (uint32_t)haz_rng_.size();
     o.n_rd = (uint32_t)n_rd;
-    for (int i = 0; i < n_rd; ++i) haz_rng_.push_back(rd[i]);
+    for (int i = 0; i < n_rd; ++i) haz_rng_.push_back({rd[i].lo, rd[i].hi});
     o.wr = (uint32_t)haz_rng_.size();
     o.n_wr = (uint32_t)n_wr;
-    for (int i = 0; i < n_wr; ++i) haz_rng_.push_back(wr[i]);
+    for (int i = 0; i < n_wr; ++i) haz_rng_.push_back({wr[i].lo, wr[i].hi});
     haz_ops_.push_back(o);
+}
+
+/* Live schedule: a device op about to launch. A backend that lets independent dispatches
+ * overlap (Metal concurrent encoder) orders only the ops these ranges conflict with. */
+void Ctx::haz_live(const OpPlan& p, const IssuePlan& ip, const RadTensor* t, int n_opd) {
+    RadOpRange rd[MAX_OPERANDS + 1], wr[MAX_OPERANDS + 1];
+    int n_rd = 0, n_wr = 0;
+    const bool bounded = haz_ranges(p, ip, t, n_opd, rd, &n_rd, wr, &n_wr);
+    rad_dev_op_hazard(cur_stream(), rd, n_rd, wr, n_wr, !bounded,
+                      ip.row && ip.row->info ? ip.row->info->name : "?");
 }
 
 /* See "a host launch is a join" in Ctx::issue_body. */

@@ -9,6 +9,7 @@
 #include "rad_row_macros.h"
 #include "rad_host_common.h"
 
+#include <cstring>
 #include <thread>
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -660,4 +661,20 @@ extern "C" int rad_kernel_schema_count(void) { return plugin_schemas().count; }
 extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
     const RadKernelSchemaSubset& sub = plugin_schemas();
     return i >= 0 && i < sub.count ? sub.items[i] : nullptr;
+}
+
+/* Which Metal rows touch nothing but their operands and scratch (rad_abi.h): the live concurrent
+ * schedule (slice 163) leaves independent ops in flight between memoryBarriers. Per-stream
+ * scratch of the launchers (moe slot list, dense i8) is noted with rad_metal_op_range; rows
+ * whose per-stream state lives beside the operands (split counters, mix counters) stay ordered
+ * opaque. */
+extern "C" int rad_kernel_concurrent(int i) {
+    const RadKernelInfo* k = rad_kernel_at(i);
+    if (!k || !k->name) return 0;
+    static const char* const kStateful[] = {
+        "mhc_mix", "mhc_post_collapse", "ds41_attn_sparse_sink", "attn_sparse_sink",
+    };
+    for (const char* p : kStateful)
+        if (std::strncmp(k->name, p, std::strlen(p)) == 0) return 0;
+    return 1;
 }

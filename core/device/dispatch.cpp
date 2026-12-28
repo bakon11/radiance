@@ -1205,6 +1205,11 @@ void* rad_link_gate(RadStream s) {
 void rad_dev_peer_launch(int on) {
     if (const auto f = dev()->peer_launch) f(on);
 }
+bool dev_op_hazard() { return dev()->op_hazard != nullptr; }
+void rad_dev_op_hazard(RadStream s, const RadOpRange* rd, int n_rd, const RadOpRange* wr,
+                       int n_wr, bool opaque, const char* name) {
+    if (const auto f = dev()->op_hazard) f(s, rd, n_rd, wr, n_wr, opaque, name);
+}
 int rad_dev_cards_claim(const int* cards, int n, int on) {
     if (!cards || n <= 0) return RAD_E_INVAL;
     if (const auto f = dev()->cards_claim) return f(cards, n, on);

@@ -777,6 +777,7 @@ private:
     std::vector<std::pair<uintptr_t, uintptr_t>> haz_rng_;
     void haz_note(const OpPlan& p, const IssuePlan& ip, const RadTensor* t, int n_opd, int rec0,
                   int rec1);
+    void haz_live(const OpPlan& p, const IssuePlan& ip, const RadTensor* t, int n_opd);
     int  haz_mark(PassTape& t);
     bool tape_dump_ = false;  /* --debug-tape-dump (CtxDesc::tape_dump) */
     bool haz_dump_ = false;   /* haz_mark lists this recording's dispatches (tape_dump_) */
