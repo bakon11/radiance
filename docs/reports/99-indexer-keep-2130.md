@@ -1,0 +1,187 @@
+# 99 — index_score candidate-block skip on the 2.13 daily line (host-only)
+
+**Status:** complete — `index_score` now takes the optional `block` param and optional
+8th `keep` input from `index_candidates` on candidate-consuming index layers. The
+arch gates declaration, params and both issue paths (`step()` and `step_ced()`);
+libr4d (WMMA, scalar, decode), libr3d and libref skip unkept blocks and write
+exact `-inf`; kept positions keep the existing per-d FMA order and rounding.
+`radiance-1214-hip` gate passed (`b28daf1a4d2c892e`); host ctest with
+`RADIANCE_INDEX_KEEP=1` passed 3/3 (`arch_test`, `ref_test`, `deepseek41_test`);
+no GPU opened; daily `:8010` unchanged and healthy.
+
+**Branch:** `night/99-indexer-keep-2130` · **Base:** `night/98-upstream-2130-merge`
+@ `c50feae2` (2.13.0 daily line) · **Date:** 2026-12-28.
+
+## Kickoff brief
+
+Task as understood: carry the Mac slice 145 candidate-block gather contract onto
+the 2.13 AMD CPU/HIP line. `index_score` gains an optional `block` param (`block=8`
+on candidate-consuming ratio-1 layers with keep from `index_candidates`) and an
+optional 8th `keep` input; libr4d's live R9700 kernels (WMMA, scalar, decode),
+the libr3d mirror and libref skip unkept blocks and write exact `-inf` without
+dotting them, keeping kept positions bit-identical. libavx accepts the 8-operand
+form and ignores the mask. Arch declares block+keep only on gather layers
+(`uses && m.keep && cand_block==8 && cand_blocks<=2048`, env off -> 7-operand
+rollback) in both `step()` and `step_ced()`, issues the run's keep slice, and
+the host gate fires only for `block==8`, keep present, `key_format==e4m3_ue8m0_32`,
+`H==32`, `D==128`, live score reach >= 32768. `RADIANCE_INDEX_KEEP=0` restores
+the 7-operand full scan. Host-only: no GPU boot, no daily down, no freeze/CURRENT
+change.
+
+Plan: ABI/shape surface; ref mask and avx acceptance; libr4d/libr3d kernels with
+host gate; deepseek41 declaration/issues; `ref_test`/`deepseek41_test` host
+cases; `radiance-1214-hip` gate + host ctest; report, MEMORY line, push branch.
+
+Acceptance: `radiance-1214-hip` gate passes with digest quoted; host ctest
+`ref_test`/`deepseek41_test` plus the new `index_score` case passes with
+`RADIANCE_INDEX_KEEP=1`; daily `:8010` UP and `serve-watchdog.timer` active; no
+GPU boot/:8010 downtime/freeze/CURRENT change; diff only `## Files`; report,
+one `MEMORY.md` line, branch pushed to fork, review verdict merge.
+
+## Commits
+
+- `e5f2c7be` kickoff brief (empty commit)
+- `952b33f8` surface: ABI `block`/`keep`, r4d/r3d/ref shape hooks, ref keep mask
+  (validation + exact `-inf` skip), avx explicit-ignore 8-operand surface,
+  `ref_test` keep-mask case
+- `816c5a3b` libr4d/libr3d `index_score` gather kernels and host gate
+- `7f8c7a9f` deepseek41 gather predicate in declaration, param, issue operands
+  (both `step()` and `step_ced()`), `deepseek41_test` declaration/rollback case
+- `6ec78ba2` self-review fixes: ref keep `stride[0] >= words` matches kernels,
+  avx comment no longer cites a nonexistent test
+- report + `MEMORY.md` line (this commit)
+
+## What changed
+
+### 1. Surface (`abi/rad_op_schemas.h`, shapes)
+
+- `kRadSp_108` adds optional `RAD_SP_IO("block")`; `kRadSo_120` adds optional
+  `RAD_SO_INO("keep")` as the 8th operand. Doc string describes the keep gather
+  (block 8, H 32, kf8).
+- Shape hooks emit the keep descriptor
+  `opd_idx(Mq, keep_words(C, block), ..., 0x00555555)` when `block > 0` and
+  `opd_none()` otherwise, mirrored in
+  `libr4d/r4d_ds41_sparse_shapes.inc`, `libr3d/r3d_shapes.cpp` and
+  `libref/ref_shapes.cpp`. A 7-operand caller stays valid.
+
+### 2. Arch (`arch/deepseek41/deepseek41.cpp`)
+
+- Single predicate `gather = index_keep_on() && uses && m.keep &&
+  c.cand_block == 8 && c.cand_blocks <= 2048` gates declaration of the `block`
+  param and the optional `m.keep` input. Candidate producer, block-less and
+  non-using layers stay 7-operand.
+- Both issue paths (`step()` and `step_ced()`) issue the run's keep slice:
+  `bcol_at(m.keep, Rb + r0, m.kwords, 0, kw, rows)` in `step_ced()` and
+  `bcol_at(m.keep, r0, m.kwords, 0, kw, rows)` in `step()`; `RAD_NONE` when
+  not gathering.
+- `RADIANCE_INDEX_KEEP=0` restores the 7-operand full scan.
+
+### 3. Kernels (`libr4d/r4d_ds41_sparse.hip`, `libr3d/r3d_ds41_sparse.hip`)
+
+- `DsScoreArgs` carries `keep/kr/kcs/block`; `ds_block_kept`/`ds_score_kept`
+  read the optional keep via its data pointer (never by requiring arity).
+- WMMA, scalar and decode `index_score` forms skip key loads and the dot for
+  unkept blocks and write exact `-inf`; kept positions keep the original FMA
+  order and rounding. WMMA writes all-unkept 16-entry tiles as `-inf` without
+  loading a key or running WMMA.
+- Launcher validates `block > 0` keep as i32 rank-2, rows >= Mv, shape[1] ==
+  `keep_words(sc.shape[1], block)`, stride[1]==1, stride[0]>=words. Gather is
+  enabled only for `block==8 && keep && kf8 && H==32 && D==128 &&
+  sc.shape[1]>=32768 && RADIANCE_INDEX_KEEP` (default on).
+- libr3d mirrors the same contract and compiled cleanly with the HIP compiler
+  for `gfx1100` (the gfx1201 gate does not produce libr3d).
+
+### 4. Ref / avx / tests
+
+- `libref/ref_sparse_kv.cpp`: with `block > 0`, validate keep and skip unkept
+  blocks to exact `-inf` before any cache gather; kept positions execute the
+  unchanged reference path. `stride[0] >= words` matches the kernels.
+- `libavx/avx_sparse_kv.cpp`: explicitly accepts the 8-operand form and scores
+  the maskless full scan (no CPU mask skip).
+- `tests/ref_test.cpp`: `index_score_keep_mask_keeps_kept_positions_and_neg_infs_unkept`
+  (127 checks) proves 8-operand `block=8` + keep keeps kept positions
+  bit-identical to the 7-operand full scan, writes exact `-inf` for unkept
+  columns, accepts both 7- and 8-operand forms, validates `row_part` run mask
+  rows, and refuses malformed keep (absent, wrong words, wrong dtype, too few
+  rows).
+- `tests/deepseek41_test.cpp`: `ds41_index_score_gather_declares_block_and_keep_only_on_candidate_layers`
+  checks that candidate-consuming layers declare `block=8` and 3 reads, the
+  producer stays 7-operand/2 reads, and `RADIANCE_INDEX_KEEP=0` restores the
+  7-operand form.
+
+## Acceptance evidence
+
+### Gate
+
+Harbor gate from `/home/don/llms/research/harbor` on tip `6ec78ba2`:
+
+```bash
+GIT_TERMINAL_PROMPT=0 bun workflow/src/cli.ts gate radiance-1214-hip \
+  --repo /home/don/llms/models/research/radiance-r25m/.worktrees/night/99-indexer-keep-2130 --json
+```
+
+Result (`rc=0`): `verdict: pass`, `status: passed`, `recipe: radiance-1214-hip`,
+configure 538 ms exit 0, build 37 ms exit 0, total 576 ms.
+
+**Gate digest: `b28daf1a4d2c892e` — passed.**
+
+### Host ctest (gated build, `RADIANCE_INDEX_KEEP=1`)
+
+```bash
+RADIANCE_INDEX_KEEP=1 ctest --test-dir build -R '^(ref_test|deepseek41_test|arch_test)$' --output-on-failure
+```
+
+```text
+100% tests passed, 0 tests failed out of 3
+Total Test time (real) =   3.96 sec
+```
+
+`arch_test` 2.85 s, `ref_test` 0.92 s, `deepseek41_test` 0.10 s; standalone
+`ref_test index_score_keep` reports `127 check(s) over 1 case(s)`;
+`deepseek41_test` reports `20876 check(s) over 34 case(s)`.
+
+### GPU / daily state
+
+No GPU opened; no daily config, freeze, or serve changed. Read-back:
+
+```text
+curl -sf -m 5 http://127.0.0.1:8010/health
+{"status":"ok","models":{"DeepSeek-V4.1-Flash":"resident"}}
+
+systemctl --user is-active serve-watchdog.timer -> active
+```
+
+### Self-review
+
+A fresh sub-agent reviewed the branch diff and rejected it for missing
+deliverables (report, MEMORY line, push — added here) and two code/comment
+issues, fixed in `6ec78ba2`: ref keep validation now rejects overlapping rows
+(`stride[0] < words`) like the HIP launchers, and the avx comment no longer
+cites a nonexistent test case. **Review verdict: merge.**
+
+### Residual notes
+
+- `docs/OPS.md` still lists `index_score` without `block`/`keep`; it is outside
+  this slice's `## Files`, so it is left untouched.
+- Kernel gather branches and the `RADIANCE_INDEX_KEEP` kernel gate are
+  host-compiled only in this slice; the later GPU window measures 130k
+  `index_score` family (−25%, Mac 145 −26.57% reference) and 22k regression
+  (gate off), and can exercise the device paths there.
+- `libr3d` is not built by the gfx1201 gate; its edited unit was compiled
+  manually with the same HIP clang++ for `gfx1100` (`R3D_COMPILE_OK`).
+
+## Files touched
+
+- `abi/rad_op_schemas.h`
+- `arch/deepseek41/deepseek41.cpp`
+- `libr4d/r4d_ds41_sparse.hip`
+- `libr4d/r4d_ds41_sparse_shapes.inc`
+- `libr3d/r3d_ds41_sparse.hip`
+- `libr3d/r3d_shapes.cpp`
+- `libref/ref_sparse_kv.cpp`
+- `libref/ref_shapes.cpp`
+- `libavx/avx_sparse_kv.cpp`
+- `tests/ref_test.cpp`
+- `tests/deepseek41_test.cpp`
+- `docs/reports/99-indexer-keep-2130.md`
+- `MEMORY.md`
