@@ -44,3 +44,24 @@ Row-bench first (`tools/bench164.mm` exists) — keep only what beats 8.90 / 9.5
 - `fork` = GitHub; askpass answers github.com; verify `ls-remote fork
   refs/heads/night/165-prefill-attn2` == `rev-parse HEAD`. **Hard stop 100 min — RC4 freezes
   04:00 CST, cuts 05:00 CST.**
+
+## Result (NO-CHANGE with bench)
+
+No bit-exact lever reaches the ≥1.2× row-bench bar (needed ≤7.42 / ≤7.92 ms from 8.90 / 9.51).
+Bench `tools/bench165.mm` (M=6144 H=64 nk=640, same shape as 164; `~/m165/bench165.out`):
+full 8.85 / 9.53 ms (bitdiff 0); **nobar** (all barriers removed, timing floor only, 73M diff)
+**7.11 / 7.18 ms = 1.252× / 1.324×** — the cross-sgroup partial-exchange barrier is the whole
+remaining gap (partial barrier alone ~1.45 / 2.38 ms; descriptor + end barriers ~0.3 ms total);
+**fast** (all-mode K=32 key-load fast path) 8.75 / 9.46 ms = 1.017× / 1.005× bitdiff 0;
+**precomp** (all-block descriptor table + fast) 8.95 / 8.66 ms = 0.994× / 1.099× bitdiff 0
+(asymmetric → not kept); **pp** (ping-pong partial + end barrier removed) 10.02 / 10.70 ms =
+0.889× / 0.889× bitdiff 0; nopart ablation 8.33 / 9.03 ms (partial loads ~0.56 / 0.50 ms).
+Persistent cooperative tensors (QK left + 4 PV destinations) 9.27 / 9.96 ms = 0.965× / 0.960×
+bitdiff 0. 4-sg shared-tensor probe (`~/m165/probe4.mm`): `matmul2d<16x32x512,
+execution_simdgroups<4>>` = 129.2 TOPS isolated, but its destination puts the 16×32 scores on
+2 sgroups (capacity 8/thread, 4 keys × 2 heads) and MPP restricts cooperative tensors to
+M,N∈{16,32}, K∈{16,32} → needs a tile rewrite (softmax/PV layout), next slice.
+No kernel change (`libr4d/*` = 164 tip), no A/B (no engine change), no rec165 fixture, kbench
+untouched. Bench `tools/bench165.mm`; report `docs/reports/165-prefill-attn2.md`; `~/m165/`;
+`:8020` unused, `:8000` stopped + left down, `:8010` untouched; gate PASS on final tip (hash in
+MEMORY); fork `night/165-prefill-attn2` pushed (no -f); no merge.
