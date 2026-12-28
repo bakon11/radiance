@@ -83,6 +83,8 @@ kbench + floors equal base.
   coherent; no kernel/MSL/config change → kbench untouched; rollback none needed; `:8020` killed,
   `:8000` down, `:8010` untouched; report `docs/reports/167-decode-fuse.md`; artifacts `~/m167/`;
   gate PASS `2def1f0ab6bbc63e` on `cf26d067` (ccache `__FILE__` trap text/quant/recipe/trigger
-  `.o` rebuilt with `CCACHE_DISABLE=1`; build-mac, smoke-mac ok; docs-only follow-up `dc06f4dc`
-  re-gated **c33450495aa8320b PASS**, final tip); fork
-  `night/167-decode-fuse`; no merge.
+  `.o` rebuilt with `CCACHE_DISABLE=1`; build-mac, smoke-mac ok); `dc06f4dc` re-gated
+  **c33450495aa8320b PASS**; final code tip `979552cf` gated **259c4d00761bd260 PASS**. After the
+  review repair (MEMORY.md restore + wording, docs-only) the branch tip is `85489565`; the merged
+  main `4a58cfb7` (167 docs + 168 code, identical 167 code) gated **426b459eaf01686f PASS**;
+  fork `night/167-decode-fuse`; no merge by the child (merged by parent `f85491f3`, `cb068ba3b4`).
