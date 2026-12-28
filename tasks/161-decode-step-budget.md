@@ -71,3 +71,47 @@ not this slice's bar). NO-CHANGE with the map is a valid result if nothing is re
 - `fork` = GitHub; askpass handles github.com; verify `ls-remote fork
   refs/heads/night/161-decode-step-budget` == `rev-parse HEAD`. **Hard stop 100 min**: if the
   lever is not converging at 70 min, land the map + NO-CHANGE with gate+push.
+
+## Result
+
+**MET — paired decode +5.43 % tok/s (bar ≥ +5 %; stretch +10 % / 65+ not reached), step ms
+−5.1 %, tok/step preserved, coherent greedy outputs, rec161 fixture.**
+
+- **Marginal-cost map (unperturbed, quiet `:8020`, same build, paired arms, doc probe 2346 tok
+  greedy 120 × 3 fresh-prefix reps, cache 0, one boot/arm):** step is **not** host-bound:
+  `RADIANCE_STEP_TIMING=1` puts ~5 ms in all host phases and ~47 ms in the GPU-wait/draft phase;
+  profiled M=4 verify band (`profile-ops` + `RADIANCE_PROFILE_EVERY=1`; acceptance breaks,
+  drafts 3/step accepted 0, but rows stay M=4) = **941 launches/step, kernel 15.8 ms + GPU
+  inter-launch wait 35.5 ms (≈ 37.7 µs/launch) = 51.3 ms ≈ unprofiled 50.8**. Kernel families:
+  MoE gated 6.69 ms (40, ~875 GB/s) + MoE down 3.22 (40, ~910 GB/s) + **`mhc_post_collapse_rmsnorm_fold` 4.78 ms**
+  (77 calls, 62 µs/call, ~200 GB/s → latency-bound) + rope 2.03 (40) + attn 1.81 (43) + logits
+  1.69 (2) + drafter `moe_gemm_q` 1.55 (6) + `gemm_nt_ggml` 1.13 (95) + embed host 0.82 (2) etc.
+  Flag ablation (Δstep ms / Δtok/s vs base 50.8 ms / 53.73): `RADIANCE_MOE_SLOTS=0` +0.3 / −0.8 %;
+  dense+MHC+MoE prefill gates (`DENSE_F32_NAX=0 DENSE_BF16_NAX=0 MHC_WIDE_R2=0 MOE_SLOTS_WIDE=0`)
+  −0.1 / −1.1 % (no-op at M=4); `ATTN_DEC_VEC=0` +0.2 / −0.4 %; `ATTN_DEC_SPLIT=0` +1.9 / −1.4 %
+  (old 4-split); `DEC_FUSE=0` +1.2 / −3.0 %; `DEC_FUSE2=0` −0.3 / +0.1 %; `GG_NARROW=1` +4.2 /
+  −7.8 %; draft off (M=1) 38.7 ms / 26.06 tok/s / **1.01 tok/step** (draft costs +12.1 ms/step,
+  buys 2.73× tok/step → 2.06× tok rate; md5 same as base r1/r3). The "20 ms non-family
+  remainder" is the GPU launch-gap total, not encode/commit/sync.
+- **Lever:** `mhc_post_collapse_rmsnorm_fold`'s `ds_pcn_mix_qf` had 100 q TGs each running an
+  80-column serial atomic-out + fn scan. New **`ds_pcn_mix_qfw`** (`r4d_ds41_attn.metal`,
+  `_metal.mm`, `RADIANCE_MHC_FOLD_WIDE` default on / `=0` = old 256-thread kernel): 512
+  threads/threadgroup (16 warps), **2 q's per TG** (grid 56 TGs at rows=4), 4-column unroll.
+  Fold family **4.74 → 1.97 ms/step (−58 %)**. Not bit-exact by design (16 warp partials,
+  512-thread pcn chains); rejected arms: 256-thr QPT=5 (5.43 ms), 256-thr 4-way unroll
+  (3.01 ms, bit-exact, +3.3 % — superseded), 512-thr QPT=1 (2.38 ms), 1024-thr (2.72 ms).
+- **Paired quiet `:8020` same-binary A/B (doc probe ×3, cache 0):** rollback off
+  50.0/50.8/50.7 ms, 54.53/53.71/53.76 tok/s, 2.73 tok/step; default 47.5/48.1/48.1 ms,
+  58.81/56.66/56.68 tok/s, 2.73 (rep1 2.79). **Step −5.1 % (med 50.7 → 48.1), tok/s
+  +7.85 / +5.49 / +5.43 % paired, +5.43 % block / +5.49 % paired median; tok/step medians 2.73
+  → 2.73 (within ±2 %).** Code probe 2660 tok ×2: step 49.7/50.3 → 47.3/47.8 ms (−4.8/−5.0 %),
+  tok/s noisy from acceptance. Outputs coherent all reps; md5 new `53010bc8/53010bc8/98cd8ee3`
+  vs off `53010bc8/21ec09a9/53010bc8` (non-exact; rollback restores exact old md5s).
+- **Kbench:** rec138_pcn_hc3 4/4 8.075e-8, rec138_fuse 14/14 5.965e-5, new
+  `data/kbench_rows/rec161_mhc_fold.rkb` (+.md/coverage) 6/6 worst rel_l2 1.051e-7
+  (`ds_pcn_mix_qfw grid=56 tg=512`); all floors pass (rec78 40/40, rec113/116/121/140/141/158,
+  rec122 64/64, rec145 80/80 exact, rec148 92/92, rec155 ×4 307/307, rec93b/rec97 4–16/16,
+  kernels.rkb 901/904 same 3 pre-existing).
+- Report `docs/reports/161-decode-step-budget.md`; artifacts `~/m161/` (host
+  `~/.hermes/cache/scratch/m161/`); gate **PENDING** on final tip; `:8020` killed, `:8000` left
+  down, `:8010` untouched; no merge.
