@@ -195,6 +195,30 @@ park floor); 22k is flat, exactness holds, and the 130k e2e prompt clears the
 ~5% daily bar. Candidate is eligible for the daily gauntlet; no freeze or
 CURRENT change yet.
 
+## check-12 + daily promotion — 2026-12-28
+
+`check-12` window (`a-b-100/task12-window.sh`, :8011, 13:57–14:04): exact GSM8K
+task-12 prompt (92 tokens) on base v2130 and cand100, spec-OFF and spec-ON.
+Base and cand are bit-identical in both modes: spec-OFF text_sha256
+`eb5e7bc93aa614ed…` both (512 completion tokens, same tail); spec-ON
+`7d02bdd01164666e…` both (447 tokens, finish stop, ends `#### 12`). So the
+gauntlet's 195 vs old 196 GSM delta is current-base drift, not a candidate
+regression: current base also answers 12 to task 12; the old a-b-98 detail was
+13. Candidate quality is unchanged relative to the current incumbent.
+
+Promoted to daily after the check:
+- Freeze `ds41-1214-v2130-indexer-block-20261228` (binary sha256
+  `b06288a274bdc2d39d3d330719038cc7f1f1e26028e565766c905374fa37e57c`,
+  26,398,456 B; `home/` from same build; `daily-host.yaml` identical to v2130;
+  MANIFEST + PROVENANCE written; source tip `27c8a3a4`, binary built at `a984ebd8`).
+- `CURRENT` → `ds41-1214-v2130-indexer-block-20261228`; rollback
+  `ds41-1214-v2130-moe-gemm-20261223`.
+- Live check 14:07:02: READY in 31 s; `:8010` health ok/resident; answer check
+  OK/391 PASS; keyless `/v1/models` 200; `system_fingerprint radiance-2.13.0`;
+  pid exe from the new freeze; `oom_score_adj -900`; `serve-watchdog.timer`
+  active/enabled; dmesg resets 8 (unchanged). No GPU reset, no re-run of the
+  gauntlet; gauntlet artifacts remain in `a-b-100/gauntlet/`.
+
 ## Self-review
 
 A fresh sub-agent reviewed the branch diff and returned **verdict: merge** with no
