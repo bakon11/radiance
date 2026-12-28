@@ -50,3 +50,24 @@ or fix the class table if it serialises. Keep a rollback env flag if risky
 - Harbor hook: never put `git push ... main` or `-f` on a command line (even in a chain); push
   the branch by name. `fork` = GitHub; verify `ls-remote fork refs/heads/night/174-drafter-moeq`
   == `rev-parse HEAD`.
+
+## Result
+
+**MET.** Mapped the drafter MoE (`moe_gemm_mxfp4a8` → `ds_moe_gemm_mxfp4` in
+`libr4d/r4d_ds41_moe.metal`; launcher `r4d_rad_moe_mxfp4` in `r4d_ds41_moe_metal.mm`; DSpark 3
+stages × gate_up/down = 6 calls/step, T=15 slots: gate_up N=4608 K=5120 parts=2 token, down
+N=5120 K=2304 sorted, pointer-table weights, 4–8 live experts). Engine ablations show it is
+**instruction-bound**, not bandwidth-bound: forcing all rows to expert 0 only −4 %; replacing the
+E4M3 lookup + `ds_e2m1` with casts halves time (370→196 / 160→80 µs); vectorised activation loads
+no change; arithmetic E4M3 decode worse. New `ds_moe_gemm_mxfp4_v`: two adjacent output columns a
+thread (shared activation lookup) + 16-entry E2M1 level table in 64-byte threadgroup memory,
+bit-identical; rollback `RADIANCE_DRAFTER_MOEQ=0`, gated `N % 128 == 0`. Same-build profile pair:
+gate_up 376.8→201.6 µs, down 158.8→80.8 µs, **family 1.607→0.847 ms/step (−47.3 %)**. Quiet
+`:8020` paired A/B (doc 120 tok greedy ×3, `~/m174/out_ab`): off step 44.5/45.2/45.0 ms, tok/s
+59.92/60.32/59.28 → on 43.7/44.5/44.3 ms (med **−0.7 ms**), 60.97/61.32/60.24 tok/s (med
+**+1.75 %** block, per-rep +1.75/+1.66/+1.62 %), tok/step equal, **md5 identical per rep**
+92257d74/53010bc8/93ae9b85, draft 139/74,136/75,137/74 identical. Smoke 4 docs + image Red; no
+MSL math change → no rec174 (`kernels_moe.rkb` 816/818, 2 pre-existing rope_table/sample_penalties,
+no case reaches this row; floors untouched). Report `docs/reports/174-drafter-moeq.md`; artifacts
+`~/m174/`; `:8020` killed, `:8000` left down, `:8010` untouched. Gate PASS on final tip; fork
+`night/174-drafter-moeq` pushed; no merge.
