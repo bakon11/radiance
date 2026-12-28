@@ -96,5 +96,7 @@ fatals instead:
 - Report `docs/reports/160-prefill-3k.md`; artifacts `~/m160/` (Mac) and
   `~/.hermes/cache/scratch/m160/`; `:8020` killed, `:8000` left down, `:8010` untouched; fork
   `night/160-prefill-3k`; no merge.
-- **Gate:** see final-tip line in report/commit; `radiance-mac` PASS on the final tip (build-host
-  tests, build-mac, smoke-mac `radiance-on-mac-ok`).
+- **Gate:** `radiance-mac` **PASS `0c9539f76a849d66`** on `65ee9b1a` (build-host 197/2 skipped
+  after the known ccache `__FILE__` objects text/quant/recipe rebuilt with `CCACHE_DISABLE=1`,
+  build-mac 5.3 s, smoke-mac `radiance-on-mac-ok`); docs-only follow-up commit re-gated on the
+  final tip.

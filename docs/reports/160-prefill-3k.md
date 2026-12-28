@@ -40,7 +40,10 @@ families already at the hardware bound (`moe_gemm_ggml` 714 ms/chunk at ~190 TOP
   sample_penalties ×2). New fixture `rec160_gemm_nt_bf16.rkb`: `gemm_bf16_nt` 190 cases 0 failed,
   worst rel_l2 3.607e-5 (whole 574-case replay has 39 pre-existing other-row failures, identical
   on rollback; see manifest).
-- **Gate:** see below. Report/task/MEMORY commit is re-gated on the final tip.
+- **Gate:** `radiance-mac` **PASS `0c9539f76a849d66`** on `65ee9b1a` (build-host 197 tests / 2
+  skipped after the known ccache `__FILE__` trap objects `text_test`/`quant_test`/`recipe_test`
+  were rebuilt with `CCACHE_DISABLE=1`, build-mac 5.3 s, smoke-mac `radiance-on-mac-ok`); this
+  Result/header line commit is re-gated on the final tip.
 
 ## 1. Profile first — 8k/16k band (`~/m160/logs/prof8k16_base.log`)
 
