@@ -1,6 +1,6 @@
 # 171 — remove the 2 PLE host-gather drains per verify pass (embed_lookup_planes host_join syncs)
 
-**Status:** ready · **Size:** M/L · **Base:** `main` @ `5588d82f` (rc4 + 167/168/168b/169/170) · **Branch:** `night/171-ple-overlap`
+**Status:** merged · **Size:** M/L · **Base:** `main` @ `5588d82f` (rc4 + 167/168/168b/169/170) · **Branch:** `night/171-ple-overlap` (tip `0ff7b5db`, review merge, merged `de8d22ab`, gate `850b33c5d94621c8`)
 
 ## What
 
