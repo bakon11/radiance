@@ -113,5 +113,6 @@ not this slice's bar). NO-CHANGE with the map is a valid result if nothing is re
   rec122 64/64, rec145 80/80 exact, rec148 92/92, rec155 ×4 307/307, rec93b/rec97 4–16/16,
   kernels.rkb 901/904 same 3 pre-existing).
 - Report `docs/reports/161-decode-step-budget.md`; artifacts `~/m161/` (host
-  `~/.hermes/cache/scratch/m161/`); gate **PENDING** on final tip; `:8020` killed, `:8000` left
+  `~/.hermes/cache/scratch/m161/`); gate **70b3d5461baff5f7 PASS** on 3a6d058d (build-host 22.5 s after ccache text/quant/recipe
+  rebuild, build-mac 5.1 s, smoke-mac ok; docs-only follow-up re-gated final tip); `:8020` killed, `:8000` left
   down, `:8010` untouched; no merge.

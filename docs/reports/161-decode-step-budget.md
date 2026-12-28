@@ -153,8 +153,11 @@ Probe a (doc, 2346 tok, greedy, 120 tok × 3 reps, fresh prefix, cache 0; one bo
 
 ## 5. Gate
 
-`radiance-mac` **PENDING** on this tip — fill in after the gate run (build-host / build-mac /
-smoke-mac). Docs-only follow-up commit re-gated on the final tip.
+`radiance-mac` **PASS `70b3d5461baff5f7`** on `3a6d058d` (build-host 22.5 s all tests pass,
+163 dflash_couple_row_test skipped as before, after the known ccache `__FILE__` trap objects
+`text_test`/`quant_test`/`recipe_test` were rebuilt with `CCACHE_DISABLE=1`; build-mac 5.1 s;
+smoke-mac `radiance-on-mac-ok`). This report/Result/MEMORY gate-id commit is docs-only and is
+re-gated on the final tip.
 
 ## 6. Artifacts (Mac `~/m161/`, host `~/.hermes/cache/scratch/m161/`)
 
