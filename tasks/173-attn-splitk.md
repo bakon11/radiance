@@ -1,6 +1,6 @@
 # 173 — decode attention: split-K matmul2d tile (16x32x32, the 6–8× MMA lever) for `ds41_attn_sparse_sink_fold`
 
-**Status:** done · **Size:** L · **Base:** `main` @ `392cbda4` (rc4 + 167..172) · **Branch:** `night/173-attn-splitk`
+**Status:** merged · **Size:** L · **Base:** `main` @ `392cbda4` (rc4 + 167..172) · **Branch:** `night/173-attn-splitk` (NO-CHANGE, tip `5803c5a9`, review merge, merged `6a482760`, gate `da66dd17ed3fdf62`)
 
 ## What
 
