@@ -529,6 +529,19 @@ int m_stream_sync(RadStream st) {
     return sync_locked(s);
 }
 
+/* Commit the open command buffer without waiting: the GPU starts the work already encoded while
+ * the host prepares the next op. */
+int m_stream_flush(RadStream st) {
+    if (!st) {
+        device_set_error("rad_stream_flush: null stream");
+        return RAD_E_INVAL;
+    }
+    auto* s = (MStream*)st;
+    std::lock_guard<std::mutex> lk(s->m);
+    close_cb_locked(s);
+    return RAD_OK;
+}
+
 int m_event_create(RadEvent* out, unsigned flags) {
     if (!out) return RAD_E_INVAL;
     auto* e = new (std::nothrow) MEvent();
@@ -1043,6 +1056,7 @@ const DeviceBackend g_metal = {
     .vmem_commit_units = m_vmem_commit_units,
     .stored_ptr       = m_stored_ptr,
     .op_hazard        = metal_op_hazard,
+    .stream_flush     = m_stream_flush,
 };
 
 }  /* namespace */

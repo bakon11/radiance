@@ -63,6 +63,9 @@ void* rad_dev_device_ptr(void* p);
 int  rad_stream_create(RadStream* out, int high_priority);
 void rad_stream_destroy(RadStream s);
 int  rad_stream_sync(RadStream s);
+/* Commit what the stream has queued so far without waiting: the device may start it while the
+ * host prepares the next op. A backend whose queue and wait are one step does nothing, ok. */
+int  rad_stream_flush(RadStream s);
 
 int  rad_event_create(RadEvent* out);
 void rad_event_destroy(RadEvent e);

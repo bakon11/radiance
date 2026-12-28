@@ -501,6 +501,9 @@ struct DeviceBackend {
      * the op order alone orders them. */
     void    (*op_hazard)(RadStream s, const RadOpRange* rd, int n_rd,
                          const RadOpRange* wr, int n_wr, bool opaque, const char* name);
+    /* ---- rad_stream_flush: commit the queued submissions without waiting. Null: no separate
+     * commit step, so the stream has nothing to start early. */
+    int     (*stream_flush)(RadStream s);
 };
 
 const DeviceBackend* host_backend(void);
