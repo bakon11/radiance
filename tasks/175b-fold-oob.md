@@ -1,6 +1,6 @@
 # 175b — fix the 175 review reject: `tg[16]` OOB write in `ds_pcn_mix_qfs4` + the rstd/slice-done race; daily crashed
 
-**Status:** ready · **Size:** S/M · **Base:** `main` @ `5fee3613` (rc4 + 167..175 + 165b/165c) · **Branch:** `night/175b-fold-oob`
+**Status:** merged · **Size:** S/M · **Base:** `main` @ `5fee3613` (rc4 + 167..175 + 165b/165c) · **Branch:** `night/175b-fold-oob` (tip `e658c235`, review merge, merged `64176cfb`, gate `02c7ed6704cec613`)
 
 ## Why (175 review reject + a real crash)
 
