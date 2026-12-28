@@ -44,3 +44,19 @@ MEMORY.md), gate PASS on final tip, push fork `night/172-attn-tile` (own call, a
 - Harbor hook: never put `git push ... main` or `-f` on a command line (even in a chain); push
   the branch by name. `fork` = GitHub; verify `ls-remote fork refs/heads/night/172-attn-tile`
   == `rev-parse HEAD`.
+
+## Result
+
+**NO-CHANGE with the map (valid).** Isolated `ds_attn_dec_sgmm` bench (M5 Ultra, `~/m172/bench172.mm`,
+M=4 H=64 D=512 win=128 topk=512 ratio=2 lf8, 20-dispatch medians): fused 58.5 µs at splits=16
+(fold on/off equal 58.4 — fold already fused, free); kernel-only 45.4 µs; ablations: MMA 21.8 µs
+(37 %), key read+lf8 decode 12.1 µs (20 %), merge parts read 14.9 µs (25 %, 8.4 MB coherent),
+softmax/barriers/setup ~11.5 µs. Splits sweep s8/12/16/20/24 fused 72.8/60.0/58.5/59.1/79.9 µs ,
+kernel-only 63.6/50.2/45.4/44.2/61.4 µs → **s16 is already wave-optimal**, grid.y not over-split.
+Decode is 8x8x8 `simdgroup_matrix` issue-bound (MSL static_assert only 8x8; 16x8/16x16 unavailable);
+16-head TG halves key read but halves groups (4 vs 7 waves) → ~10 % projected; prefill matmul2d
+`nax_lf8_ws` at M=4 = 118 µs kernel-only (16 TGs, no split-K) → the next lever is a split-K
+matmul2d decode tile (new parts/merge/fold), not a tweak. No code/MSL/math change → md5s, kbench
+floors, fixtures untouched (no rec172); base row unchanged (171 quiet :8020: 45.0 ms, 59.95 tok/s,
+md5 92257d74/53010bc8/93ae9b85). Report `docs/reports/172-attn-tile.md`; artifacts `~/m172/`;
+`:8020` not booted, daily `:8000` stopped and left down, `:8010` untouched; no merge.
