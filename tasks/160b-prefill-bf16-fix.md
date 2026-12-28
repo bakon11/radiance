@@ -59,3 +59,30 @@
   `__FILE__` trap: rebuild only the failing `.o` (text/quant/recipe/trigger) with
   `CCACHE_DISABLE=1 cmake --build build-host -j8`, re-gate. Deadline: RC3 cut 02:00 CST — finish
   by 23:40 CST max; hard stop 70 min after the Mac is free. Artifacts `~/m160b/`.
+
+## Result
+
+**Done — leak fixed, claims corrected, no perf change.** The two 160 prefill levers are unchanged.
+- **Leak fix** (`libr4d/r4d_ds41_dense_metal.mm`): per-stream `dense_scr_buf` now keeps one
+  retained `MTLBuffer` (`DenseScr{buf, cap}`), `CFRelease`s the replaced buffer after the swap on
+  growth (in-flight command buffers retain encoded buffers), and registers `dense_scr_release`
+  via `rad_metal_on_stream_destroy` in `metal_init()` (same hook as `attn_kw_release`, called by
+  `m_stream_destroy` after sync); map entry erased so no double release; allocation failure
+  leaves the old buffer and falls back to the scalar path; `RADIANCE_DENSE_BF16_NAX=0` never
+  allocates scratch.
+- **Isolated wide-fold md5:** fresh `:8020` boots, same 8 174-token p8k prompt, greedy 16
+  tokens, `cache_n 0`: default vs `rN` (`RADIANCE_MHC_WIDE_R2=0`, gemm_nt on both) content md5
+  **identical `9930007f90518ebc411c113b3db545e7`** (93 chars).
+- **Growing-prompt proof (one server, 3 058 → 4 076 → 5 096 → 6 028 tokens):** RSS after each
+  5 813.5 → 5 848.5 → 5 887.3 → 5 911.5 MB (boot idle 2 956.7) = **+98.0 MB total across the
+  three increases**, about the single largest scratch (94.2 MiB at M=6 028, N=4096), not the
+  285.3 MiB the old code retained; clean shutdown.
+- **`rec138_fuse` replay:** 14/14, worst rel_l2 6.758e-05; manifest trace updated to the 160
+  `ds_mhc_mix_r2` grid=48 dispatch (138-fix2 trace kept as recorded history).
+- **Report claims corrected** (`docs/reports/160-prefill-3k.md`): removed "bit-identical, verified
+  by identical greedy md5s on every prompt"; qualified 4-token md5 arms; `rec138_fuse` is a
+  libref tolerance check; scratch lifetime wording fixed.
+- Report `docs/reports/160b-prefill-bf16-fix.md`; artifacts `~/m160b/` (Mac) and
+  `~/.hermes/cache/scratch/m160b/`; `:8020` killed, `:8000` left down, `:8010` untouched; fork
+  `night/160b-prefill-bf16-fix`; no merge; no perf re-bench.
+- **Gate:** <GATE>

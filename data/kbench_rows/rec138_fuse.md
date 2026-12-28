@@ -38,10 +38,13 @@ build (0 dropped).
 
 Replay on the Mac build: **14 checked, 14 passed, 0 failed, 0 skipped, 0 diverged, 0 capped;
 worst rel_l2 = 6.758e-05** (7 cases x libr4d + libref; 7 cases in guarded allocations, 0 wrote
-outside one). `RAD_R4D_TRACE=1` shows the dispatched kernels: `ds_mhc_mix_qf` x2,
-`ds_mhc_collapse_norm` x2, `ds_pcn_mix_qf` x1 (grid 104 = 4 rows * 26 TGs),
+outside one). When recorded (138-fix2), `RAD_R4D_TRACE=1` showed the dispatched kernels:
+`ds_mhc_mix_qf` x2, `ds_mhc_collapse_norm` x2, `ds_pcn_mix_qf` x1 (grid 104 = 4 rows * 26 TGs),
 `ds_mhc_post_collapse_norm` x1 (9-op, grid 4) and the wide-row chain `ds_mhc_post_collapse_norm`
-grid=96, `ds_mhc_mix_part` grid=768 (96 rows * 8), `ds_mhc_mix_fin` grid=96. Coverage ratchets:
+grid=96, `ds_mhc_mix_part` grid=768 (96 rows * 8), `ds_mhc_mix_fin` grid=96. Since slice 160
+(`RADIANCE_MHC_WIDE_R2` default on) that wide-row chain is `ds_mhc_post_collapse_norm` grid=96
+then `ds_mhc_mix_r2` grid=48 (96 rows, 2 rows per TG); the replay below still passes 14/14
+against libref (tolerance check, not bit-identity). Coverage ratchets:
 3 libr4d rows reached (`mhc_mix_bf16`, `mhc_collapse_rmsnorm_bf16`,
 `mhc_post_collapse_rmsnorm_bf16`) and 3 libref rows (`ref_mhc_mix`, `ref_mhc_collapse_rmsnorm`,
 `ref_mhc_post_collapse_rmsnorm`).
