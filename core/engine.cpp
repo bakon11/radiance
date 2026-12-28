@@ -1645,9 +1645,11 @@ void Engine::rank_loop(int index) {
             }
             std::chrono::steady_clock::time_point lp_t0;
             uint64_t lp_l0 = 0;
+            RadMetalStats lp_s0{};
             if (launch_probe_on() && what != kIssueSampler) {
                 lp_t0 = std::chrono::steady_clock::now();
                 lp_l0 = probe_launches();
+                probe_metal_stats(&lp_s0);
             }
             int s = what == kIssueSampler ? RAD_OK : r.ctx.run_step(b);
             if (launch_probe_on() && what != kIssueSampler) {
@@ -1655,9 +1657,21 @@ void Engine::rank_loop(int index) {
                  * (the per-kind draft/verify split; advance_all logs the host-advance wall). */
                 const double lms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - lp_t0).count();
-                RAD_INFO("launch probe: rank %d step %d pass %d: %llu launches, %.3f ms enqueue",
+                RadMetalStats lp_s1{};
+                probe_metal_stats(&lp_s1);
+                RAD_INFO("launch probe: rank %d step %d pass %d: %llu launches, %.3f ms enqueue, "
+                         "cb %llu commits %llu enc %llu blit %llu evrec %llu evwait %llu "
+                         "cbwait %llu gates %llu",
                          index, b->step, b->draft_pass,
-                         (unsigned long long)(probe_launches() - lp_l0), lms);
+                         (unsigned long long)(probe_launches() - lp_l0), lms,
+                         (unsigned long long)(lp_s1.command_buffers - lp_s0.command_buffers),
+                         (unsigned long long)(lp_s1.commits - lp_s0.commits),
+                         (unsigned long long)(lp_s1.compute_encoders - lp_s0.compute_encoders),
+                         (unsigned long long)(lp_s1.blit_encoders - lp_s0.blit_encoders),
+                         (unsigned long long)(lp_s1.event_records - lp_s0.event_records),
+                         (unsigned long long)(lp_s1.event_waits - lp_s0.event_waits),
+                         (unsigned long long)(lp_s1.cb_waits - lp_s0.cb_waits),
+                         (unsigned long long)(lp_s1.gates - lp_s0.gates));
             }
             if (s < 0) {
                 RAD_ERR("rank %d step %d: %s", index, b->step, r.ctx.step_error());

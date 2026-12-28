@@ -47,6 +47,9 @@ constexpr int64_t kVmemGranule = RAD_ALIGN_POOL;
 std::atomic<int64_t> g_used{0};
 /* Host launch counter: one per rad_metal_dispatch (the decode launch probe's count). */
 std::atomic<uint64_t> g_launches{0};
+/* Submission counters for the launch-gap map (slice 162); deltas read by rad_metal_stats. */
+std::atomic<uint64_t> g_st_cb{0}, g_st_commits{0}, g_st_enc{0}, g_st_blit{0};
+std::atomic<uint64_t> g_st_evrec{0}, g_st_evwait{0}, g_st_waits{0}, g_st_gates{0};
 
 int64_t physical_ram() {
     int64_t mem = 0;
@@ -286,8 +289,11 @@ struct MStream {
     id<MTLCommandBuffer> cb = nil;          /* open command buffer (retained) */
     id<MTLComputeCommandEncoder> enc = nil; /* open compute encoder on cb (retained) */
     std::vector<id<MTLCommandBuffer>> pending; /* committed, not yet waited (retained) */
+    std::vector<uint64_t>              pending_l; /* dispatches in each pending cb (map) */
     std::vector<id<MTLCommandBuffer>> held;    /* finished behind a closed gate (retained) */
+    std::vector<uint64_t>              held_l;
     int                                gates = 0;
+    uint64_t                           cbl = 0;   /* dispatches encoded in the open cb */
 };
 
 struct MEvent {
@@ -320,6 +326,8 @@ static bool open_cb_locked(MStream* s) {
         device_set_error("metal: the stream's queue returned no command buffer");
         return false;
     }
+    g_st_cb.fetch_add(1, std::memory_order_relaxed);
+    s->cbl = 0;
     return true;
 }
 
@@ -329,23 +337,53 @@ static void close_cb_locked(MStream* s) {
     if (s->enc) { [s->enc endEncoding]; [s->enc release]; s->enc = nil; }
     if (!s->cb) return;
     @autoreleasepool {
-        if (s->gates) s->held.push_back(s->cb);
-        else { [s->cb commit]; s->pending.push_back(s->cb); }
+        if (s->gates) { s->held.push_back(s->cb); s->held_l.push_back(s->cbl); }
+        else {
+            [s->cb commit];
+            g_st_commits.fetch_add(1, std::memory_order_relaxed);
+            s->pending.push_back(s->cb);
+            s->pending_l.push_back(s->cbl);
+        }
     }
     s->cb = nil;
+}
+
+static bool cb_time_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_METAL_CBTIME");
+        return e && *e && *e != '0';
+    }();
+    return on;
+}
+static void cb_time_note(const char* who, id<MTLCommandBuffer> cb, uint64_t launches) {
+    if (!cb_time_on() || [cb status] != MTLCommandBufferStatusCompleted) return;
+    const double s0 = (double)[cb GPUStartTime], s1 = (double)[cb GPUEndTime];
+    if (s0 > 0.0 && s1 > s0 && (s1 - s0) > 0.002)
+        fprintf(stderr, "metal cb-time: %s gpu_span %.3f ms launches %llu\n", who,
+                (s1 - s0) * 1000.0, (unsigned long long)launches);
 }
 
 /* Caller holds s->m. Commits the open buffer and waits for every buffer committed so far. */
 static int sync_locked(MStream* s) {
     close_cb_locked(s);
     if (!s->held.empty()) {
-        for (id<MTLCommandBuffer> cb : s->held) { [cb commit]; s->pending.push_back(cb); }
+        for (size_t hi = 0; hi < s->held.size(); ++hi) {
+            id<MTLCommandBuffer> cb = s->held[hi];
+            [cb commit];
+            g_st_commits.fetch_add(1, std::memory_order_relaxed);
+            s->pending.push_back(cb);
+            s->pending_l.push_back(hi < s->held_l.size() ? s->held_l[hi] : 0);
+        }
         s->held.clear();
+        s->held_l.clear();
     }
     int rc = RAD_OK;
-    for (id<MTLCommandBuffer> cb : s->pending) {
+    for (size_t pi = 0; pi < s->pending.size(); ++pi) {
+        id<MTLCommandBuffer> cb = s->pending[pi];
         @autoreleasepool {
             [cb waitUntilCompleted];
+            g_st_waits.fetch_add(1, std::memory_order_relaxed);
+            cb_time_note("sync", cb, pi < s->pending_l.size() ? s->pending_l[pi] : 0);
             if ([cb status] == MTLCommandBufferStatusError) {
                 NSError* err = [cb error];
                 const char* why = (err && err.localizedDescription)
@@ -357,6 +395,7 @@ static int sync_locked(MStream* s) {
         [cb release];
     }
     s->pending.clear();
+    s->pending_l.clear();
     return rc;
 }
 
@@ -365,6 +404,7 @@ static int sync_locked(MStream* s) {
 static id<MTLBlitCommandEncoder> blit_begin_locked(MStream* s) {
     if (s->enc) { [s->enc endEncoding]; [s->enc release]; s->enc = nil; }
     if (!open_cb_locked(s)) return nil;
+    g_st_blit.fetch_add(1, std::memory_order_relaxed);
     return [s->cb blitCommandEncoder];
 }
 
@@ -453,12 +493,18 @@ static int record_event_locked(MStream* s, MEvent* e) {
         if (!e->shared) { device_set_error("rad_event_record: no Metal shared event"); return RAD_E_DEVICE; }
     }
     const uint64_t v = ++e->value;
+    g_st_evrec.fetch_add(1, std::memory_order_relaxed);
     [target encodeSignalEvent:e->shared value:v];
     id<MTLCommandBuffer> keep = [target retain];
     if (!reuse_held && s->cb) {
         @autoreleasepool {
-            if (s->gates) s->held.push_back(s->cb);
-            else { [s->cb commit]; s->pending.push_back(s->cb); }
+            if (s->gates) { s->held.push_back(s->cb); s->held_l.push_back(s->cbl); }
+            else {
+                [s->cb commit];
+                g_st_commits.fetch_add(1, std::memory_order_relaxed);
+                s->pending.push_back(s->cb);
+                s->pending_l.push_back(s->cbl);
+            }
         }
         s->cb = nil;
     }
@@ -495,6 +541,7 @@ int m_event_wait(RadStream st, RadEvent ev) {
     if (want == 0 || !sh) return RAD_OK;   /* recorded on nothing yet */
     if (!open_cb_locked(s)) return RAD_E_DEVICE;
     if (s->enc) { [s->enc endEncoding]; [s->enc release]; s->enc = nil; }
+    g_st_evwait.fetch_add(1, std::memory_order_relaxed);
     [s->cb encodeWaitForEvent:sh value:want];
     return RAD_OK;
 }
@@ -527,6 +574,8 @@ int m_event_sync(RadEvent ev) {
     if (!e->cb) return RAD_OK;
     @autoreleasepool {
         [e->cb waitUntilCompleted];
+        g_st_waits.fetch_add(1, std::memory_order_relaxed);
+        cb_time_note("event", e->cb, 0);
         if ([e->cb status] == MTLCommandBufferStatusError) {
             NSError* err = [e->cb error];
             const char* why = (err && err.localizedDescription)
@@ -839,6 +888,7 @@ int m_stream_gate(RadStream st, void** out) {
     if (!g) { device_set_error("rad_stream_gate: out of memory"); return RAD_E_NOMEM; }
     std::lock_guard<std::mutex> lk(s->m);
     close_cb_locked(s);   /* work ahead of the gate runs as usual */
+    g_st_gates.fetch_add(1, std::memory_order_relaxed);
     ++s->gates;
     *out = g;
     return RAD_OK;
@@ -852,8 +902,15 @@ int m_gate_open(void* p) {
         std::lock_guard<std::mutex> lk(s->m);
         if (s->gates > 0) --s->gates;
         if (s->gates == 0) {
-            for (id<MTLCommandBuffer> cb : s->held) { [cb commit]; s->pending.push_back(cb); }
+            for (size_t hi = 0; hi < s->held.size(); ++hi) {
+                id<MTLCommandBuffer> cb = s->held[hi];
+                [cb commit];
+                g_st_commits.fetch_add(1, std::memory_order_relaxed);
+                s->pending.push_back(cb);
+                s->pending_l.push_back(hi < s->held_l.size() ? s->held_l[hi] : 0);
+            }
             s->held.clear();
+            s->held_l.clear();
         }
     }
     delete g;
@@ -979,6 +1036,7 @@ extern "C" void* rad_metal_encoder(RadStream stream) {
     if (!rad::open_cb_locked(s)) return nullptr;
     if (!s->enc) {
         @autoreleasepool { s->enc = [[s->cb computeCommandEncoder] retain]; }
+        rad::g_st_enc.fetch_add(1, std::memory_order_relaxed);
         if (!s->enc) {
             rad::device_set_error("rad_metal_encoder: no compute encoder");
             return nullptr;
@@ -1009,6 +1067,7 @@ extern "C" int rad_metal_dispatch(RadStream stream, void* pipeline, void* const*
     if (!rad::open_cb_locked(s)) return RAD_E_DEVICE;
     if (!s->enc) {
         @autoreleasepool { s->enc = [[s->cb computeCommandEncoder] retain]; }
+        rad::g_st_enc.fetch_add(1, std::memory_order_relaxed);
         if (!s->enc) {
             rad::device_set_error("rad_metal_dispatch: no compute encoder");
             return RAD_E_DEVICE;
@@ -1027,12 +1086,25 @@ extern "C" int rad_metal_dispatch(RadStream stream, void* pipeline, void* const*
         if (threadgroups) [enc dispatchThreadgroups:g threadsPerThreadgroup:t];
         else [enc dispatchThreads:g threadsPerThreadgroup:t];
     }
+    ++s->cbl;
     rad::g_launches.fetch_add(1, std::memory_order_relaxed);
     return RAD_OK;
 }
 
 extern "C" uint64_t rad_metal_launches(void) {
     return rad::g_launches.load(std::memory_order_relaxed);
+}
+
+extern "C" void rad_metal_stats(RadMetalStats* out) {
+    if (!out) return;
+    out->command_buffers  = rad::g_st_cb.load(std::memory_order_relaxed);
+    out->commits          = rad::g_st_commits.load(std::memory_order_relaxed);
+    out->compute_encoders = rad::g_st_enc.load(std::memory_order_relaxed);
+    out->blit_encoders    = rad::g_st_blit.load(std::memory_order_relaxed);
+    out->event_records    = rad::g_st_evrec.load(std::memory_order_relaxed);
+    out->event_waits      = rad::g_st_evwait.load(std::memory_order_relaxed);
+    out->cb_waits         = rad::g_st_waits.load(std::memory_order_relaxed);
+    out->gates            = rad::g_st_gates.load(std::memory_order_relaxed);
 }
 
 extern "C" void rad_metal_on_stream_destroy(void (*fn)(RadStream)) {
