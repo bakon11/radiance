@@ -24,3 +24,16 @@ Goal: finish what RC3/RC4 chased — decode 70+, prefill 3k, 8-stream TTFT tail 
 
 162 (decode launch map + RadMetalStats), 163 + 163b (concurrent encoder + hazard fixes),
 164 (attn K=32 tile +2.5 %), 166 (TTFT map, NO-CHANGE), 165 revert.
+
+## Update 2026-12-28 ~14:20 CST — after 167..176 (supersedes the slice column above)
+
+| Item | State now |
+|---|---|
+| 1 Decode | 167 NO-CHANGE (launch map). **171** PLE overlap: −0.7 ms / +1.46 %. **174** drafter `moe_gemm_q` vectorized E2M1: family −47 %, step −0.7 ms, +1.75 %, bit-exact. **175** fold split-pcn `ds_pcn_mix_qfs4`: fold family −17 %, step −0.4 ms, +2.0 %; OOB `tg[16]`+race → **175b** fixed (`tg[16*2]`, done-counter; rec175 back to 1.337e-07, burst 48/48 ok, +3.2 % paired). Probe ≈ 62.3 tok/s; daily-scale ≈ 70.7 by multiplication — **BB endpoint number pending** (`rc5-cand-c` on `753ac82c`) |
+| 2 8-stream TTFT | 168/168b: 8-slot works on `:8020` (p50 ~0.99 s / p99 ~2.85 s) with honest non-nax tiled pipes; agg 67.6; per-req decode ~12.6 (below the 21 bar) → daily stays 4 slots until MoE multi-row band; stale-`cu` refusal 1/5 under 8-slot load (169 verify_rows assert, staging corruption dump only) |
+| 3 Prefill | 165b: corrected bench killed the 4-sg barrier-gap claim (nobar only 4–15 %); 165c: `persistent` arm bit-exact but 0.96× → **NO-CHANGE**; needs a new lever (3k @32k/64k still open) |
+| 4 Hygiene | **176**: `adv_row` segfault root-caused — `m_memcpy_ranges_async` shared extent → `span_of(src)` `gpuAddress` fallback blitted garbage over `cu/sid/q/rows`; fixed (separate sext/dext extents) + `n_slot` guard + host test; repro 3/9 → 0/12; 3 production `.ips` (04:23, 12:33, 13:05) all in this stack. 170/172/173/175's 16-head TG: NO-CHANGE (fold `fn` L2-resident; attn MMA-bound; split-K matmul2d under bar; 16-head TG 0 %). |
+
+Open: BB endpoint confirmation for decode 70 (crashes blocked 3 runs); 8 slots on daily = user call
+(per-req 12.6 < 21); prefill 3k @32–64k new lever; release automation for RC5 (rc4 used
+`scripts/release/cut-rc.sh`).
