@@ -62,4 +62,6 @@ ratio2 `kw_nz=3,094,503 (cpu_model=3,094,503)`, `kw_bad_cpu=0`, whole-array inpu
 (`ok=1`) both ratios; M=256 sanity `kw_nz=257,949/128,920 (cpu_model same)`, `ok=1`. No
 bit-exact arm reaches 1.2×; **NO-CHANGE stands**, no engine/MSL change. Report
 `docs/reports/165-prefill-attn2.md`; artifacts `~/m165c/`; engine untouched (`:8000` left up,
-`:8020`/`:8010` never touched); gate GATE_LINE; fork `night/165c-persistent` pushed; no merge.
+`:8020`/`:8010` never touched); gate **e24d142dca22d9ac PASS** on `326cb7a3` (ccache `__FILE__` trap
+`text/quant/recipe` `.o` rebuilt with `CCACHE_DISABLE=1`; build-mac 144.4 s, smoke-mac ok), docs
+follow-up re-gated on the final tip; fork `night/165c-persistent` pushed; no merge.

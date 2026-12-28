@@ -106,5 +106,7 @@ float accumulators/thread. It remains a tile rewrite for RC4+1, not an increment
 - **Mac:** bench run directly on the GPU; engine untouched, daily `:8000` left up, `:8020`/`:8010`
   untouched.
 - **Gate:** [165b lineage for honesty: code commit `8c3be077` gate **861fe2fd4a2cd45e PASS**; its
-  final tip `0a63f8f4` gate **89ab1303c2f5571a PASS** — both stated, no drift.] For 165c:
-  GATE_LINE.
+  final tip `0a63f8f4` gate **89ab1303c2f5571a PASS** — both stated, no drift.] For 165c: code commit `326cb7a3` gate
+  **e24d142dca22d9ac PASS** (build-host 198 tests after the ccache `__FILE__` trap `text/quant/recipe`
+  `.o` rebuilt with `CCACHE_DISABLE=1`; build-mac 144.4 s, smoke-mac `radiance-on-mac-ok`); docs
+  follow-up re-gated on the final tip.
