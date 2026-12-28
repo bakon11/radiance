@@ -181,6 +181,16 @@ cites a nonexistent test case. **Review verdict: merge.**
 - Fixed-prompt spec-OFF exactness (identical `req_sha256`, cached 0, `num-speculative-tokens: 0`): 22k tokens 19,213, 4,096.9 → 4,086.2 ms (−0.26 %), text sha `ff4bad565851cbeb…` equal; 130k tokens 130,013, 32,356.8 → 31,074.8 ms (−3.96 %), same text sha equal. The first exact pair accidentally used different timestamp salts and was discarded; rerun with fixed prompts is the proof above.
 - Daily after window: `:8010` resident, answers `OK`/`391`, `serve-watchdog.timer` active, `CURRENT` still v2130.
 
+### Debug — 2026-12-28 (why RDNA family gain is ~14%, not Mac's ~27%)
+
+Same-binary control (`cand/radiance`, `RADIANCE_PROFILE_EVERY=1`, `profile-ops`, same 130,019-token prompt, unload-flushed):
+
+- 4-rank family **36,663.5 → 30,756.3 ms (−16.11 %)**; `index_score` 32,598.6 → 26,785.1 ms (−17.83 %). Rank-0 family 9,126.0 → 7,649.3 ms. So the gather is live and real, but below target even against its own `KEEP=0` arm.
+- Per-chunk rank-0 family (off → on): chunk 4 227.6 → 214.9 ms (−5.6 %), chunk 8 381.7 → 332.8 (−12.8 %), chunk 12 541.4 → 450.5 (−16.8 %), chunk 19 818.9 → 649.9 (−20.6 %), partial chunk 20 209.5 → 143.7 (−31.4 %). Mac 145's same-binary curve at the late chunks is −30.4 %/−46.4 % (`145-prefill-indexer.md` §4).
+- Cause in code: prefill heights (`s.M > kWmRows`) take `ds41_index_score_wm_kernel`; its keep branch skips a whole **16-entry tile only when both of its 8-position blocks are unkept** (`libr4d/r4d_ds41_sparse.hip:1800-1807`). A partially kept tile still loads keys and WMMA-dots all 16 entries. Mac 145 built a kept-block list at 8-position granularity and dotted only kept blocks (`145-prefill-indexer.md` §2). With ~15 % block density (the Mac frontier on the same model/prompt), most 16-tiles skip, but the surviving partial tiles still pay full WMMA; the late-chunk gain is ~0.68× Mac's.
+- Secondary, small: the candidate's full-scan path appears ~2.5 % costlier than the v2130 base (`KEEP=0` 36,663.5 vs base 35,754.8 ms; unchanged ratio-2 rows +1.9 %). Profile dump cadence differs (`EVERY=1` vs default), so treat 2.5 % as indicative, not a clean number.
+- Not a misgate or measurement artifact: `RADIANCE_INDEX_KEEP=0` drops keep/block at the arch and kernel; kept-position exactness passed; ratio-2 and layer-20 full scans stay unchanged as designed. Fixing it needs a kernel change (block-granular skip for partial 16-tiles / compacted kept-block list, plus a no-keep WMMA specialization), not a different gate. No daily change.
+
 ## Files touched
 
 - `abi/rad_op_schemas.h`
