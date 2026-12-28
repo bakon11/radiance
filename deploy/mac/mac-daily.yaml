@@ -19,7 +19,8 @@ models:
     max-num-seqs: 4
     gpu-headroom-mib: 8192 # Mac: same as the accepted mac86 config (AMD daily sets no headroom)
     prefill-staging: off
-    max-num-batched-tokens: 6144
+    max-num-batched-tokens: 12288   # two 6144 intervals: a lone prefill spans them in one step, so the per-chunk fixed cost (~0.6-0.8 s) is paid once (177)
+    prefill-span: 2
     busy-prefill-chunk: 3072
     kv-cache-dtype: fp8
     placement: expert_tiered
@@ -34,7 +35,7 @@ models:
     draft-depth: adaptive
     draft-depth-lawless: 3   # greedy/uncoupled rows verify 3 drafts: 123 A/B +11–21 % battery, same output law
     draft-expert-placement: auto   # Mac: drafter experts fit the card under expert_tiered; AMD daily pins them to host (host) for its full 4 cards
-    checkpoint-interval: 6144   # one max-num-batched-tokens chunk: a prefill aborted before 12288 still keeps its last chunk's checkpoint (118)
+    checkpoint-interval: 6144   # one interval: a prefill aborted before 12288 still keeps its last checkpoint, and the prefix resume grid stays 6144 (118, 177)
     expert-profile: /Users/hlabs1/ai/models/radiance-ds41/xstats/expert-stats.json
     expert-pin-top: 0.20
     debug-placement: true  # Mac: same as the accepted mac86 config; prints the placement table at startup
