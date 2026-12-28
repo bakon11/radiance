@@ -114,7 +114,8 @@ plugin per-stream scratch such as `mix_cnt_buf` must be treated as opaque). MoE 
   kernel changed); no rec162 fixture.
 - Report `docs/reports/162-decode-launch-gap.md`; artifacts `~/m162/` (map/cbl/nocopy/barrier/
   fuse0/smoke logs, mbench*.mm, runprobe.py, smoke162.py); fork `night/162-decode-launch-gap`;
-  `:8020` killed, `:8000` daily left down, `:8010` untouched; gate PASS on final tip; no merge.
+  `:8020` killed, `:8000` daily left down, `:8010` untouched; gate **09c94f9d91b53f18 PASS** on
+  `03b03b87` (docs-only follow-up re-gated final tip); no merge.
 
 ## Harness notes / gotchas
 

@@ -100,5 +100,5 @@ Rollback env flag (`RADIANCE_DEC_BATCH=0` or similar) restoring today's behaviou
   (ranges exist in `haz_note` via `rad_kernel_concurrent` + schema roles; plugin per-stream
   scratch like `mix_cnt_buf` must be opaque); MoE gate_up/down already at ~875–910 GB/s.
 - Report `docs/reports/162-decode-launch-gap.md`; artifacts `~/m162/`; fork
-  `night/162-decode-launch-gap`; `:8020` killed, `:8000` left down, `:8010` untouched; gate on
-  final tip; no merge.
+  `night/162-decode-launch-gap`; `:8020` killed, `:8000` left down, `:8010` untouched; gate
+  **09c94f9d91b53f18 PASS** on `03b03b87` (docs-only follow-up re-gated final tip); no merge.
