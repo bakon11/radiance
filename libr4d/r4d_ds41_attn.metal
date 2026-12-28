@@ -2052,9 +2052,8 @@ static inline void ds_pcn_mix_qf_fin(device float* post_out, device float* comb_
 #pragma unroll
     for (int j = 0; j < Q; ++j)
         tb[j] = as_type<float>(atomic_load_explicit(rowp + j, memory_order_relaxed));
-    /* rowp[Q+2] counts slice arrivals (S) then slice completions (2S); wait for all slices to
-     * leave the y loop before zeroing, else a late slice reads a zeroed rstd or spins on a
-     * zeroed rstd-ready flag. */
+    /* rowp[Q+2] counts slice arrivals (S) then slice completions (2S); wait until every slice
+     * has read rstd and its ready flag before zeroing, else a late slice reads 0 or spins. */
     if (SPLIT > 1) {
         while (atomic_load_explicit(rowp + Q + 2, memory_order_relaxed) < 2u * (uint)SPLIT) {}
         atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst);
