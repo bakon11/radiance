@@ -81,4 +81,4 @@ Done (bar partially met). Quiet `:8020` on the Mac, same build, BB L8 corpus 48 
   Lever at 8 slots: agg +9.6 %, decode p50 +17 %, TTFT unchanged. Decode −40 % vs 4 slots → per-req
   ≥21 MISS; closing it needs a multi-row shared-weight dense GEMV *and* MoE slot-sharing kernel.
 - Report `docs/reports/168-8slots.md`; artifacts `~/m168/`; `:8020` killed, `:8000` left down,
-  `:8010` untouched; gate PASS `6bac9a1ee4ba9b79`; no merge.
+  `:8010` untouched; gate PASS `6bac9a1ee4ba9b79` (code tip) and `ce56f0b8469cf556` (committed tip); no merge.

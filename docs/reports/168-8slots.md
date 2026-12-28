@@ -108,6 +108,6 @@ Single-stream: the tiled branch starts at M=17, so M≤6 (1 seq, n_spec 5 → 6 
 
 ## Gate
 
-`gate radiance-mac` **PASS** `6bac9a1ee4ba9b79` on the final tip (build-host after the ccache `__FILE__`
+`gate radiance-mac` **PASS** `6bac9a1ee4ba9b79` on the code tip and **PASS** `ce56f0b8469cf556` on the committed tip (docs included) (build-host after the ccache `__FILE__`
 trap on `rad_suite_text`/`rad_suite_format`, build-mac, smoke-mac). `:8020` killed by PID, `:8000` left
 down, `:8010` untouched.
