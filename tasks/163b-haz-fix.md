@@ -1,6 +1,6 @@
 # 163b — fix the 163 review reject: haz on Metal only, wr ranges, gemm_nt_ggml / index_topk concurrency, test
 
-**Status:** ready · **Size:** S/M · **Base:** `main` @ `8737007a` (163 merged) · **Branch:** `night/163b-haz-fix`
+**Status:** merged · **Size:** S/M · **Base:** `main` @ `8737007a` (163 merged) · **Branch:** `night/163b-haz-fix` (tip `4198c9b8`, review merge `2026-12-28T08-22-34-333Z-night-163b-haz-fix-1798445141460.json`, merged `6a7ce632`, gate `b2ec87b93dce522e`)
 
 ## Why (163 review reject — `2026-12-28T07-13-45-683Z-night-163-decode-barriers-1798437704868.json`)
 
