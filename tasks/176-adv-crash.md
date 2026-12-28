@@ -87,4 +87,4 @@ tok greedy 120 × 3 fresh reps all md5 `53010bc8` (matches base/fold md5 `53010b
 smoke 4 docs bit-identical to base `~/m175b/smoke_out.json`, image `Red`, caps true; no MSL/kernel
 touched. Report `docs/reports/176-adv-crash.md`; artifacts `~/m176/` (host
 `~/.hermes/cache/scratch/m176/`); `:8020` killed, daily `:8000` left down, `:8010` untouched;
-fork `night/176-adv-crash` pushed; no merge. Gate: PASS `GATE_DIGEST` on `GATE_COMMIT`.
+fork `night/176-adv-crash` pushed; no merge. Gate: PASS `d1a0e4604e9131cf` on `0ceab35e`.

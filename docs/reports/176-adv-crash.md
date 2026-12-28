@@ -116,4 +116,4 @@ Mac `~/m176/`: `cfg8020.yaml`, `radiance-2026-12-28-*.ips` (+ `new/` 13:34 pair)
 `vb_*.json`, `repro_min.py`, `trial*.sh`, `gate*.log`.
 Build: `scripts/mac/mac-build.sh` from this worktree. `:8020` killed; daily `:8000` stopped and
 left **down**; `:8010` untouched.
-Gate: PASS `GATE_DIGEST` on `GATE_COMMIT`.
+Gate: PASS `d1a0e4604e9131cf` on `0ceab35e`.
