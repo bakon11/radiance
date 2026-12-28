@@ -53,3 +53,40 @@ decode loss** (RC3's 21.2 tok/s must not regress > 5 %).
 - `fork` = GitHub; askpass answers github.com; verify `ls-remote fork
   refs/heads/night/166-ttft-tail` == `rev-parse HEAD`. **Hard stop 80 min (02:25 CST)** —
   land the map early rather than a risky lever; RC4 freezes 04:00.
+
+## Result (166) — NO-CHANGE with map + A/B (bar missed: p99 47.7–54.0 s > 25 s)
+
+- **Map (BB exact L8 traffic, quiet `:8020`, default arm, 2 reps):** TTFT p50 15.21/15.14 s,
+  p99=max 47.74/53.96 s; **queue wait p50 14.72/14.82 s, p99 47.32/53.54 s**; prefill p50
+  0.427/0.417 s (p99 1.89/1.91 s); decode phase (first→last) p50 12.38/11.78 s, p90 42.4/41.7 s,
+  p99 88.0/92.7 s; per-req decode p50 20.26/21.28 tok/s; aggregate 59.4/58.6 tok/s.
+  **Queue is 97 % of mean TTFT and 99 % of max; prefill never exceeds 1.9 s.** Service time
+  = prefill + decode is the tail: p50 13.0 s / p90 42.7 s / max 88.2 s / mean 18.0 s (slow
+  prose/chat/reason families decode 8.3–10.1 tok/s vs p90 27; 900 tok at 9.1 tok/s holds a
+  slot ~93 s); 4-slot occupancy 89–90 % (sum service/4 215.8/223.8 s of 239.2/250.8 s wall).
+  Worst request #25 queues 47.3 s behind #18 (843 tok, 9.6 tok/s) and #19 (500 tok, 10.1 tok/s).
+  BB's concurrency corpus is 33–163 prompt tokens / max_tokens 120–900, not the brief's
+  "~4k-token prompts, 128 tokens" — rc3-cand L8 14.48/50.40 reproduces on the v1 corpus only.
+- **Levers:** chunked prefill is already the daily default (`max-num-batched-tokens` 6144,
+  `busy-prefill-chunk` 3072, `prefill-interleave auto:0.25`) and BB prompts fit one chunk;
+  A/B default vs `busy-prefill-chunk: off` (2 reps each, one boot/arm, same build) moves p99
+  from 50.85 → 48.78 s (noise; prefill 417–427 ms both, per-req decode p50 20.77 vs 20.76,
+  agg 59.0 vs 60.05 tok/s) — **≈0 s**. Replay of the measured 48 service times: FIFO/5 s aging
+  p99 48.8 s, cost=max_tokens+5 s aging 46.9, age 30 s + max_tokens 43.4, oracle output-length
+  order 38.9 s; mean-wait floor ~18 s ⇒ **p99 ≤25 s needs 8 slots or preemption**; 159's
+  8-slot run gives TTFT p50 0.98 s but per-req decode 12.0 vs 20.2 (−40 %) and dies on
+  `ref_ngram_ids` M=32. **No safe lever lands the bar; NO-CHANGE.**
+- **Extended brief-shape arm** (16 req, 8 clients, 3988-token prompts, max 128, greedy seed 0,
+  `tools/probe_4k.py`): default TTFT p50 17.13/16.14 s, p99 21.25/24.40 s, prefill p50
+  5.28/4.17 s, decode p50 10.3/9.1 tok/s; off p99 19.63/19.40 s, prefill p50 1.92 s, decode
+  p50 7.6 tok/s (chunk sharing trades prefill latency for per-req decode; default safer).
+- **Single-stream control:** 3989-tok prefill 1 657.1 vs 1 661.3 ms (+0.25 %), 8255-tok
+  (spans 6144 chunks) 2 983.3 vs 2 986.2 ms (+0.10 %), decode 54.2–54.7 both (within ±2 %);
+  cold greedy md5 identical default vs off: 8255-tok `571b0ff96577abc8a342ac22b5fc405c`,
+  3989-tok 8/256-tok `413716e7…` / `aa98e819…` — chunked prefill preserves the math. Outputs
+  coherent 48/48 and 16/16 both arms; no errors/crash.
+- **Files:** `docs/reports/166-ttft-tail.md`, `tools/probe_4k.py` (new probe; `probe_l8_ttft.py`
+  from 159). No engine/kernel/config/yaml change; kbench untouched. Artifacts `~/m166/` on Mac
+  and locally (`/home/don/m166/out`); `:8020` killed by PID, `:8000` daily left down (parent
+  restarts), `:8010` untouched; **no merge**; fork `night/166-ttft-tail`.
+- **Gate:** see report (PASS on final tip).
