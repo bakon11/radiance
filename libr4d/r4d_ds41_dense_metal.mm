@@ -65,12 +65,15 @@ static void mlog_err(NSError* e) {
     std::fprintf(stderr, "[libr4d metal dense] %s\n", e.localizedDescription.UTF8String);
 }
 
+static void dense_scr_release(RadStream s);
+
 static void metal_init() {
     if (g_inited) return;
     g_inited = true;
     @autoreleasepool {
         id<MTLDevice> dev = (__bridge id<MTLDevice>)rad_metal_device();
         if (!dev) { std::fprintf(stderr, "[libr4d metal dense] no Metal device\n"); return; }
+        rad_metal_on_stream_destroy(dense_scr_release);
         NSString* src = [NSString stringWithUTF8String:kDenseMslSource];
         NSError* err = nil;
         MTLCompileOptions* opt = [[MTLCompileOptions alloc] init];
@@ -106,15 +109,24 @@ static int mrun(int which, const char* who, RadStream s, void** bufs, const int6
 }
 
 /* Slice 160: per-stream f32 output scratch for the bf16 gemm_nt NAX path (its tensor
- * accumulator stores f32; the bf16 output is a second cast launch). Grows monotonically;
- * shortcut: never freed (bounded by the biggest dense M*N this process sees), upgrade if
- * streams run concurrently under tight memory accounting. */
-static std::map<RadStream, std::pair<void*, long>> g_dscr;
+ * accumulator stores f32; the bf16 output is a second cast launch). One retained buffer per
+ * stream; on growth the old buffer is CFReleased after the swap (in-flight command buffers
+ * retain what they encode) and the map entry is released at stream destroy. */
+struct DenseScr { void* buf = nullptr; long cap = 0; };
+static std::map<RadStream, DenseScr> g_dscr;
 static std::mutex g_dscr_mu;
+/* Called by the Metal backend from rad_stream_destroy, after the stream is synced. */
+static void dense_scr_release(RadStream s) {
+    std::lock_guard<std::mutex> lk(g_dscr_mu);
+    auto it = g_dscr.find(s);
+    if (it == g_dscr.end()) return;
+    if (it->second.buf) CFRelease(it->second.buf);
+    g_dscr.erase(it);
+}
 static void* dense_scr_buf(RadStream s, long need) {
     std::lock_guard<std::mutex> lk(g_dscr_mu);
-    auto& e = g_dscr[s];
-    if (e.first && e.second >= need) return e.first;
+    DenseScr& e = g_dscr[s];
+    if (e.buf && e.cap >= need) return e.buf;
     id<MTLDevice> d = (__bridge id<MTLDevice>)rad_metal_device();
     if (!d) return nullptr;
     const long len = (need + 255) & ~255L;
@@ -123,9 +135,11 @@ static void* dense_scr_buf(RadStream s, long need) {
         b = [d newBufferWithLength:(NSUInteger)len options:MTLResourceStorageModeShared];
     }
     if (!b) return nullptr;
-    e.first = (void*)CFBridgingRetain(b);
-    e.second = need;
-    return e.first;
+    void* nb = (void*)CFBridgingRetain(b);
+    if (e.buf) CFRelease(e.buf);
+    e.buf = nb;
+    e.cap = len;
+    return e.buf;
 }
 
 static int64_t tbytes_extent_d(const RadTensor* t) {
