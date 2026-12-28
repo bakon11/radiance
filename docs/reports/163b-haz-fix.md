@@ -67,8 +67,8 @@ predicted_ms × 1000`, `step_ms = predicted_ms / decode_steps`; paired as in 163
 
 `radiance-mac` **PASS `d676023f457c0c4b`** on `c9c1d55d` (build-host including
 `hazard_test`, after the ccache `__FILE__` trap `text_test`/`quant_test`/`recipe_test` objects
-were rebuilt with `CCACHE_DISABLE=1`; build-mac, smoke-mac). Report/Result/MEMORY docs commit
-re-gated on the final tip.
+were rebuilt with `CCACHE_DISABLE=1`; build-mac, smoke-mac). Docs follow-up re-gated
+**PASS `12ac589eebaa29f2`** on `8e65c062` (the final tip).
 
 ## Artifacts (Mac `~/m163b/`)
 
