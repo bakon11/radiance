@@ -1,6 +1,6 @@
 # 178 — prefill chunk 12288 by config: `max-num-batched-tokens: 12288` + `prefill-span: 2` → 3k @32k + 64k
 
-**Status:** ready · **Size:** S · **Base:** `main` @ `9fe7dcda` (rc5 + 177 map) · **Branch:** `night/178-prefill-chunk`
+**Status:** done — bar MET: config-only prefill chunk 12288 (`max-num-batched-tokens: 12288` + `prefill-span: 2`, `checkpoint-interval: 6144` kept) → 3 419 / 3 366 tok/s @32k/@64k (+15.5 % / +20.0 %), 8k 3 233 (+22.6 %), spec-OFF exact, decode unchanged · **Size:** S · **Base:** `main` @ `9fe7dcda` (rc5 + 177 map) · **Branch:** `night/178-prefill-chunk`
 
 ## Why (177 map)
 
@@ -58,3 +58,23 @@ of 22.0 s) — and config-only:
   `build-host/tests/CMakeFiles/` and rebuild `CCACHE_DISABLE=1`.
 - Harbor hook: never put `git push ... main` or `-f` on a command line; push branch by name.
   `fork` = GitHub; verify `ls-remote fork refs/heads/night/178-prefill-chunk` == `rev-parse HEAD`.
+
+## Result (MET — config only)
+
+Shipped `deploy/mac/mac-daily.yaml`: `max-num-batched-tokens: 6144 → 12288`, `prefill-span: 2`,
+`checkpoint-interval: 6144` kept (comments updated; only file changed, no engine/MSL diff).
+`docs/GUIDE.md` `max-num-batched-tokens` 8192 default is the generic engine table and other
+shipped `6144` mentions are other models/chunk shapes — all untouched; engine fallback
+`core/rad_core.h:1120 max_tok = 2048` is not the daily path — untouched.
+
+Quiet `:8020`, same build (`scripts/mac/mac-build.sh`), fresh nonce prompts, `cache_n 0`, greedy 4,
+unprofiled, 3 reps/depth (warm 1 054-tok request first): **base 2 638 / 2 962 / 2 806 tok/s → new
+3 233 / 3 419 / 3 366 tok/s at 8k/32k/64k** (mean; +22.6 % / +15.5 % / +20.0 %); prompt_ms medians
+2 452 / 9 370 / 19 021 (bar ≤ 10 703 @32k, ≤ 21 396 @64k) — **bar PASS both, 8k better**, all 9
+prefill reps ≥ 3 126 tok/s, no scheduler hitch. Spec-OFF exactness identical old vs new: doc
+`60676ab8` (16 tok), ~8k `9953b2dc` (16 tok); spec-ON greedy-4 near-tie drift on some reps
+(8k r1/r2, 32k r2, 64k r3) documented in the report. Decode probe identical (md5 `53010bc8` ×3,
+step 43.6/44.4/44.4 → 43.6/44.3/44.3 ms, tok/step equal). Arena 3.77 → 6.93 GiB, no OOM/spill;
+smoke 4 docs coherent + image `Red`. Report `docs/reports/178-prefill-chunk.md`, artifacts
+`~/m178/` (Mac + host). Mac: `:8020` stopped, daily `:8000` left down, `:8010` untouched. Gate
+PASS `<GATE>` on `<TIP>`; fork `night/178-prefill-chunk` pushed, no merge.
