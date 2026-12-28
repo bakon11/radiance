@@ -441,6 +441,10 @@ static int gg_slg_launch(RadStream s, id<MTLComputePipelineState> pipe, void** b
         indb = gg_sl_buf(&sc.ind, &sc.icap, 64);
     }
     if (!slb || !indb) return RAD_E_DEVICE;
+    /* Per-stream scratch shared by every slot GEMV on this stream: both launch kinds announce
+     * it so the live schedule orders another op using it (slice 163). */
+    rad_metal_op_range(s, slb, T * 8, 1);
+    rad_metal_op_range(s, indb, 64, 1);
     const GgSlArgsM sa{tiles, ma->ne};
     void* sb[3] = {bufs[4], slb, indb};
     int64_t so[3] = {offs[4], 0, 0};
@@ -582,6 +586,10 @@ static int gg_dense_i8_m(RadStream s, void* const* bufs, const int64_t* offs,
         }
         if (xb4 && xsb4 && wb4 && wsb4) {
             int rc = RAD_OK;
+            rad_metal_op_range(s, xb4, Mp * K, 1);
+            rad_metal_op_range(s, xsb4, Mp * ns4 * 4, 1);
+            rad_metal_op_range(s, wb4, N * K, 1);
+            rad_metal_op_range(s, wsb4, ns4 * N * 4, 1);
             {
                 GgQxArgsM qa{ma.x_ld, K, M, Mp, ns4};
                 void* qb[3] = {bufs[0], xb4, xsb4};
@@ -617,6 +625,10 @@ static int gg_dense_i8_m(RadStream s, void* const* bufs, const int64_t* offs,
         wsb = gg_i8_buf(&sc.ws, &sc.wscap, ns * N * 4);
     }
     if (!xb || !xsb || !wb || !wsb) return RAD_E_DEVICE;
+    rad_metal_op_range(s, xb, Mp * K, 1);
+    rad_metal_op_range(s, xsb, Mp * ns * 4, 1);
+    rad_metal_op_range(s, wb, N * K, 1);
+    rad_metal_op_range(s, wsb, ns * N * 4, 1);
     {
         GgQxArgsM qa{ma.x_ld, K, M, Mp, ns};
         void* qb[3] = {bufs[0], xb, xsb};
@@ -1219,6 +1231,8 @@ int gg_moe_m(const RadArgs* a, RadStream s, bool gated = false) {
                     xsb = gg_i8_buf(&sc.xs, &sc.xscap, Tp * nbc * 4);
                 }
                 if (xb && xsb) {
+                    rad_metal_op_range(s, xb, Tp * K, 1);
+                    rad_metal_op_range(s, xsb, Tp * nbc * 4, 1);
                     GgQmArgsM qa{(long)x_ld, (long)K, (long)T, (long)Tp, (long)nbc,
                                  (long)top_k, (long)(a_sorted ? 1 : 0), (long)AR};
                     void* qb[5] = {bufs[0], bufs[3], xb, xsb, nullptr};

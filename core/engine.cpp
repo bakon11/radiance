@@ -1661,7 +1661,7 @@ void Engine::rank_loop(int index) {
                 probe_metal_stats(&lp_s1);
                 RAD_INFO("launch probe: rank %d step %d pass %d: %llu launches, %.3f ms enqueue, "
                          "cb %llu commits %llu enc %llu blit %llu evrec %llu evwait %llu "
-                         "cbwait %llu gates %llu",
+                         "cbwait %llu gates %llu barriers %llu",
                          index, b->step, b->draft_pass,
                          (unsigned long long)(probe_launches() - lp_l0), lms,
                          (unsigned long long)(lp_s1.command_buffers - lp_s0.command_buffers),
@@ -1671,7 +1671,8 @@ void Engine::rank_loop(int index) {
                          (unsigned long long)(lp_s1.event_records - lp_s0.event_records),
                          (unsigned long long)(lp_s1.event_waits - lp_s0.event_waits),
                          (unsigned long long)(lp_s1.cb_waits - lp_s0.cb_waits),
-                         (unsigned long long)(lp_s1.gates - lp_s0.gates));
+                         (unsigned long long)(lp_s1.gates - lp_s0.gates),
+                         (unsigned long long)(lp_s1.barriers - lp_s0.barriers));
             }
             if (s < 0) {
                 RAD_ERR("rank %d step %d: %s", index, b->step, r.ctx.step_error());

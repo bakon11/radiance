@@ -50,6 +50,7 @@ std::atomic<uint64_t> g_launches{0};
 /* Submission counters for the launch-gap map (slice 162); deltas read by rad_metal_stats. */
 std::atomic<uint64_t> g_st_cb{0}, g_st_commits{0}, g_st_enc{0}, g_st_blit{0};
 std::atomic<uint64_t> g_st_evrec{0}, g_st_evwait{0}, g_st_waits{0}, g_st_gates{0};
+std::atomic<uint64_t> g_st_barriers{0};
 
 int64_t physical_ram() {
     int64_t mem = 0;
@@ -294,6 +295,20 @@ struct MStream {
     std::vector<uint64_t>              held_l;
     int                                gates = 0;
     uint64_t                           cbl = 0;   /* dispatches encoded in the open cb */
+    /* Live op order for the concurrent compute encoder (slice 163). Ranges are host addresses
+     * (shared storage): every op's operand and scratch bytes, plus plugin per-stream scratch
+     * noted with rad_metal_op_range. Only conflicts against the ops still in flight are barred. */
+    int           conc = 0;          /* RADIANCE_DEC_CONC: 0 serial, 1 dep-aware, 2 barrier/dispatch */
+    struct MHaz { uintptr_t lo, hi; bool wr; const char* nm; };
+    std::vector<MHaz> hz_infl;       /* ranges of ops in flight on the open encoder */
+    std::vector<MHaz> hz_cur;        /* the current op's ranges (merged over no-dispatch ops) */
+    const char* hz_cur_name = "?";   /* for RADIANCE_HAZ_DUMP */
+    bool hz_op_in = false;           /* op_hazard seen for the current op */
+    bool hz_cur_opaque = false;      /* current op cannot be bounded: barrier both sides */
+    bool hz_cur_disp = false;        /* current op has dispatched at least once */
+    bool hz_infl_opaque = false;     /* an opaque/unknown op is in flight */
+    bool hz_pend = false;            /* a memoryBarrier goes before the next dispatch */
+    bool hz_any = false;             /* something dispatched since the encoder opened */
 };
 
 struct MEvent {
@@ -331,10 +346,143 @@ static bool open_cb_locked(MStream* s) {
     return true;
 }
 
+/* The stream's compute encoder, opened serial or concurrent per the schedule. Caller holds m. */
+static bool open_enc_locked(MStream* s) {
+    if (s->enc) return true;
+    if (!open_cb_locked(s)) return false;
+    @autoreleasepool {
+        if (s->conc)
+            s->enc = [[s->cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] retain];
+        else
+            s->enc = [[s->cb computeCommandEncoder] retain];
+    }
+    g_st_enc.fetch_add(1, std::memory_order_relaxed);
+    if (!s->enc) {
+        device_set_error("metal: no compute encoder");
+        return false;
+    }
+    return true;
+}
+
+/* The hazard state belongs to one encoder: a blit, event or sync ends it, and the next encoder's
+ * dispatches are ordered after it by the command buffer. Caller holds m. */
+static void hz_reset_locked(MStream* s) {
+    s->hz_infl.clear();
+    s->hz_cur.clear();
+    s->hz_op_in = s->hz_cur_opaque = s->hz_cur_disp = false;
+    s->hz_infl_opaque = s->hz_pend = s->hz_any = false;
+}
+
+static bool hz_overlap(const MStream::MHaz& a, const MStream::MHaz& b) {
+    return a.lo < b.hi && b.lo < a.hi;
+}
+
+/* A range of the op about to dispatch conflicts with anything in flight. Caller holds m.
+ * Returns the op it clashed with (for RADIANCE_HAZ_DUMP), or null. */
+static const char* hz_conflict_locked(MStream* s, const MStream::MHaz& r) {
+    if (s->hz_pend) return nullptr;
+    if (s->hz_infl_opaque) {
+        s->hz_pend = true;
+        s->hz_infl.clear();
+        s->hz_infl_opaque = false;
+        return "<opaque>";
+    }
+    for (const MStream::MHaz& f : s->hz_infl) {
+        if (hz_overlap(r, f) && (r.wr || f.wr)) {
+            s->hz_pend = true;
+            s->hz_infl.clear();
+            s->hz_infl_opaque = false;
+            return f.nm;
+        }
+    }
+    return nullptr;
+}
+
+/* Caller holds s->m. A device op is about to launch with these operand ranges. */
+static void metal_op_hazard(RadStream stream, const RadOpRange* rd, int n_rd,
+                            const RadOpRange* wr, int n_wr, bool opaque, const char* name) {
+    auto* s = (MStream*)stream;
+    if (!s->conc) return;
+    std::lock_guard<std::mutex> lk(s->m);
+    bool opq = opaque;
+    std::vector<MStream::MHaz> prev;
+    if (s->hz_op_in && !s->hz_cur_disp) {   /* an earlier op dispatched nothing (batched) */
+        prev.swap(s->hz_cur);
+        opq = opq || s->hz_cur_opaque;
+    } else {
+        s->hz_cur.clear();
+    }
+    s->hz_cur_name = name ? name : "?";
+    for (int i = 0; i < n_rd; ++i)
+        if (rd[i].lo < rd[i].hi) s->hz_cur.push_back({rd[i].lo, rd[i].hi, false, s->hz_cur_name});
+    for (int i = 0; i < n_wr; ++i)
+        if (wr[i].lo < wr[i].hi) s->hz_cur.push_back({wr[i].lo, wr[i].hi, true, s->hz_cur_name});
+    if (!prev.empty()) s->hz_cur.insert(s->hz_cur.end(), prev.begin(), prev.end());
+    s->hz_cur_opaque = opq;
+    s->hz_op_in = true;
+    s->hz_cur_disp = false;
+    const char* clash = nullptr;
+    if (opq) {
+        s->hz_pend = true;
+        s->hz_infl.clear();
+        s->hz_infl_opaque = false;
+    } else {
+        for (const MStream::MHaz& r : s->hz_cur) {
+            const char* c = hz_conflict_locked(s, r);
+            if (!clash) clash = c;
+        }
+    }
+    static const bool dump = [] {
+        const char* e = std::getenv("RADIANCE_HAZ_DUMP");
+        return e && *e && *e != '0';
+    }();
+    if (dump)
+        std::fprintf(stderr, "HZ op=%s opaque=%d pend=%d clash=%s ncur=%zu\n", s->hz_cur_name,
+                     (int)opq, (int)s->hz_pend, clash ? clash : "-", s->hz_cur.size());
+}
+
+/* Caller holds s->m. Extra range of the current op (plugin per-stream scratch). */
+static void metal_op_range_locked(MStream* s, const void* p, int64_t bytes, int wr) {
+    if (!s->conc || !p || bytes <= 0) return;
+    const MStream::MHaz r{(uintptr_t)p, (uintptr_t)p + (uintptr_t)bytes, true, s->hz_cur_name};
+    s->hz_cur.push_back(r);
+    hz_conflict_locked(s, r);
+}
+
+/* Caller holds s->m. Opens the encoder and emits the barrier this dispatch needs, if any. */
+static id<MTLComputeCommandEncoder> dispatch_begin_locked(MStream* s) {
+    if (!open_enc_locked(s)) return nil;
+    if (!s->conc) return s->enc;
+    const bool known = s->hz_op_in;
+    const bool intra = known && s->hz_cur_disp;   /* a later dispatch of the same op */
+    if (intra) s->hz_pend = true;
+    if (!known) s->hz_pend = s->hz_any;           /* a dispatch no op announced */
+    if (s->conc == 2 && s->hz_any) s->hz_pend = true;
+    if (s->hz_pend) {
+        if (s->hz_any) {
+            [s->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            g_st_barriers.fetch_add(1, std::memory_order_relaxed);
+        }
+        s->hz_infl.clear();
+        s->hz_infl_opaque = false;
+        s->hz_pend = false;
+    }
+    if (known) {
+        if (s->hz_cur_opaque) s->hz_infl_opaque = true;
+        else s->hz_infl.insert(s->hz_infl.end(), s->hz_cur.begin(), s->hz_cur.end());
+        s->hz_cur_disp = true;
+    } else {
+        s->hz_infl_opaque = true;
+    }
+    s->hz_any = true;
+    return s->enc;
+}
+
 /* Caller holds s->m. Ends the open compute encoder and closes the open command buffer: committed,
  * or held behind a closed gate. */
 static void close_cb_locked(MStream* s) {
     if (s->enc) { [s->enc endEncoding]; [s->enc release]; s->enc = nil; }
+    hz_reset_locked(s);
     if (!s->cb) return;
     @autoreleasepool {
         if (s->gates) { s->held.push_back(s->cb); s->held_l.push_back(s->cbl); }
@@ -403,6 +551,7 @@ static int sync_locked(MStream* s) {
  * blit encoder on the same buffer; the caller ends it after encoding. */
 static id<MTLBlitCommandEncoder> blit_begin_locked(MStream* s) {
     if (s->enc) { [s->enc endEncoding]; [s->enc release]; s->enc = nil; }
+    hz_reset_locked(s);
     if (!open_cb_locked(s)) return nil;
     g_st_blit.fetch_add(1, std::memory_order_relaxed);
     return [s->cb blitCommandEncoder];
@@ -415,6 +564,12 @@ int m_stream_create(RadStream* out, int high_priority) {
     if (!d) { device_set_error("rad_stream_create: no Metal device"); return RAD_E_DEVICE; }
     auto* s = new (std::nothrow) MStream();
     if (!s) { device_set_error("rad_stream_create: out of memory"); return RAD_E_NOMEM; }
+    {
+        const char* e = std::getenv("RADIANCE_DEC_CONC");
+        s->conc = !e ? 1 : (e[0] == '0' && e[1] == 0) ? 0 : (e[0] == '2' && e[1] == 0) ? 2 : 1;
+        s->hz_cur.reserve(48);
+        s->hz_infl.reserve(512);
+    }
     @autoreleasepool {
         s->q = [d newCommandQueue];
     }
@@ -478,6 +633,7 @@ void m_event_destroy(RadEvent ev) {
  * buffer, and closes it: the event completes when every submission before this point has. */
 static int record_event_locked(MStream* s, MEvent* e) {
     if (s->enc) { [s->enc endEncoding]; [s->enc release]; s->enc = nil; }
+    hz_reset_locked(s);
     /* An event with no new work since the last flush sits at the end of the command buffer that
      * already holds that work (behind a closed gate it can still be signalled there); only a
      * stream with nothing closed opens a signal-only buffer. */
@@ -541,6 +697,7 @@ int m_event_wait(RadStream st, RadEvent ev) {
     if (want == 0 || !sh) return RAD_OK;   /* recorded on nothing yet */
     if (!open_cb_locked(s)) return RAD_E_DEVICE;
     if (s->enc) { [s->enc endEncoding]; [s->enc release]; s->enc = nil; }
+    hz_reset_locked(s);
     g_st_evwait.fetch_add(1, std::memory_order_relaxed);
     [s->cb encodeWaitForEvent:sh value:want];
     return RAD_OK;
@@ -967,6 +1124,7 @@ const DeviceBackend g_metal = {
     .gate_room        = m_gate_room,
     .vmem_commit_units = m_vmem_commit_units,
     .stored_ptr       = m_stored_ptr,
+    .op_hazard        = metal_op_hazard,
 };
 
 }  /* namespace */
@@ -1033,16 +1191,8 @@ extern "C" void* rad_metal_encoder(RadStream stream) {
     if (!stream) return nullptr;
     auto* s = (rad::MStream*)stream;
     std::lock_guard<std::mutex> lk(s->m);
-    if (!rad::open_cb_locked(s)) return nullptr;
-    if (!s->enc) {
-        @autoreleasepool { s->enc = [[s->cb computeCommandEncoder] retain]; }
-        rad::g_st_enc.fetch_add(1, std::memory_order_relaxed);
-        if (!s->enc) {
-            rad::device_set_error("rad_metal_encoder: no compute encoder");
-            return nullptr;
-        }
-    }
-    return (__bridge void*)s->enc;
+    id<MTLComputeCommandEncoder> enc = rad::dispatch_begin_locked(s);
+    return (__bridge void*)enc;
 }
 
 extern "C" int rad_metal_flush(RadStream stream) {
@@ -1064,17 +1214,9 @@ extern "C" int rad_metal_dispatch(RadStream stream, void* pipeline, void* const*
     }
     auto* s = (rad::MStream*)stream;
     std::lock_guard<std::mutex> lk(s->m);
-    if (!rad::open_cb_locked(s)) return RAD_E_DEVICE;
-    if (!s->enc) {
-        @autoreleasepool { s->enc = [[s->cb computeCommandEncoder] retain]; }
-        rad::g_st_enc.fetch_add(1, std::memory_order_relaxed);
-        if (!s->enc) {
-            rad::device_set_error("rad_metal_dispatch: no compute encoder");
-            return RAD_E_DEVICE;
-        }
-    }
+    id<MTLComputeCommandEncoder> enc = rad::dispatch_begin_locked(s);
+    if (!enc) return RAD_E_DEVICE;
     @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = s->enc;
         id<MTLComputePipelineState> pipe = (__bridge id<MTLComputePipelineState>)pipeline;
         [enc setComputePipelineState:pipe];
         for (int i = 0; i < n_buffers; ++i)
@@ -1105,6 +1247,14 @@ extern "C" void rad_metal_stats(RadMetalStats* out) {
     out->event_waits      = rad::g_st_evwait.load(std::memory_order_relaxed);
     out->cb_waits         = rad::g_st_waits.load(std::memory_order_relaxed);
     out->gates            = rad::g_st_gates.load(std::memory_order_relaxed);
+    out->barriers         = rad::g_st_barriers.load(std::memory_order_relaxed);
+}
+
+extern "C" void rad_metal_op_range(RadStream stream, const void* p, int64_t bytes, int wr) {
+    if (!stream) return;
+    auto* s = (rad::MStream*)stream;
+    std::lock_guard<std::mutex> lk(s->m);
+    rad::metal_op_range_locked(s, p, bytes, wr);
 }
 
 extern "C" void rad_metal_on_stream_destroy(void (*fn)(RadStream)) {

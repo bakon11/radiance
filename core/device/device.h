@@ -239,6 +239,15 @@ extern "C" int     rad_stream_gate(RadStream s, void** gate);
 extern "C" int     rad_gate_open(void* gate);
 extern "C" int64_t rad_gate_room(RadStream s);
 
+/* One contiguous byte range an op reads or writes (host addresses: shared memory on Metal). */
+struct RadOpRange { uintptr_t lo, hi; };
+
+/* The current backend's DeviceBackend::op_hazard; 0 when it needs none (no range work then). */
+extern "C" bool    dev_op_hazard();
+extern "C" void    rad_dev_op_hazard(RadStream s, const RadOpRange* rd, int n_rd,
+                                     const RadOpRange* wr, int n_wr, bool opaque,
+                                     const char* name);
+
 namespace rad {
 
 /* A recorded pass, owned by the backend that recorded it. See DeviceBackend::tape_begin. */
@@ -486,8 +495,13 @@ struct DeviceBackend {
     bool    (*trim_idle)(int device);
     /* Like vram_used, but only this process's allocations. Null without a process counter. */
     int     (*process_vram)(int device, int64_t* out);
+    /* rad_dev_op_hazard: a device op about to launch, with the operand byte ranges it reads
+     * and writes and `opaque` where they cannot bound it. A backend whose encoder lets
+     * independent dispatches overlap (Metal concurrent encoder) orders only conflicts. Null:
+     * the op order alone orders them. */
+    void    (*op_hazard)(RadStream s, const RadOpRange* rd, int n_rd,
+                         const RadOpRange* wr, int n_wr, bool opaque, const char* name);
 };
-
 
 const DeviceBackend* host_backend(void);
 

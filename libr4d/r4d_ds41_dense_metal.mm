@@ -253,6 +253,7 @@ int dense_gemm_m(const RadArgs* a, RadStream s, bool f32_op) {
             void* sb = (g_ok && g_pipes[P_NAX_F32] && g_pipes[P_CAST_F32])
                            ? dense_scr_buf(s, (long)(M * N * 4)) : nullptr;
             if (sb) {
+                rad_metal_op_range(s, sb, M * N * 4, 1);
                 DsDenseGemmA ga = args;
                 ga.y_ld = N; ga.yoff = 0;
                 void* sbuf[3] = {bufs[0], bufs[1], sb};
