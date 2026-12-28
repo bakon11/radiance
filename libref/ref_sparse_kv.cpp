@@ -260,18 +260,21 @@ int ref_attn_sparse_sink(const RadArgs* a, RadStream) {
  * its bf16 head weights by a constant). Rounded as the reference computes it in q's dtype: the
  * dot, then relu(dot) w_h, then the head sum accumulated in f32, each rounded once to the dtype
  * (no rounding for f32). A position the row has not passed, j >= (pos + 1) / ratio, or whose
- * block is unmapped, scores -inf. score is f32 [M, width].
+ * block is unmapped, scores -inf; with `block` and keep (index_candidates' bits over blocks of
+ * `block`), positions of unkept blocks also score -inf and are not dotted. score is f32 [M, width].
  *
  * With `row_part` p, score holds one run of R rows of the step: score row i is query row p R + i
  * of q, w and positions (the whole step's), found in cu_seqlens as that row; a row past the
  * step's rows scores -inf. Each row is the unsplit op's row, so a step scored run by run into one
- * R-row plane is the unsplit score, bit for bit. */
+ * R-row plane is the unsplit score, bit for bit. A run's keep holds the run's own rows (the
+ * caller slices them), and at least the rows the step holds. */
 int ref_index_score(const RadArgs* a, RadStream) {
     if (!have(a, 7)) return RAD_E_INVAL;
     const RadTensor &q = a->t[0], &w = a->t[1], &kc = a->t[2], &bt = a->t[3];
     const RadTensor &pos = a->t[4], &cu = a->t[5], &sc = a->t[6];
+    const RadTensor* keep = (a->n_t > 7 && a->t && a->t[7].data) ? &a->t[7] : nullptr;
     const int64_t H = p_int(a, "heads", 0), Dm = p_int(a, "dim", 0), ratio = p_int(a, "ratio", 0);
-    const int64_t part = p_int(a, "row_part", -1);
+    const int64_t part = p_int(a, "row_part", -1), block = p_int(a, "block", 0);
     const float wscale = p_f32(a, "wscale", 0.0f);
     /* key_format: the index entries as bf16 values or block-scaled E4M3 (rad_kv_fp8.h), kslots
      * elements of the cache's dtype an entry */
@@ -290,6 +293,13 @@ int ref_index_score(const RadArgs* a, RadStream) {
     const int64_t Mq = q.shape[0], M = sc.shape[0], C = sc.shape[1], S = numel(&cu) - 1,
         cbs = kc.shape[2];
     const int64_t row0 = part > 0 ? part * M : 0;
+    const int64_t Mv = row0 < Mq ? (Mq - row0 < M ? Mq - row0 : M) : 0;
+    if (block > 0) {
+        const int64_t words = ((C + block - 1) / block + 31) / 32;
+        if (!keep || keep->dtype != RAD_I32 || keep->rank != 2 ||
+            keep->shape[0] < Mv || keep->shape[1] != words || laststride(keep) != 1)
+            return RAD_E_SHAPE;
+    }
     const uint32_t dt = q.dtype;
 #pragma omp parallel for schedule(dynamic)
     for (int64_t i = 0; i < M; ++i) {
@@ -302,9 +312,18 @@ int ref_index_score(const RadArgs* a, RadStream) {
         const int64_t s = seq_of_row(cu, S, m);
         const int64_t reach = (ld_int(pos.dtype, pos.data, offlin(&pos, m)) + 1) / ratio;
         const int64_t qb = rowoff(&q, m, H * Dm), qs = laststride(&q);
+        const int64_t kb = block > 0 ? rowoff(keep, i, keep->shape[1]) : 0;
         for (int64_t j = 0; j < C; ++j) {
             float v = -INFINITY;
             const int64_t col = (j * ratio) / cbs;
+            if (block > 0 && j < reach) {
+                const int64_t b = j / block;
+                const int32_t kw = ld_int(keep->dtype, keep->data, kb + (b >> 5) * laststride(keep));
+                if ((((uint32_t)kw >> (b & 31)) & 1u) == 0u) {
+                    stt(&sc, rowoff(&sc, i, C) + j * laststride(&sc), -INFINITY);
+                    continue;
+                }
+            }
             if (j < reach && col < bt.shape[1]) {
                 const int64_t blk = ld_int(bt.dtype, bt.data,
                                            rowoff(&bt, s, bt.shape[1]) + col * laststride(&bt));

@@ -1918,6 +1918,7 @@ extern "C" int r3d_shape_index_score(const RadParam* p, int n_p, int operand, Ra
     if (kf < 0 || kslots < 1 || kslots % ratio) return RAD_E_UNSUPPORTED;
     /* A run (row_part p) scores rows [p M, p M + M) of a step that holds them. */
     const int64_t part = gi(p, n_p, "row_part", -1), Mq = part > 0 ? (part + 1) * M : M;
+    const int64_t block = gi(p, n_p, "block", 0);
     const RadOpdDesc l[] = {
         opd(D, Mq, H * Dm),                                 /* q */
         opd(D, Mq, H),                                      /* head weights */
@@ -1926,6 +1927,7 @@ extern "C" int r3d_shape_index_score(const RadParam* p, int n_p, int operand, Ra
         opd_idx(Mq, Mq, -1, 0, 0),                          /* positions */
         opd_idx(2, Mq, -1, (uint32_t)RAD_OPD_F_IDX_CU, 0),  /* cu_seqlens */
         opd((uint32_t)RAD_F32, M, C),                       /* score */
+        block > 0 ? opd_idx(Mq, 0, 0x00555555, 0, keep_words(C, block)) : opd_none(), /* keep, optional: an even-block bit pattern */
     };
     R3D_PICK(l);
 }

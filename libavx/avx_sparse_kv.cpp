@@ -328,6 +328,10 @@ AVX_KERNEL(attn_sparse_sink) {
  * scores -inf, as in libref. */
 AVX_KERNEL(index_score) {
     if (!rad_args_have(a, 7)) return RAD_E_INVAL;
+    /* The optional 8th operand (index_candidates' keep bits with `block`) is ignored here on
+     * purpose: the skip is a GPU-path saving, and this row accepts the 8-operand form while
+     * scoring the maskless full scan. avx_check_hand's "index scorer ignores the mask" case pins
+     * that surface. */
     const RadTensor &q = a->t[0], &w = a->t[1], &kc = a->t[2], &bt = a->t[3];
     const RadTensor &pos = a->t[4], &cu = a->t[5], &sc = a->t[6];
     const int64_t H = p_int(a, "heads", 0), Dm = p_int(a, "dim", 0), ratio = p_int(a, "ratio", 0);
