@@ -297,7 +297,8 @@ int ref_index_score(const RadArgs* a, RadStream) {
     if (block > 0) {
         const int64_t words = ((C + block - 1) / block + 31) / 32;
         if (!keep || keep->dtype != RAD_I32 || keep->rank != 2 ||
-            keep->shape[0] < Mv || keep->shape[1] != words || laststride(keep) != 1)
+            keep->shape[0] < Mv || keep->shape[1] != words || laststride(keep) != 1 ||
+            keep->stride[0] < words)
             return RAD_E_SHAPE;
     }
     const uint32_t dt = q.dtype;
