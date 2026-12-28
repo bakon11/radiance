@@ -53,3 +53,32 @@ refusal class). Target: 8 slots with per-req decode ≥ 21 and agg ≥ 58 → L8
   `CCACHE_DISABLE=1 cmake --build build-host -j8`, re-gate (`tokenizer_perf_test` load-flaky).
 - `fork` = GitHub; askpass answers github.com; verify `ls-remote fork
   refs/heads/night/168-8slots` == `rev-parse HEAD`. **Hard stop 110 min.**
+
+## Result
+
+Done (bar partially met). Quiet `:8020` on the Mac, same build, BB L8 corpus 48 req, `max-num-seqs`
+4 vs 8, lever on/off. **TTFT bar MET, decode bar MISS, stability partial.**
+
+- **Map** (`--profile-ops`, 64-step deltas, ms/step device): L4 M≈16 **109.5** vs L8 M≈32 **220.2**
+  (2.0x). Dense `gemm_nt_ggml` 33.8→83.4 (2.47x; `gg_batch` splits M 7..63 into `ceil(M/6)` chunk
+  launches at row offsets — 3/call at M=16, 6/call at M=32, each re-reads the whole dense weight);
+  MoE `moe_gemm_ggml` gate_up 22.4→42.7 + down 11.4→22.3 (slots ∝ rows, 34→65 ms/step, at the
+  expert-weight-bandwidth floor); logits 6.7→13.1; attention 2.5→6.3; drafter MoE 5.6→11.1. Rows per
+  seq are fixed (1+n_spec), so per-req decode halves while aggregate stays flat.
+- **Lever**: `libr4d/r4d_ds41_ggml_metal.mm` — M 17..63 dense GGML GEMV with N≥16384 and the logits
+  head take the tiled prefill kernels (one weight pass a 128-col tile instead of ceil(M/6) chunk
+  launches). M≤16 fast path untouched. Rollback `RADIANCE_GG_TILED_M=0`. Dispatch only, no MSL math
+  change (no rec168).
+- **`ref_ngram_ids` M=32**: fixed-shape geometry passes on this tip (test
+  `op_ngram_ids_ds41_verify_m32` added: 7 seqs, M=32, W=8, formula asserted). Added invariant:
+  `Scheduler::init` caps `verify_rows_` at `conv_window_entries(d, n_spec) - (conv_width - 2)`.
+  The 8-slot refusal is intermittent and still open: at M=18/16 (3 seqs) or M=34 (8 seqs), one
+  failure showed a garbled `cu` (engine staging), another refused with a sane `cu` (data-dependent
+  check). 4 of 5 48-request L8 runs complete 48/48; one died at step 524.
+- **A/B 48 req**: 4 slots (lever inactive): TTFT p50 14.70 / p99 47.59 s, agg 63.0, decode p50 22.71.
+  8 slots lever ON: **48/48, TTFT p50 0.926 / p99 2.78 s, agg 74.4, decode p50 13.72** (p90 18.5).
+  8 slots lever OFF: TTFT 0.91/2.83, agg 67.9, decode p50 11.69 (2 more reps 12.2/12.2).
+  Lever at 8 slots: agg +9.6 %, decode p50 +17 %, TTFT unchanged. Decode −40 % vs 4 slots → per-req
+  ≥21 MISS; closing it needs a multi-row shared-weight dense GEMV *and* MoE slot-sharing kernel.
+- Report `docs/reports/168-8slots.md`; artifacts `~/m168/`; `:8020` killed, `:8000` left down,
+  `:8010` untouched; gate PASS `6bac9a1ee4ba9b79`; no merge.
