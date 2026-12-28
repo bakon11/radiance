@@ -1,6 +1,6 @@
 # 160b — fix the 160 review reject: scratch-buffer leak + honest claims (keep the two prefill levers)
 
-**Status:** ready · **Size:** S · **Base:** `mac/metal` @ `f5a03ba7` (160 merged) · **Branch:** `night/160b-prefill-bf16-fix`
+**Status:** merged · **Size:** S · **Base:** `mac/metal` @ `f5a03ba7` (160 merged) · **Branch:** `night/160b-prefill-bf16-fix` (tip `4d6abd3d`, review `2026-12-28T04-48-21-038Z-night-160b-prefill-bf16-fix-1798429546329.json` merge, merged `4880e4a2`, gate `5298dc932bbe5082` / merge gate `a59adce833d243ab`)
 
 ## Why
 
