@@ -6501,6 +6501,89 @@ TEST(op_ngram_ids_ds41_verify_m32) {
     }
 }
 
+/* The failing 8-slot verify seen in 168's logs: M=34 rows over 8 sequences in the same [8,1,8]
+ * window (rows 6,5,5,4,4,4,3,3 sum to 34, every row <= 1 + n_spec = 6). The window guard is
+ * `ctx - 1 + T > W`, i.e. T > 6 for this program, and no scheduler path drafts more than
+ * `n_spec` = 5 (block drafter depth, lookup/hybrid caps and the verify_rows_ cap all say 5), so a
+ * legal verify fits exactly; the refusal branches fire only on an inconsistent/stale `cu`. */
+TEST(op_ngram_ids_ds41_verify_m34) {
+    const int64_t kHeads = 24, kPer = 8, kNgram = 4, kCtx = 3, kEos = 2, kW = 8;
+    const int64_t mult[4] = { 23703573157769LL, 20109073645365LL, 8052911324071LL,
+                              12345678901234LL };
+    const int rows[8] = { 6, 5, 5, 4, 4, 4, 3, 3 };
+    const int64_t kM = 34, kS = 8;
+    int64_t vsz[kHeads], off[kHeads], acc = 0;
+    for (int64_t h = 0; h < kHeads; ++h) {
+        vsz[h] = 20000003 + 10 * h;
+        off[h] = acc;
+        acc += vsz[h];
+    }
+    T tm(RAD_I64, {4}); tm.n({ mult[0], mult[1], mult[2], mult[3] });
+    T tv(RAD_I64, {kHeads}); tv.n(std::vector<int64_t>(vsz, vsz + kHeads));
+    T to(RAD_I64, {kHeads}); to.n(std::vector<int64_t>(off, off + kHeads));
+
+    auto launch = [&](const std::vector<int>& rr, const std::vector<int64_t>* cu_override,
+                      int64_t M, T& ids) -> int {
+        std::vector<int64_t> tok, cu{ 0 }, stv(8 * kW, kEos), slots, hini, nacc;
+        for (size_t s = 0; s < rr.size(); ++s) {
+            for (int t = 0; t < rr[s]; ++t) tok.push_back(100 + 10 * (int64_t)s + t);
+            cu.push_back((int64_t)tok.size());
+            slots.push_back((int64_t)s);
+            hini.push_back(1);
+            nacc.push_back(1 + (int64_t)(s % 5));
+        }
+        if (cu_override) cu = *cu_override;
+        T tt(RAD_I32, {M}); tt.n(tok);
+        T ts(RAD_I32, {8, 1, kW}); ts.n(stv);
+        T tc(RAD_I32, {(int64_t)cu.size()}); tc.n(cu);
+        T ci(RAD_I32, {(int64_t)slots.size()}); ci.n(slots);
+        T hi(RAD_I32, {(int64_t)hini.size()}); hi.n(hini);
+        T na(RAD_I32, {(int64_t)nacc.size()}); na.n(nacc);
+        A a; a.t(tt).t(ts).t(tc).t(tm).t(tv).t(to).t(ci).t(hi).t(na).t(ids)
+             .i("M", M).i("heads", kHeads).i("ngram", kNgram).i("eos", kEos);
+        return run("ngram_ids", a);
+    };
+
+    T ids(RAD_I32, {kM, kHeads});
+    CHECK_EQ(launch({ rows, rows + kS }, nullptr, kM, ids), RAD_OK);
+    std::vector<int64_t> tok, cu{ 0 };
+    for (int s = 0; s < kS; ++s) {
+        for (int t = 0; t < rows[s]; ++t) tok.push_back(100 + 10 * s + t);
+        cu.push_back((int64_t)tok.size());
+    }
+    auto floor_mod = [](int64_t a, int64_t b) { int64_t r = a % b; return r < 0 ? r + b : r; };
+    for (int s = 0; s < kS; ++s) {
+        for (int64_t t = 0; t < rows[s]; ++t) {
+            const int64_t r = cu[(size_t)s] + t;
+            auto token = [&](int64_t p) -> int64_t {
+                return p < kCtx ? kEos : tok[(size_t)(cu[(size_t)s] + p - kCtx)];
+            };
+            for (int64_t b = 0; b < kNgram - 1; ++b) {
+                int64_t sh[4], mixed = 0;
+                for (int64_t k = 0; k < kNgram; ++k) sh[k] = t + kCtx - k < 0 ? kEos : token(t + kCtx - k);
+                for (int64_t k = 0; k <= b + 1; ++k) {
+                    const int64_t term = (int64_t)((uint64_t)sh[k] * (uint64_t)mult[k]);
+                    mixed = k == 0 ? term : (mixed ^ term);
+                }
+                for (int64_t j = 0; j < kPer; ++j) {
+                    const int64_t h = b * kPer + j;
+                    CHECK_EQ(ids.iat(r * kHeads + h), floor_mod(mixed, vsz[h]) + off[h]);
+                }
+            }
+        }
+    }
+
+    /* A row wider than 1 + n_spec (T = 7 -> ctx - 1 + T = 9 > 8) is what the window guard refuses:
+     * no draft count reaches it today (5 at most), so it can only come from a bad cu. */
+    T ids_w(RAD_I32, {16, kHeads});
+    CHECK_EQ(launch({ 7, 5, 4 }, nullptr, 16, ids_w), RAD_E_SHAPE);
+    /* A stale cu from a wider step (M=16 now, sum 18 in cu) trips the cu guard first, the class
+     * seen at 8 slots (a step-525 cu against a step-526 M=16 launch, or garbage bytes). */
+    const std::vector<int64_t> stale{ 0, 6, 12, 18 };
+    T ids_s(RAD_I32, {16, kHeads});
+    CHECK_EQ(launch({ 6, 5, 5 }, &stale, 16, ids_s), RAD_E_SHAPE);
+}
+
 /* ============================================================ the PLE windows across a verify
  *
  * Definition: a step's outputs depend only on the committed history and its own tokens. So row t

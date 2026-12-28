@@ -52,6 +52,8 @@
  * The cold value is eos, not zero (zero is a real token id): `has_init` 0 fills the window with
  * `eos`.
  */
+#include <cstdio>
+
 #include "ref_common.h"
 #include "ref_ops.h"
 
@@ -130,8 +132,12 @@ int ref_ngram_ids(const RadArgs* a, RadStream) {
     if (numel(mult) < ngram || numel(vsz) < heads || numel(off_) < heads) return RAD_E_SHAPE;
     if (numel(ids) < M * heads) return RAD_E_SHAPE;
     for (int64_t h = 0; h < heads; ++h)
-        if (ld_int(vsz->dtype, vsz->data, h) <= 0 || ld_int(off_->dtype, off_->data, h) < 0)
+        if (ld_int(vsz->dtype, vsz->data, h) <= 0 || ld_int(off_->dtype, off_->data, h) < 0) {
+            std::fprintf(stderr, "E ngram_ids refused (w): h=%lld vsz=%lld off=%lld M=%lld\n",
+                         (long long)h, (long long)ld_int(vsz->dtype, vsz->data, h),
+                         (long long)ld_int(off_->dtype, off_->data, h), (long long)M);
             return RAD_E_SHAPE;
+        }
 
     const int64_t n_seq = numel(cu) - 1;
     if (n_seq <= 0) return RAD_E_SHAPE;
@@ -149,12 +155,26 @@ int ref_ngram_ids(const RadArgs* a, RadStream) {
         if (o + ctx > W) o = W - ctx;    /* clamp to the last ctx entries of the window */
         return o;
     };
+    /* D169: on refusal, dump the data-dependent check's inputs (a refusal stops the engine). */
+    auto d169 = [&](const char* why) {
+        std::fprintf(stderr, "E ngram_ids refused (%s): M=%lld W=%lld ctx=%lld n_seq=%lld",
+                     why, (long long)M, (long long)W, (long long)ctx, (long long)n_seq);
+        for (int64_t s = 0; s < n_seq; ++s)
+            std::fprintf(stderr, " [s%lld bos=%lld eot=%lld na=%lld]", (long long)s,
+                         (long long)cu_at(cu, s), (long long)cu_at(cu, s + 1),
+                         (long long)(nacc ? ld_int(nacc->dtype, nacc->data, offlin(nacc, s)) : -999));
+        std::fprintf(stderr, " vsz0=%lld off0=%lld mult0=%lld\n",
+                     (long long)ld_int(vsz->dtype, vsz->data, 0),
+                     (long long)ld_int(off_->dtype, off_->data, 0),
+                     (long long)ld_int(mult->dtype, mult->data, 0));
+        std::fflush(stderr);
+    };
     /* Check every sequence before writing any state: its rows and the window a decode step leaves
      * (`ctx - 1` ids of history plus every id of the step; the write clips to W). */
     for (int64_t s = 0; s < n_seq; ++s) {
         const int64_t bos = cu_at(cu, s), eot = cu_at(cu, s + 1);
-        if (bos < 0 || eot < bos || eot > M) return RAD_E_SHAPE;
-        if (nacc && eot > bos && ctx - 1 + (eot - bos) > W) return RAD_E_SHAPE;
+        if (bos < 0 || eot < bos || eot > M) { d169("cu"); return RAD_E_SHAPE; }
+        if (nacc && eot > bos && ctx - 1 + (eot - bos) > W) { d169("win"); return RAD_E_SHAPE; }
     }
 
     const int64_t ids_ld = rowoff(ids, 1, heads);
