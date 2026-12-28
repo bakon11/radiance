@@ -63,3 +63,28 @@ the next chat request starts streaming → crash). Daily is back up at 13:07 on 
   `build-host/tests/CMakeFiles/` and rebuild `CCACHE_DISABLE=1 cmake --build build-host -j8`.
 - Harbor hook: never put `git push ... main` or `-f` on a command line; push branch by name.
   `fork` = GitHub; verify `ls-remote fork refs/heads/night/176-adv-crash` == `rev-parse HEAD`.
+
+## Result
+
+**MET.** Root cause: `m_memcpy_ranges_async` (`core/device/metal.cpp`) used one shared `extent`
+(`max(prefix, src ranges, dst ranges)`) for `span_of` on both sides; block-table range dst
+offsets reach ~7–25 MiB while the staged source span is ~0.5 MiB, so when the staging-ring offset
+was within `extent` of the ring end (`ring=428,308,352`; crash build `off=421,990,912`,
+`extent=7,061,252`, `off+extent>ring`) `span_of(src)` failed and its `gpuAddress` fallback
+misidentified the ring host pointer as a device pointer in a huge MTLBuffer
+(`sspan=1 so=46,515,851,776` instead of `421,990,912`), blitting 500,736 B of garbage over
+`cu/sid/q/rows`; the following `advance_all`/`ADV_BLOCK` or `ADV_TRUNK` read `StepSlot` through
+garbage `sid[0]` and segfaulted in `adv_row` (all three `.ips` + reproduced `adv_row+476`/`+1536`
+reads of `StepSlot::ctx`). Fix: separate `sext`/`dext` extents for `span_of(src)`/`span_of(dst)`
+(source extent stays within the reserved stage; same pattern as `m_memcpy_2d_async`), plus
+`AdvanceArgs::n_slot` bounds guard in `adv_row`/`adv_compact` (set from `cfg_.max_seqs` in
+`advance_all`/`tree_compact`; `advance.hip` shares the code; `0` = unchecked host tests) and host
+test `a_corrupt_rows_slot_index_is_skipped_not_dereferenced`. Repro counts: base `:8020` BB-quick
+style 2-request chat sequences crashed **3/9** (2 new `.ips` 13:34:08/13:34:33 + 1/5 instrumented
+build; 2/4 in the clean batch) plus 3 production sightings; fixed binary **12/12 sequences**
+(3 fresh boots × 4, 24 requests, all ok, 0 crashes, `.ips` count 7→7). No drift: doc probe 2346
+tok greedy 120 × 3 fresh reps all md5 `53010bc8` (matches base/fold md5 `53010bc8` in 175b);
+smoke 4 docs bit-identical to base `~/m175b/smoke_out.json`, image `Red`, caps true; no MSL/kernel
+touched. Report `docs/reports/176-adv-crash.md`; artifacts `~/m176/` (host
+`~/.hermes/cache/scratch/m176/`); `:8020` killed, daily `:8000` left down, `:8010` untouched;
+fork `night/176-adv-crash` pushed; no merge. Gate: PASS `GATE_DIGEST` on `GATE_COMMIT`.

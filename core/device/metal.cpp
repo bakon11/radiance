@@ -843,18 +843,21 @@ int m_memcpy_ranges_async(void* dst, const void* src, int64_t prefix, const RadC
     }
     auto* s = (MStream*)st;
     std::lock_guard<std::mutex> lk(s->m);
-    int64_t extent = prefix;
+    /* The ranges' src offsets stay in the small staged span while their dst offsets live in the
+     * slab's block-table region (up to its whole 25 MiB). One shared extent would make the src
+     * span cross the staging ring's end on every wrap; exact per-side extents keep it inside. */
+    int64_t sext = prefix, dext = prefix;
     bool aligned = true;
     for (int i = 0; i < n; ++i) {
-        if (ranges[i].src + ranges[i].bytes > extent) extent = ranges[i].src + ranges[i].bytes;
-        if (ranges[i].dst + ranges[i].bytes > extent) extent = ranges[i].dst + ranges[i].bytes;
+        if (ranges[i].src + ranges[i].bytes > sext) sext = ranges[i].src + ranges[i].bytes;
+        if (ranges[i].dst + ranges[i].bytes > dext) dext = ranges[i].dst + ranges[i].bytes;
         aligned = aligned && (((uintptr_t)ranges[i].src | (uintptr_t)ranges[i].dst |
                                (uintptr_t)ranges[i].bytes) & 3) == 0;
     }
     id<MTLBuffer> sb = nil, db = nil;
     NSUInteger so = 0, dof = 0;
-    const bool sspan = extent > 0 && span_of(src, extent, &sb, &so);
-    const bool dspan = extent > 0 && span_of(dst, extent, &db, &dof);
+    const bool sspan = sext > 0 && span_of(src, sext, &sb, &so);
+    const bool dspan = dext > 0 && span_of(dst, dext, &db, &dof);
     if (sspan && dspan && aligned &&
         (((uintptr_t)so | (uintptr_t)dof | (uintptr_t)prefix) & 3) == 0) {
         bool ok = false;

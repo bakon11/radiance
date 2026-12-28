@@ -183,6 +183,7 @@ struct AdvanceArgs {
     int32_t row_pitch = 0;
     int64_t grp_off = 0;      /* [n_groups] AdvGroup */
     StepSlot* st = nullptr;   /* [max_seqs], by scheduler slot */
+    int32_t n_slot = 0;       /* slots in st; 0 = unchecked (host tests) */
     /* ADV_ACCEPT and ADV_HIST: the verify step's sampled tokens, one a row. ADV_ROUND and
      * ADV_TAKE: the last round's proposals, row i at i * src_pitch. ADV_BTAKE: the block's
      * proposals, row i's from i * src_pitch. */

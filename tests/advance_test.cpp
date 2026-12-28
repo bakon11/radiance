@@ -1127,4 +1127,25 @@ TEST(adv_cvec_phase_and_reset_exact_across_issue_ahead_and_tree_verify) {
     }
 }
 
+/* A corrupt row's slot index must not fault: with n_slot set, an out-of-range row is skipped
+ * while in-range rows still advance. n_slot 0 keeps the unchecked host-test convention. */
+TEST(a_corrupt_rows_slot_index_is_skipped_not_dereferenced) {
+    Slab s(ADV_BLOCK);
+    s.a.n_slot = Slab::kSeq;
+    s.row(0, true, 0, 1, 0, /*card=*/2, 0, 0, 0);
+    s.w[Slab::SID + 0] = 1000000;
+    s.row(1, true, 1, 1, 10, /*card=*/3, 0, 0, 0);
+    s.st[3].ctx = 12; s.st[3].tok[0] = 404; s.st[3].n_acc = 1;
+    s.run();
+    CHECK_EQ(s.w[Slab::CTX + 0], 0);
+    CHECK_EQ(s.w[Slab::CTX + 1], 12);
+    CHECK_EQ(s.w[Slab::TOK + 1], 404);
+
+    Slab u(ADV_BLOCK);
+    u.row(0, true, 0, 1, 0, /*card=*/2, 0, 0, 0);
+    u.st[2].ctx = 7; u.st[2].tok[0] = 0;
+    u.run();
+    CHECK_EQ(u.w[Slab::CTX + 0], 7);
+}
+
 RAD_TEST_MAIN()

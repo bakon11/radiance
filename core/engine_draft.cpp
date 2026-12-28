@@ -337,6 +337,7 @@ int Engine::advance_all(int mode, int round, bool from_proposal, int rows) {
         a.mode  = mode;
         a.round = round;
         a.st    = rk.step_slots;
+        a.n_slot = (int32_t)(cfg_.max_seqs > 0 ? cfg_.max_seqs : 1);
         a.eog   = rk.eog;
         a.n_eog = rk.n_eog;
         if (from_proposal) {
@@ -389,6 +390,7 @@ int Engine::tree_compact(int rows) {
         if (rows >= 0 && rows < a.n_seq) a.n_seq = rows;
         a.mode = 0;
         a.st   = rk.step_slots;
+        a.n_slot = (int32_t)(cfg_.max_seqs > 0 ? cfg_.max_seqs : 1);
         const Program& p = rk.program;
         for (size_t g = 1; g < p.kv_groups.size() && (int)g < a.n_groups; ++g) {
             const RadKVGroupDecl& d = p.kv_groups[g].decl;

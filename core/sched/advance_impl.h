@@ -140,6 +140,7 @@ RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
     int32_t* pos = adv_i32(a, a.pos_off);
     int32_t* ctx = adv_i32(a, a.ctx_off);
     const int32_t slot = adv_i32(a, a.sid_off)[i];
+    if (slot < 0 || (a.n_slot > 0 && slot >= a.n_slot)) return;   /* corrupt row: do not fault */
     const int32_t k = adv_i32(a, a.cu_off)[i];
     const int32_t n = adv_i32(a, a.q_off)[i];
     StepSlot& S = a.st[slot];
@@ -410,7 +411,9 @@ RAD_ADV_FN void adv_compact(const AdvanceArgs& a, int i, int p, int l, int h, in
      * may hold a path from an earlier request that used the same slot. */
     const int32_t* rows = adv_i32(a, a.row_off);
     if (rows[2 * a.row_pitch + i] < 0) return;
-    const StepSlot& S = a.st[adv_i32(a, a.sid_off)[i]];
+    const int32_t sid_slot = adv_i32(a, a.sid_off)[i];
+    if (sid_slot < 0 || (a.n_slot > 0 && sid_slot >= a.n_slot)) return;
+    const StepSlot& S = a.st[sid_slot];
     const int32_t np = S.npath < S.acc ? S.npath : S.acc;
     if (np <= 0) return;
     const AdvPool& P = a.pool[p];
