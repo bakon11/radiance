@@ -8,6 +8,7 @@
 //   fast     K=32 key loads fast-pathed when a block's 4 keys share a mode (bit-exact)
 //   precomp  key descriptors precomputed once for all blocks (128 threads) + fast (bit-exact)
 //   pp       ping-pong partial buffer + end-of-block barrier removed (bit-exact)
+//   persistent  QK left + QK/PV destination cooperative tensors held live across blocks (bit-exact)
 // macOS/Metal only:
 //   clang++ -O2 -std=c++17 -fobjc-arc -framework Metal -framework Foundation \
 //     tools/bench165.mm -o ~/m165/bench165
@@ -79,6 +80,12 @@ static unsigned short f2bf(float f) {
     unsigned bits; memcpy(&bits, &f, 4);
     if ((bits & 0x7f800000u) == 0x7f800000u && (bits & 0x7fffffu)) return 0x7fc0u; /* Metal canonicalises NaN */
     return (unsigned short)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+static unsigned long long hash_bytes(const void* p, size_t n) {
+    const unsigned char* b = (const unsigned char*)p;
+    unsigned long long h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+    return h;
 }
 
 using Edits = std::vector<std::pair<std::string, std::string>>;
@@ -303,6 +310,172 @@ static Edits edits_pp() {
                   "    }\n    const device float* sinkp = sink;" });
     return e;
 }
+static Edits edits_persistent() {
+    Edits e;
+    e.push_back({ R"MSL(    m[0] = m[1] = -3.4028234663852886e38f;
+    l[0] = l[1] = 0.0f;
+    const int nk = a->nk, win = a->win;)MSL", R"MSL(    m[0] = m[1] = -3.4028234663852886e38f;
+    l[0] = l[1] = 0.0f;
+    /* Slice 165: persistent cooperative tensors for the wide K=32 kernel. The QK left operand is
+     * the block-constant Q slice; the QK destination accumulates the four K=32 MMAs and the four
+     * PV destinations are the running accumulators across blocks, so a block stages only the
+     * changing operands (keys, probabilities) instead of copying the destination tensors in and
+     * out of register fragments every MMA (bit-exact: same ops on the same values, same order). */
+    static_assert(!(K32 && P2), "K32 path folds only the single-pass PV (P2=false)");
+    constexpr auto desc_qk = matmul2d_descriptor(
+        16, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc_pv = matmul2d_descriptor(
+        16, 32, 32, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_qk, execution_simdgroup> op_qk;
+    matmul2d<desc_pv, execution_simdgroup> op_pv;
+    auto q_l0 = op_qk.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto q_l1 = op_qk.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto q_l2 = op_qk.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto q_l3 = op_qk.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto q_r = op_qk.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto q_d = op_qk.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(q_l0)>, metal::remove_addrspace_t<decltype(q_r)>, float>();
+    auto p_l = op_pv.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto p_r = op_pv.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto p_a0 = op_pv.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(p_l)>, metal::remove_addrspace_t<decltype(p_r)>, float>();
+    auto p_a1 = op_pv.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(p_l)>, metal::remove_addrspace_t<decltype(p_r)>, float>();
+    auto p_a2 = op_pv.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(p_l)>, metal::remove_addrspace_t<decltype(p_r)>, float>();
+    auto p_a3 = op_pv.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(p_l)>, metal::remove_addrspace_t<decltype(p_r)>, float>();
+    if constexpr (K32) {
+        DSNX_UNROLL for (short e = 0; e < 8; ++e) {
+            q_l0[e] = qf[0][e]; q_l0[8 + e] = qf[1][e];
+            q_l1[e] = qf[2][e]; q_l1[8 + e] = qf[3][e];
+            q_l2[e] = qf[4][e]; q_l2[8 + e] = qf[5][e];
+            q_l3[e] = qf[6][e]; q_l3[8 + e] = qf[7][e];
+        }
+        DSNX_UNROLL for (short e = 0; e < 16; ++e) {
+            p_a0[e] = 0.0f; p_a1[e] = 0.0f; p_a2[e] = 0.0f; p_a3[e] = 0.0f;
+        }
+    }
+    const int nk = a->nk, win = a->win;)MSL" });
+    e.push_back({ R"MSL(        if constexpr (K32) {
+            DSNX_UNROLL for (short q = 0; q < 4; ++q) {
+                const short t0 = 2 * q;
+                mma_16x32_32<false, true>(lo_s, hi_s, qf[t0], qf[t0 + 1],
+                    frag<bfloat>(tkey[t0][0], tkey[t0][1]), frag<bfloat>(tkey[t0][2], tkey[t0][3]),
+                    frag<bfloat>(tkey[t0 + 1][0], tkey[t0 + 1][1]),
+                    frag<bfloat>(tkey[t0 + 1][2], tkey[t0 + 1][3]));
+            }
+        })MSL", R"MSL(        if constexpr (K32) {
+            DSNX_UNROLL for (short e = 0; e < 16; ++e) q_d[e] = 0.0f;
+#define DSNX_QK32(QL, T0) do { \
+                const frag<bfloat> b00 = frag<bfloat>(tkey[T0][0], tkey[T0][1]); \
+                const frag<bfloat> b01 = frag<bfloat>(tkey[T0][2], tkey[T0][3]); \
+                const frag<bfloat> b10 = frag<bfloat>(tkey[T0 + 1][0], tkey[T0 + 1][1]); \
+                const frag<bfloat> b11 = frag<bfloat>(tkey[T0 + 1][2], tkey[T0 + 1][3]); \
+                DSNX_UNROLL for (short e = 0; e < 8; ++e) { \
+                    q_r[e] = b00[e]; q_r[8 + e] = b01[e]; \
+                    q_r[16 + e] = b10[e]; q_r[24 + e] = b11[e]; \
+                } \
+                op_qk.run(QL, q_r, q_d); \
+            } while (0)
+            DSNX_QK32(q_l0, 0);
+            DSNX_QK32(q_l1, 2);
+            DSNX_QK32(q_l2, 4);
+            DSNX_QK32(q_l3, 6);
+#undef DSNX_QK32
+            DSNX_UNROLL for (short e = 0; e < 8; ++e) { lo_s[e] = q_d[e]; hi_s[e] = q_d[8 + e]; }
+        })MSL" });
+    e.push_back({ R"MSL(        if (!simd_all(factor[0] == 1.0f && factor[1] == 1.0f)) {
+            DSNX_UNROLL for (short c = 0; c < 4; ++c) {
+                DSNX_UNROLL for (short e = 0; e < 8; ++e) {
+                    acc[c][0][e] *= factor[e >> 2];
+                    acc[c][1][e] *= factor[e >> 2];
+                }
+            }
+        })MSL", R"MSL(        if (!simd_all(factor[0] == 1.0f && factor[1] == 1.0f)) {
+            if constexpr (K32) {
+#define DSNX_RESCALE(AC) DSNX_UNROLL for (short e = 0; e < 8; ++e) { \
+                    AC[e] *= factor[e >> 2]; AC[8 + e] *= factor[e >> 2]; }
+                DSNX_RESCALE(p_a0);
+                DSNX_RESCALE(p_a1);
+                DSNX_RESCALE(p_a2);
+                DSNX_RESCALE(p_a3);
+#undef DSNX_RESCALE
+            } else {
+                DSNX_UNROLL for (short c = 0; c < 4; ++c) {
+                    DSNX_UNROLL for (short e = 0; e < 8; ++e) {
+                        acc[c][0][e] *= factor[e >> 2];
+                        acc[c][1][e] *= factor[e >> 2];
+                    }
+                }
+            }
+        })MSL" });
+    e.push_back({ R"MSL(        if constexpr (K32) {
+            DSNX_UNROLL for (short c = 0; c < 4; ++c) {
+                const frag<bfloat> v00 = frag<bfloat>(tkey[2 * c][0], tkey[2 * c][1]);
+                const frag<bfloat> v01 = frag<bfloat>(tkey[2 * c + 1][0], tkey[2 * c + 1][1]);
+                const frag<bfloat> v10 = frag<bfloat>(tkey[2 * c][2], tkey[2 * c][3]);
+                const frag<bfloat> v11 = frag<bfloat>(tkey[2 * c + 1][2], tkey[2 * c + 1][3]);
+                mma_16x32_32<false, false>(acc[c][0], acc[c][1], p1[0], p1[1], v00, v01, v10, v11);
+                if (P2) mma_16x32_32<false, false>(acc[c][0], acc[c][1], p2[0], p2[1], v00, v01, v10, v11);
+            }
+        } else {)MSL", R"MSL(        if constexpr (K32) {
+            DSNX_UNROLL for (short e = 0; e < 8; ++e) {
+                p_l[e] = p1[0][e]; p_l[8 + e] = p1[1][e];
+            }
+#define DSNX_PV32(AC, C) do { \
+                const frag<bfloat> v00 = frag<bfloat>(tkey[2 * (C)][0], tkey[2 * (C)][1]); \
+                const frag<bfloat> v01 = frag<bfloat>(tkey[2 * (C) + 1][0], tkey[2 * (C) + 1][1]); \
+                const frag<bfloat> v10 = frag<bfloat>(tkey[2 * (C)][2], tkey[2 * (C)][3]); \
+                const frag<bfloat> v11 = frag<bfloat>(tkey[2 * (C) + 1][2], tkey[2 * (C) + 1][3]); \
+                DSNX_UNROLL for (short e = 0; e < 8; ++e) { \
+                    p_r[e] = v00[e]; p_r[8 + e] = v01[e]; \
+                    p_r[16 + e] = v10[e]; p_r[24 + e] = v11[e]; \
+                } \
+                op_pv.run(p_l, p_r, AC); \
+            } while (0)
+            DSNX_PV32(p_a0, 0);
+            DSNX_PV32(p_a1, 1);
+            DSNX_PV32(p_a2, 2);
+            DSNX_PV32(p_a3, 3);
+#undef DSNX_PV32
+        } else {)MSL" });
+    e.push_back({ R"MSL(    device bfloat* obase = outb + (ulong)lm * a->outr + (long)h0 * 512ul + d0;
+    DSNX_UNROLL for (short c = 0; c < 4; ++c) {
+        DSNX_UNROLL for (short j = 0; j < 2; ++j) {
+            frag<float> o = acc[c][j];
+            DSNX_UNROLL for (short e = 0; e < 8; ++e) o[e] *= scale_out[e >> 2];
+            frag_put_out(o, obase, 512, 32 * c + 16 * j, home);
+        }
+    }
+})MSL", R"MSL(    device bfloat* obase = outb + (ulong)lm * a->outr + (long)h0 * 512ul + d0;
+    if constexpr (K32) {
+#define DSNX_OUT(AC, C) do { \
+            frag<float> o0, o1; \
+            DSNX_UNROLL for (short e = 0; e < 8; ++e) { \
+                o0[e] = AC[e] * scale_out[e >> 2]; \
+                o1[e] = AC[8 + e] * scale_out[e >> 2]; \
+            } \
+            frag_put_out(o0, obase, 512, 32 * (C), home); \
+            frag_put_out(o1, obase, 512, 32 * (C) + 16, home); \
+        } while (0)
+        DSNX_OUT(p_a0, 0);
+        DSNX_OUT(p_a1, 1);
+        DSNX_OUT(p_a2, 2);
+        DSNX_OUT(p_a3, 3);
+#undef DSNX_OUT
+    } else {
+    DSNX_UNROLL for (short c = 0; c < 4; ++c) {
+        DSNX_UNROLL for (short j = 0; j < 2; ++j) {
+            frag<float> o = acc[c][j];
+            DSNX_UNROLL for (short e = 0; e < 8; ++e) o[e] *= scale_out[e >> 2];
+            frag_put_out(o, obase, 512, 32 * c + 16 * j, home);
+        }
+    }
+    }
+})MSL" });
+    return e;
+}
 
 int main(int argc, char** argv) {
     @autoreleasepool {
@@ -318,7 +491,7 @@ int main(int argc, char** argv) {
                                                   encoding:NSUTF8StringEncoding error:&err];
         if (!sg0) { printf("read %s: %s\n", mpath, err.localizedDescription.UTF8String); return 1; }
         std::string base = [sg0 UTF8String];
-        std::vector<std::string> names = { "full", "nobar", "nopart", "fast", "precomp", "pp" };
+        std::vector<std::string> names = { "full", "nobar", "nopart", "fast", "precomp", "pp", "persistent" };
         std::vector<std::string> srcs;
         srcs.push_back(base);
         srcs.push_back(apply(base, edits_nobar(), "nobar"));
@@ -326,6 +499,7 @@ int main(int argc, char** argv) {
         srcs.push_back(apply(base, edits_fast(), "fast"));
         srcs.push_back(apply(base, edits_precomp(), "precomp"));
         srcs.push_back(apply(base, edits_pp(), "pp"));
+        srcs.push_back(apply(base, edits_persistent(), "persistent"));
         const int NA = (int)names.size();
         std::vector<id<MTLComputePipelineState>> pipes(NA, nil);
         id<MTLComputePipelineState> pwiden = nil;
@@ -400,8 +574,10 @@ int main(int argc, char** argv) {
                 for (long k = 0; k < nv; ++k) { s = s * 1103515245u + 12345u; v[k] = (int)((s >> 8) % (unsigned)avail); }
                 for (long k = 0; k < TOPK; ++k) selp[m * TOPK + k] = k < nv ? v[k] : -1;
             }
-            const int sel0_init = selp[0], pos_last_init = posp[M - 1];
-            const float sink0_init = sinkp[0];
+            const unsigned long long sel_h = hash_bytes([selb contents], (size_t)M * TOPK * 4);
+            const unsigned long long pos_h = hash_bytes([posb contents], (size_t)M * 4);
+            const unsigned long long cu_h = hash_bytes([cub contents], (size_t)(S + 1) * 4);
+            const unsigned long long sink_h = hash_bytes([sinkb contents], (size_t)H * 4);
             DsAttnA a{};
             a.qr = H * D; a.outr = H * D;
             a.wbtr = nwblk; a.wbtc = 1; a.nwblk = nwblk;
@@ -437,14 +613,14 @@ int main(int argc, char** argv) {
                     const unsigned short* o2 = (const unsigned short*)[obv contents];
                     for (size_t k = 0; k < n; ++k) if (o1[k] != o2[k]) bd++;
                 }
-                printf("  %-8s %6.2f ms (%5.1f TFLOPS) %.3fx vs 164 | bitdiff %zu/%zu\n",
-                       names[i].c_str(), best, flops / (best * 1e-3) / 1e12, (ri == 0 ? 8.90 : 9.51) / best, bd, n);
+                printf("  %-10s %6.2f ms (%5.1f TFLOPS) | bitdiff %zu/%zu\n",
+                       names[i].c_str(), best, flops / (best * 1e-3) / 1e12, bd, n);
             }
             {
                 const unsigned char* kwp = (const unsigned char*)[kw contents];
                 const unsigned short* kw16 = (const unsigned short*)[kw contents];
                 const unsigned char* ccp = (const unsigned char*)[cc contents];
-                size_t nkw = (size_t)C * 512 * 2, nz = 0, bad = 0;
+                size_t nkw = (size_t)C * 512 * 2, nz = 0, exp_nz = 0, bad = 0;
                 for (size_t i = 0; i < nkw; ++i) if (kwp[i]) nz++;
                 /* every kw element must match the widen kernel's CPU model */
                 for (long c = 0; c < C; ++c) {
@@ -458,14 +634,21 @@ int main(int argc, char** argv) {
                             const float ksc = e4a_cpu(ccp[koff + 512 + (dim >> 4)]);
                             exp = f2bf(e4a_cpu(ccp[koff + dim]) * ksc);
                         }
+                        if (exp & 0xffu) exp_nz++;
+                        if (exp >> 8) exp_nz++;
                         if (kw16[(size_t)c * 512 + dim] != exp) bad++;
                     }
                 }
-                const int ok = selp[0] == sel0_init && posp[M - 1] == pos_last_init &&
-                               cup[0] == 0 && cup[1] == (int)M && sinkp[0] == sink0_init;
-                printf("CHECK M=%ld ratio=%ld kw_nz=%zu/%zu kw_bad_cpu=%zu cu=%d,%d sink0=%.4f "
-                       "pos[M-1]=%d sel0=%d inputs_ok=%d\n",
-                       M, ratio, nz, nkw, bad, cup[0], cup[1], sinkp[0], posp[M - 1], selp[0], ok);
+                /* whole-array hashes of the host inputs that must survive the timing/compare loops */
+                const unsigned long long h_sel = hash_bytes([selb contents], (size_t)M * TOPK * 4);
+                const unsigned long long h_pos = hash_bytes([posb contents], (size_t)M * 4);
+                const unsigned long long h_cu = hash_bytes([cub contents], (size_t)(S + 1) * 4);
+                const unsigned long long h_sink = hash_bytes([sinkb contents], (size_t)H * 4);
+                const int ok = h_sel == sel_h && h_pos == pos_h && h_cu == cu_h && h_sink == sink_h;
+                printf("CHECK M=%ld ratio=%ld kw_nz=%zu (cpu_model=%zu) kw_bad_cpu=%zu cu=%d,%d sink0=%.4f "
+                       "pos[M-1]=%d sel0=%d inputs_hash_sel=%llx/%llx pos=%llx/%llx cu=%llx/%llx sink=%llx/%llx ok=%d\n",
+                       M, ratio, nz, exp_nz, bad, cup[0], cup[1], sinkp[0], posp[M - 1], selp[0],
+                       h_sel, sel_h, h_pos, pos_h, h_cu, cu_h, h_sink, sink_h, ok);
             }
         }
     }

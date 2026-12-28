@@ -43,3 +43,23 @@ rejected it:
   gate radiance-mac --repo "$PWD"`; ccache `__FILE__` trap: delete the failing `.o` under
   `build-host/tests/CMakeFiles/` and rebuild `CCACHE_DISABLE=1 cmake --build build-host -j8`.
 - `fork` = GitHub; verify `ls-remote fork refs/heads/night/165c-persistent` == `rev-parse HEAD`.
+
+## Result (NO-CHANGE stands; bench-only)
+
+**All seven arms re-run on corrected inputs; `persistent` restored and bit-exact, but not ≥ 1.2×.**
+`tools/bench165.mm`: added `persistent` arm (source substitution from 165's candidate
+`~/m165/cand1.metal`: QK left operands + QK/PV destination cooperative tensors held live across
+blocks, replacing `acc[4][2]`); `kw_nz` now compared against the CPU-model expected nonzero byte
+count (printed `kw_nz=<measured> (cpu_model=<expected>)`, no literal 6,291,456 bar); dropped the
+stale hard-coded `vs 164` column; replaced sampled inputs with whole-array FNV-1a hashes of
+`sel`/`pos`/`cu`/`sink` before/after. Re-run M=6144 (`~/m165c/bench165.out`): full 7.63/8.11 ms
+(bitdiff 0); nobar 7.37/7.07 = 1.035×/1.147× (48,731,022/54,843,978 racy diffs); nopart
+7.07/7.54 = 1.079×/1.076× (16,214,887/17,419,484 diffs, matches review); fast 7.57/8.06 =
+1.008×/1.006× (0); precomp 8.07/7.67 = 0.945×/1.057× (0); pp 8.84/9.22 = 0.863×/0.880× (0);
+**persistent 7.94/8.45 = 0.961×/0.960× (0 diffs)** — bit-exact, slower both ratios; old
+9.27/9.96 was the broken-kw run. Checks: ratio1 `kw_nz=6,188,653 (cpu_model=6,188,653)`,
+ratio2 `kw_nz=3,094,503 (cpu_model=3,094,503)`, `kw_bad_cpu=0`, whole-array input hashes equal
+(`ok=1`) both ratios; M=256 sanity `kw_nz=257,949/128,920 (cpu_model same)`, `ok=1`. No
+bit-exact arm reaches 1.2×; **NO-CHANGE stands**, no engine/MSL change. Report
+`docs/reports/165-prefill-attn2.md`; artifacts `~/m165c/`; engine untouched (`:8000` left up,
+`:8020`/`:8010` never touched); gate GATE_LINE; fork `night/165c-persistent` pushed; no merge.
