@@ -1,6 +1,6 @@
 # 173 — decode attention: split-K matmul2d tile (16x32x32, the 6–8× MMA lever) for `ds41_attn_sparse_sink_fold`
 
-**Status:** ready · **Size:** L · **Base:** `main` @ `392cbda4` (rc4 + 167..172) · **Branch:** `night/173-attn-splitk`
+**Status:** done · **Size:** L · **Base:** `main` @ `392cbda4` (rc4 + 167..172) · **Branch:** `night/173-attn-splitk`
 
 ## What
 
@@ -51,3 +51,20 @@ behind a new rollback env flag (suggest `RADIANCE_ATTN_DEC_K32=0` → simdgroup 
 - Harbor hook: never put `git push ... main` or `-f` on a command line (even in a chain); push
   the branch by name. `fork` = GitHub; verify `ls-remote fork refs/heads/night/173-attn-splitk`
   == `rev-parse HEAD`.
+
+## Result
+
+**NO-CHANGE with the measured map; bar missed 2×.** Built a working split-K matmul2d 16x32x32
+decode path (`ds_attn_dec_k32` + `ds_attn_dec_k32_merge`, `RADIANCE_ATTN_DEC_K32=0` → sgmm; prototype
+diff `~/m173/proto173.diff`). Isolated M=4 bench (`~/m173/bench173.mm`): sgmm s16 57.8 µs, new pair
+s10 56.4 µs (kernel 43.3 + merge 14.2), best s20 53.9 µs (6.7 %), M=5 s10 57.9 vs 76.1 µs (24 %) —
+**≤25 µs bar missed** (ablation `nodec` = constant keys still 17.7 + 14.2 = 33.2 µs floor; parts
+10.5 MB round-trip at s10; lf8 decode-on-read 25.6 µs vs 6.8 µs cached vector load; MMA only 2–7 µs).
+Not bit-exact: 4/131072 bf16 diffs rel_l2 2.77e-4 (M=4), 5/163840 2.47e-4 (M=5). Quiet `:8020`
+same-build A/B (doc 120 greedy ×3, `out_ab2`): off sgmm step 45.13 ms / 59.80 tok/s / md5
+92257d74,53010bc8,93ae9b85; on prototype 45.20 ms (+0.07 ms flat), tok/step 2.79/2.79/2.61 vs
+2.67/2.73/2.67 (drift), md5 2/3 changed; step −0.6 ms / decode +1.3 % / attn −35 % all missed.
+Reverted → NO-CHANGE (no MSL diff, no rec173 fixture needed, floors equal base by construction).
+Smoke (prototype, `DEC_K32=0`): 4 docs coherent + image finish=stop. Report
+`docs/reports/173-attn-splitk.md`; artifacts `~/m173/`; `:8020` killed, `:8000` left down, `:8010`
+untouched. Gate PASS on final tip; fork `night/173-attn-splitk` pushed; no merge.
