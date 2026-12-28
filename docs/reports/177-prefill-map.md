@@ -209,4 +209,7 @@ Required saving vs base (unprofiled wall 10 834.3 / 22 910.5 ms): **131 ms (1.21
   `run177*.py`, `arm177*.sh`, `parse177.py`, `parsed_all.json` (family sums).
 - Build: `scripts/mac/mac-build.sh` from this worktree (no source change vs `main` `073affbe`).
   Mac state: no engine on `:8020`, daily `:8000` **down**, `:8010` untouched.
-- Gate: PASS on the final tip (see task Result); fork `night/177-prefill-moe-map` pushed, no merge.
+- Gate: PASS `402947ef2e05720a` on `29d46c38` (first attempt FAIL `4afa705ebee51018` was the known
+  ccache `__FILE__` trap only: `text_test`/`quant_test`/`recipe_test` objects rebuilt
+  `CCACHE_DISABLE=1`, then build-host / build-mac 5.4 s / smoke-mac ok); this docs/gate-hash
+  follow-up commit is re-gated on the final tip. Fork `night/177-prefill-moe-map` pushed, no merge.

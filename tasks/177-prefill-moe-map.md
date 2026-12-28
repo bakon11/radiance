@@ -71,5 +71,5 @@ kernel-lever ceilings are short at 64k: attention 2× 2 990 (needs 2.10×), `ind
 and 64k (prompt_ms ≤ 10.703 s / ≤ 21.396 s), spec-OFF exactness check or re-baseline for near-tie
 drift; fallback chunk 8192. Report `docs/reports/177-prefill-map.md`; artifacts `~/m177/` (raw logs
 `prof_all.log`, `chunk_*.log`, `span2_6144.log`, `parsed_all.json`). Mac: `:8020` stopped, daily
-`:8000` left down, `:8010` untouched. Gate PASS on final tip; fork `night/177-prefill-moe-map`
-pushed; no merge.
+`:8000` left down, `:8010` untouched. Gate PASS `402947ef2e05720a` on `29d46c38`; fork
+`night/177-prefill-moe-map` pushed; no merge.
