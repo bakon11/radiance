@@ -136,7 +136,7 @@ struct WalkA {
 enum { P_SCORE, P_CAND, P_TOPK, P_ATTN, P_ATTN_S, P_ATTN_MH, P_ATTN_MH8, P_ROPE, P_ROPE_RT, P_POOL, P_COLLAPSE, P_MIX,
        P_NORM, P_QUANT, P_POST, P_POSTN, P_WALK, P_TOKMAP, P_GATE, P_QRT, P_ENTB, P_ENTF, P_RTR,
        P_VIT, P_PACK, P_SPAN, P_EMB, P_SWIGLU, P_MIX_PART, P_MIX_PART_Q, P_MIX_FIN, P_MIX2,
-       P_MIX_QF, P_CNORM, P_PCN_MIX, P_PCN_MIX_QF, P_NRR, P_NRS, P_TOPK_PART, P_TOPK_MERGE, P_SCORE_Q4, P_GBIAS, P_EMBED_ATTN, P_ACT_MUL, P_ADD, P_COUNT };
+       P_MIX_QF, P_CNORM, P_PCN_MIX, P_PCN_MIX_QF, P_PCN_MIX_QFW, P_NRR, P_NRS, P_TOPK_PART, P_TOPK_MERGE, P_SCORE_Q4, P_GBIAS, P_EMBED_ATTN, P_ACT_MUL, P_ADD, P_COUNT };
 static const char* const kPipeNames[P_COUNT] = {
     "ds_index_score", "ds_index_candidates", "ds_index_topk", "ds_attn_sparse_sink",
     "ds_attn_sparse_sink_768", "ds_attn_sparse_sink_mh4_768", "ds_attn_sparse_sink_mh8_640", "ds_rope_rows", "ds_rope_rows_roundtrip", "ds_softmax_pool",
@@ -149,6 +149,7 @@ static const char* const kPipeNames[P_COUNT] = {
     "ds_mhc_collapse_norm",
     "ds_pcn_mix",
     "ds_pcn_mix_qf",
+    "ds_pcn_mix_qfw",
     "ds_norm_rope_rows_roundtrip", "ds_norm_rope_store",
     "ds_index_topk_part", "ds_index_topk_merge", "ds_index_score_q4",
     "ds41_gemm_nt_bias_bf16", "ds41_embed_attn_bf16", "ds41_act_mul_bf16", "ds41_add_bf16",
@@ -1617,6 +1618,18 @@ int mhc_post_collapse_norm_m(const RadArgs* a, RadStream s) {
                         nb[13] = cnt; no[13] = 0;
                         nb[14] = qb[13]; no[14] = qo[13];
                         nb[15] = qb[14]; no[15] = qo[14];
+                        /* Slice 161: 512-thread qf fold, two q's a TG (wider warp partials,
+                         * 4-column unroll). Rollback RADIANCE_MHC_FOLD_WIDE=0 keeps the
+                         * 256-thread single-q kernel. */
+                        static const bool fold_wide = [] {
+                            const char* e = std::getenv("RADIANCE_MHC_FOLD_WIDE");
+                            return !(e && e[0] == '0' && e[1] == 0);
+                        }();
+                        if (fold_wide && metal_pipe(P_PCN_MIX_QFW)) {
+                            const long nq = (Q + 1) / 2;
+                            return mrun(P_PCN_MIX_QFW, "mhc_post_collapse_rmsnorm", s, nb, no, 16,
+                                        &ma, sizeof ma, true, (uint32_t)(rows * (1 + nq)), 1, 512);
+                        }
                         return mrun(P_PCN_MIX_QF, "mhc_post_collapse_rmsnorm", s, nb, no, 16, &ma,
                                     sizeof ma, true, (uint32_t)(rows * (Q + 1)), 1, 256);
                     }

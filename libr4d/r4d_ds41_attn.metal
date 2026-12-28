@@ -2246,6 +2246,191 @@ static inline void ds_pcn_mix_qf_body(device const ushort* xi, device const usho
     }
 }
 
+/* Slice 161: the qf fold at 512 threads a threadgroup (16 warps) with two q's a threadgroup.
+ * The 256-thread q TG scanned width = n*hc in 80 serial columns a thread with an atomic out
+ * load and an fn load per column; the loop was latency-bound (fold 4.74 ms/step at M=4). 512
+ * threads halve the chain to 40 columns and double the warps, a 4-column unroll issues four
+ * loads together, and a q TG now carries QPT=2 q's so each out word is atomic-loaded once for
+ * two of the 25 q's (x2 -> 13 TGs a row). The per-column add order is unchanged, but warp
+ * partials are 16 per q (summed 0..15 in order) and the pcn TG's thread chains are 512 long,
+ * so outputs are a few ulp from ds_pcn_mix_qf's, not bit-identical. Rollback
+ * RADIANCE_MHC_FOLD_WIDE=0 keeps the 256-thread single-q kernel. */
+template <int HC>
+static inline void ds_pcn_mix_qfw_body(device const ushort* xi, device const ushort* h,
+                                      device float* post, device float* comb,
+                                      device ushort* out, device const float* pre,
+                                      device ushort* x, device const void* w, device ushort* y,
+                                      device const float* fn, device const float* scale,
+                                      device const float* base, device float* preout,
+                                      device float* post_out, device float* comb_out,
+                                      device atomic_uint* scr, constant DsPostMixA* a,
+                                      uint grp, uint tid, threadgroup float* tg, threadgroup uint* lastp) {
+    constexpr int MIX = HC * (HC + 2), NN = HC * HC, Q = MIX + 1, QPT = 2;
+    constexpr uint NQ = (uint)((Q + QPT - 1) / QPT);
+    const uint rows = (uint)a->rows;
+    const long n = a->n;
+    const long width = n * HC;
+    if (grp < rows) {
+        const long m = (long)grp;
+        device atomic_uint* rowp = scr + m * (Q + 2);
+        const device float* wf = (const device float*)w;
+        const device ushort* wb = (const device ushort*)w;
+        float pj[HC], pk[HC], cb[HC][HC];
+#pragma unroll
+        for (int k = 0; k < HC; ++k) {
+            pj[k] = pre[m * a->pp + (long)k * a->pst];
+            pk[k] = post[m * a->ptp + (long)k];
+#pragma unroll
+            for (int j = 0; j < HC; ++j) cb[j][k] = comb[m * a->cbp + (long)j * HC + k];
+        }
+        const device ushort* xir = xi + m * a->xp;
+        const device ushort* hr = h + m * a->hp;
+        device ushort* orow = out + m * a->op;
+        device ushort* xr = x + (long)m * a->x_ld;
+        float ss = 0.0f;
+        for (long i = (long)tid; i < n; i += 512) {
+            ushort hv[HC];
+#pragma unroll
+            for (int j = 0; j < HC; ++j) hv[j] = hr[(long)j * n + i];
+            const float xv = ds_bf(xir[i]);
+            float v = 0.0f;
+#pragma unroll
+            for (int k = 0; k < HC; ++k) {
+                float u = 0.0f;
+#pragma unroll
+                for (int j = 0; j < HC; ++j) {
+                    const float prod = cb[j][k] * ds_bf(hv[j]);
+                    u = u + prod;
+                }
+                u = u + pk[k] * xv;
+                const ushort o = f2bf_nq(u);
+                orow[(long)k * n + i] = o;
+                const float od = ds_bf(o);
+                const float prod = pj[k] * od;
+                v = v + prod;
+            }
+            const ushort b = ds_bf16(v);
+            xr[i] = b;
+            const float bv = ds_bf(b);
+            ss = ss + bv * bv;
+        }
+        const float wv = ds_wave_sum(ss);
+        if ((tid & 31u) == 0) tg[tid >> 5] = wv;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float total = 0.0f;
+        for (int q = 0; q < 16; ++q) total = total + tg[q];
+        const float rstd = 1.0f / sqrt(total / (float)n + a->eps);
+        device ushort* yr = y + m * a->y_ld;
+        for (long i = (long)tid; i < n; i += 512) {
+            const float v2 = ds_bf(xr[i]);
+            const float g = a->wf32 ? wf[i] : ds_bf(wb[i]);
+            const float o2 = v2 * rstd * (g + a->wadd) * a->mult;
+            yr[i] = f2bf_nq(o2);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        if (tid == 0) atomic_store_explicit(rowp + Q + 1, 1u, memory_order_relaxed);
+        return;
+    }
+    const uint g2 = grp - rows;
+    const long row = (long)(g2 / NQ);
+    const uint q0 = (g2 % NQ) * (uint)QPT;
+    device atomic_uint* rowp = scr + row * (Q + 2);
+    const uint lane = tid & 31u, sg = tid >> 5;
+    if (tid == 0) {
+        while (atomic_load_explicit(rowp + Q + 1, memory_order_relaxed) == 0u) {}
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const device atomic_uint* outa = (const device atomic_uint*)(out + row * a->op);
+    float acc[QPT];
+#pragma unroll
+    for (int i = 0; i < QPT; ++i) acc[i] = 0.0f;
+    long c = (long)(sg * 32u + lane);
+    for (; c + 1536 < width; c += 2048) {
+        uint w[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u)
+            w[u] = atomic_load_explicit(outa + ((c + u * 512) >> 1), memory_order_relaxed);
+        float v[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u)
+            v[u] = ds_bf((ushort)((w[u] >> (((c + u * 512) & 1u) * 16u)) & 0xffffu));
+#pragma unroll
+        for (int i = 0; i < QPT; ++i) {
+            const uint q = q0 + (uint)i;
+            if (q < (uint)Q) {
+                float fw[4];
+                if (q < (uint)MIX) {
+                    const device float* fq = fn + (long)q * a->fp;
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) fw[u] = fq[c + u * 512];
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) acc[i] = acc[i] + v[u] * fw[u];
+                } else {
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) acc[i] = acc[i] + v[u] * v[u];
+                }
+            }
+        }
+    }
+    for (; c < width; c += 512) {
+        const uint word = atomic_load_explicit(outa + (c >> 1), memory_order_relaxed);
+        const ushort o = (ushort)((word >> ((c & 1u) * 16u)) & 0xffffu);
+        const float v = ds_bf(o);
+#pragma unroll
+        for (int i = 0; i < QPT; ++i) {
+            const uint q = q0 + (uint)i;
+            if (q < (uint)Q) {
+                const float wq = q < (uint)MIX ? fn[(long)q * a->fp + c] : v;
+                acc[i] = acc[i] + v * wq;
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < QPT; ++i) {
+        const float s = ds_wave_sum(acc[i]);
+        if (lane == 0) tg[i * 16 + sg] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+#pragma unroll
+        for (int i = 0; i < QPT; ++i) {
+            const uint q = q0 + (uint)i;
+            if (q < (uint)Q) {
+                float t = tg[i * 16];
+                for (uint u = 1; u < 16; ++u) t = t + tg[i * 16 + u];
+                atomic_store_explicit(rowp + q, as_type<uint>(t), memory_order_relaxed);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    if (tid == 0) {
+        const uint old = atomic_fetch_add_explicit(rowp + Q, 1u, memory_order_relaxed);
+        *lastp = (old + 1u == NQ) ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!*lastp || tid != 0) return;
+    ds_pcn_mix_qf_fin<HC>(post_out, comb_out, scale, base, preout, rowp, a, row, width);
+}
+[[kernel]] void ds_pcn_mix_qfw(device const ushort* xi [[buffer(0)]], device const ushort* h [[buffer(1)]],
+                               device float* post [[buffer(2)]], device float* comb [[buffer(3)]],
+                               device ushort* out [[buffer(4)]], device const float* pre [[buffer(5)]],
+                               device ushort* x [[buffer(6)]], device const void* w [[buffer(7)]],
+                               device ushort* y [[buffer(8)]], device const float* fn [[buffer(9)]],
+                               device const float* scale [[buffer(10)]], device const float* base [[buffer(11)]],
+                               device float* preout [[buffer(12)]], device atomic_uint* scr [[buffer(13)]],
+                               device float* post_out [[buffer(14)]], device float* comb_out [[buffer(15)]],
+                               constant DsPostMixA* a [[buffer(16)]],
+                               uint grp [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float tg[16 * 2];
+    threadgroup uint last;
+    switch (a->hc) {
+        case 2: ds_pcn_mix_qfw_body<2>(xi,h,post,comb,out,pre,x,w,y,fn,scale,base,preout,post_out,comb_out,scr,a,grp,tid,tg,&last); break;
+        case 3: ds_pcn_mix_qfw_body<3>(xi,h,post,comb,out,pre,x,w,y,fn,scale,base,preout,post_out,comb_out,scr,a,grp,tid,tg,&last); break;
+        default: ds_pcn_mix_qfw_body<4>(xi,h,post,comb,out,pre,x,w,y,fn,scale,base,preout,post_out,comb_out,scr,a,grp,tid,tg,&last); break;
+    }
+}
+
 /* ===================================================== mhc_mix (256 threads a row, HC template) */
 struct DsMixA {
     long hp, fp, sst, bst, prp, prs, pop, pos, cp, cs, rows;
