@@ -77,4 +77,4 @@ prefill reps ≥ 3 126 tok/s, no scheduler hitch. Spec-OFF exactness identical o
 step 43.6/44.4/44.4 → 43.6/44.3/44.3 ms, tok/step equal). Arena 3.77 → 6.93 GiB, no OOM/spill;
 smoke 4 docs coherent + image `Red`. Report `docs/reports/178-prefill-chunk.md`, artifacts
 `~/m178/` (Mac + host). Mac: `:8020` stopped, daily `:8000` left down, `:8010` untouched. Gate
-PASS `<GATE>` on `<TIP>`; fork `night/178-prefill-chunk` pushed, no merge.
+PASS `f5989b1a5e65b009` on `d4bed2ba`; fork `night/178-prefill-chunk` pushed, no merge.

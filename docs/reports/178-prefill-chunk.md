@@ -12,7 +12,7 @@ medians 2 452 / 9 370 / 19 021 ms vs bar ≤ 10 703 / ≤ 21 396). **Bar PASS at
 arena 3.77 → 6.93 GiB as 177 measured). Spec-OFF greedy exactness **identical** old vs new
 (doc `60676ab8`, ~8k `9953b2dc`); spec-ON greedy-4 near-tie drift documented below. Decode probe
 unchanged (md5 `53010bc8` ×3 both arms; step 43.6/44.4/44.4 → 43.6/44.3/44.3 ms, tok/step equal).
-Smoke: 4 docs coherent + image `Red`. Gate PASS `<GATE>` on `<TIP>`.
+Smoke: 4 docs coherent + image `Red`. Gate PASS `f5989b1a5e65b009` on `d4bed2ba`.
 
 ## 1. Change (`deploy/mac/mac-daily.yaml`)
 
@@ -103,7 +103,10 @@ touched.
 
 ## 6. Gate, state
 
-- Gate: **PASS `<GATE>` on `<TIP>`**; ccache `__FILE__` trap handled as needed (see below).
+- Gate: **PASS `f5989b1a5e65b009` on `d4bed2ba`** (first attempt FAIL `b050e7403e943a65` was
+  the known ccache `__FILE__` trap only: `text_test`/`quant_test`/`recipe_test` objects rebuilt
+  `CCACHE_DISABLE=1`, then `trigger_test` object on the next pass; build-host 203/203, build-mac
+  5.2 s, smoke-mac ok).
 - Artifacts: `~/m178/` on the Mac and host copy (cfgs, `logs/perf_{base,new}.log|.jsonl`,
   `decode/`, `exact/`, `prompts/`, scripts `run178_perf.py`, `arm178.sh`, `run170.py`, specs).
 - Mac state: `:8020` stopped, daily `:8000` **left down** (parent restores), `:8010` never touched.
