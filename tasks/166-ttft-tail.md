@@ -1,6 +1,6 @@
 # 166 — 8-stream TTFT tail: map the 50 s, then the smallest safe cut (chunked prefill / slot policy)
 
-**Status:** ready · **Size:** M/L · **Base:** `main` @ `176d77b7` · **Branch:** `night/166-ttft-tail`
+**Status:** merged · **Size:** M/L · **Base:** `main` @ `176d77b7` · **Branch:** `night/166-ttft-tail` (NO-CHANGE map+A/B; tip `dc8b71a9`, review merge `2026-12-28T07-…-night-166-ttft-tail`, merged `341e3ed6`, gate `d6e3e8fa0d829195`)
 
 ## What
 
