@@ -2042,7 +2042,7 @@ static inline void ds_pcn_mix_body(device const ushort* xi, device const ushort*
  * TG is dispatched and reaches its flag store while the q TGs wait; Metal gives no formal
  * cross-threadgroup dispatch-order guarantee, so the design relies on the decode grid
  * (rows*(Q+1) TGs) being small enough for the pcn TGs to be resident and progressing. */
-template <int HC, int TAIL>
+template <int HC, int TAIL, int SPLIT = 1>
 static inline void ds_pcn_mix_qf_fin(device float* post_out, device float* comb_out,
                                      device const float* scale,
                                      device const float* base, device float* preout,
@@ -2052,6 +2052,13 @@ static inline void ds_pcn_mix_qf_fin(device float* post_out, device float* comb_
 #pragma unroll
     for (int j = 0; j < Q; ++j)
         tb[j] = as_type<float>(atomic_load_explicit(rowp + j, memory_order_relaxed));
+    /* rowp[Q+2] counts slice arrivals (S) then slice completions (2S); wait for all slices to
+     * leave the y loop before zeroing, else a late slice reads a zeroed rstd or spins on a
+     * zeroed rstd-ready flag. */
+    if (SPLIT > 1) {
+        while (atomic_load_explicit(rowp + Q + 2, memory_order_relaxed) < 2u * (uint)SPLIT) {}
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst);
+    }
 #pragma unroll
     for (int j = 0; j < Q + TAIL; ++j) atomic_store_explicit(rowp + j, 0u, memory_order_relaxed);
     const float inv = 1.0f / sqrt(tb[MIX] / (float)width + a->eps);
@@ -2334,9 +2341,7 @@ static inline void ds_pcn_mix_qfw_body(device const ushort* xi, device const ush
         threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
         if (tid == 0) {
             const uint old = atomic_fetch_add_explicit(rowp + Q + 2, 1u, memory_order_relaxed);
-            uint isl = 0;
             if (old + 1u == (uint)S) {
-                atomic_store_explicit(rowp + Q + 2, 0u, memory_order_relaxed);
                 float tot = 0.0f;
                 for (int u = 0; u < S; ++u)
                     tot = tot + as_type<float>(atomic_load_explicit(rowp + Q + 3 + u,
@@ -2344,20 +2349,28 @@ static inline void ds_pcn_mix_qfw_body(device const ushort* xi, device const ush
                 const float inv = 1.0f / sqrt(tot / (float)n + a->eps);
                 atomic_store_explicit(rowp + Q + 3 + S, as_type<uint>(inv), memory_order_relaxed);
                 atomic_store_explicit(rowp + Q + 1, 1u, memory_order_relaxed);
-                isl = 1;
+                tg[0] = inv;
+                *lastp = 1;
+                atomic_fetch_add_explicit(rowp + Q + 2, 1u, memory_order_relaxed);
+            } else {
+                *lastp = 0;
             }
-            *lastp = isl;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
         if (tid == 0 && *lastp)
             atomic_store_explicit(rowp + Q + 4 + S, 1u, memory_order_relaxed);
         if (!*lastp) {
-            if (tid == 0)
+            if (tid == 0) {
                 while (atomic_load_explicit(rowp + Q + 4 + S, memory_order_relaxed) == 0u) {}
+                tg[0] = as_type<float>(
+                    atomic_load_explicit(rowp + Q + 3 + S, memory_order_relaxed));
+                atomic_fetch_add_explicit(rowp + Q + 2, 1u, memory_order_relaxed);
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
         }
-        const float rstd = as_type<float>(
-            atomic_load_explicit(rowp + Q + 3 + S, memory_order_relaxed));
+        /* tid0 hands rstd to its warps through tg[0] and signals the slice done at the read, so
+         * qf's fin may zero the scratch (rowp[Q+2] reaches 2*S) before the y pass runs. */
+        const float rstd = tg[0];
         device ushort* yr = y + m * a->y_ld;
         for (long i = lo + (long)tid; i < hi; i += 512) {
             const float v2 = ds_bf(xr[i]);
@@ -2507,8 +2520,8 @@ static inline void ds_pcn_mix_qfw_body(device const ushort* xi, device const ush
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!*lastp || tid != 0) return;
-    ds_pcn_mix_qf_fin<HC, (SPLIT > 1 ? 5 + SPLIT : 2)>(post_out, comb_out, scale, base, preout,
-                                                        rowp, a, row, width);
+    ds_pcn_mix_qf_fin<HC, (SPLIT > 1 ? 5 + SPLIT : 2), SPLIT>(post_out, comb_out, scale, base,
+                                                               preout, rowp, a, row, width);
 }
 [[kernel]] void ds_pcn_mix_qfw(device const ushort* xi [[buffer(0)]], device const ushort* h [[buffer(1)]],
                                device float* post [[buffer(2)]], device float* comb [[buffer(3)]],
@@ -2541,7 +2554,7 @@ static inline void ds_pcn_mix_qfw_body(device const ushort* xi, device const ush
                                 constant DsPostMixA* a [[buffer(16)]],
                                 uint grp [[threadgroup_position_in_grid]],
                                 uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float tg[16];
+    threadgroup float tg[16 * 2];
     threadgroup uint last;
     switch (a->hc) {
         case 2: ds_pcn_mix_qfw_body<2, 4>(xi,h,post,comb,out,pre,x,w,y,fn,scale,base,preout,post_out,comb_out,scr,a,grp,tid,tg,&last); break;

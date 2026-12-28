@@ -47,3 +47,30 @@ during a BetterBench run at 12:34 CST on that build (`~/ai/daily.log`; daily now
   `build-host/tests/CMakeFiles/` and rebuild `CCACHE_DISABLE=1 cmake --build build-host -j8`.
 - Harbor hook: never put `git push ... main` or `-f` on a command line; push branch by name.
   `fork` = GitHub; verify `ls-remote fork refs/heads/night/175b-fold-oob` == `rev-parse HEAD`.
+
+## Result
+
+**MET.** Fixed both 175 reject bugs in `libr4d/r4d_ds41_attn.metal` only (no arithmetic change):
+`ds_pcn_mix_qfs4`'s `threadgroup float tg[16]` → `tg[16 * 2]` (q stage writes `tg[i*16+sg]` for
+QPT=2, indices 16–31; QPT is constexpr 2 and the only QPT-indexed shared array; scratch stride
+`Q+9` slots 0..Q+8 matches `.mm`'s `rows*(Q+9)` and grid `rows*4+rows*NQ`=68 at rows=4). Race:
+`fin` zeroed all `Q+9` entries incl `rstd` `Q+7` and the slice ready flag `Q+8` while late slices
+still spun/read; `rowp[Q+2]` now counts S slice arrivals + S completions, each slice's tid0 reads
+`rstd` once into `tg[0]` (broadcast) and signals at the read before its `y` pass, `fin` spins until
+`Q+2 >= 2*S` before zeroing — no added barriers vs 175 (an earlier post-`y` signal cost
+0.1–0.2 ms/step and was replaced). Evidence the race was live on 175: rec175 replay worst rel_l2
+2.470e-03 → **1.337e-07** (same as `SPLITPCN=0`), and 175's fold rep1 md5 differed across its own
+boots (`8e04f511` vs `1b1b67d8`); fixed fold md5s stable across 3 boots. Quiet `:8020` same-build
+paired A/B doc 2346 tok greedy 120×3 (`~/m175b/out_ab3`, boot/arm): base 43.9/44.6/44.4 ms,
+60.80/61.20/60.10 tok/s → fold 43.5/44.2/44.2 ms, 62.75/63.19/60.35 tok/s; **step −0.4 ms
+median** (paired −0.4/−0.4/−0.2; bar ≤−0.35 met), **decode +3.21 % paired median** (block
+60.80→62.75; bar +0.8 % met); tok/step equal rep3 (2.67/2.67), reps 1/2 gain one accepted draft
+(2.67→2.73, 2.73→2.79) from the bf16 drift; md5 rep2 identical `53010bc8`, reps 1/3 drift
+`92257d74/93ae9b85`→`95fb4e77` (coherent, honest). rec175 re-check 6/6 pass 1.337e-07 (no
+re-record needed). **48-request concurrent burst at 4 slots: 48/48 ok=true**, alive + post-burst
+request ok, wall 57.7 s, no crash (`~/m175b/burst.json`). Smoke: caps all true; 4 docs coherent +
+image `Red`. Crash plausibility: daily.log first boot env only `RADIANCE_API_KEY` (split-pcn on),
+SIGSEGV (no `.ips`) after a 200-tok chat done and the next same-shape stream started — the 64 B
+OOB every launch + race are plausible contributors, not proven. Report `docs/reports/175b-fold-oob.md`;
+artifacts `~/m175b/`; `:8020` killed, daily `:8000` left down, `:8010` untouched; fork
+`night/175b-fold-oob` pushed, no merge. Gate: PASS `GATE_DIGEST` on `GATE_COMMIT`.
