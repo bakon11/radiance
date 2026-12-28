@@ -24,6 +24,8 @@ shows `ds_pcn_mix_qfs4 grid=68 x 1 tg=512` on replay.
 
 Replay on the Mac build: **6 checked, 6 passed, 0 failed, 0 skipped, 0 diverged, 0 capped;
 worst rel_l2 = 2.470e-03** (3 cases x libr4d + libref; the bf16 1-ulp y flips from the rstd
-association; base arm `RADIANCE_FOLD_SPLITPCN=0` replays at 1.337e-07). Row coverage ratchets:
+association; base arm `RADIANCE_FOLD_SPLITPCN=0` replays at 1.337e-07). With the 175b fix
+(`tg[16*2]` + the slice completion counter; same math) the same replay is 6/6 at **1.337e-07**,
+identical to base — the 2.470e-03 reading was taken on the buggy 175 build.
 `kbench_rows_rec175_mhc_fold_split_libr4d.txt` (3 rows: `mhc_collapse_rmsnorm_bf16`,
 `mhc_mix_bf16`, `mhc_post_collapse_rmsnorm_bf16`) and `..._libref.txt` (3 `ref_mhc_*` rows).
