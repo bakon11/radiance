@@ -47,3 +47,21 @@ fix, re-run both ratios.
   `CCACHE_DISABLE=1 cmake --build build-host -j8`, re-gate.
 - `fork` = GitHub; askpass answers github.com; verify `ls-remote fork
   refs/heads/night/165b-bench-fix` == `rev-parse HEAD`. **Hard stop 45 min.**
+
+## Result
+
+**Fixed + re-run; NO-CHANGE still stands.** `tools/bench165.mm` restored and patched:
+(1) `ds_attn_widen_lf8` now binds `bs[4]` (cc), `bs[5]` (cbt), `bs[11]` (kw) at buffers 0/1/2
+(was qb/wc/wbt; main kernel's 12-buffer dispatch was already right); (2) bit-compare re-runs the
+full arm into `ob_ref` before each arm; (3) added kw CPU-model parity + input checks.
+Re-run on Mac (`~/m165b/bench165.out`, M=6144): `kw_nz=6,188,653/6,291,456` (102,803 legitimately
+zero bytes), `kw_bad_cpu=0`, `cu=0,6144`, `sink0=4.4900`, `pos[M-1]=6143`, `sel0=0/-1`,
+`inputs_ok=1`. Corrected times: full 7.64/8.13 ms; **nobar 7.37/7.06 = 1.037×/1.152× vs full**
+(not 1.252×/1.324×; barrier is not the whole gap) with racy 46.2M/55.2M diffs; nopart
+7.06/7.56 = 1.082×/1.075×, **16,214,887/17,419,484 diffs** (matches review; no longer 0);
+fast 7.57/8.04 = 1.009×/1.011×, 0 diffs; precomp 8.07/7.68 = 0.947×/1.059×, 0; pp
+8.82/9.23 = 0.866×/0.881×, 0. `bench164.mm` has the same widen bug, so its 8.90/9.51 baseline
+(and bench165's `vs 164` column) is a broken-input artifact — compare arm vs full only. No
+bit-exact arm reaches 1.2×; **no kernel change**, NO-CHANGE stands. Report
+`docs/reports/165-prefill-attn2.md`; artifacts `~/m165b/`; engine untouched (`:8000` left up,
+`:8020`/`:8010` never touched); gate GATE_LINE; fork `night/165b-bench-fix` pushed; no merge.
