@@ -487,10 +487,13 @@ static uint64_t gg_gpu_addr(void* b, int64_t o) {
 struct GgG8Pend {
     long x_ld = 0, w_ld = 0, y_ld = 0, M = 0, N = 0, K = 0;
     int ty = 0, n = 0;
+    bool replay = false;   /* a flush already carried some pending ranges: re-announce at this flush */
     void* xb[8] = {};
     void* wb[8] = {};
     void* yb[8] = {};
     int64_t xo[8] = {}, wo[8] = {}, yo[8] = {};
+    const void* xh[8] = {};   /* host pointers of the operand slices, for rad_metal_op_range */
+    const void* yh[8] = {};
 };
 /* One pending batch per stream (stream-owned, not a single global): no cross-stream flush path.
  * Entries are kept until process exit: ~0.5 KiB each; shortcut: a stream destroyed with a partial
@@ -499,6 +502,17 @@ static std::map<RadStream, GgG8Pend> g_g8s;
 static std::mutex g_g8s_mu;
 static int gg_g8_flush(GgG8Pend& p, RadStream s) {
     if (p.n == 0) return RAD_OK;
+    /* The dispatch that writes these slices is about to be encoded, not the slices' own ops:
+     * announce their read/write ranges now so the live Metal hazard schedule bars the flush
+     * against whatever is in flight (a slice dropped when an earlier flush carried its ranges). */
+    if (p.replay) {
+        const int64_t xbytes = ((p.M - 1) * p.x_ld + p.K) * 2;
+        const int64_t ybytes = ((p.M - 1) * p.y_ld + p.N) * 2;
+        for (int i = 0; i < p.n; ++i) {
+            rad_metal_op_range(s, p.xh[i], xbytes, 0);
+            rad_metal_op_range(s, p.yh[i], ybytes, 1);
+        }
+    }
     int rc = RAD_OK;
     if (p.n == 8) {
         GgG8ArgsM A{};
@@ -522,6 +536,7 @@ static int gg_g8_flush(GgG8Pend& p, RadStream s) {
         }
     }
     p.n = 0;
+    p.replay = false;
     return rc;
 }
 
@@ -700,6 +715,9 @@ int gg_gemm_m(const RadArgs* a, RadStream s, const char* nN, const char* nK, boo
                  p.M != M || p.N != N || p.K != K || p.ty != ty)) {
                 const int frc = gg_g8_flush(p, s);
                 if (frc != RAD_OK) return frc;
+                /* This flush carried the new slice's hazard ranges; its own later flush must
+                 * announce them again (the dispatch_begin after it set hz_cur_disp). */
+                p.replay = true;
             }
             if (p.n == 0) {
                 p.x_ld = x_ld; p.w_ld = w_ld; p.y_ld = y_ld;
@@ -709,6 +727,8 @@ int gg_gemm_m(const RadArgs* a, RadStream s, const char* nN, const char* nK, boo
             p.xb[i] = bufs[0]; p.xo[i] = offs[0];
             p.wb[i] = bufs[1]; p.wo[i] = offs[1];
             p.yb[i] = bufs[2]; p.yo[i] = offs[2];
+            p.xh[i] = x->data;
+            p.yh[i] = y->data;
             if (p.n == 8) return gg_g8_flush(p, s);
             return RAD_OK;
         }

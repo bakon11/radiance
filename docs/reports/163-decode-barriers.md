@@ -9,7 +9,9 @@ identical). `RADIANCE_DEC_CONC=2` = attribution arm (barrier before every dispat
 than serial dispatch type. Giving the concurrent encoder the op's **operand read/write byte
 ranges** (same schema roles the tape hazard walk uses) and inserting `memoryBarrierWithScope`
 only when a dispatch clashes with an op still in flight cuts the M=4 verify pass from **844 to
-664 barriers** (808 launched dispatches + 36 indirect GEMV dispatches), GPU `draft` 45.43 → 43.15
+664 barriers** (the every-dispatch arm's 844 = 808 launches counted by the probe plus the
+indirect slot-GEMV dispatches issued through `rad_metal_encoder` and not counted there, less
+the barrier-free first dispatch of each of the 44 encoder opens), GPU `draft` 45.43 → 43.15
 ms (−2.28 ms), host `ahead` 2.36 → 2.47 ms (+0.11 ms), net **step 48.16 → 45.81 ms (−4.9 %),
 tok/s 56.62 → 59.54 (+5.15 % block median; paired +5.07/+5.14/+5.15 %)**, tok/step unchanged
 (2.791/2.667/2.727 both arms), greedy outputs coherent and md5-identical on the probe. The
@@ -26,7 +28,7 @@ concurrent encoder counts every `memoryBarrierWithScope:MTLBarrierScopeBuffers`.
 | arm (`RADIANCE_DEC_CONC`) | launches p0 | barriers p0 | barriers p1 (122) | barriers p−1 (11) | step ms (med) | tok/s | Δ tok/s |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | off (`=0`, serial encoder) | 808 | 0 | 0 | 0 | 48.16 | 56.62 | — |
-| every (`=2`, concurrent + barrier/dispatch) | 808 | **844** (= 808 + 36 indirect) | 117 | 10 | 48.56 | 56.17 | −0.80 % |
+| every (`=2`, concurrent + barrier/dispatch) | 808 | **844** (probe launches + indirect GEMVs − 44 encoder-first dispatches) | 117 | 10 | 48.56 | 56.17 | −0.80 % |
 | dep (default, range-aware barriers) | 808 | **664** | 98 | 8 | **45.81** | **59.54** | **+5.15 %** |
 
 - The every-dispatch arm is **slower** than the serial encoder (+0.40 ms): a concurrent-encoder
