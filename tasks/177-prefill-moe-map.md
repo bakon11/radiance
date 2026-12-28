@@ -1,6 +1,6 @@
 # 177 — prefill 32k–64k map: where the wall goes now (attribution, NO-CHANGE)
 
-**Status:** ready · **Size:** S · **Base:** `main` @ `073affbe` (rc5) · **Branch:** `night/177-prefill-moe-map`
+**Status:** merged · **Size:** S · **Base:** `main` @ `073affbe` (rc5) · **Branch:** `night/177-prefill-moe-map` (tip `119067e0`, review merge, merged `9fe7dcda`, gate `1e1ebe959eb1f09d`)
 
 ## Why
 
