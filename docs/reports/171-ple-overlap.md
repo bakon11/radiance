@@ -65,7 +65,9 @@ needed. Numerics: gathers are the same host kernel/table reads; output bit-ident
 - Smoke (`~/m167/smoke167.py`, final build): 4 doc prompts coherent (KV cache, quantization
   bullets, prefix caching, MoE router) + image `Red`; caps chat/tools/reasoning/grammar/image/
   logprobs.
-- Gate: see task Result (final tip).
+- Gate: **0298743dcce22161 PASS** on `4b77200a` (build-host 22.5 s after the ccache `__FILE__` trap
+  rebuilt `text_test.cpp.o`, `quant_test.cpp.o`, `recipe_test.cpp.o` with `CCACHE_DISABLE=1`;
+  build-mac 5.4 s, smoke-mac ok); docs follow-up re-gated on final tip.
 - `:8020` killed, daily `:8000` left down, `:8010` untouched.
 
 ## Files
