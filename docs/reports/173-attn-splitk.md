@@ -90,7 +90,10 @@ off arm's md5s equal 172's base row, so the reference path is unchanged.
 - Artifacts `~/m173/`: `bench173.mm`, `bench173`, `v_*.metal`, `r4d_ds41_attn.metal` (prototype),
   `proto173.diff` (full prototype diff), `out_ab/`, `out_ab2/`, `cfg_ab.yaml`, `run173.py`,
   `smoke173.py`, `smoke_out.json`. `:8020` killed, daily `:8000` left **DOWN**, `:8010` untouched.
-- Fork `night/173-attn-splitk` pushed; no merge. Gate see final tip.
+- Fork `night/173-attn-splitk` pushed; no merge. Gate **`511ade27c0148ae6` PASS** on final tree
+  (build-host 198 tests after the known ccache `__FILE__` trap objects `text_test`/`quant_test`/
+  `recipe_test` rebuilt with `CCACHE_DISABLE=1`, build-mac 5.1 s, smoke-mac
+  `radiance-on-mac-ok`).
 
 ## Next lever (to actually hit ≤ 25 µs at M=4)
 

@@ -67,4 +67,4 @@ same-build A/B (doc 120 greedy ×3, `out_ab2`): off sgmm step 45.13 ms / 59.80 t
 Reverted → NO-CHANGE (no MSL diff, no rec173 fixture needed, floors equal base by construction).
 Smoke (prototype, `DEC_K32=0`): 4 docs coherent + image finish=stop. Report
 `docs/reports/173-attn-splitk.md`; artifacts `~/m173/`; `:8020` killed, `:8000` left down, `:8010`
-untouched. Gate PASS on final tip; fork `night/173-attn-splitk` pushed; no merge.
+untouched. Gate `511ade27c0148ae6` PASS on final tree; fork `night/173-attn-splitk` pushed; no merge.
