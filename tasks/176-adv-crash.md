@@ -1,6 +1,6 @@
 # 176 — fix the `adv_row` segfault (daily crashes during BB quick; the "rare adv_row crash")
 
-**Status:** ready · **Size:** M/L · **Base:** `main` @ `64176cfb` (rc4 + 167..175b + 165b/c) · **Branch:** `night/176-adv-crash`
+**Status:** merged · **Size:** M/L · **Base:** `main` @ `64176cfb` (rc4 + 167..175b + 165b/c) · **Branch:** `night/176-adv-crash` (tip `1cb2dbba`, review merge, merged `753ac82c`, gate `557a0c377482728a`)
 
 ## Why (daily is crashing in real use)
 
