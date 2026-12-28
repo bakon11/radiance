@@ -14,15 +14,16 @@ resident and `serve-watchdog.timer` active.
 ## Kickoff brief
 
 Task as understood: post-100 130k profile (`a-b-100/arm-p100on.log`,
-`profile-ops: true`, rank 0 final table) puts `gemm_nt_ggml` at 25,486 ms /
-20.9 % of all-op time (rank 0 6,665 ms), ~82 % Q6_K. Top rank-0 q6_K shapes:
+`profile-ops: true`, 4-rank final-step aggregate) puts `gemm_nt_ggml` at
+25,486 ms / 20.9 % of the all-op total (121,959 ms); the rank-0 final table
+shows 6,665.0 ms / 21.9 % of 30,502.5 ms, with Q6_K ~82 % of it. Top rank-0 q6_K shapes:
 `N=25600 K=6144` 1138.35 ms; `N=8192 K=1280` 956.74; `N=5120 K=2048` 883.88;
 `N=1024 K=4096` 775.71; `N=1280 K=5120` 602.64; `N=1536 K=5120` 561.30;
 `N=5120 K=768` 335.70; `N=512 K=5120` 246.97. Prefill `M > 48` uses
 `gg_wm_kernel<T, MT>` (WMMA bf16 16x16x16 with factorised scales);
 `gg_wm_mt` returned MT=4 only for IQ1_S and qualifying dense IQ2_XXS, fixing
 every other type including Q6_K at MT=3 (BM=48 rows, 256 weight rows a block).
-At M≈130k rows MT=4 halves the blocks over the same N columns, sharing each
+At M≈130k rows MT=4 cuts the blocks to 3/4 over the same N columns, sharing each
 decoded weight block across 64 rows instead of 48; K order is independent of
 MT, so bits are unchanged.
 
@@ -176,7 +177,7 @@ failures=0
 Q6_K wins MT=4 on the large prefill shapes (`M=130k`, `N=25600`, `K=6144`;
 also `N=8192 K=2048` and `N=5120 K=5120`), returns 3 below the `K>=1536`
 guard, for MoE, and when the wave comparison loses; all sibling paths are
-unchanged. No test files were added (outside `## Files`).
+unchanged. No test files were added (outside the three `Files` paths).
 
 ### Host ctest (gated build)
 
@@ -220,14 +221,19 @@ GPU opened). The separate conductor window must measure:
 ## Diffstat (vs base `7cf46f12`)
 
 ```text
- libr4d/r4d_ds41_ggml.hip          |  9 ++++++---
- docs/reports/101-gemm-nt-prefill.md | <see `git diff --stat 7cf46f12`>
- MEMORY.md                          |  1 +
+ docs/reports/101-gemm-nt-prefill.md | 239 ++++++++++++++++++++++++++++++++++++
+ MEMORY.md                           |   1 +
+ libr4d/r4d_ds41_ggml.hip            |   9 +-
+ 3 files changed, 246 insertions(+), 3 deletions(-)
 ```
-
-(Exact final diffstat is in `git diff --stat 7cf46f12` on the pushed branch.)
 
 ## Self-review
 
-Fresh sub-agent reviewed the branch diff and rejected nothing material after
-the deliverables were in place; review verdict: **merge**.
+A fresh sub-agent reviewed the branch diff and rejected it for report-only
+defects, all fixed in this commit: the diffstat placeholder is now the exact
+stat above, the 25,486 ms / 20.9 % figure is attributed to the 4-rank
+final-step aggregate (rank 0 is 6,665.0 ms / 21.9 % of 30,502.5 ms), "halves
+the blocks" is corrected to 3/4 block count (BM 48→64), and the stray
+`## Files` reference is rephrased. Code, template instantiations, gate
+evidence, MEMORY append-only line and scope were confirmed clean.
+**Review verdict: merge.**
