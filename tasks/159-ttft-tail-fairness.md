@@ -1,6 +1,6 @@
 # 159 — L8 TTFT p99 tail: attribute it (queue wait vs prefill) and fix the starvation
 
-**Status:** ready · **Size:** M · **Base:** `mac/metal` @ `eba007ce` (after 158 merge + 156 revert) · **Branch:** `night/159-ttft-tail-fairness`
+**Status:** merged · **Size:** M · **Base:** `mac/metal` @ `eba007ce` (after 158 merge + 156 revert) · **Branch:** `night/159-ttft-tail-fairness` (tip `8da59552`, review `2026-12-28T02-16-15-528Z-night-159-ttft-tail-fairness-1798422624411.json` verdict merge, merged `34928ace`, gate `a2437152eaa8bce2`; bar missed: p99 126 → 49 s, 19 s floor at max-num-seqs 4)
 
 ## What
 
