@@ -1,6 +1,6 @@
 # 178 — prefill chunk 12288 by config: `max-num-batched-tokens: 12288` + `prefill-span: 2` → 3k @32k + 64k
 
-**Status:** done — bar MET: config-only prefill chunk 12288 (`max-num-batched-tokens: 12288` + `prefill-span: 2`, `checkpoint-interval: 6144` kept) → 3 419 / 3 366 tok/s @32k/@64k (+15.5 % / +20.0 %), 8k 3 233 (+22.6 %), spec-OFF exact, decode unchanged · **Size:** S · **Base:** `main` @ `9fe7dcda` (rc5 + 177 map) · **Branch:** `night/178-prefill-chunk`
+**Status:** merged (review merge, merged `33617a3e`, gate `0de56695a60a7f47`, BB `rc6-cand` confirms: prefill 3218/3654/3654/3525 @8k/16k/32k/64k) — bar MET: config-only prefill chunk 12288 (`max-num-batched-tokens: 12288` + `prefill-span: 2`, `checkpoint-interval: 6144` kept) → 3 419 / 3 366 tok/s @32k/@64k (+15.5 % / +20.0 %), 8k 3 233 (+22.6 %), spec-OFF exact, decode unchanged · **Size:** S · **Base:** `main` @ `9fe7dcda` (rc5 + 177 map) · **Branch:** `night/178-prefill-chunk`
 
 ## Why (177 map)
 
