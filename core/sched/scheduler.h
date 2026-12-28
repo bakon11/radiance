@@ -643,6 +643,8 @@ public:
     const StepPlan&      plan() const { return plan_; }
     const ChunkGeometry& geometry() const { return geo_; }
     DraftController&     draft() { return draft_; }
+    /* The rows one sequence's verify may carry (init: 1 + n_spec for a RAD_KV_CONV group). */
+    int                  verify_rows() const { return verify_rows_; }
     /* Depth 0 and the hybrid (draft.h; hybrid_ below) are set at load from the configuration
      * (--draft-depth0, --draft-probe, --draft-probe-backoff, --draft-hybrid, --draft-hybrid-match).
      * These change them between steps, for tests; each returns the value the scheduler now runs,

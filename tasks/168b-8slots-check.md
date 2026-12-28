@@ -59,3 +59,42 @@ Every reject point, in `docs/reports/168-8slots.md` terms:
 - Harbor hook: never put `git push ... main` or `-f` on a command line (even in a chain); push the
   branch by name. `fork` = GitHub; verify `ls-remote fork refs/heads/night/168b-8slots-check` ==
   `rev-parse HEAD`.
+
+## Result
+
+Done — measured evidence + code: the M 17..63 tiled dispatch now uses the **non-nax `gg_tile_*` pipes
+24..27** (no 11-bit half weight staging), with the cap kept and asserted.
+
+- **Dispatch/arithmetic:** `r4d_ds41_ggml_metal.mm` M 17..63 branch now calls `metal_pipe(which)`
+  24..27 (fp32 weight staging, gg_dot scalar block/unit/group order) instead of trying the nax
+  half-matmul2d pipes 45..48 (`r4d_ds41_ggml.metal:2206-2208`, kCompDense=false, slice 100 text drift).
+  Corrected wording: gg_tile_* is not byte-identical to the chunk path either — gg_warr_m's 32-chain
+  summation order differs in fp32 order; measured, not claimed away.
+- **M=1 single-stream control (measured, flag on vs off):** 3 greedy 300-token prompts of 156/126/123
+  tokens (prefill M≥64 dense_i8 same both arms, decode ≤16 rows): token-id md5 identical 3/3 and all
+  logprobs identical; decode 45.73 vs 45.67 tok/s (+0.13 %), prefill 308.6 tok/s both, TTFT 410.2 vs
+  410.3 ms. Well inside ±2 %. M≤16 path gate unchanged.
+- **Drift measurement (8 slots, same prompts):** nax dispatch vs off: 1897/2400 + 2035/2400 token ids
+  differ, mean |Δlogprob| 0.129/0.150, max 1.41/1.26; final gg_tile_* 24..27 vs off: 2119/2400 +
+  2036/2400 differ, mean |Δlogprob| 0.226/0.217, max 1.46/1.59. Caveat measured: 8-slot live serving
+  is not bit-reproducible across runs (identical same-boot repeat, same flag: 8/8 md5s differ, 2389/4800
+  logprob entries differ; also with `--deterministic`), so the on/off diff bounds kernel+scheduling
+  together (spec §19). Short-prompt smoke (`~/m168b/smoke167.py`, 167's 4 docs + image): M≤16 docs
+  identical flag on/off and equal 167 baseline; 18-token docs change wording on vs off; image "Red".
+- **Scheduler cap kept + cheap host assertion:** added `Scheduler::verify_rows()` accessor and
+  `tests/sched_test.cpp::verify_rows_is_the_conv_window_fit` (verify_rows()==6 at n_spec=5 for the
+  conv_width=4 `RAD_KV_CONV` group = 1+n_spec; verify_rows()-1==5; 8-seq M=34 rows
+  {6,5,5,4,4,4,3,3} each ≤ verify_rows() and sum 34; n_spec=3 → 4). Cites 169: exact + sufficient
+  (rows are per sequence; window guard cannot fire on a legal verify). Mac `rad_suite_sched` runs it
+  green.
+- **A/B final (same corpus, quiet :8020, 8 slots, final non-nax build):** run 1 48/48 wall 215.1 s,
+  agg 67.6 tok/s, TTFT p50 0.988 / p99 2.848 s, decode p50 12.60 (p90 17.0) — bars TTFT ≤5/≤10, agg ≥58
+  met; vs off 67.7 / 11.41, decode +10 %, aggregate flat (non-nax gg_tile_* is slower than nax's
+  74.3/+17 %). Repeat died 37/48 at step 524 with 169's open `ngram_ids refused (cu)` staging hazard
+  (M=32, garbled cu; diagnostics printed it) — not a shape bug of this change. 169's 12 consecutive
+  48/48 runs at 8 slots cited as stability evidence.
+- **Wording:** "fixed ref_ngram_ids M=32" → M=32 geometry pinned by `op_ngram_ids_ds41_verify_m32`;
+  intermittent refusal = cu guard on stale cu bytes (169, engine staging, unfixed); 169's 12×48/48 at
+  8 slots cited. Report `docs/reports/168-8slots.md` updated; artifacts `~/m168b/`; gate PASS (see
+  report Gate); :8020 killed, :8000 left down, :8010 untouched; fork `night/168b-8slots-check`
+  pushed, no merge.
