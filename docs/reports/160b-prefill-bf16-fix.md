@@ -79,7 +79,10 @@ seeing progressively longer prompts accumulated all prior buffers in unified mem
 
 ## Gate
 
-Pending — filled in after gating the final tip.
+`radiance-mac` **PASS `bafecea10b280b06`** on `27002be0`: build-host (197 tests, 2 skipped, after
+the known ccache `__FILE__` objects `text_test`/`quant_test`/`recipe_test` were rebuilt with
+`CCACHE_DISABLE=1`), build-mac 5.3 s, smoke-mac `radiance-on-mac-ok`. This gate-id/docs-only
+commit is re-gated on the final tip.
 
 ## Risks / skipped
 

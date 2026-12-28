@@ -85,4 +85,4 @@
 - Report `docs/reports/160b-prefill-bf16-fix.md`; artifacts `~/m160b/` (Mac) and
   `~/.hermes/cache/scratch/m160b/`; `:8020` killed, `:8000` left down, `:8010` untouched; fork
   `night/160b-prefill-bf16-fix`; no merge; no perf re-bench.
-- **Gate:** <GATE>
+- **Gate:** `radiance-mac` **PASS `bafecea10b280b06`** on `27002be0` (build-host 197 tests / 2 skipped after the known ccache `__FILE__` objects text/quant/recipe rebuilt with `CCACHE_DISABLE=1`, build-mac 5.3 s, smoke-mac `radiance-on-mac-ok`); this gate-id/docs-only commit re-gated on the final tip.
