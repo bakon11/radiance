@@ -81,3 +81,52 @@ single-stream decode.**
 - `fork` = GitHub (main); askpass handles github.com. Commit early; push with
   `GIT_ASKPASS=$HOME/.config/codeberg/git-askpass.sh GIT_TERMINAL_PROMPT=0`, verify ls-remote ==
   rev-parse HEAD. `:8010` (AMD) untouched.
+
+## Result
+
+**Verdict: starvation fixed; the 10× / max < 10 s bar is provably unreachable at
+`max-num-seqs: 4` (mean-wait floor ≈ 19 s), and the daily config is 4, not 8.** Attribution
+from the engine's per-request sink timings on BB's exact L8 traffic
+(`tools/probe_l8_ttft.py`: 48 requests, 8 clients, v1 corpus order, `[bb:<nonce>] ` salt,
+per-prompt `max_tokens`, T=0.7/top_p .95/top_k 20; response `timings.ttft_ms`/`prompt_ms` are
+the same `Sink` stamps `--diagnose`'s `RequestTiming` copies): base queue p50 **2.21 s** / p90
+**95.95 s** / p99/max **123.65 s** vs prefill p50 **440 ms** / p99 **1965 ms** — the 50–126 s
+waits are **queue wait**, not prefill. Under the serving-default Throughput admission, waiters
+are ranked by prefill left; prompts are 33–163 tokens, so 10–90 tokens (0.05–0.15 s of
+prefill) decided order: a 93–163-token prompt was overtaken by every cheaper arrival until the
+`sched_max_wait_ms` default **120 s** aging mark (#0 chat-followup queue 121.9 s, #7
+edit-refactor 116.1 s, #9 edit-bigfile 123.7 s, prefill 0.47–0.57 s).
+
+- **Fix:** `core/rad_core.h` `sched_max_wait_ms` default `120000` → **`5000`**; rollback
+  `RADIANCE_SCHED_MAX_WAIT_MS=120000` (parsed in `core/config.cpp` beside `RADIANCE_HOME`;
+  `--sched-max-wait-ms` / yaml `sched-max-wait-ms` still win), name added to
+  `diag::env_allowlist`; help text, `docs/GUIDE.md`, `spec.md` §7.1 and a `tests/config_test.cpp`
+  env default/override/refusal case. General policy default; no kernel change (kbench untouched,
+  no rec159 fixture).
+- **Paired quiet `:8020` A/B** (same final build, one boot/arm, daily `:8000` down, `:8020`
+  killed by PID between arms; arm A `RADIANCE_SCHED_MAX_WAIT_MS=120000`, arm B default 5000):
+  L8 TTFT p99/max **126.2 → 49.3 s (2.56×)** (base build 124.2 s, BB 125.9 s), p90 99.7 → 31.2 s,
+  median 3.7 → 15.4 s (the fixed total queue time is redistributed), queue p99 125.7 → 48.9 s,
+  prefill p50 418.8 → 419.1 ms; L8 aggregate **57.7 → 58.3 tok/s (+0.9 %)**; L8 per-req decode
+  p50 19.4 → 19.9 (+2.3 %). A second default run measured max 41.3 s (arrival-phase variance);
+  the starvation cliff is gone.
+- **Controls (before = base build, after = fixed default; policy never engages at N ≤ 4):**
+  L1 TTFT p50 363.9 → 367.4 ms (+0.9 %), aggregate 45.6 → 45.5 (−0.2 %), decode p50 62.2 → 61.7
+  (−0.8 %); L2 TTFT p50 462.4 → 451.7 ms (−2.3 %), aggregate 51.1 → 51.1 (+0.1 %); L4 TTFT p50
+  687.0 → 679.5 ms (−1.1 %), aggregate 59.4 → 59.4 (0.0 %), decode p50 19.2 → 20.2 (+5.5 %,
+  seed-null sampling noise; L2 same-binary rerun 33.0 vs 34.8 tok/s); **N=1** decode p50
+  30.0 → 30.1 tok/s (+0.3 %), mean +0.9 %. Outputs coherent (48/48 `stop`/`length`, non-empty),
+  no errors/preemptions/crash, no retry.
+- **Why max < 10 s is impossible at `max-num-seqs: 4`:** 14 313 output tokens over 48 requests
+  = 906 slot-s → **18.9 s mean service**; 8 clients on 4 non-preemptive slots needs
+  `wait ≥ service·(8/4−1) = 18.9 s`, so max TTFT ≥ mean ≈ 19.4 s for any admission order. The
+  daily file's `max-num-seqs` is 4 at the base commit; an L8 probe at 8 slots measured per-req
+  decode p50 12.0 vs 20.2 tok/s (−40 %, outside ±2 %) and then died at step 525: `libref
+  ref_ngram_ids refused op 'ngram_ids' at M=32` (shape not served), so the daily stays at 4.
+- Report `docs/reports/159-ttft-tail-fairness.md`; artifacts `~/m159/` on the Mac and
+  `~/m159` locally; fork `night/159-ttft-tail-fairness`; **no merge**; `:8020` killed, `:8000`
+  daily left down (parent restarts), `:8010` untouched.
+- **Gate:** `radiance-mac` **PASS `53c5b95c4572f990`** on `2af7f5f3` (build-host 197 tests /
+  2 skipped after the ccache `__FILE__` trap objects — text/quant/recipe/trigger_test `.o` —
+  were rebuilt with `CCACHE_DISABLE=1`, build-mac, smoke-mac `radiance-on-mac-ok`); docs commit
+  after it edits only report/task/MEMORY and is re-gated on the final tip.

@@ -201,12 +201,11 @@ The brief's "max-num-seqs: 8" is not the daily's value: `deploy/mac/mac-daily.ya
 `max-num-seqs: 4` (checked at the base commit; the daily process's config copy also said 4),
 and the base probe at 4 slots reproduces BB's L8 numbers exactly. In a closed loop of 8
 clients on 4 non-preemptive slots, steady-state utilisation ≤ 1 gives
-`wait ≥ service · (8/4 − 1) = service`. Measured on the paired A arm: 14 313 output tokens
-across 48 requests at ~63 tok/s of 4-slot aggregate = **895.9 slot-s total,
-18.7 s mean service**; therefore **mean queue wait ≥ 18.7 s** and
-**max TTFT ≥ mean TTFT ≥ ~19.1 s for any admission
-policy**. Even an oracle scheduler cannot bring max below the mean. The bar's two halves
-(≥10× and max < 10 s) both require ≥8 slots.
+`wait ≥ service · (8/4 − 1) = service`. Measured: 14 313 output tokens across 48 requests at
+~63 tok/s of 4-slot aggregate = **906.0 slot-s (base arm) / 895.9 slot-s (paired A arm),
+18.9 / 18.7 s mean service**; therefore **mean queue wait ≥ ~18.7 s** and **max TTFT ≥ mean
+TTFT ≥ ~19 s for any admission policy**. Even an oracle scheduler cannot bring max below the
+mean. The bar's two halves (≥10× and max < 10 s) both require ≥8 slots.
 
 Raising the daily to `max-num-seqs: 8` is not free either, and would break two acceptance bars:
 an L8 probe with `max-num-seqs: 8` on the same build measured per-req decode p50 **12.0 tok/s**
@@ -222,7 +221,9 @@ kernel-shape gap as a note (no kernel change).
   tokens longer.
 - Fix: default aging bound 120 s → **5 s** + `RADIANCE_SCHED_MAX_WAIT_MS` rollback. General,
   one policy default, no kernel change.
-- L8 p99/max: **126.2 → 49.3 s (2.56×)**; the 10×/<10 s bar is provably unreachable at
-  `max-num-seqs: 4` (mean wait floor ≈ 19 s), the rest of the tail is inherent 4-slot backlog.
-  L1/L2/L4 TTFT, L4/L8 aggregate and per-req decode, and N=1 decode all within ±2% / noise;
-  outputs coherent; no crash.
+- L8 p99/max: **126.2 → 49.3 s (2.56×)** (base 124.2 s, BB 125.9 s); the 10×/<10 s bar is
+  provably unreachable at `max-num-seqs: 4` (mean wait floor ≈ 19 s), the rest of the tail is
+  inherent 4-slot backlog. L1/L2/L4 TTFT p50 +0.9 / −2.3 / −1.1 % and aggregate within 0.3 %,
+  N=1 decode +0.3 %; per-req decode p50 at L2 −3.3 % and L4 +5.5 % is `seed: null` sampling
+  noise (same-binary L2 rerun 33.0 vs 34.8 tok/s), L8 decode p50 +2.3 %; outputs coherent;
+  no crash.
