@@ -1,23 +1,24 @@
-# RC4 roadmap — Metal (Mac daily, DeepSeek-V4.1-Flash 1214)
+# RC4 roadmap — Metal (Mac daily, DeepSeek-V4.1-Flash 1214) — CUT 2026-12-28 02:38 CST
 
-Draft 2026-12-27 late, from rc3 state: 155 vision, 158 slots wide, 159 aging 5 s, 160 prefill
-levers (+8 %; leak fix in 160b), 161 wide mhc fold. Numbers = M5 Ultra TP1 fp8-KV daily.
+Released: **v2.13.0-rc4** — https://github.com/bakon11/radiance/releases/tag/v2.13.0-rc4
+(`6a7ce632`, both tarballs; daily `:8000` runs this build).
+Numbers: BetterBench `--quick` `20261228-020538-ds41-1214-macmetal-rc4-cand`, M5 Ultra TP1 fp8-KV.
 
-| # | Item | Target | Start state | First slice |
-|---|---|---|---|---|
-| 1 | Decode 70+ tok/s | ≥ 70 | 161 map: 941 GPU launches/step, kernels 15.8 ms + **35.5 ms launch gaps** (≈ 37.7 µs/launch) = 51.3 ms; MoE already at bandwidth bound. 161 fold: 56.7 probe (≈ 62 daily) | **162** — launch-gap map then chain/fuse the biggest decode chain (mhc+rope+attn, or fewer command buffers / arg buffers). Bar +5 % decode |
-| 2 | TTFT p99 tail at 8 streams | ≤ 10 s | 159: 126 → 49 s (queue wait); floor ~19 s at max-num-seqs 4; L8 median 3.7 → 15.4 s; 8 slots kills decode (−40 %) and steps crash (M=32 `ref_ngram_ids`) | **163** — fix M=32 step path, then chunked prefill (interleave a long prompt's prefill chunks with decode) so no request waits a full prefill. Bar: L8 p99 ≤ 10 s, L8 median ≤ 5 s, decode −0 % |
-| 3 | Prefill 3k tok/s | ≥ 3k at 8k–64k | 160: 2502 / 2724 @8k/16k (+8 %); top families int8-MMA bound: moe_gemm_ggml 37 %, gemm_nt_ggml 20 %, attn_sparse_sink 16 % (310 ms/chunk), mhc 6.5 % | **164** — attn_sparse_sink prefill tile (16 % share, least-touched family) + int8 MMA utilisation for the moe chunk shapes. Bar +6 % prompt |
-| 4 | Per-request decode at 8 streams | ≥ 21 tok/s | 19.9 after 158; 161's +5 % should put it at ~21 — re-measure first, no slice unless the BB says it is still short | BB check after rc3 |
-| 5 | Hygiene | — | profile-ops still breaks draft acceptance at M>1 (161 could not profile the real verify band); release automation for the next tag not built; adv_row rare crash (2 sightings, no repro); 152 optional | fold profile-ops fix into the first slice that needs a verify-band profile; write `scripts/release/cut-rc.sh` from the rc2/rc3 manual steps |
+| # | Item | Target | RC3 | RC4 | Status |
+|---|---|---|---|---|---|
+| 1 | Decode 70+ | ≥ 70 | 61.6 | **67.2 tok/s** (+9.1 %) | **improved, not to 70** — 163 + 163b concurrent Metal encoder (operand-range barriers, `RADIANCE_DEC_CONC=0` rollback, hazard test), 162 map + `RadMetalStats`. Wall: serial per-layer chain (~19 ms dispatch drain). 70 → rc5 item 1 |
+| 2 | TTFT p99 tail at 8 streams | ≤ 10 s | 50.3 s | **49.1 s** (p50 14.5 → 16.1 s) | **open** — 166: queue wait = 97–99 % of TTFT (prefill only 0.43 s p50); 4 slots at 89–90 % occupancy; chunked prefill already on; ≤ 25 s needs 8 slots (M=32 `ref_ngram_ids` crash, −40 % decode) or preemption → rc5 item 2 |
+| 3 | Prefill 3k @8k–64k | ≥ 3k | 2847 / 2798 / 2690 / 2752 | **3089 / 3009 / 2819 / 2839** | **met at 8k + 16k, short at 32k/64k** — 164 attn K=32 tile (+2.5 % bit-exact; `RADIANCE_ATTN_K32=0`); 163's encoder also lifted prefill. 165 bench (barrier gap) reverted — bench bug (165b) → rc5 item 3 |
+| 4 | Per-request decode at 8 streams | ≥ 21 | 21.2 | **21.4 tok/s** (agg 60.2) | **held** — no slice |
+| 5 | Hygiene | — | — | release script `scripts/release/cut-rc.sh` used for this cut (first run, clean); hazard host test; BB re-baseline rc4-cand; 165b bench fix, profile-ops fix, adv_row watch, 152 optional → rc5 | partial |
 
-## Known floor (state plainly in rc4, do not re-litigate)
+## Landed on `main` since rc3 (`4880e4a2`)
 
-- Launch gaps are the decode wall: getting to 70 needs ≥ ~9 ms of the 35.5 ms gap gone
-  (≈ 250 fewer launches, or shorter gaps), not another kernel.
-- Prefill 3k needs ≥ +10 % over 2724; int8-MMA-bound families cap any single-kernel lever near
-  +5 % — plan two slices or accept 2.9k.
+162 (decode launch map + counters, NO-CHANGE), 163 + 163b (concurrent encoder + review fixes
+`6a7ce632`), 164 (attn K=32 tile), 166 (TTFT map, NO-CHANGE), 165 revert, rc5 roadmap draft
+(`3c14533b`). Reviews: 162 merge, 163 reject→163b, 164 merge (partial), 165 reject→revert, 166 merge.
 
-## Landed since rc2 (`6e00386b`)
+## RC5
 
-155, 156 revert, 157 NO-CHANGE, 158, 159, 160 (+ 160b leak fix), 161.
+`docs/plans/rc5-roadmap.md` — 167 decode layer-chain, 168 8-slot M=32 fix, 169 preemption,
+170 165b bench, 171 4-sg shared-tensor attn tile, hygiene.
