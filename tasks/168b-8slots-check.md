@@ -1,6 +1,6 @@
 # 168b — close the 168 review reject: prove the M 17..63 tiled dispatch, the ±2 % control, the cap, honest wording
 
-**Status:** ready · **Size:** M · **Base:** `main` @ `f3c2ae1b` (rc4 + 167 + 168 + 169) · **Branch:** `night/168b-8slots-check`
+**Status:** merged · **Size:** M · **Base:** `main` @ `f3c2ae1b` (rc4 + 167 + 168 + 169) · **Branch:** `night/168b-8slots-check` (tip `a0cfb70b`, review merge, merged `6f9355bd`, gate `eba3c747144f6e8a`)
 
 ## What (all from the 168 review reject `h168_review.json`)
 
