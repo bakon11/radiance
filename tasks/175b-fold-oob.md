@@ -73,4 +73,4 @@ image `Red`. Crash plausibility: daily.log first boot env only `RADIANCE_API_KEY
 SIGSEGV (no `.ips`) after a 200-tok chat done and the next same-shape stream started — the 64 B
 OOB every launch + race are plausible contributors, not proven. Report `docs/reports/175b-fold-oob.md`;
 artifacts `~/m175b/`; `:8020` killed, daily `:8000` left down, `:8010` untouched; fork
-`night/175b-fold-oob` pushed, no merge. Gate: PASS `GATE_DIGEST` on `GATE_COMMIT`.
+`night/175b-fold-oob` pushed, no merge. Gate: PASS `0f284466b783c105` on `0afb381c`.

@@ -113,4 +113,4 @@ image `Red`.
 `burst_serve.log`, `ab.log`, `ab2.log`, `ab3.log`, `ab5.log`, `out_ab`, `out_ab2`, `out_ab3`,
 `out_ab5`, `smoke175b.log`, `smoke_out.json`. Build via `scripts/mac/mac-build.sh` from the
 worktree. `:8020` killed, daily `:8000` stopped and left **down**, `:8010` untouched.
-Gate: PASS `GATE_DIGEST` on `GATE_COMMIT`.
+Gate: PASS `0f284466b783c105` on `0afb381c`.
