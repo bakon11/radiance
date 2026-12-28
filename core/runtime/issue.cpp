@@ -1247,8 +1247,9 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     const bool peer = p.collective && dom == RAD_DOMAIN_DEVICE;
     if (peer) rad_dev_peer_launch(1);
     /* Live schedule (Metal concurrent encoder): the ranges this op reads and writes, so only
-     * its conflicts with ops in flight are barred (Ctx::haz_live). */
-    if (dom == RAD_DOMAIN_DEVICE) haz_live(p, ip, t, n_opd);
+     * its conflicts with ops in flight are barred (Ctx::haz_live). Backends without
+     * op_hazard pay nothing; only Metal turns it on. */
+    if (dom == RAD_DOMAIN_DEVICE && dev_op_hazard()) haz_live(p, ip, t, n_opd);
     int s;
     if (profiling_ && dom == RAD_DOMAIN_HOST) {
 

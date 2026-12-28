@@ -54,3 +54,25 @@ four things to fix in place (small, direct edits — no redesign):
 - `fork` = GitHub; askpass answers github.com; verify `ls-remote fork
   refs/heads/night/163b-haz-fix` == `rev-parse HEAD`. **Hard stop 60 min** — RC4 freezes 04:00
   and cuts 05:00 CST.
+
+**Result (all four fixed; bar held — paired +5.38 % median, +5.25/+5.38/+10.11 % per rep):**
+
+- **Fixes:** (1) `issue.cpp` gates `haz_live` on `dev_op_hazard()` (AQL/HIP/host pay no range
+  work); `metal_op_range_locked` honours `wr`. (2) `gemm_nt_ggml` stays concurrent: on a
+  partial-batch shape/type mismatch the `g_g8s` flush sets `replay`, and `gg_g8_flush`
+  re-announces pending slices' x/y host ranges via `rad_metal_op_range` right before the
+  flushing dispatch (clean 8-batches add nothing). (3) `kRadSo_121` `score` is `RAD_SO_IO`
+  (large-K fallback writes it in place). (4) hazard state machine extracted to
+  `core/device/hazard.h`; `tests/hazard_test.cpp` (standalone suite, 9 cases / 51 checks, passes
+  host) covers ranges → clash → barriers; 163 report "36 indirect" wording corrected to the
+  measurement-consistent 844 = 808 probe launches + indirect slot-GEMVs (rad_metal_encoder path)
+  − 44 encoder-first dispatches. No kernel/MSL/math change; rollback `RADIANCE_DEC_CONC=0`.
+- **A/B:** same binary, quiet `:8020`, doc probe 2347 tok greedy 120 × 3 fresh reps (cache 0),
+  one boot/arm: off tok/s 53.69/53.10/56.77 step 47.55/48.08/48.04 vs dep 59.12/55.96/59.75 step
+  45.11/45.62/45.64 → paired tok/s **+10.11/+5.38/+5.25 % (med +5.38 %), block +10.11 %**, step
+  ms −5.14/−5.12/−5.00 %, md5 identical every rep (34ec3de0/71783d85/0a7af65c); tok/step equal
+  on reps 2–3, rep 1 differed only in adaptive draft-depth segmentation (47 vs 45 steps, same
+  md5; median tok/step 2.553 both).
+- **Report** `docs/reports/163b-haz-fix.md`; artifacts `~/m163b/`; `:8020` killed, `:8000` left
+  down, `:8010` untouched. Gate `radiance-mac` **PASS __GATE__** on `__TIP__` (docs re-gated on
+  final tip). Fork `night/163b-haz-fix` pushed; no merge.

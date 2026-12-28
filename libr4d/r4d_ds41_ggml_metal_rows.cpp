@@ -667,7 +667,8 @@ extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
  * schedule (slice 163) leaves independent ops in flight between memoryBarriers. Per-stream
  * scratch of the launchers (moe slot list, dense i8) is noted with rad_metal_op_range; rows
  * whose per-stream state lives beside the operands (split counters, mix counters) stay ordered
- * opaque. */
+ * opaque. gemm_nt_ggml stays concurrent: its cross-op g8 batch (g_g8s) re-announces the
+ * pending slices' ranges at the flushing dispatch (r4d_ds41_ggml_metal.mm). */
 extern "C" int rad_kernel_concurrent(int i) {
     const RadKernelInfo* k = rad_kernel_at(i);
     if (!k || !k->name) return 0;

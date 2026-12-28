@@ -10,6 +10,7 @@
  * is the Metal event's. */
 #include "metal.h"
 #include "rad_metal.h"
+#include "hazard.h"
 
 #if defined(RAD_WITH_METAL) && RAD_WITH_METAL
 
@@ -299,16 +300,9 @@ struct MStream {
      * (shared storage): every op's operand and scratch bytes, plus plugin per-stream scratch
      * noted with rad_metal_op_range. Only conflicts against the ops still in flight are barred. */
     int           conc = 0;          /* RADIANCE_DEC_CONC: 0 serial, 1 dep-aware, 2 barrier/dispatch */
-    struct MHaz { uintptr_t lo, hi; bool wr; const char* nm; };
-    std::vector<MHaz> hz_infl;       /* ranges of ops in flight on the open encoder */
-    std::vector<MHaz> hz_cur;        /* the current op's ranges (merged over no-dispatch ops) */
-    const char* hz_cur_name = "?";   /* for RADIANCE_HAZ_DUMP */
-    bool hz_op_in = false;           /* op_hazard seen for the current op */
-    bool hz_cur_opaque = false;      /* current op cannot be bounded: barrier both sides */
-    bool hz_cur_disp = false;        /* current op has dispatched at least once */
-    bool hz_infl_opaque = false;     /* an opaque/unknown op is in flight */
-    bool hz_pend = false;            /* a memoryBarrier goes before the next dispatch */
-    bool hz_any = false;             /* something dispatched since the encoder opened */
+    haz::State    hz;                /* live op order: ranges (host addresses, shared storage),
+                                      * in flight and current, plus plugin scratch noted with
+                                      * rad_metal_op_range */
 };
 
 struct MEvent {
@@ -366,37 +360,7 @@ static bool open_enc_locked(MStream* s) {
 
 /* The hazard state belongs to one encoder: a blit, event or sync ends it, and the next encoder's
  * dispatches are ordered after it by the command buffer. Caller holds m. */
-static void hz_reset_locked(MStream* s) {
-    s->hz_infl.clear();
-    s->hz_cur.clear();
-    s->hz_op_in = s->hz_cur_opaque = s->hz_cur_disp = false;
-    s->hz_infl_opaque = s->hz_pend = s->hz_any = false;
-}
-
-static bool hz_overlap(const MStream::MHaz& a, const MStream::MHaz& b) {
-    return a.lo < b.hi && b.lo < a.hi;
-}
-
-/* A range of the op about to dispatch conflicts with anything in flight. Caller holds m.
- * Returns the op it clashed with (for RADIANCE_HAZ_DUMP), or null. */
-static const char* hz_conflict_locked(MStream* s, const MStream::MHaz& r) {
-    if (s->hz_pend) return nullptr;
-    if (s->hz_infl_opaque) {
-        s->hz_pend = true;
-        s->hz_infl.clear();
-        s->hz_infl_opaque = false;
-        return "<opaque>";
-    }
-    for (const MStream::MHaz& f : s->hz_infl) {
-        if (hz_overlap(r, f) && (r.wr || f.wr)) {
-            s->hz_pend = true;
-            s->hz_infl.clear();
-            s->hz_infl_opaque = false;
-            return f.nm;
-        }
-    }
-    return nullptr;
-}
+static void hz_reset_locked(MStream* s) { s->hz.reset(); }
 
 /* Caller holds s->m. A device op is about to launch with these operand ranges. */
 static void metal_op_hazard(RadStream stream, const RadOpRange* rd, int n_rd,
@@ -404,77 +368,31 @@ static void metal_op_hazard(RadStream stream, const RadOpRange* rd, int n_rd,
     auto* s = (MStream*)stream;
     if (!s->conc) return;
     std::lock_guard<std::mutex> lk(s->m);
-    bool opq = opaque;
-    std::vector<MStream::MHaz> prev;
-    if (s->hz_op_in && !s->hz_cur_disp) {   /* an earlier op dispatched nothing (batched) */
-        prev.swap(s->hz_cur);
-        opq = opq || s->hz_cur_opaque;
-    } else {
-        s->hz_cur.clear();
-    }
-    s->hz_cur_name = name ? name : "?";
-    for (int i = 0; i < n_rd; ++i)
-        if (rd[i].lo < rd[i].hi) s->hz_cur.push_back({rd[i].lo, rd[i].hi, false, s->hz_cur_name});
-    for (int i = 0; i < n_wr; ++i)
-        if (wr[i].lo < wr[i].hi) s->hz_cur.push_back({wr[i].lo, wr[i].hi, true, s->hz_cur_name});
-    if (!prev.empty()) s->hz_cur.insert(s->hz_cur.end(), prev.begin(), prev.end());
-    s->hz_cur_opaque = opq;
-    s->hz_op_in = true;
-    s->hz_cur_disp = false;
-    const char* clash = nullptr;
-    if (opq) {
-        s->hz_pend = true;
-        s->hz_infl.clear();
-        s->hz_infl_opaque = false;
-    } else {
-        for (const MStream::MHaz& r : s->hz_cur) {
-            const char* c = hz_conflict_locked(s, r);
-            if (!clash) clash = c;
-        }
-    }
+    s->hz.op_start(rd, n_rd, wr, n_wr, opaque, name);
     static const bool dump = [] {
         const char* e = std::getenv("RADIANCE_HAZ_DUMP");
         return e && *e && *e != '0';
     }();
     if (dump)
-        std::fprintf(stderr, "HZ op=%s opaque=%d pend=%d clash=%s ncur=%zu\n", s->hz_cur_name,
-                     (int)opq, (int)s->hz_pend, clash ? clash : "-", s->hz_cur.size());
+        std::fprintf(stderr, "HZ op=%s opaque=%d pend=%d clash=%s ncur=%zu\n", s->hz.cur_name,
+                     (int)s->hz.cur_opaque, (int)s->hz.pend, s->hz.clash ? s->hz.clash : "-",
+                     s->hz.cur.size());
 }
 
 /* Caller holds s->m. Extra range of the current op (plugin per-stream scratch). */
 static void metal_op_range_locked(MStream* s, const void* p, int64_t bytes, int wr) {
-    if (!s->conc || !p || bytes <= 0) return;
-    const MStream::MHaz r{(uintptr_t)p, (uintptr_t)p + (uintptr_t)bytes, true, s->hz_cur_name};
-    s->hz_cur.push_back(r);
-    hz_conflict_locked(s, r);
+    if (!s->conc) return;
+    s->hz.add_range(p, bytes, wr);
 }
 
 /* Caller holds s->m. Opens the encoder and emits the barrier this dispatch needs, if any. */
 static id<MTLComputeCommandEncoder> dispatch_begin_locked(MStream* s) {
     if (!open_enc_locked(s)) return nil;
     if (!s->conc) return s->enc;
-    const bool known = s->hz_op_in;
-    const bool intra = known && s->hz_cur_disp;   /* a later dispatch of the same op */
-    if (intra) s->hz_pend = true;
-    if (!known) s->hz_pend = s->hz_any;           /* a dispatch no op announced */
-    if (s->conc == 2 && s->hz_any) s->hz_pend = true;
-    if (s->hz_pend) {
-        if (s->hz_any) {
-            [s->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            g_st_barriers.fetch_add(1, std::memory_order_relaxed);
-        }
-        s->hz_infl.clear();
-        s->hz_infl_opaque = false;
-        s->hz_pend = false;
+    if (s->hz.dispatch(s->conc == 2)) {
+        [s->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        g_st_barriers.fetch_add(1, std::memory_order_relaxed);
     }
-    if (known) {
-        if (s->hz_cur_opaque) s->hz_infl_opaque = true;
-        else s->hz_infl.insert(s->hz_infl.end(), s->hz_cur.begin(), s->hz_cur.end());
-        s->hz_cur_disp = true;
-    } else {
-        s->hz_infl_opaque = true;
-    }
-    s->hz_any = true;
     return s->enc;
 }
 
@@ -567,8 +485,8 @@ int m_stream_create(RadStream* out, int high_priority) {
     {
         const char* e = std::getenv("RADIANCE_DEC_CONC");
         s->conc = !e ? 1 : (e[0] == '0' && e[1] == 0) ? 0 : (e[0] == '2' && e[1] == 0) ? 2 : 1;
-        s->hz_cur.reserve(48);
-        s->hz_infl.reserve(512);
+        s->hz.cur.reserve(48);
+        s->hz.infl.reserve(512);
     }
     @autoreleasepool {
         s->q = [d newCommandQueue];
