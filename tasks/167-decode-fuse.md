@@ -1,6 +1,6 @@
 # 167 — decode 70 tok/s: cut the serial per-layer chain (fuse small ops / fewer launches)
 
-**Status:** ready · **Size:** M/L · **Base:** `main` @ `bc18ec33` (v2.13.0-rc4) · **Branch:** `night/167-decode-fuse`
+**Status:** merged · **Size:** M/L · **Base:** `main` @ `bc18ec33` (v2.13.0-rc4) · **Branch:** `night/167-decode-fuse` (NO-CHANGE map, tip `d6daf0cf`, review merge 2026-12-28, merged `f85491f3`, gate `426b459eaf01686f` on main `4a58cfb7`)
 
 ## What
 
