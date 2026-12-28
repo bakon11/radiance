@@ -4140,10 +4140,12 @@ constexpr unsigned gg_wm_lds(int bm) {
  * when its blocks make fewer waves over the WGPs (a block's 8 waves fill a WGP's four SIMDs), a wave
  * of four counted a quarter more. With K under 1536 it stays at three: the K loop is too short for
  * the fourth tile to pay at any row count. Every output keeps its K order either way, so the choice
- * never changes the bits. */
+ * never changes the bits. Q6_K's dense form takes the same dense wave heuristic (its MoE stays
+ * three). */
 int gg_wm_mt(int ty, bool moe, long long M, long long L, long long N, long long K) {
     if (ty == GG_IQ1_S) return 4;
-    if (ty != GG_IQ2_XXS || K < 1536) return 3;
+    if (ty != GG_IQ2_XXS && (ty != GG_Q6_K || moe)) return 3;
+    if (K < 1536) return 3;
     if (moe) return M >= 48 * L ? 4 : 3;
     const long long cols = (N + kWmBN - 1) / kWmBN, wgp = gg_cu_count();
     const auto waves = [&](long long bm) { return ((M + bm - 1) / bm * cols + wgp - 1) / wgp; };
@@ -4163,7 +4165,8 @@ int gg_launch_wm(RadStream s, int ty, int mt, bool moe, bool f32out, const GgTil
                                     : gg_launch_wm_t<GG_IQ2_XXS>(moe, f32out, s, A, grid);
     case GG_IQ1_S: return gg_launch_wm_t<GG_IQ1_S>(moe, f32out, s, A, grid);
     case GG_Q8_0: return gg_launch_wm_t<GG_Q8_0>(moe, f32out, s, A, grid);
-    case GG_Q6_K: return gg_launch_wm_t<GG_Q6_K>(moe, f32out, s, A, grid);
+    case GG_Q6_K: return mt == 4 ? gg_launch_wm_t<GG_Q6_K, 4>(moe, f32out, s, A, grid)
+                                 : gg_launch_wm_t<GG_Q6_K>(moe, f32out, s, A, grid);
     case GG_Q5_K: return gg_launch_wm_t<GG_Q5_K>(moe, f32out, s, A, grid);
     case GG_IQ3_XXS: return gg_launch_wm_t<GG_IQ3_XXS>(moe, f32out, s, A, grid);
     default: return R4D_NO(RAD_E_DTYPE);
