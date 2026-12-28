@@ -63,5 +63,7 @@ execution_simdgroups<4>>` = 129.2 TOPS isolated, but its destination puts the 16
 M,N∈{16,32}, K∈{16,32} → needs a tile rewrite (softmax/PV layout), next slice.
 No kernel change (`libr4d/*` = 164 tip), no A/B (no engine change), no rec165 fixture, kbench
 untouched. Bench `tools/bench165.mm`; report `docs/reports/165-prefill-attn2.md`; `~/m165/`;
-`:8020` unused, `:8000` stopped + left down, `:8010` untouched; gate PASS on final tip (hash in
-MEMORY); fork `night/165-prefill-attn2` pushed (no -f); no merge.
+`:8020` unused, `:8000` stopped + left down, `:8010` untouched; gate **5991e38a65aaacf8 PASS** on
+`7e84f724` (ccache `__FILE__` trap text/trigger/quant/recipe `.o` rebuilt with `CCACHE_DISABLE=1`,
+build-mac 146.6 s, smoke-mac ok; docs-only follow-up re-gated on the final tip); fork
+`night/165-prefill-attn2` pushed (no `-f`); no merge.

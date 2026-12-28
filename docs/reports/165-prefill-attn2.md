@@ -74,5 +74,7 @@ second lever on top of 164.
 - Artifacts `~/m165/` (`base.metal`, `bench165.mm`, `bench165`, `bench165.out`, `cand1.metal`,
   `mma_probe*`, `probe4*`, `vars/` with every tested substitution + `attn_k32*.metal` copies).
 - Mac state: no engine served on `:8020`; daily `:8000` stopped and left **down**; `:8010` never
-  touched. Gate PASS on the final tip (hash in task Result); fork
-  `night/165-prefill-attn2` pushed (no `-f`); **no merge**.
+  touched. Gate **5991e38a65aaacf8 PASS** on `7e84f724` (ccache `__FILE__` trap objects
+  `text/trigger/quant/recipe_test.cpp.o` rebuilt with `CCACHE_DISABLE=1` after first FAIL
+  `13586f549c27b6ab`; build-mac 146.6 s, smoke-mac `radiance-on-mac-ok`); docs-only follow-up
+  re-gated on the final tip. Fork `night/165-prefill-attn2` pushed (no `-f`); **no merge**.
