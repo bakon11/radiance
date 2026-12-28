@@ -89,4 +89,6 @@ decode loss** (RC3's 21.2 tok/s must not regress > 5 %).
   from 159). No engine/kernel/config/yaml change; kbench untouched. Artifacts `~/m166/` on Mac
   and locally (`/home/don/m166/out`); `:8020` killed by PID, `:8000` daily left down (parent
   restarts), `:8010` untouched; **no merge**; fork `night/166-ttft-tail`.
-- **Gate:** see report (PASS on final tip).
+- **Gate:** `radiance-mac` **PASS `9b6486702b8aa730`** on `6dbd0802` (build-host after ccache
+  `__FILE__` trap rebuilt text/quant/recipe `.o` with `CCACHE_DISABLE=1`, build-mac, smoke-mac
+  ok); docs follow-up re-gated on the final tip.

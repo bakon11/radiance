@@ -165,4 +165,7 @@ one chunk, so chunk sharing is off). One fresh boot per arm, `:8020` killed by P
   `tools/probe_l8_ttft.py` already committed by 159), task Result and one MEMORY line. No engine,
   kernel, config or yaml change; kbench untouched (no kernel change). Artifacts `~/m166/` on Mac;
   `:8020` killed by PID, `:8000` daily left down (parent restarts), `:8010` untouched; no merge.
-- **Gate / push:** see task Result; fork `night/166-ttft-tail`, no merge.
+- **Gate / push:** `radiance-mac` **PASS `9b6486702b8aa730`** on `6dbd0802` (build-host after the
+  ccache `__FILE__` trap rebuilt `text_test`/`quant_test`/`recipe_test` `.o` with
+  `CCACHE_DISABLE=1`; build-mac 5.3 s, smoke-mac `radiance-on-mac-ok`); docs-only follow-up
+  re-gated on the final tip; fork `night/166-ttft-tail`, no merge.
