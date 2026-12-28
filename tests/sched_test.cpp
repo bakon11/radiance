@@ -5081,6 +5081,25 @@ TEST(a_mixed_step_puts_its_decode_rows_first) {
     CHECK_EQ((int)f.sch.find(b)->output.size(), 0);    /* still prefilling: no token yet */
 }
 
+/* 168/169: a RAD_KV_CONV group's conv_window_entries(d, n_spec) - (conv_width - 2) = 1 + n_spec
+ * rows, and the 8-slot ds41 verify layout (rows 6,5,5,4,4,4,3,3, M=34) fits it per sequence. */
+TEST(verify_rows_is_the_conv_window_fit) {
+    Fixture f;
+    f.start_spec(5);
+    CHECK_EQ(f.sch.verify_rows(), 6);
+    CHECK_EQ(f.sch.verify_rows() - 1, 5);
+    const int rows[8] = { 6, 5, 5, 4, 4, 4, 3, 3 };
+    int sum = 0;
+    for (int t : rows) {
+        CHECK(t <= f.sch.verify_rows());
+        sum += t;
+    }
+    CHECK_EQ(sum, 34);
+    Fixture g;
+    g.start_spec(3);
+    CHECK_EQ(g.sch.verify_rows(), 4);
+}
+
 /* A step carrying a prefill chunk still takes a draft: the blocks issue the recurrent path over
  * the decode half, because the chunked path has no num_accepted operand to roll a rejection back
  * with. These are the two shapes a refusal would fire on. */
