@@ -1,6 +1,6 @@
 # 172 — decode attention tile: `ds41_attn_sparse_sink_fold` (1.79 ms @ ~8 TFLOPS → target ~0.8–1.0 ms)
 
-**Status:** ready · **Size:** M/L · **Base:** `main` @ `de8d22ab` (rc4 + 167/168/168b/169/170/171) · **Branch:** `night/172-attn-tile`
+**Status:** merged · **Size:** M/L · **Base:** `main` @ `de8d22ab` (rc4 + 167/168/168b/169/170/171) · **Branch:** `night/172-attn-tile` (NO-CHANGE map, tip `4cbd6811`, review merge, merged `392cbda4`, gate `861e5b07cc333906`)
 
 ## What
 
