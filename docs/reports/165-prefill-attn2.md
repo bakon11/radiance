@@ -77,4 +77,5 @@ second lever on top of 164.
   touched. Gate **5991e38a65aaacf8 PASS** on `7e84f724` (ccache `__FILE__` trap objects
   `text/trigger/quant/recipe_test.cpp.o` rebuilt with `CCACHE_DISABLE=1` after first FAIL
   `13586f549c27b6ab`; build-mac 146.6 s, smoke-mac `radiance-on-mac-ok`); docs-only follow-up
-  re-gated on the final tip. Fork `night/165-prefill-attn2` pushed (no `-f`); **no merge**.
+  re-gated **af60db0924b0e3d1 PASS** on `e5b2e73b` (the final tip). Fork `night/165-prefill-attn2`
+  pushed (no `-f`); **no merge**.
