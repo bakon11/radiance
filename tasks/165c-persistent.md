@@ -35,9 +35,9 @@ rejected it:
 ## Harness
 
 - Mac `hlabs@192.168.1.165`, key `~/.ssh/id_ed25519_mac`. Bench binary runs directly on the Mac
-  GPU: `~/m165b/` (165b run), `~/m165c/` new. **GPU must be quiet** — coordinate: if `:8020`
-  engine or another bench is running on the Mac (check `ps aux | grep -E 'radiance|bench'`),
-  wait/report rather than time against it.
+  GPU: `~/m165b/` (165b run), `~/m165c/` new. **Daily `:8000` is UP idle — expected (165b ran the
+  same way), do not stop/start it; `:8020` must be free** (165b is done). No other bench should be
+  running (check `ps aux | grep -E 'radiance|bench'`; stray spinning benches: kill by PID).
 - Gate: `CCACHE_BASEDIR=$PWD CCACHE_NOHASHDIR=1 CMAKE_ARGS="-DCMAKE_C_COMPILER_LAUNCHER=ccache
   -DCMAKE_CXX_COMPILER_LAUNCHER=ccache" bun /home/don/llms/research/harbor/workflow/src/cli.ts
   gate radiance-mac --repo "$PWD"`; ccache `__FILE__` trap: delete the failing `.o` under
