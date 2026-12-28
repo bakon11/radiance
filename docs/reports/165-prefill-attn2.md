@@ -94,4 +94,6 @@ float accumulators/thread. It remains a tile rewrite for RC4+1, not an increment
   `bench165_M256.out`); old 165 artifacts remain in `~/m165/`.
 - **Mac:** bench run directly on the GPU; engine untouched, daily `:8000` left up, `:8020`/`:8010`
   untouched.
-- **Gate:** GATE_LINE.
+- **Gate:** **861fe2fd4a2cd45e PASS** on `8c3be077` (ccache `__FILE__` trap
+  `text/trigger/quant/recipe` `.o` rebuilt with `CCACHE_DISABLE=1`; build-mac 129.7 s, smoke-mac
+  `radiance-on-mac-ok`); docs-only digest commit follows (no code change).

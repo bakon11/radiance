@@ -64,4 +64,6 @@ fast 7.57/8.04 = 1.009×/1.011×, 0 diffs; precomp 8.07/7.68 = 0.947×/1.059×, 
 (and bench165's `vs 164` column) is a broken-input artifact — compare arm vs full only. No
 bit-exact arm reaches 1.2×; **no kernel change**, NO-CHANGE stands. Report
 `docs/reports/165-prefill-attn2.md`; artifacts `~/m165b/`; engine untouched (`:8000` left up,
-`:8020`/`:8010` never touched); gate GATE_LINE; fork `night/165b-bench-fix` pushed; no merge.
+`:8020`/`:8010` never touched); gate **861fe2fd4a2cd45e PASS** on `8c3be077` (ccache `__FILE__`
+trap `text/trigger/quant/recipe` `.o` rebuilt with `CCACHE_DISABLE=1`); fork
+`night/165b-bench-fix` pushed; no merge.
