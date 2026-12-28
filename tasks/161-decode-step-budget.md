@@ -1,6 +1,6 @@
 # 161 — single-stream decode step budget at M=4: measure it unperturbed, then cut the biggest item
 
-**Status:** ready · **Size:** M · **Base:** `mac/metal` @ `f5a03ba7` (after 160 merge) · **Branch:** `night/161-decode-step-budget`
+**Status:** merged · **Size:** M · **Base:** `mac/metal` @ `f5a03ba7` (after 160 merge) · **Branch:** `night/161-decode-step-budget` (tip `3eb1f9f1`, review `2026-12-28T04-38-04-628Z-night-161-decode-step-budget-1798428878148.json` merge, merged `d7886517` → `4880e4a2`, gate `946c4af9bc1cb1ff`)
 
 ## What
 
