@@ -91,4 +91,4 @@ decode loss** (RC3's 21.2 tok/s must not regress > 5 %).
   restarts), `:8010` untouched; **no merge**; fork `night/166-ttft-tail`.
 - **Gate:** `radiance-mac` **PASS `9b6486702b8aa730`** on `6dbd0802` (build-host after ccache
   `__FILE__` trap rebuilt text/quant/recipe `.o` with `CCACHE_DISABLE=1`, build-mac, smoke-mac
-  ok); docs follow-up re-gated on the final tip.
+  ok); docs follow-up re-gated **`580864b05aa57ebe` PASS** on `f7ae7227` (final tip).

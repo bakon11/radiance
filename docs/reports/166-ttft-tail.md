@@ -168,4 +168,5 @@ one chunk, so chunk sharing is off). One fresh boot per arm, `:8020` killed by P
 - **Gate / push:** `radiance-mac` **PASS `9b6486702b8aa730`** on `6dbd0802` (build-host after the
   ccache `__FILE__` trap rebuilt `text_test`/`quant_test`/`recipe_test` `.o` with
   `CCACHE_DISABLE=1`; build-mac 5.3 s, smoke-mac `radiance-on-mac-ok`); docs-only follow-up
-  re-gated on the final tip; fork `night/166-ttft-tail`, no merge.
+  re-gated **`580864b05aa57ebe` PASS** on `f7ae7227` (the final tip); fork `night/166-ttft-tail`
+  pushed (no `-f`), no merge.
