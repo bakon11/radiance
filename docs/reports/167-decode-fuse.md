@@ -129,5 +129,6 @@ host, forces 2 syncs/pass) — engine pipeline change.
 - Gate: **2def1f0ab6bbc63e PASS** on `cf26d067` (build-host 198 tests / 2 skipped after the ccache
   `__FILE__` trap rebuilt text/quant/recipe/trigger `.o` with `CCACHE_DISABLE=1`, build-mac 5.2 s,
   smoke-mac ok; docs-only follow-up `dc06f4dc` re-gated **c33450495aa8320b PASS**; final code tip `979552cf` gated
-  **259c4d00761bd260 PASS**. Review repair `17e95a91` (MEMORY.md restore, docs only): the merged tree
-  `f85491f3` gated **f6d2ea8b1b7435d1 PASS** (build-host / build-mac / smoke-mac; identical code).
+  **259c4d00761bd260 PASS**. Review repair `17e95a91` + `85489565` (MEMORY.md restore + wording, docs only): merged
+  `f85491f3` gated **f6d2ea8b1b7435d1 PASS**, and merged main `4a58cfb7` (with 168) gated
+  **426b459eaf01686f PASS** — identical 167 code in both.
