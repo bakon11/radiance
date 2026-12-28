@@ -125,4 +125,6 @@ host, forces 2 syncs/pass) — engine pipeline change.
   `RADIANCE_MOE_SLOTS` remain the existing/default knobs).
 - Artifacts `~/m167/` (`out/map.log`, `haz.log`, `out_msab`, `out_scan2`, `out_w`, `out_p2`,
   `out_base`, `smoke167.log`); `:8020` killed, daily `:8000` left down, `:8010` untouched.
-- Gate: PASS `<hash>` on `<sha>` (docs-only follow-up re-gated on the final tip).
+- Gate: **2def1f0ab6bbc63e PASS** on `cf26d067` (build-host 198 tests / 2 skipped after the ccache
+  `__FILE__` trap rebuilt text/quant/recipe/trigger `.o` with `CCACHE_DISABLE=1`, build-mac 5.2 s,
+  smoke-mac ok; docs-only follow-up re-gated on the final tip).

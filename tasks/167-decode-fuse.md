@@ -82,5 +82,7 @@ kbench + floors equal base.
   2.667/2.727/2.667, md5 `92257d74`/`53010bc8`/`93ae9b85`; smoke 4 doc prompts + image "Red"
   coherent; no kernel/MSL/config change → kbench untouched; rollback none needed; `:8020` killed,
   `:8000` down, `:8010` untouched; report `docs/reports/167-decode-fuse.md`; artifacts `~/m167/`;
-  gate PASS `<hash>` on `<sha>` (docs-only follow-up re-gated on final tip); fork
+  gate PASS `2def1f0ab6bbc63e` on `cf26d067` (ccache `__FILE__` trap text/quant/recipe/trigger
+  `.o` rebuilt with `CCACHE_DISABLE=1`; build-mac, smoke-mac ok; docs-only follow-up re-gated on
+  final tip); fork
   `night/167-decode-fuse`; no merge.
