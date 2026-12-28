@@ -756,7 +756,7 @@ const std::vector<ConfigOpt>& config_opts() {
                 "(default 5000) falls back on the next step", &Config::preempt_wait_ms, 0, INT64_MAX),
         opt_int("--sched-max-wait-ms", "N",
                 "throughput: a request waiting this long goes ahead of\n"
-                "every request of its priority (default 120000)",
+                "every request of its priority (default 5000)",
                 &Config::sched_max_wait_ms, 1, INT64_MAX),
         opt_int("--max-num-seqs", "N", "the largest number of sequences one step may carry",
                 &Config::max_seqs, 1, INT64_MAX),
@@ -1927,6 +1927,17 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
         if (e && *e) {
             c->kernel_hierarchy = rad_split_kernel_list(e);
             c->given["--kernels"] = "environment (RADIANCE_KERNELS)";
+        }
+    }
+    /* Rollback for the shorter wait bound without editing a config: explicit --sched-max-wait-ms
+     * (or the yaml key) still wins, as for the two above. */
+    if (!c->given.count("--sched-max-wait-ms")) {
+        const char* w = getenv("RADIANCE_SCHED_MAX_WAIT_MS");
+        if (w && *w) {
+            int64_t v = 0;
+            if (!parse_int("RADIANCE_SCHED_MAX_WAIT_MS", w, 1, INT64_MAX, &v)) return RAD_E_INVAL;
+            c->sched_max_wait_ms = v;
+            c->given["--sched-max-wait-ms"] = "environment (RADIANCE_SCHED_MAX_WAIT_MS)";
         }
     }
     if (c->model.empty()) {

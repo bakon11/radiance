@@ -2158,6 +2158,36 @@ TEST(the_environment_supplies_what_the_line_left_unsaid) {
     if (old_kern) setenv("RADIANCE_KERNELS", save_kern.c_str(), 1); else unsetenv("RADIANCE_KERNELS");
 }
 
+/* The wait bound's rollback: the environment sets it when the line leaves it unsaid, the line
+ * wins, and a value that is not a whole number above zero is refused by name. */
+TEST(sched_max_wait_comes_from_the_environment_when_the_line_leaves_it_unsaid) {
+    const char* old = getenv("RADIANCE_SCHED_MAX_WAIT_MS");
+    const std::string save = old ? old : "";
+
+    setenv("RADIANCE_SCHED_MAX_WAIT_MS", "7000", 1);
+    Config c;
+    REQUIRE_EQ(parse({}, &c), RAD_OK);
+    CHECK_EQ(c.sched_max_wait_ms, 7000);
+    CHECK_EQ(c.given.at("--sched-max-wait-ms"), std::string("environment (RADIANCE_SCHED_MAX_WAIT_MS)"));
+
+    Config f;
+    REQUIRE_EQ(parse({ "--sched-max-wait-ms", "9000" }, &f), RAD_OK);
+    CHECK_EQ(f.sched_max_wait_ms, 9000);
+    CHECK_EQ(f.given.at("--sched-max-wait-ms"), std::string("command line"));
+
+    setenv("RADIANCE_SCHED_MAX_WAIT_MS", "", 1);
+    Config e;
+    REQUIRE_EQ(parse({}, &e), RAD_OK);
+    CHECK_EQ(e.sched_max_wait_ms, 5000);
+    CHECK(!e.given.count("--sched-max-wait-ms"));
+
+    setenv("RADIANCE_SCHED_MAX_WAIT_MS", "8x", 1);
+    Config bad;
+    CHECK_EQ(parse({}, &bad), RAD_E_INVAL);
+
+    if (old) setenv("RADIANCE_SCHED_MAX_WAIT_MS", save.c_str(), 1); else unsetenv("RADIANCE_SCHED_MAX_WAIT_MS");
+}
+
 TEST(the_download_dir_is_taken_and_left_empty_until_given) {
     /* Empty means the XDG cache, which hf_model.cpp resolves only when --model is a repo id, so a
      * server started on a local file never reads HOME for it. */

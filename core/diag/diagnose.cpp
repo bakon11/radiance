@@ -1041,7 +1041,7 @@ std::vector<std::string> env_allowlist(char* const* env) {
         "RADIANCE_HOST_DEVICES",  "RADIANCE_HOST_VRAM_MIB", "RADIANCE_KERNELS",
         "RADIANCE_LOG",           "RADIANCE_LOG_STEPS",    "RADIANCE_PINNED_NUMA_NODE",
         "RADIANCE_PINNED_NUMA_POLICY",
-        "RADIANCE_PROFILE_EVERY", "RADIANCE_TUNE",         "ROCR_VISIBLE_DEVICES",
+        "RADIANCE_PROFILE_EVERY", "RADIANCE_SCHED_MAX_WAIT_MS", "RADIANCE_TUNE", "ROCR_VISIBLE_DEVICES",
     };
     std::vector<std::string> out;
     for (char* const* e = env; e && *e; ++e) {

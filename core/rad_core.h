@@ -1152,10 +1152,12 @@ struct Config {
      * the request with the least prefill to do first (its prompt less what the prefix cache
      * holds, a host-tier restore counted at a fraction of a prefill), so cached sessions keep
      * decoding before cold ones evict them. Latency is arrival order (kept for Scheduler unit
-     * tests). --sched-max-wait-ms bounds every request's wait; the wait restarts on preemption. */
+     * tests). --sched-max-wait-ms bounds every request's wait; the wait restarts on preemption.
+     * 5 s: through a few short prompts' prefill difference (a fraction of a second) a waiting
+     * request must not be overtaken indefinitely -- a long 120 s bound gave 125 s TTFT at L8. */
     enum class SchedPolicy : uint8_t { Latency, Throughput };
     SchedPolicy sched_policy = SchedPolicy::Throughput;
-    int64_t     sched_max_wait_ms = 120000;
+    int64_t     sched_max_wait_ms = 5000;
     int64_t max_seqs = 256;
     int64_t max_ctx = 0;               /* 0 = the model's training context */
     /* --rope-scaling: "yarn:FACTOR[:ORIG]" writes YaRN over the checkpoint's own rotary keys (the
