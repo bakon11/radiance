@@ -12,6 +12,7 @@
 #include "r4d_ds41_moe_metal_src.inc"
 
 #include <climits>
+#include <cstdlib>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -31,11 +32,11 @@ struct DsMxMoeA {
 struct DsQActA { int64_t M, K, xld, qld, sld; int32_t grp, ue8m0, nkb; };
 struct DsTopkA { int64_t ld; int32_t M, N, R, off, has_pairs; };
 
-enum { P_SCAT, P_GCLR, P_GSCAT, P_GATH, P_MX, P_QACT, P_TOPK,
+enum { P_SCAT, P_GCLR, P_GSCAT, P_GATH, P_MX, P_MX_TG, P_QACT, P_TOPK,
        P_SCAT_CNT, P_SCAT_PRE, P_SCAT_PLACE, P_COUNT };
 static const char* const kPipeNames[P_COUNT] = {
     "ds_moe_scatter", "ds_gather_inv_clear", "ds_gather_inv_scatter", "ds_moe_gather",
-    "ds_moe_gemm_mxfp4", "ds_quant_act_fp8", "ds_rowtopk_f32",
+    "ds_moe_gemm_mxfp4", "ds_moe_gemm_mxfp4_v", "ds_quant_act_fp8", "ds_rowtopk_f32",
     "ds_moe_scatter_count", "ds_moe_scatter_prefix", "ds_moe_scatter_place",
 };
 
@@ -415,8 +416,16 @@ extern "C" int r4d_rad_moe_mxfp4(const RadArgs* a, RadStream s) {
         !mslice_t(y, &bufs[8], &offs[8], "moe_mxfp4 y")) return RAD_E_STRIDE;
     const int64_t total = T * N;
     if (total < 1 || total > UINT32_MAX) return RAD_E_SHAPE;
-    return mrun(P_MX, "moe_gemm_mxfp4a8", s, bufs, offs, 9, &args, sizeof args,
-                (uint32_t)total, 1, 64);
+    /* Two-column threadgroup form (two adjacent output columns a thread share the activation
+     * lookup; the 16 E2M1 levels ride a 64-byte threadgroup table; bit-identical). Gated to
+     * N % 128 == 0; RADIANCE_DRAFTER_MOEQ=0 restores the scalar form. */
+    static const bool moeq_off = [] {
+        const char* v = std::getenv("RADIANCE_DRAFTER_MOEQ");
+        return v && v[0] == '0' && !v[1];
+    }();
+    const bool v_form = !moeq_off && (N & 127) == 0;
+    return mrun(v_form ? P_MX_TG : P_MX, "moe_gemm_mxfp4a8", s, bufs, offs, 9, &args, sizeof args,
+                (uint32_t)(v_form ? total / 2 : total), 1, 64);
 }
 
 /* The layout hook: canonical mxfp4 planes stay readable in place, exactly as r4d_layout.cpp's

@@ -396,6 +396,155 @@ struct DsMxMoeA {
     y[r * a->yr + n0] = ds_bf16(acc);
 }
 
+/* ---------------- moe_gemm_mxfp4a8, level-table form: two adjacent output columns a thread
+ * share the activation lookup, the 16 E2M1 levels sit in a 64-byte threadgroup table filled once
+ * a group. Bit-identical to the scalar form: same values and same k-ascending f32 order per
+ * column. Launcher gates it to N % 128 == 0 (an even threadgroup count a row, N/2 % 64 == 0). */
+[[kernel]] void ds_moe_gemm_mxfp4_v(device const uchar* aq [[buffer(0)]], device const float* as [[buffer(1)]],
+                                    device const uchar* w0 [[buffer(2)]], device const uchar* s0 [[buffer(3)]],
+                                    device const uchar* w1 [[buffer(4)]], device const uchar* s1 [[buffer(5)]],
+                                    device const int* sorted [[buffer(6)]], device const int* off [[buffer(7)]],
+                                    device ushort* y [[buffer(8)]], constant DsMxMoeA* a [[buffer(9)]],
+                                    uint gid [[thread_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float e2[16];
+    if (tid < 16u) e2[tid] = ds_e2m1(tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const long T = a->T, N = a->N, NH = N >> 1;
+    const long r = (long)gid / NH, nc = (long)gid % NH;
+    const long n0 = nc * 2, n1 = n0 + 1;
+    if (r >= T) return;
+    const long flat = sorted[r];
+    long e = -1;
+    if (flat >= 0) {
+        for (int q = 0; q < a->ne; ++q) {
+            if (r < (long)off[q + 1]) { e = q; break; }
+        }
+        if (e >= 0 && (long)off[a->ne] <= r) e = -1;
+    }
+    if (e < 0) { y[r * a->yr + n0] = 0; y[r * a->yr + n1] = 0; return; }
+    const int cls = (int)(e & 1);
+    const long ar = a->sorted_a ? r : flat / a->top;
+    if (ar < 0 || ar >= a->arows) { y[r * a->yr + n0] = 0; y[r * a->yr + n1] = 0; return; }
+    const long pw = N / a->parts;
+    const long nclass = cls ? a->nn1 : a->nn0;
+    const long cw = nclass / a->parts;
+    const long kc = cls ? a->kk1 : a->kk0;
+    const device uchar* wp = cls ? w1 : w0;
+    const device uchar* sp = cls ? s1 : s0;
+    const long w0i = n0 % pw, p0i = n0 / pw;
+    const long w1i = n1 % pw, p1i = n1 / pw;
+    const bool v0 = w0i < cw, v1 = w1i < cw;
+    const long wn0 = p0i * cw + w0i, wn1 = p1i * cw + w1i;
+    if (!v0 && !v1) { y[r * a->yr + n0] = 0; y[r * a->yr + n1] = 0; return; }
+    const device uchar* wr0 = a->wstep[cls] == 0
+        ? (const device uchar*)(ulong)((device const ulong*)wp)[e / 2] + wn0 * a->wrow[cls]
+        : wp + (e / 2) * a->wstep[cls] + wn0 * a->wrow[cls];
+    const device uchar* sr0 = a->sstep[cls] == 0
+        ? (const device uchar*)(ulong)((device const ulong*)sp)[e / 2] + wn0 * a->srow[cls]
+        : sp + (e / 2) * a->sstep[cls] + wn0 * a->srow[cls];
+    const device uchar* wr1 = a->wstep[cls] == 0
+        ? (const device uchar*)(ulong)((device const ulong*)wp)[e / 2] + wn1 * a->wrow[cls]
+        : wp + (e / 2) * a->wstep[cls] + wn1 * a->wrow[cls];
+    const device uchar* sr1 = a->sstep[cls] == 0
+        ? (const device uchar*)(ulong)((device const ulong*)sp)[e / 2] + wn1 * a->srow[cls]
+        : sp + (e / 2) * a->sstep[cls] + wn1 * a->srow[cls];
+    const device uchar* arp = aq + ar * a->ar;
+    const device float* asp = as + ar * a->asr;
+    const long ng32 = kc >> 5, ag32 = a->ag >> 5;
+    const bool al4 = v0 && v1 && (((ulong)wr0 & 3u) == 0) && (((ulong)wr1 & 3u) == 0);
+    const bool al4a = (((ulong)arp & 3u) == 0);
+    float acc0 = 0.0f, acc1 = 0.0f;
+    if (al4) {
+        for (long gi = 0; gi < ng32; ++gi) {
+            const long k0 = gi * 32;
+            const float ws0 = ds_e8m0(sr0[gi]);
+            const float ws1 = ds_e8m0(sr1[gi]);
+            const float sa = asp[gi / ag32];
+            const device u32* wa = (const device u32*)(wr0 + (k0 >> 1));
+            const device u32* wb = (const device u32*)(wr1 + (k0 >> 1));
+            float sub0 = 0.0f, sub1 = 0.0f;
+            if (al4a) {
+                const device u32* a32 = (const device u32*)(arp + k0);
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    u32 w0v = wa[c], w1v = wb[c];
+                    const u32 ab0 = a32[c * 2], ab1 = a32[c * 2 + 1];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float av = as_type<float>(DS_E4M3_BITS[(ab0 >> (j * 8)) & 0xffu]);
+                        sub0 += av * e2[w0v & 0xfu];
+                        sub1 += av * e2[w1v & 0xfu];
+                        w0v >>= 4; w1v >>= 4;
+                    }
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float av = as_type<float>(DS_E4M3_BITS[(ab1 >> (j * 8)) & 0xffu]);
+                        sub0 += av * e2[w0v & 0xfu];
+                        sub1 += av * e2[w1v & 0xfu];
+                        w0v >>= 4; w1v >>= 4;
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    u32 w0v = wa[c], w1v = wb[c];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const float av = as_type<float>(DS_E4M3_BITS[arp[k0 + (c << 3) + j]]);
+                        sub0 += av * e2[w0v & 0xfu];
+                        sub1 += av * e2[w1v & 0xfu];
+                        w0v >>= 4; w1v >>= 4;
+                    }
+                }
+            }
+            acc0 += (sub0 * sa) * ws0;
+            acc1 += (sub1 * sa) * ws1;
+        }
+        y[r * a->yr + n0] = ds_bf16(acc0);
+        y[r * a->yr + n1] = ds_bf16(acc1);
+        return;
+    }
+    /* one column (or unaligned weight rows): the scalar form per valid column */
+    for (int cc = 0; cc < 2; ++cc) {
+        const bool val = cc == 0 ? v0 : v1;
+        const long nn = cc == 0 ? n0 : n1;
+        if (!val) { y[r * a->yr + nn] = 0; continue; }
+        const device uchar* wr = cc == 0 ? wr0 : wr1;
+        const device uchar* sr = cc == 0 ? sr0 : sr1;
+        const bool w4 = (((ulong)wr & 3u) == 0);
+        float acc = 0.0f;
+        for (long gi = 0; gi < ng32; ++gi) {
+            const long k0 = gi * 32;
+            const float ws = ds_e8m0(sr[gi]);
+            const float sa = asp[gi / ag32];
+            float sub = 0.0f;
+            if (w4) {
+                const device u32* w32 = (const device u32*)(wr + (k0 >> 1));
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    u32 w = w32[c];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const float av = as_type<float>(DS_E4M3_BITS[arp[k0 + (c << 3) + j]]);
+                        sub += av * e2[w & 0xfu];
+                        w >>= 4;
+                    }
+                }
+            } else {
+                for (int j = 0; j < 32; ++j) {
+                    const u32 byte = wr[(k0 >> 1) + (j >> 1)];
+                    const u32 nib = ((j & 1) ? (byte >> 4) : byte) & 0xfu;
+                    const float av = as_type<float>(DS_E4M3_BITS[arp[k0 + j]]);
+                    sub += av * e2[nib];
+                }
+            }
+            acc += (sub * sa) * ws;
+        }
+        y[r * a->yr + nn] = ds_bf16(acc);
+    }
+}
+
 /* ---------------- quant_act_fp8 (group 128 or 32, ue8m0 optional) */
 struct DsQActA { long M, K, xld, qld, sld; int grp, ue8m0, nkb; };
 [[kernel]] void ds_quant_act_fp8(device const ushort* x [[buffer(0)]], device uchar* q [[buffer(1)]],
