@@ -83,6 +83,6 @@ kbench + floors equal base.
   coherent; no kernel/MSL/config change → kbench untouched; rollback none needed; `:8020` killed,
   `:8000` down, `:8010` untouched; report `docs/reports/167-decode-fuse.md`; artifacts `~/m167/`;
   gate PASS `2def1f0ab6bbc63e` on `cf26d067` (ccache `__FILE__` trap text/quant/recipe/trigger
-  `.o` rebuilt with `CCACHE_DISABLE=1`; build-mac, smoke-mac ok; docs-only follow-up re-gated on
-  final tip); fork
+  `.o` rebuilt with `CCACHE_DISABLE=1`; build-mac, smoke-mac ok; docs-only follow-up `dc06f4dc`
+  re-gated **c33450495aa8320b PASS**, final tip); fork
   `night/167-decode-fuse`; no merge.
