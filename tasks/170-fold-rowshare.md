@@ -47,3 +47,35 @@ fold output for a probe matrix; report exact md5/Δ).
 - Harbor hook: never put `git push ... main` or `-f` on a command line (even in a chain); push
   the branch by name. `fork` = GitHub; verify `ls-remote fork refs/heads/night/170-fold-rowshare`
   == `rev-parse HEAD`.
+
+## Result
+
+Done — **NO-CHANGE with the measured map** (bar missed; no code landed, branch tip = base + docs).
+
+- The task's 4× `fn` re-read premise is falsified on the M5 Ultra: `fn`-loads-only q microbench ==
+  empty kernel (12.2–13.3 µs vs 8.1–13.2 µs), i.e. the 1.97 MB f32 `fn` fits L2 and its 4× re-read
+  costs ≈ 0. `bench170` rows sweep is flat (M=1 34.1 µs vs M=4 36.1 µs bench/call).
+- Fold kernel (`ds_pcn_mix_qfw`, 56 TGs × 512 thr: 4 pcn TGs + 52 q TGs × 2 q) decomposes in bench
+  (M=4 n=5120 hc=4 iters=20, ~12 µs dispatch floor incl.) into: old 0.0373 ms/call; pcn TGs alone
+  0.0174–0.0181 ms (~5 µs real); q phase ~5–7 µs over floor (fn free, out atomic word loads
+  ~2–7 µs); fin iters loop ~1 µs.
+- Row-share candidates (fn shared across R=4 rows): KS=1 bit-exact 0.0540 (+45 % — 4-row fin was
+  serial on one thread; per-row fin threads recovers KS=4 0.0425→0.0402), R=4 KS=2 0.0436,
+  R=4 KS=4 0.0402 (+8 %), R=4 KS=4 explicit scalars 0.0395, QPT3 0.0376 (+1 %), QPT4 0.0397
+  (+6 %), QPT3 KS2 76 TG 0.0346 (−7 %), QPT4 KS2 60 TG 0.0353 (−5 %), out-word pairing 0.0378
+  (+1 %), split-pcn 2/4/8 slices per row **0.0330 / 0.0326 / 0.0352 (−12 / −13 / −6 %)**. All
+  bit-exact candidates are neutral/slower; KS>1/pairing drift `pre/post/comb` a few ulp
+  (out/x/y identical); split-pcn probe diff 0 but changes ss association.
+- Best kernel gain −13 % (needs ≥35 %: 0.0373→≤0.0242 ms, ~8 µs; only ~5 µs pcn + ~5–7 µs q work
+  are addressable, the ~12 µs 56-TG dispatch ramp and L2-resident fn dominate). Not landed:
+  bar missed and the only sizeable candidate is not a guaranteed bit-exact change.
+- Engine control (today's base build `6f9355bd`, quiet `:8020`, doc 2346 tok greedy 120 × 3 fresh,
+  cache 0): step **45.0 / 45.7 / 45.5 ms**, tok/s **59.20 / 59.71 / 58.57**, tok/step
+  2.67 / 2.73 / 2.67, draft 139/74, 136/75, 137/74, md5 `92257d74` / `53010bc8` / `93ae9b85` —
+  identical to 167 base. No paired arm A/B (no code change); bench A/B table in report.
+- Quality: kbench `rec161_mhc_fold.rkb` 6/6 worst rel_l2 1.051e-07 (base kernel `grid=56`);
+  smoke caps chat/tools/reasoning/grammar/image/logprobs, 4 docs coherent + image "Red".
+- No MSL/math change → no rec170 fixture, floors untouched. Artifacts `~/m170/`. Report
+  `docs/reports/170-fold-rowshare.md`. `:8020` killed, daily `:8000` left down, `:8010` untouched.
+- Gate: **c1026e2701c1b7ee** `radiance-mac` PASS on the final tree (docs-only follow-up re-gated on
+  the final tip); fork `night/170-fold-rowshare` pushed, no merge.
