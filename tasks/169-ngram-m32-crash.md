@@ -1,6 +1,6 @@
 # 169 — root-cause the intermittent `ngram_ids` step refusal at 8 slots (M=34 / M=18, step ~524)
 
-**Status:** ready · **Size:** M · **Base:** `main` @ `1088847b` (v2.13.0-rc4 + 167 + 168) · **Branch:** `night/169-ngram-m32-crash`
+**Status:** merged · **Size:** M · **Base:** `main` @ `1088847b` (v2.13.0-rc4 + 167 + 168) · **Branch:** `night/169-ngram-m32-crash` (NO-CHANGE analysis; tip `7e67b6d0`, review merge, merged `f3c2ae1b`, gate `276bad5348f91669`)
 
 ## What
 
