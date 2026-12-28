@@ -162,6 +162,7 @@ static id<MTLComputePipelineState> g_pipe_nax_lf8_old = nil;
 static id<MTLComputePipelineState> g_pipe_nax_bf = nil;
 static id<MTLComputePipelineState> g_pipe_nax_lf8_w = nil;
 static id<MTLComputePipelineState> g_pipe_nax_lf8_ws = nil;
+static id<MTLComputePipelineState> g_pipe_nax_lf8_ws16 = nil;
 static id<MTLComputePipelineState> g_pipe_nax_lf8_wb = nil;
 static id<MTLComputePipelineState> g_pipe_widen_lf8 = nil;
 static id<MTLComputePipelineState> g_pipe_dec_sgmm = nil;
@@ -239,6 +240,12 @@ static void metal_init() {
                 if (fws) {
                     g_pipe_nax_lf8_ws = [dev newComputePipelineStateWithFunction:fws error:&e3];
                     if (!g_pipe_nax_lf8_ws) mlog_err(e3);
+                }
+                e3 = nil;
+                id<MTLFunction> fws16 = [g_lib newFunctionWithName:@"ds_attn_sparse_sink_nax_lf8_ws16"];
+                if (fws16) {
+                    g_pipe_nax_lf8_ws16 = [dev newComputePipelineStateWithFunction:fws16 error:&e3];
+                    if (!g_pipe_nax_lf8_ws16) mlog_err(e3);
                 }
                 e3 = nil;
                 id<MTLFunction> fwb = [g_lib newFunctionWithName:@"ds_attn_sparse_sink_nax_lf8_wb"];
@@ -722,6 +729,16 @@ static bool attn_ws_on() {
     return on;
 }
 
+/* Slice 164: K=32 prefill sparse-sink tile (ds_attn_sparse_sink_nax_lf8_ws); RADIANCE_ATTN_K32=0
+ * runs slice 147's K=16 kernel (the A/B arm and rollback). Read once, like RADIANCE_ATTN_WS. */
+static bool attn_k32_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_ATTN_K32");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    return on;
+}
+
 /* One widened cache per stream, capacity a power of two of the call's block-table pitch (ncbt x
  * 1 KiB). A grown buffer is retired until the stream is destroyed (no sync point to wait on while
  * a step's batch is open); the sum of the retired sizes is under 2x the final capacity. */
@@ -1018,8 +1035,14 @@ int attn_sparse_m(const RadArgs* a, RadStream s) {
                  * the slice-136 base kernel (old partial layout + p1+p2 PV, exact base numerics). */
                 id<MTLComputePipelineState> pw = g_pipe_nax_lf8_w;
                 const char* pwn = "ds_attn_sparse_sink_nax_lf8_w";
-                if (attn_ws_on() && g_pipe_nax_lf8_ws) { pw = g_pipe_nax_lf8_ws; pwn = "ds_attn_sparse_sink_nax_lf8_ws"; }
-                else if (!attn_ws_on() && g_pipe_nax_lf8_wb) { pw = g_pipe_nax_lf8_wb; pwn = "ds_attn_sparse_sink_nax_lf8_wb"; }
+                if (attn_ws_on() && g_pipe_nax_lf8_ws) {
+                    pw = g_pipe_nax_lf8_ws; pwn = "ds_attn_sparse_sink_nax_lf8_ws";
+                    if (!attn_k32_on() && g_pipe_nax_lf8_ws16) {
+                        pw = g_pipe_nax_lf8_ws16; pwn = "ds_attn_sparse_sink_nax_lf8_ws16";
+                    }
+                } else if (!attn_ws_on() && g_pipe_nax_lf8_wb) {
+                    pw = g_pipe_nax_lf8_wb; pwn = "ds_attn_sparse_sink_nax_lf8_wb";
+                }
                 if (r4d_trace_on())
                     std::fprintf(stderr, "[libr4d metal] attn_sparse_sink: %s grid=%u x %u tg=128 (widen %ld)\n",
                                  pwn, (unsigned)(H / 16), (unsigned)q->shape[0], nkw);
