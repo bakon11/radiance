@@ -29,6 +29,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 /* The dynamic shared memory of this unit: index_score's HS > 1 head partials, [H][EPB] floats. */
 extern __shared__ __align__(16) unsigned char r3d_ds41_sparse_dyn[];
@@ -407,9 +408,10 @@ struct DsScoreArgs {
     const int* bt;
     const int* pos;
     const int* cu;
+    const int* keep;
     float* sc;
-    long qr, wr, wc, btr, btc, nblk, ps, cs, sr, scs, row0;
-    int nbt, S, M, Mv, C, H, ratio, cbs, slot;     /* slot: cache elements (KF8: bytes) a slot */
+    long qr, wr, wc, btr, btc, nblk, ps, cs, sr, scs, row0, kr, kcs;
+    int nbt, S, M, Mv, C, H, ratio, cbs, slot, block;  /* slot: cache elements (KF8: bytes) a slot */
     float wscale;
 };
 
@@ -418,6 +420,19 @@ template <bool KF8>
 __device__ __forceinline__ const uint16_t* ds_iptr(const DsScoreArgs& a, long blk, long j) {
     const long off = (blk * a.cbs + (j * a.ratio) % a.cbs) * (long)a.slot;
     return KF8 ? (const uint16_t*)((const unsigned char*)a.kc + off) : a.kc + off;
+}
+
+/* Whether block b of score row m is kept (true with no mask): a bit a block of `block` positions. */
+__device__ __forceinline__ bool ds_block_kept(const DsScoreArgs& a, long m, long b) {
+    if (!a.keep) return true;
+    const uint32_t wd = (uint32_t)a.keep[m * a.kr + (b >> 5) * a.kcs];
+    return ((wd >> (b & 31)) & 1u) != 0;
+}
+
+/* Whether entry j of score row m is kept (true with no mask or beyond the width). */
+__device__ __forceinline__ bool ds_score_kept(const DsScoreArgs& a, long m, long j) {
+    if (!a.keep || j >= a.C) return true;
+    return ds_block_kept(a, m, j / a.block);
 }
 
 /* One thread an entry; HS waves of a block share 32 entries, each wave a slice of the heads (its
@@ -442,7 +457,7 @@ __global__ __launch_bounds__(256) void ds41_index_score_kernel(DsScoreArgs a) {
         }
         const int s = ds_seq_of_row(a.cu, a.cs, a.S, a.row0 + m);
         const uint16_t* kp = nullptr;
-        if (j < a.C && j < reach) {
+        if (ds_score_kept(a, m, j) && j < a.C && j < reach) {
             const long col = (j * a.ratio) / a.cbs;
             if (col < a.nbt) {
                 const long blk = a.bt[(long)s * a.btr + col * a.btc];
@@ -873,13 +888,25 @@ int index_score_emit(RadStream stream, const DsScoreArgs& s, dim3 grid, uint32_t
     return RAD_OK;
 }
 
+/* Slice 99: candidate-block gather on the candidate-consuming indexer layers (block 8, H 32, kf8,
+ * live width >= 32768). RADIANCE_INDEX_KEEP=0 disables it (A/B arm and rollback). */
+bool index_keep_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_INDEX_KEEP");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    return on;
+}
+
 int index_score_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 7 || !a->t) return RAD_E_INVAL;
     const RadTensor &q = a->t[0], &w = a->t[1], &kc = a->t[2], &bt = a->t[3];
     const RadTensor &pos = a->t[4], &cu = a->t[5], &sc = a->t[6];
+    const RadTensor* keep = (a->n_t > 7 && a->t[7].data) ? &a->t[7] : nullptr;
     const long long H = r3d_geti_or(a, "heads", 0), Dm = r3d_geti_or(a, "dim", 0);
     const long long ratio = r3d_geti_or(a, "ratio", 0);
     const long long part = r3d_geti_or(a, "row_part", -1);
+    const long long block = r3d_geti_or(a, "block", 0);
     const float wscale = (float)r3d_getf(a, "wscale", 0.0);
     /* key_format e4m3_ue8m0_32: E4M3 entries (rad_kv_fp8.h), kslots bytes */
     const int kf = rad_kvf_parse(r3d_gets(a, "key_format"));
@@ -915,6 +942,14 @@ int index_score_body(const RadArgs* a, RadStream stream) {
                                                                        : (long)sc.shape[0])
                         : 0;
     const long r0 = Mv > 0 ? row0 : 0;              /* no pointer past the operands */
+    if (block > 0) {
+        const long long words = keep_words(sc.shape[1], block);
+        if (!keep || keep->dtype != RAD_I32 || keep->rank != 2 || keep->shape[0] < Mv ||
+            keep->shape[1] != words || keep->stride[1] != 1 || keep->stride[0] < words)
+            return R3D_NO(RAD_E_SHAPE);
+    }
+    const bool gather = block == 8 && keep && kf8 && H == 32 && Dm == 128 &&
+                        sc.shape[1] >= 32768 && index_keep_on();
     DsScoreArgs s{};
     s.q = (const uint16_t*)q.data + r0 * (long)q.stride[0];
     s.w = (const uint16_t*)w.data + r0 * (long)w.stride[0];
@@ -944,6 +979,10 @@ int index_score_body(const RadArgs* a, RadStream stream) {
     s.cbs = (int)kc.shape[2];
     s.slot = (int)(kslots / ratio);
     s.wscale = wscale;
+    s.keep = gather ? (const int*)keep->data : nullptr;
+    s.kr = gather ? (long)keep->stride[0] : 0;
+    s.kcs = gather ? (long)keep->stride[1] : 1;
+    s.block = gather ? (int)block : 1;
     /* Head split: more workgroups while the grid is short of the card. The head sum is closed in
      * head order either way, so every split gives the same bits. (r4d's WMMA prefill form is not
      * ported -- the scalar kernel serves every height; see the header comment.) */

@@ -39,6 +39,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 extern __shared__ __align__(16) unsigned char r4d_ds41_sparse_dyn[];
 
@@ -229,7 +230,10 @@ __device__ __forceinline__ void ds_wm_ld_f8(uint4 (&r)[8], uint32_t& s, const ui
 /* ================================================================== index_score */
 /* q, w and pos start at the run's first row (row_part); row0 is that row's index in cu_seqlens.
  * M is the score's rows (the pass height, which picks the form), Mv how many of them the step
- * holds: a row from Mv on is past the step and scores -inf without a read. */
+ * holds: a row from Mv on is past the step and scores -inf without a read.
+ * keep (optional): index_candidates' mask for the run's rows, an i32 [Mv, words] with a bit a
+ * block of `block` compressed positions (bit b % 32 of word b / 32 of the row). A clear bit is a
+ * -inf score whose key is neither read nor dotted; kept positions keep the original rounding. */
 struct DsScoreArgs {
     const uint16_t* q;
     const uint16_t* w;
@@ -237,9 +241,10 @@ struct DsScoreArgs {
     const int* bt;
     const int* pos;
     const int* cu;
+    const int* keep;
     float* sc;
-    long qr, wr, wc, btr, btc, nblk, ps, cs, sr, scs, row0;
-    int nbt, S, M, Mv, C, H, ratio, cbs, slot;     /* slot: cache elements (KF8: bytes) a slot */
+    long qr, wr, wc, btr, btc, nblk, ps, cs, sr, scs, row0, kr, kcs;
+    int nbt, S, M, Mv, C, H, ratio, cbs, slot, block;  /* slot: cache elements (KF8: bytes) a slot */
     float wscale;
 };
 
@@ -248,6 +253,19 @@ template <bool KF8>
 __device__ __forceinline__ const uint16_t* ds_iptr(const DsScoreArgs& a, long blk, long j) {
     const long off = (blk * a.cbs + (j * a.ratio) % a.cbs) * (long)a.slot;
     return KF8 ? (const uint16_t*)((const unsigned char*)a.kc + off) : a.kc + off;
+}
+
+/* Whether block b of score row m is kept (true with no mask): a bit a block of `block` positions. */
+__device__ __forceinline__ bool ds_block_kept(const DsScoreArgs& a, long m, long b) {
+    if (!a.keep) return true;
+    const uint32_t wd = (uint32_t)a.keep[m * a.kr + (b >> 5) * a.kcs];
+    return ((wd >> (b & 31)) & 1u) != 0;
+}
+
+/* Whether entry j of score row m is kept (true with no mask or beyond the width). */
+__device__ __forceinline__ bool ds_score_kept(const DsScoreArgs& a, long m, long j) {
+    if (!a.keep || j >= a.C) return true;
+    return ds_block_kept(a, m, j / a.block);
 }
 
 /* Single-sequence FP8 verification with one compressed entry per block. Keep
@@ -263,7 +281,7 @@ __global__ __launch_bounds__(256) void ds41_index_score_decode(DsScoreArgs a) {
     const long j = (long)blockIdx.x * EPB + e, m = blockIdx.y;
     const long reach = ((long)a.pos[m * a.ps] + 1) / a.ratio;
     const long blk = j < a.C && j < reach && j < a.nbt ? a.bt[j] : -1;
-    const bool valid = blk >= 0 && blk < a.nblk;
+    const bool valid = blk >= 0 && blk < a.nblk && ds_score_kept(a, m, j);
     float* part = (float*)r4d_ds41_sparse_dyn;
     if (valid) {
         const auto* b = (const unsigned char*)ds_iptr<true>(a, blk, j);
@@ -333,7 +351,7 @@ __global__ __launch_bounds__(256) void ds41_index_score_kernel(DsScoreArgs a) {
         }
         const int s = ds_seq_of_row(a.cu, a.cs, a.S, a.row0 + m);
         const uint16_t* kp = nullptr;
-        if (j < a.C && j < reach) {
+        if (ds_score_kept(a, m, j) && j < a.C && j < reach) {
             const long col = (j * a.ratio) / a.cbs;
             if (col < a.nbt) {
                 const long blk = a.bt[(long)s * a.btr + col * a.btc];
@@ -1779,9 +1797,17 @@ __global__ __launch_bounds__(256) void ds41_index_score_wm_kernel(DsScoreArgs a)
             for (long j = j0 + lane; j < jend; j += 32) srow[j * a.scs] = -kDsInf;
             break;
         }
+        if (a.keep) {
+            /* An all-unkept 16-entry tile is written -inf without loading a key or running WMMA. */
+            const long jt = j0 + 15 < jend ? j0 + 15 : jend - 1;
+            if (!ds_block_kept(a, m, j0 / a.block) && !ds_block_kept(a, m, jt / a.block)) {
+                for (long jj = j0 + lane; jj <= jt; jj += 32) srow[jj * a.scs] = -kDsInf;
+                continue;
+            }
+        }
         const long j = j0 + (lane & 15);
         const uint16_t* kp = nullptr;
-        if (j < jend && j < reach) {
+        if (ds_score_kept(a, m, j) && j < jend && j < reach) {
             const long col = (j * a.ratio) / a.cbs;
             if (col < a.nbt) {
                 const long blk = a.bt[(long)s * a.btr + col * a.btc];
@@ -1884,13 +1910,26 @@ int index_score_emit(RadStream stream, const DsScoreArgs& s, int HS, bool kf8, d
     }
 }
 
+/* Slice 99: candidate-block gather on the candidate-consuming indexer layers (block 8, H 32, kf8,
+ * live width >= 32768). RADIANCE_INDEX_KEEP=0 disables it (A/B arm and rollback): the full scan
+ * runs with no mask. */
+bool index_keep_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_INDEX_KEEP");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    return on;
+}
+
 int index_score_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 7 || !a->t) return RAD_E_INVAL;
     const RadTensor &q = a->t[0], &w = a->t[1], &kc = a->t[2], &bt = a->t[3];
     const RadTensor &pos = a->t[4], &cu = a->t[5], &sc = a->t[6];
+    const RadTensor* keep = (a->n_t > 7 && a->t[7].data) ? &a->t[7] : nullptr;
     const long long H = r4d_geti_or(a, "heads", 0), Dm = r4d_geti_or(a, "dim", 0);
     const long long ratio = r4d_geti_or(a, "ratio", 0);
     const long long part = r4d_geti_or(a, "row_part", -1);
+    const long long block = r4d_geti_or(a, "block", 0);
     const float wscale = (float)r4d_getf(a, "wscale", 0.0);
     /* key_format e4m3_ue8m0_32: E4M3 entries (rad_kv_fp8.h), kslots bytes */
     const int kf = rad_kvf_parse(r4d_gets(a, "key_format"));
@@ -1926,6 +1965,14 @@ int index_score_body(const RadArgs* a, RadStream stream) {
                                                                        : (long)sc.shape[0])
                         : 0;
     const long r0 = Mv > 0 ? row0 : 0;               /* no pointer past the operands */
+    if (block > 0) {
+        const long long words = keep_words(sc.shape[1], block);
+        if (!keep || keep->dtype != RAD_I32 || keep->rank != 2 || keep->shape[0] < Mv ||
+            keep->shape[1] != words || keep->stride[1] != 1 || keep->stride[0] < words)
+            return R4D_NO(RAD_E_SHAPE);
+    }
+    const bool gather = block == 8 && keep && kf8 && H == 32 && Dm == 128 &&
+                        sc.shape[1] >= 32768 && index_keep_on();
     DsScoreArgs s{};
     s.q = (const uint16_t*)q.data + r0 * (long)q.stride[0];
     s.w = (const uint16_t*)w.data + r0 * (long)w.stride[0];
@@ -1955,6 +2002,10 @@ int index_score_body(const RadArgs* a, RadStream stream) {
     s.cbs = (int)kc.shape[2];
     s.slot = (int)(kslots / ratio);
     s.wscale = wscale;
+    s.keep = gather ? (const int*)keep->data : nullptr;
+    s.kr = gather ? (long)keep->stride[0] : 0;
+    s.kcs = gather ? (long)keep->stride[1] : 1;
+    s.block = gather ? (int)block : 1;
     if (kf8 && s.S == 1 && s.M == s.Mv && !s.row0 && s.M <= 8 && H == 32 &&
         s.C >= 2048 && s.C <= 262145 && s.cbs == ratio && ratio <= 2 &&
         s.btc == 1 && s.wc == 1 && s.scs == 1 && s.qr % 8 == 0 && aligned(s.q, 16)) {
