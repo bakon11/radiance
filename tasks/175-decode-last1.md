@@ -47,3 +47,28 @@ RC4's 67.2 daily). 70 needs ~0.45 ms. Two small levers already prototyped:
 - Harbor hook: never put `git push ... main` or `-f` on a command line (even in a chain); push
   the branch by name. `fork` = GitHub; verify `ls-remote fork refs/heads/night/175-decode-last1`
   == `rev-parse HEAD`.
+
+## Result (MET — fold landed; 16-head dropped)
+
+- **Landed:** fold split-pcn `ds_pcn_mix_qfs4` (4 slices a row, fused ss; rollback
+  `RADIANCE_FOLD_SPLITPCN=0` → base `ds_pcn_mix_qfw`). Fold family same-build profile pair:
+  **2.17 → 1.81 ms/step (−17 %, −0.37 ms)**, 77 calls/step.
+- **Paired :8020 A/B** (doc 2346 tok greedy 120 × 5 fresh reps, `~/m175/out_ab3`): base
+  43.8/44.5/44.3/44.6/44.6 ms, 60.85/61.26/60.13/61.19/62.61 tok/s → fold
+  43.7/44.1/44.0/44.0/44.1 ms, 62.40/61.82/61.99/64.93/63.31 tok/s. **Step −0.4 ms median**
+  (paired −0.1/−0.4/−0.3/−0.6/−0.5; bar −0.35 met), **decode +1.98 % block median** (paired
+  +2.55 %; bar +0.8 % met). tok/step equal on 3/5 reps (2.73/2.73, 2.67→2.73, 2.79/2.79); reps
+  1/4 gain a draft step from the drift. **Drift:** deterministic bf16 near-tie flips (ss/rstd
+  association only; out/x bit-identical) — md5 identical on reps 2/5, same-topic paraphrase from
+  char 131/155/354 on reps 1/3/4, all coherent; `=0` arm reproduces `92257d74/53010bc8/93ae9b85`.
+- **16-head decode TG dropped:** s16 0 % (1.85 vs 1.85–1.86 ms attn family; 256-thr TG 1.75×
+  time × 4 vs 7 waves), s10/s8 profile −21 % but unprofiled +0.25 ms slower → below 3 % bar,
+  code removed.
+- Kbench: new `data/kbench_rows/rec175_mhc_fold_split.rkb` (+md, 4 ratchets) 6/6 pass, worst
+  rel_l2 2.470e-03 (base arm 1.337e-07); all fixtures + `data/kernels.rkb` pass counts equal base
+  (fold rows: rec138_fuse 5.965e-05→3.611e-03, rec138_pcn_hc3 8.075e-08→2.749e-03, rec161
+  1.051e-07→4.691e-03).
+- Smoke: caps chat/tools/reasoning/grammar/image/logprobs true; 4 docs coherent + image `Red`.
+- Report `docs/reports/175-decode-last1.md`; artifacts `~/m175/`; `:8020` killed, `:8000` down,
+  `:8010` untouched; fork `night/175-decode-last1`; no merge. Gate: PASS `GATE_DIGEST` on
+  `GATE_COMMIT`.
