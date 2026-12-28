@@ -44,3 +44,22 @@ MMA-utilisation item on the moe chunk shapes if attn is already at the bound.
   (`tokenizer_perf_test` is load-flaky on the shared host — re-run before treating it as FAIL.)
 - `fork` = GitHub; askpass answers github.com; verify `ls-remote fork
   refs/heads/night/164-prefill-3k` == `rev-parse HEAD`. **Hard stop 110 min — RC4 cuts at 05:00 CST.**
+
+## Result (bar missed — honest, +2.5 % prompt)
+
+One lever landed: **K=32 tile (`mma_16x32_32`, 16x32x32) for `ds_attn_sparse_sink_nax_lf8_ws`**,
+rollback `RADIANCE_ATTN_K32=0` (`_ws16` kernel). Row bench `tools/bench164.mm` at the real chunk
+shape (M=6144 H=64 nk=640, 515.4 GFLOP/call): ratio1 11.18 → 8.90 ms (1.256x), ratio2 11.44 →
+9.51 ms (1.203x), `bitdiff 0/201326592`; micro shape sweep: 16x32x16 92.0 TOPS vs 16x32x32 124.1
+peak; ablation: MMA ~6.8 ms (76 TFLOPS effective — 1.6x off peak from cooperative-tensor staging
++ serialised load/softmax/partial), loads ~1.9 ms, softmax/partial ~2.1 ms. Paired quiet `:8020`
+same-build A/B (`K32=0` vs default, fresh prompts): p8k 3283.4 → 3202.6 ms (**+2.52 %**, 2490 →
+2553 tok/s), p16k 5888.9 → 5748.7 ms (**+2.44 %**, 2727 → 2794), decode +0.85 % within ±2 %,
+p1k faster/no regression; all four content md5s identical. **≥+5 % at 8k AND 16k missed** (and
+3000 stretch): this build's profile puts `attn_sparse_sink` at 380.1 ms per 8k request (ratio2
+6.4 ms/call, ratio1 3.46 — already −20 %/−18 % vs 160), ~13 % of prompt wall time, so the bar
+needs ~2x attention (remaining headroom is the staged 4-sg / shared-tensor tile). kbench floors
+all equal base (rec91c_attn_m3 56/56 1.404e-4, rec93b_prefill 16/16 1.886e-2 running `_ws`,
+rec91c_attn_m5/m6/m7 94/94 each, rec91c_attn 144/144 4.236e-4; bit-exact, no new .rkb).
+Report `docs/reports/164-prefill-3k.md`; gate PASS `56089b5ede8fe0d2` on `a3e6c348` (docs commit re-gated PASS on the final tip); artifacts `~/m164/`; `:8020` dead, `:8000` down, `:8010` untouched; fork
+`night/164-prefill-3k`; no merge.
