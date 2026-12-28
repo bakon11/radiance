@@ -1,6 +1,6 @@
 # 164 — prefill 2.85k → 3k tok/s: attack attn_sparse_sink (16 % of chunk time) or the int8-MMA moe shapes
 
-**Status:** ready · **Size:** M · **Base:** `main` @ `b005c13d` (rc3 + 162 + 163) · **Branch:** `night/164-prefill-3k`
+**Status:** merged · **Size:** M · **Base:** `main` @ `b005c13d` (rc3 + 162 + 163) · **Branch:** `night/164-prefill-3k` (partial: +2.5 % < +5 % bar, bit-exact; tip `303b1a67`, review `2026-12-28T07-12-11-310Z-night-164-prefill-3k-1798439656916.json` merge, merged `2ca8f262`, gates `56089b5ede8fe0d2` / `6763baeeeba15bb4` / merge `229f06d25990fb1a`)
 
 ## What
 
