@@ -335,6 +335,9 @@ struct Layer {
     /* This Engram layer's row ids [T, heads]: one buffer a layer, since step() writes every
      * layer's ids before the first block runs (see there). */
     rad_buf ids = 0;
+    /* This Engram layer's gathered rows [T, heads * ple_dim], host domain: one buffer a layer,
+     * since the step gathers every Engram layer at the first one (see there). */
+    rad_buf emb = 0;
     rad_op mix_a = 0, col_a = 0, norm_a = 0;
     rad_op q_a = 0, q_an = 0, q_b = 0, q_rope = 0, qb_f = 0, qb_rope = 0;
     bool reuse_qa = false, reuse_kv = false, reuse_qb = false, reuse_context = false;
@@ -499,7 +502,7 @@ struct Model {
             ik = 0, ikn = 0;
     rad_buf sel_part = 0;
     rad_buf iq = 0, iw = 0, score = 0, keep = 0, sel = 0, cs_a = 0, cs_b = 0;
-    rad_buf ctok = 0, emb = 0, embd = 0, ekv = 0, ekv_part = 0;
+    rad_buf ctok = 0, embd = 0, ekv = 0, ekv_part = 0;
     rad_buf final_hidden = 0, logit_input = 0, logits = 0;
     ActQ act{};
     MoeQ::Wire mw{};
@@ -1414,6 +1417,15 @@ static void index_runs(Model& m) {
 /* Whether the Engram projection is row-sharded over several ranks (Model::e_cols); a test clears it
  * for the replicated projection. */
 static bool engram_split = true;
+/* RADIANCE_PLE_OVERLAP=0: issue each Engram layer's host gather at its own layer instead of all
+ * at the first one, to A/B the hoist. */
+static bool ple_overlap_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_PLE_OVERLAP");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
 
 /* IQR routed experts (a computed trellis or int8 codes, libr4d's IQR grouped GEMM) read the routed
  * arm's activations as rotated int8 at one scale a 128 of K (MoeQ::a8): the gated product's pair
@@ -1515,13 +1527,9 @@ static int buffers(RadBuilder* b, Model& m) {
     }
     if (!c.ple.empty()) {
         m.ctok = decl_b(b, nm.f("engram_tokens"), RAD_I32, { T });
-        /* The gathered rows are host domain, as rad_block_ple.h's: a host gather (the table on the
-         * disk or RAM tier) whose operands are all host-arena buffers joins on the last device op
-         * that touched the host arena, where a device-domain operand drains the stream
-         * (core/runtime/issue.cpp). A cast copies them onto the card for the GEMM, which reads
-         * each row band once per column block. */
-        m.emb = decl_b(b, nm.f("engram_rows"), RAD_BF16, { T, c.ple_heads * c.ple_dim },
-                       RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
+        /* The gathered rows are host domain, as rad_block_ple.h's (one buffer a layer, declared
+         * with its layer). A cast copies them onto the card for the GEMM, which reads each row
+         * band once per column block. */
         m.embd = bf("engram_rows_dev", { T, c.ple_heads * c.ple_dim });
         /* Each column is the same dot product on the same kernel (the GGML forms sum a column over K
          * alone, whatever the row count), and the gather moves bytes, so every value is the
@@ -1926,6 +1934,8 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
          * block, far ahead of this layer's gather. */
         L.ids = decl_b(b, nm.f("blk.%d.engram_ids", l), RAD_I32, { T, H }, RAD_BUF_PERSIST,
                        RAD_DOMAIN_HOST);
+        L.emb = decl_b(b, nm.f("blk.%d.engram_rows", l), RAD_BF16, { T, c.ple_heads * c.ple_dim },
+                       RAD_BUF_PERSIST, RAD_DOMAIN_HOST);
         L.e_ids = op(b, "ngram_ids",
                      { RAD_RANGE("M", 1, T), RAD_INT("heads", H), RAD_INT("ngram", c.ngram),
                        RAD_INT("eos", c.pad) },
@@ -1935,25 +1945,34 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                          { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", c.ple_dim),
                            RAD_INT("n_vocab", c.ple_rows), RAD_INT("group", m.ple_group),
                            RAD_STR("dtype", "bf16") },
-                         { m.ple_codes, m.ple_scale, m.ple_tab }, { L.ids }, { m.emb });
+                         { m.ple_codes, m.ple_scale, m.ple_tab }, { L.ids }, { L.emb });
         else if (m.ple_group > 0)
             L.e_emb = op(b, "embed_lookup_planes",
                          { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", c.ple_dim),
                            RAD_INT("n_vocab", c.ple_rows), RAD_INT("group", m.ple_group),
                            RAD_STR("dtype", "bf16") },
-                         { m.ple_codes, m.ple_scale }, { L.ids }, { m.emb });
+                         { m.ple_codes, m.ple_scale }, { L.ids }, { L.emb });
         else
             L.e_emb = op(b, "embed_lookup",
                          { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", c.ple_dim),
                            RAD_INT("n_vocab", c.ple_rows), RAD_STR("dtype", "bf16") },
-                         { m.ple_table }, { L.ids }, { m.emb });
-        L.e_copy = op(b, "cast",
-                      { RAD_RANGE("M", 1, T), RAD_INT("n", H * c.ple_dim), RAD_STR("from", "bf16"),
-                        RAD_STR("to", "bf16") },
-                      {}, { m.emb }, { m.embd });
-        L.e_gemm = linear(b, m, T, L.e_kv, (c.hc + 1) * D, H * c.ple_dim, m.embd, m.ekv);
+                         { m.ple_table }, { L.ids }, { L.emb });
+        if (!ple_overlap_on()) {
+            L.e_copy = op(b, "cast",
+                          { RAD_RANGE("M", 1, T), RAD_INT("n", H * c.ple_dim),
+                            RAD_STR("from", "bf16"), RAD_STR("to", "bf16") },
+                          {}, { L.emb }, { m.embd });
+            L.e_gemm = linear(b, m, T, L.e_kv, (c.hc + 1) * D, H * c.ple_dim, m.embd, m.ekv);
+            if (m.e_cols)
+                L.e_gemm1 = linear(b, m, 1, L.e_kv_rows, m.e_n, H * c.ple_dim, m.embd, m.ekv_part);
+        } else {
+            /* The host arena is mapped (device-visible), so the GEMM reads the gathered rows in
+             * place: no host->device cast, and no device op reads a separate row buffer. */
+            L.e_gemm = linear(b, m, T, L.e_kv, (c.hc + 1) * D, H * c.ple_dim, L.emb, m.ekv);
+            if (m.e_cols)
+                L.e_gemm1 = linear(b, m, 1, L.e_kv_rows, m.e_n, H * c.ple_dim, L.emb, m.ekv_part);
+        }
         if (m.e_cols) {
-            L.e_gemm1 = linear(b, m, 1, L.e_kv_rows, m.e_n, H * c.ple_dim, m.embd, m.ekv_part);
             L.e_gath = op(b, "all_gather",
                           { RAD_INT("world_size", m.g.world), RAD_RANGE("numel", m.e_cols, m.e_cols),
                             RAD_STR("dtype", "bf16"), RAD_INT("row", m.e_cols) },
@@ -3743,6 +3762,7 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
             RAD_ISSUE_N(x, m.ced_p_in, T, brow_slice(m.pre_f, R0, T, c.hc), brows(m.pre_f, T));
         }
         /* The encoder pass's own layers (0..cut), or the band's (cut..n_issue) at its rows. */
+        bool ple_rows_gathered = false;
         for (int64_t oi = band ? (int64_t)m.ced_cut : 0; oi < (band ? n_issue : n_ced); ++oi) {
             Layer& L = m.layers[(size_t)oi];
 
@@ -3762,20 +3782,50 @@ static void step_ced(RadCtx* x, const RadBatch* batch) {
             const int64_t Rb = band ? R0 : 0;
             if (L.e_ids) {
                 const int64_t H = c.ple_heads;
-                /* T rows of operands; the gather's band is T * H, one table row per head per token,
-                 * read through the ids and rows as flat (rad_block_ple.h does the same). */
-                if (m.ple_group > 0)
-                    RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_codes), RAD_W(m.ple_scale),
-                                m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE, brows(m.emb, T));
-                else
-                    RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_table), brows(m.emb, T));
-                RAD_ISSUE_N(x, L.e_copy, T, brows(m.emb, T), brows(m.embd, T));
+                /* T rows of operands; the gather's band is T * H, one table row per head per
+                 * token. Every Engram layer's rows are gathered here, at the first one, while no
+                 * device op reads a row buffer yet: one buffer each, so they do not overwrite
+                 * each other and the joins wait on nothing. */
+                if (!ple_rows_gathered && !ple_overlap_on()) {
+                    ple_rows_gathered = true;
+                    if (m.ple_group > 0)
+                        RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_codes),
+                                    RAD_W(m.ple_scale), m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE,
+                                    brows(L.emb, T));
+                    else
+                        RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_table),
+                                    brows(L.emb, T));
+                } else if (!ple_rows_gathered) {
+                    ple_rows_gathered = true;
+                    for (Layer& P : m.layers) {
+                        if (!P.e_ids) continue;
+                        if (m.ple_group > 0)
+                            RAD_ISSUE_N(x, P.e_emb, T * H, brows(P.ids, T), RAD_W(m.ple_codes),
+                                        RAD_W(m.ple_scale), m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE,
+                                        brows(P.emb, T));
+                        else
+                            RAD_ISSUE_N(x, P.e_emb, T * H, brows(P.ids, T), RAD_W(m.ple_table),
+                                        brows(P.emb, T));
+                    }
+                } else if (!ple_overlap_on()) {
+                    if (m.ple_group > 0)
+                        RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_codes),
+                                    RAD_W(m.ple_scale), m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE,
+                                    brows(L.emb, T));
+                    else
+                        RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_table),
+                                    brows(L.emb, T));
+                }
+                if (!ple_overlap_on())
+                    RAD_ISSUE_N(x, L.e_copy, T, brows(L.emb, T), brows(m.embd, T));
                 if (L.e_gath && T == 1) {
-                    lin_issue(x, m, L.e_gemm1, 1, brows(m.embd, 1), L.e_kv_rows,
+                    lin_issue(x, m, L.e_gemm1, 1, ple_overlap_on() ? brows(L.emb, 1) : brows(m.embd, 1),
+                              L.e_kv_rows,
                               m.e_n < m.e_cols ? bcol(m.ekv_part, 0, m.e_n, 1) : brows(m.ekv_part, 1));
                     RAD_ISSUE_N(x, L.e_gath, m.e_cols, brows(m.ekv_part, 1), brows(m.ekv, 1));
                 } else {
-                    lin_issue(x, m, L.e_gemm, T, brows(m.embd, T), L.e_kv,
+                    lin_issue(x, m, L.e_gemm, T, ple_overlap_on() ? brows(L.emb, T) : brows(m.embd, T),
+                              L.e_kv,
                               m.e_cols ? bcol(m.ekv, 0, (c.hc + 1) * D, T) : brows(m.ekv, T));
                 }
                 /* Image-span rows shut the Engram gate (model.py: engram_mask = ~image_mask). */
@@ -4306,25 +4356,56 @@ static void step(RadCtx* x, const RadBatch* batch) {
                         RAD_NONE);
     }
 
+    bool ple_rows_gathered = false;
     for (auto& L : m.layers) {
         const int l = L.l;
         const int64_t r = L.r;
         if (L.e_ids) {
             const int64_t H = c.ple_heads;
-            /* T rows of operands; the gather's band is T * H, one table row per head per token,
-             * read through the ids and rows as flat (rad_block_ple.h does the same). */
-            if (m.ple_group > 0)
-                RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_codes), RAD_W(m.ple_scale),
-                            m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE, brows(m.emb, T));
-            else
-                RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_table), brows(m.emb, T));
-            RAD_ISSUE_N(x, L.e_copy, T, brows(m.emb, T), brows(m.embd, T));
+            /* T rows of operands; the gather's band is T * H, one table row per head per
+             * token. Every Engram layer's rows are gathered here, at the first one, while no
+             * device op reads a row buffer yet: one buffer each, so they do not overwrite
+             * each other and the joins wait on nothing. */
+            if (!ple_rows_gathered && !ple_overlap_on()) {
+                ple_rows_gathered = true;
+                if (m.ple_group > 0)
+                    RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_codes),
+                                RAD_W(m.ple_scale), m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE,
+                                brows(L.emb, T));
+                else
+                    RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_table),
+                                brows(L.emb, T));
+            } else if (!ple_rows_gathered) {
+                ple_rows_gathered = true;
+                for (Layer& P : m.layers) {
+                    if (!P.e_ids) continue;
+                    if (m.ple_group > 0)
+                        RAD_ISSUE_N(x, P.e_emb, T * H, brows(P.ids, T), RAD_W(m.ple_codes),
+                                    RAD_W(m.ple_scale), m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE,
+                                    brows(P.emb, T));
+                    else
+                        RAD_ISSUE_N(x, P.e_emb, T * H, brows(P.ids, T), RAD_W(m.ple_table),
+                                    brows(P.emb, T));
+                }
+            } else if (!ple_overlap_on()) {
+                if (m.ple_group > 0)
+                    RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_codes),
+                                RAD_W(m.ple_scale), m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE,
+                                brows(L.emb, T));
+                else
+                    RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_table),
+                                brows(L.emb, T));
+            }
+            if (!ple_overlap_on())
+                RAD_ISSUE_N(x, L.e_copy, T, brows(L.emb, T), brows(m.embd, T));
             if (L.e_gath && T == 1) {
-                lin_issue(x, m, L.e_gemm1, 1, brows(m.embd, 1), L.e_kv_rows,
+                lin_issue(x, m, L.e_gemm1, 1, ple_overlap_on() ? brows(L.emb, 1) : brows(m.embd, 1),
+                          L.e_kv_rows,
                           m.e_n < m.e_cols ? bcol(m.ekv_part, 0, m.e_n, 1) : brows(m.ekv_part, 1));
                 RAD_ISSUE_N(x, L.e_gath, m.e_cols, brows(m.ekv_part, 1), brows(m.ekv, 1));
             } else {
-                lin_issue(x, m, L.e_gemm, T, brows(m.embd, T), L.e_kv,
+                lin_issue(x, m, L.e_gemm, T, ple_overlap_on() ? brows(L.emb, T) : brows(m.embd, T),
+                          L.e_kv,
                           m.e_cols ? bcol(m.ekv, 0, (c.hc + 1) * D, T) : brows(m.ekv, T));
             }
             /* Image-span rows shut the Engram gate (model.py: engram_mask = ~image_mask). */

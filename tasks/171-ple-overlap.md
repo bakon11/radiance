@@ -46,3 +46,26 @@ map is valid.
 - Harbor hook: never put `git push ... main` or `-f` on a command line (even in a chain); push
   the branch by name. `fork` = GitHub; verify `ls-remote fork refs/heads/night/171-ple-overlap`
   == `rev-parse HEAD`.
+
+## Result
+
+**MET (near-bar, code landed).** Quiet `:8020` same-build paired A/B (doc 120 tok greedy × 3 fresh
+reps, cache 0): step **45.7 → 45.0 ms** med (**−0.7 ms**; per-rep −0.6/−0.6/−0.7), decode
+**59.09 → 59.95 tok/s** med (**+1.46 %**; per-rep +0.86/+0.81/+0.86), tok/step equal
+(2.67/2.73/2.67), md5 identical per rep (`92257d74`/`53010bc8`/`93ae9b85`). Probe pass 0: 808 →
+**806 launches**, enqueue 2.25–2.37 → **1.36–1.51 ms**, **cbwait 2 → 1** (evrec 3, barriers
+665→663); GPU spans 12.0/258 + 24.5/519 unchanged. Bar −0.8 ms / +1.5 % missed by 0.1 ms / 0.04 pp
+(remaining verify overhead = ngram_ids drain latency ~0.15 ms, not PLE).
+
+- Map: `ngram_ids` host op drains (m.ctok device) → 0.17 ms wait on tiny CB0; PLE gather1 free but
+  runs while open layer-0 prefix CB is uncommitted (GPU idle); PLE gather2 waits 0.85 ms on the
+  `cast` event that reads the shared `m.emb` (coarse per-lane host_touch tracking + buffer reuse).
+- Lever: per-PLE-layer persistent host row buffers (`L.emb`), hoist all PLE gathers to the first
+  PLE layer (before any host-touch device op → both joins wait 0), generic
+  `rad_stream_flush` (Metal `close_cb_locked`, no wait) before host-site ops so GPU runs the
+  encoded layer-0 prefix during the gathers, and drop the PLE host→device `cast` (host arena is
+  device-visible `RAD_MEM_HOST_MAPPED`; GEMM reads `L.emb` in place). Rollback
+  `RADIANCE_PLE_OVERLAP=0`.
+- Smoke `~/m167/smoke167.py`: 4 docs coherent + image `Red`; no MSL change (kbench untouched, no
+  rec171 fixture). Report `docs/reports/171-ple-overlap.md`, artifacts `~/m171/`; `:8020` killed,
+  `:8000` down, `:8010` untouched. Gate see final tip.

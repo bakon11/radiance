@@ -954,6 +954,9 @@ int  rad_stream_sync(RadStream s) {
     rad::g_host_blocks.fetch_add(1, std::memory_order_relaxed);
     return dev()->stream_sync(s);
 }
+int  rad_stream_flush(RadStream s) {
+    return dev()->stream_flush ? dev()->stream_flush(s) : RAD_OK;
+}
 
 }  /* extern "C" */
 

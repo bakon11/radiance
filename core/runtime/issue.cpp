@@ -1122,6 +1122,14 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
      * host's writes visible to later kernels. */
     const bool touch0[2] = { host_touch_pending_[0], host_touch_pending_[1] };
     if (dom == RAD_DOMAIN_HOST) {
+        /* Commit the device work already encoded so the GPU runs it while this host op reads
+         * its inputs and computes (a PLE gather's page walks hide under the prefix's kernels).
+         * RADIANCE_PLE_OVERLAP=0 leaves the open buffer to commit at the wait (A/B). */
+        static const bool host_flush = [] {
+            const char* e = std::getenv("RADIANCE_PLE_OVERLAP");
+            return !e || std::strcmp(e, "0") != 0;
+        }();
+        if (host_flush) RAD_TRY(rad_stream_flush(cur_stream()));
         /* Timed apart from the op: it is the cost of stopping the pipeline. */
         if (profiling_) {
             const auto j0 = std::chrono::steady_clock::now();
