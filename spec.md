@@ -1104,9 +1104,10 @@ The scheduling model follows vLLM's.
 ### 7.1 Batching
 
 Continuous batching, chunked prefill, priority queue, preemption by recompute. One scheduler
-decision per step, producing one `RadBatch` (§8). `sched-policy` selects admission order within a
-priority band (`latency` FIFO by default, or `throughput` least-remaining-prefill first, bounded by
-`sched-max-wait-ms`).
+decision per step, producing one `RadBatch` (§8). Throughput is the serving default and orders
+waiting requests within a priority band by the least prefill left after the prefix-cache hit;
+latency is arrival order. `sched-max-wait-ms` (default `5000`) makes a request that has waited
+that long go ahead of every request of its priority.
 
 A request's `priority` (a 32-bit integer, default 0) sets its band: higher is admitted first, and
 preemption takes the lowest first. Chat, completions, image and video requests take it; the image
