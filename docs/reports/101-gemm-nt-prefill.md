@@ -1,12 +1,14 @@
 # 101 — gemm_nt_ggml Q6_K prefill 64-row WMMA tile on 2.13 (host-only)
 
-**Status:** complete — dense `GG_Q6_K` prefill now has an MT=4 (BM=64 rows)
-WMMA instantiation chosen by the same dense wave-count heuristic as IQ2_XXS
-with the same `K >= 1536` guard; Q6_K MoE and short bands stay MT=3, and
-IQ1_S/IQ2_XXS/other types/MoE paths are unchanged. `radiance-1214-hip` gate
-passed (`0d6d73ea6fbafb7b`) on code tip `329ad6f7`; host ctest `ref_test`,
-`deepseek41_test`, `arch_test` passed 3/3; no GPU opened; daily `:8010`
-resident and `serve-watchdog.timer` active.
+**Status:** complete (host gate passed); GPU A/B on 2026-12-28 negative —
+**parked** (MT=4 is +6.6 % on the `gemm_nt_ggml` profile and +0.84 % on 130k
+e2e). Dense `GG_Q6_K` prefill has an MT=4 (BM=64 rows) WMMA instantiation chosen
+by the same dense wave-count heuristic as IQ2_XXS with the same `K >= 1536`
+guard; Q6_K MoE and short bands stay MT=3, and IQ1_S/IQ2_XXS/other types/MoE
+paths are unchanged. `radiance-1214-hip` gate passed (`0d6d73ea6fbafb7b`) on
+code tip `329ad6f7`; host ctest `ref_test`, `deepseek41_test`, `arch_test`
+passed 3/3; no GPU opened; daily `:8010` resident and `serve-watchdog.timer`
+active. A/B details in "GPU A/B window" below.
 
 **Branch:** `night/101-gemm-nt-prefill` · **Base:** `night/100-indexer-block-skip`
 @ `7cf46f12` · **Date:** 2026-12-28.
@@ -221,10 +223,10 @@ GPU opened). The separate conductor window must measure:
 ## Diffstat (vs base `7cf46f12`)
 
 ```text
- docs/reports/101-gemm-nt-prefill.md | 239 ++++++++++++++++++++++++++++++++++++
- MEMORY.md                           |   1 +
+ docs/reports/101-gemm-nt-prefill.md | 263 ++++++++++++++++++++++++++++++++++++
+ MEMORY.md                           |   2 +
  libr4d/r4d_ds41_ggml.hip            |   9 +-
- 3 files changed, 246 insertions(+), 3 deletions(-)
+ 3 files changed, 271 insertions(+), 3 deletions(-)
 ```
 
 ## Self-review
@@ -237,3 +239,25 @@ the blocks" is corrected to 3/4 block count (BM 48→64), and the stray
 `## Files` reference is rephrased. Code, template instantiations, gate
 evidence, MEMORY append-only line and scope were confirmed clean.
 **Review verdict: merge.**
+
+## GPU A/B window (conductor, 2026-12-28)
+
+Paired `:8011` window against daily `ds41-1214-v2130-indexer-block-20261228`
+(base `b06288a274bdc2d3…`) with candidate `cand101` `radiance` sha256
+`0dd38a574334d3f4…`; daily restored afterward (`:8010` health ok, resident,
+`serve-watchdog.timer` active). Same fixed spec-OFF prompts; exactness checked
+before the quality gates were skipped.
+
+- **22k cold prompt**: base `3820.8 ms` → cand `3865.4 ms` (`+1.17 %`, slower).
+- **130k cold prompt**: base `30611.6 ms` → cand `30868.2 ms` (`+0.84 %`, slower).
+- **same-binary profile (`p101on`, 4-rank final tables)**: total `123,452.0 ms`;
+  `gemm_nt_ggml` `27,164.8 ms` (22.00 %) vs `p100on` `25,486.0 ms` → **+6.59 %**
+  slower. Eligible q6_K shapes also regressed: `N=25600 K=6144` 4,563.3→4,958.9 ms;
+  `N=5120 K=2048` 3,545.3→4,063.2; `N=1024 K=4096` 3,107.8→3,424.3;
+  `N=1280 K=5120` 2,388.1→2,615.6; `N=8192 K=1280` (MT=3 guard) 3,800.2→3,780.1
+  flat. `index_score` 24,386.3 ms; family 28,382.2 ms.
+- **spec-OFF exactness**: base and cand `text_sha256` identical at 22k
+  (`ff4bad565851cbeb…`, 19,213 prompt tokens) and 130k (`ff4bad565851cbeb…`,
+  130,013 prompt tokens); request hashes identical. Pass.
+- **Decision**: misses both the **≥10 % `gemm_nt_ggml`** target and the **≥5 % e2e**
+  bar; **parked**, no gauntlet/promotion; `CURRENT`/daily unchanged.
