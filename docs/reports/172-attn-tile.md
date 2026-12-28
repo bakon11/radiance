@@ -75,4 +75,4 @@ coherent read (f32, 514/head/split) → 14.9 µs ≈ 560–600 GB/s coherent-rea
 - Mac: `:8020` not booted this slice; daily `:8000` stopped at the end (left DOWN); `:8010`
   untouched. Artifacts `~/m172/` (`bench172.mm`, `bench172`, `r4d_ds41_attn.metal`, `map_m4*.log`,
   `abl*_m4.log`, `bench172nax.mm`, `bench172nax`, `nax_m4.log`, `micro16.mm`).
-- Gate: see final tip digest in commit/report follow-up.
+- Gate: **b5779103f10f7b1d PASS** (`build-host` after the known ccache `__FILE__` trap objects rebuilt with `CCACHE_DISABLE=1`, `build-mac` 5.1 s, `smoke-mac` radiance-on-mac-ok, 27.8 s).

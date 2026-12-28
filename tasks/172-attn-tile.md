@@ -60,3 +60,4 @@ matmul2d decode tile (new parts/merge/fold), not a tweak. No code/MSL/math chang
 floors, fixtures untouched (no rec172); base row unchanged (171 quiet :8020: 45.0 ms, 59.95 tok/s,
 md5 92257d74/53010bc8/93ae9b85). Report `docs/reports/172-attn-tile.md`; artifacts `~/m172/`;
 `:8020` not booted, daily `:8000` stopped and left down, `:8010` untouched; no merge.
+ Gate **b5779103f10f7b1d PASS** on final tip (ccache __FILE__ trap tests rebuilt CCACHE_DISABLE=1; build-mac 5.1 s, smoke-mac ok).
