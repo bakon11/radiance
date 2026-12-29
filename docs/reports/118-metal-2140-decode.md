@@ -137,4 +137,5 @@ core/engine.cpp | 1 +
 - **AMD `:8010` untouched and UP** (HTTP 200 before/after); no daily stopped except the test window.
 - **Branch pushed**, **`main` fast-forwarded** to this docs tip (no `-f`).
 - **Harbor gate:** code commit `13e1c0a8` PASS `c72e60fff2d4dbc5` (`radiance-1214-hip --repo <worktree>`,
-  configure + full HIP build, build 812.7 s); docs follow-up {{DOCS_GATE}}.
+  configure + full HIP build, build 812.7 s); docs follow-up `28b7274a` PASS `312b3adf88c23a5b` (1.0 s
+  configure + no-op build; docs-only). No code edits after `13e1c0a8`.
