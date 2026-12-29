@@ -35,3 +35,19 @@ table, verdict), Result in task, ONE appended `MEMORY.md` line (never rewrite), 
   Artifacts `a-b-115/`. Gate: `bun /home/don/llms/research/harbor/workflow/src/cli.ts gate radiance-1214-hip --repo "$PWD"`.
   Harbor hook: never `git push ... main` or `-f` on the same command line; push branch by name;
   `fork` = GitHub; `ls-remote` == `rev-parse HEAD`.
+
+## Result
+
+Ported the 114 KernelForge KEEP candidate `4ab950b6` verbatim onto `night/115-index-score-port`
+(one-file diff `libr4d/r4d_ds41_sparse.hip` +9/−3, parent blob `0ca6df57…` = base blob; applied
+blob `3037f196…`). Build + `radiance-1214-hip` gate passed (digest **`aa028ae6f4195cdc`**); host
+`ctest -R 'ref_test|arch_test|deepseek41_test'` **16/16 pass**; `review.ts` verdict **merge**
+record on branch. Phase 3b e2e A/B in one daily-down `:8011` window (A = freeze binary
+`eebb369678e1eae9…`, C = 115 build `1bb49029e50166f0…`): quality **HE 159/164 + GSM 196/200
+identical** both arms; spec-OFF fixed prompts exact (`ff4bad565851cbeb…`, req `df50bee4…` /
+`0abe58c8…`), 22k 3574.3→3534.3 ms (**1.12 %**), 130k 26 338.0→25 078.9 ms (**4.78 %**);
+3-rep cold 130k median 26 602.9→25 305.4 ms (**4.88 %**), 22k 3513.6→3475.1 ms (1.10 %),
+all `cached: 0`; 48-token decode 60.068→60.469 tok/s (+0.67 %, noise), hash `49e6c383…` same;
+smoke OK/391. **Verdict PARK** — 130k gain 4.78–4.88 % is below the ≥5 % bar, so kernel KEEP
+stands, **daily untouched**, no 116 promote. Daily restored (`RESTORE_RC=0`, 31 s), resident +
+watchdog active. Report: `docs/reports/115-index-score-port.md`; artifacts `a-b-115/`.
