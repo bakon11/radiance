@@ -16,7 +16,7 @@ models:
     tp: 1                  # Mac: one M5 Ultra (AMD daily: tp 4)
     tp-wire: exact         # default; tp 1 has no cross-rank all-reduce (AMD daily states it for tp 4)
     max-model-len: 409600
-    max-num-seqs: 8        # 8 slots with 179: TTFT p50 <1 s / p99 ~2 s; per-req ~13 under full burst vs ~24 at 4
+    max-num-seqs: 4        # 4 slots (2026-12-28, Bakon): 8 gave ~5 tok/s per stream; 4 = ~16 per-req (63 agg, probe), TTFT tail under burst returns
     gpu-headroom-mib: 8192 # Mac: same as the accepted mac86 config (AMD daily sets no headroom)
     prefill-staging: off
     max-num-batched-tokens: 12288   # two 6144 intervals: a lone prefill spans them in one step, so the per-chunk fixed cost (~0.6-0.8 s) is paid once (177)
