@@ -1784,6 +1784,93 @@ GG_WARR_KERNEL(gg_warr_m4_f32, 4, true)
 GG_WARR_KERNEL(gg_warr_m5_f32, 5, true)
 GG_WARR_KERNEL(gg_warr_m6_f32, 6, true)
 
+/* Slice 179: the multi-row (M 7..32) dense GEMV band in one dispatch. One warp per (output
+ * column n, 8-row block): lane l owns the TensorFold chain of 32-value weight units
+ * U = l, l+32, ... with the same 8-term group sums, unit chain and 5-step xor tree as
+ * gg_warr_row, so every row matches the gg_warr_m* chunks it replaces to within Metal's
+ * fp reassociation (1-ulp bf16 near-ties, 0.015 % of outputs in the bench; 0 at K<=1024),
+ * while one weight decode serves up to 8 rows (all ceil(M/8) blocks in one launch instead of
+ * ceil(M/6)). VEC picks uint4 x loads (8 bf16 = one group) when the row pitch is 16B aligned;
+ * the alignment check happens once in the kernel, not per row (a per-row branch cost 1.9x). */
+template <int T, bool F32, bool VEC>
+static inline void gg_mrow_body(const device ushort* x, const device uchar* wr, device void* y,
+                                constant GgMatArgs* a, uint n, int r0, uint lane) {
+    using Q = Gg<T>;
+    const int K = (int)a->K, M = (int)a->M;
+    const long x_ld = a->x_ld, y_ld = a->y_ld;
+    const int U = K / 32;
+    float acc[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) acc[r] = 0.0f;
+    for (int UU = (int)lane; UU < U; UU += 32) {
+        const int b = UU / Q::UPB, u = UU - b * Q::UPB;
+        uint raw[Q::NR];
+        Q::load(wr + (long)b * Q::BB, u, raw);
+        float wv[32];
+        Q::template dec<0>(raw, u, wv);
+        Q::template dec<1>(raw, u, wv + 8);
+        Q::template dec<2>(raw, u, wv + 16);
+        Q::template dec<3>(raw, u, wv + 24);
+        const int kb = b * Q::QK;
+#pragma unroll
+        for (int G = 0; G < 4; ++G) {
+            const int base = kb + Q::goff(u, G);
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int rr = r0 + r < M ? r0 + r : M - 1;
+                const device ushort* xr = x + (long)rr * x_ld + base;
+                float sv = 0.0f;
+                if constexpr (VEC) {
+                    const uint4 v = *(const device uint4*)xr;
+                    sv += wv[8 * G + 0] * as_type<float>(v.x << 16);
+                    sv += wv[8 * G + 1] * as_type<float>(v.x & 0xffff0000u);
+                    sv += wv[8 * G + 2] * as_type<float>(v.y << 16);
+                    sv += wv[8 * G + 3] * as_type<float>(v.y & 0xffff0000u);
+                    sv += wv[8 * G + 4] * as_type<float>(v.z << 16);
+                    sv += wv[8 * G + 5] * as_type<float>(v.z & 0xffff0000u);
+                    sv += wv[8 * G + 6] * as_type<float>(v.w << 16);
+                    sv += wv[8 * G + 7] * as_type<float>(v.w & 0xffff0000u);
+                } else {
+#pragma unroll
+                    for (int t = 0; t < 8; ++t) sv += wv[8 * G + t] * gg_bf2f(xr[t]);
+                }
+                acc[r] += sv;
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        float v = acc[r];
+        v += simd_shuffle_xor(v, (ushort)1);
+        v += simd_shuffle_xor(v, (ushort)2);
+        v += simd_shuffle_xor(v, (ushort)4);
+        v += simd_shuffle_xor(v, (ushort)8);
+        v += simd_shuffle_xor(v, (ushort)16);
+        if (lane == 0 && r0 + r < M) GgY<F32>::st(y, (long)(r0 + r) * y_ld + n, v);
+    }
+}
+
+#define GG_MROW_KERNEL(NAME, TY, OUT)                                                       \
+kernel void NAME(device const ushort* x [[buffer(0)]],                                      \
+                 device const uchar* w [[buffer(1)]],                                       \
+                 device void* y [[buffer(2)]],                                              \
+                 constant GgMatArgs* a [[buffer(3)]],                                       \
+                 uint tg [[threadgroup_position_in_grid]],                                  \
+                 uint tid [[thread_position_in_threadgroup]]) {                             \
+    const uint gx = ((uint)a->N + 3u) / 4u;                                                 \
+    const uint n = (tg % gx) * 4u + (tid >> 5);                                             \
+    if (n >= (uint)a->N) return;                                                            \
+    const int r0 = (int)(tg / gx) * 8;                                                      \
+    const device uchar* wr = w + (long)n * a->w_ld;                                         \
+    const bool xv = ((a->x_ld & 7) == 0) && ((((ulong)x) & 15ul) == 0);                     \
+    if (xv) gg_mrow_body<TY, OUT, true>(x, wr, y, a, n, r0, tid & 31u);                     \
+    else    gg_mrow_body<TY, OUT, false>(x, wr, y, a, n, r0, tid & 31u);                    \
+}
+GG_MROW_KERNEL(gg_mrow_q8_bf16, 0, false)
+GG_MROW_KERNEL(gg_mrow_q5_bf16, 1, false)
+GG_MROW_KERNEL(gg_mrow_q6_bf16, 2, false)
+GG_MROW_KERNEL(gg_mrow_q6_f32,  2, true)
+
 /* Projection rows in one dispatch, up to eight: same M, K and type, each its own N (`nn[g]`, 0
  * for an unused slot), output pitch (`yl[g]`) and weight / output pointer. Pointers are GPU
  * addresses in the model/arena buffers, passed by value; every row runs the same gg_warr_row. */
