@@ -52,10 +52,16 @@ constexpr float kDsInf = __builtin_huge_valf();
 /* rad_f32_to_bf16 (abi/rad_plugin.h): NaN quieted, everything else to nearest even. */
 __device__ __forceinline__ uint32_t ds_bf16_bits(float f) {
     const uint32_t u = __float_as_uint(f);
-    if ((u & 0x7fffffffu) > 0x7f800000u) return ((u >> 16) | 0x0040u) & 0xffffu;
-    return ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16) & 0xffffu;
+    const uint32_t q = ((u >> 16) | 0x0040u) & 0xffffu;
+    const uint32_t r = ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16) & 0xffffu;
+    return (u & 0x7fffffffu) > 0x7f800000u ? q : r;
 }
-__device__ __forceinline__ float ds_round_bf16(float f) { return __uint_as_float(ds_bf16_bits(f) << 16); }
+__device__ __forceinline__ float ds_round_bf16(float f) {
+    const uint32_t u = __float_as_uint(f);
+    const uint32_t q = (u & 0xffff0000u) | 0x00400000u;
+    const uint32_t r = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
+    return __uint_as_float((u & 0x7fffffffu) > 0x7f800000u ? q : r);
+}
 __device__ __forceinline__ float ds_bf(uint32_t h) { return __uint_as_float((h & 0xffffu) << 16); }
 
 /* libref's seq_of_row: the s with cu[s] <= row < cu[s+1], by bisection. */
