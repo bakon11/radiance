@@ -34,8 +34,8 @@ v2.14.0 onto the AMD daily line" on `6a406d60`, and `9de96b5f` `v2.14.0`)
 | `core/text/tokenizer.cpp` | `ea3a987b42` | `9492cc900b` | `c71e145bd9` | `e78cbb6e69` |
 | `libr3d/r3d_ds41_sparse.hip` | `67ecb4f576` | `eb1bbbd658` | `5034ab7db5` | `891202c7f4` |
 | `libr3d/r3d_shapes.cpp` | `9168cc571e` | `a1dedfb4bc` | `39e4eeaa11` | `759d19c0ce` |
-| `libr4d/r4d_ds41_ggml.hip` | `b2d75cbf84` | `0e41d65b02` | `7b21d0719d` | `4e66dc15db` |
-| `libr4d/r4d_ds41_sparse.hip` | `e6a336a627` | `b159cc78cf` | `56c1f7f627` | `2d00748a20` |
+| `libr4d/r4d_ds41_ggml.hip` | `b2d75cbf84` | `0e41d65b02` | `7b21d0719d` | `a2fb8134e8` |
+| `libr4d/r4d_ds41_sparse.hip` | `e6a336a627` | `b159cc78cf` | `56c1f7f627` | `0ca6df573d` |
 | `libr4d/r4d_ds41_sparse_shapes.inc` | `9d720bc28c` | `9c267609bd` | `16234924a6` | `1a30cf283b` |
 | `libr4d/r4d_ggml_wmma.hip` | `09c79cb970` | `2b5c0306ec` | `fa6e13c8a9` | `f223c63c3a` |
 | `libr4d/r4d_moe_mxfp4.hip` | `5dfedb71fc` | `4292e3e132` | `03f0e4a76b` | `03f0e4a76b` |
