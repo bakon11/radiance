@@ -1,6 +1,6 @@
 # 180 — daily 8 slots: `max-num-seqs: 4 → 8`
 
-**Status:** ready · **Size:** XS · **Base:** `main` @ `88c40acd` (rc7 + roadmap) · **Branch:** `night/180-daily-8slots`
+**Status:** merged (review merge; merged `b6a8250c`, gate `5ab770f4fd54ecbb`; probe bar MET: TTFT p50 0.84–0.89 / p99 6.7–6.9 s cold first wave, agg 72.7–72.9, per-req 13.7; daily live on 8 slots) · **Size:** XS · **Base:** `main` @ `88c40acd` (rc7 + roadmap) · **Branch:** `night/180-daily-8slots`
 
 ## Why
 
