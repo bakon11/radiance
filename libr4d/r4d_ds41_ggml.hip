@@ -3543,13 +3543,14 @@ __global__ __launch_bounds__(256) void gg_wm_kernel(GgTiledArgs A) {
     /* Weight rows prefetched into L2 three slabs ahead (s_prefetch_data, no VGPRs): every second
      * slab each wave touches its 32 rows' bytes of slabs s + 3, s + 4 (PFL + 1 lines of 128 B), so
      * the register loads a slab ahead hit L2 instead of waiting out DRAM. */
-    const int pr0 = min(n0 + __builtin_amdgcn_readfirstlane(wave) * 32, A.N - 1);
-    const uint8_t* prow = gg_sptr(wb + (long long)pr0 * A.w_ld);
+    /* The ODD arm clamps its rows (K = 128, S = 1); the even path keeps 2.13's prefetch exactly. */
+    const int pr0 = n0 + __builtin_amdgcn_readfirstlane(wave) * 32;
+    const uint8_t* prow = gg_sptr(wb + (long long)(ODD && pr0 > A.N - 1 ? A.N - 1 : pr0) * A.w_ld);
     const int prmax = __builtin_amdgcn_readfirstlane(A.N - 1 - (n0 + wave * 32));   /* rows past N: the last */
     const long long psb = A.w_ld / S;                                             /* bytes a slab a row */
     const int pfl = (int)min(31LL, (2 * psb + 127) / 128);
     auto prefetch = [&](int s) {
-        if (prmax < 0) return;
+        if constexpr (ODD) if (prmax < 0) return;
         const uint8_t* p = prow + (long long)min(s + 3, S - 1) * psb;
 #pragma unroll 1
         for (int i = 0; i < 32; ++i) {

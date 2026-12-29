@@ -1,6 +1,10 @@
 # 106 — fix the v2.14.0 prefill regression (gg_wm body restore + CED-knob A/B)
 
-**Status:** ready · **Size:** L · **Base:** `night/105-2140-prefill-diag` (`0bffbf72`) · **Branch:** `night/106-2140-prefill-fix`
+**Status:** complete — CED knob ruled out (`RADIANCE_DS41_CED=0` on 2.14: 5 201.5 ms, +18.1 % vs B); `gg_wm_kernel` even-path restore is exact (kernels instruction-identical to 2.13) but recovers nothing: C 22k 4 438.7 / 130k 32 171.0 ms ≈ B 4 440.7 / 32 180.9 (A 4 136.6 / 30 789.9); C/A +7.30 % / +4.49 %. Gate `9fcda5ff5d31f8c6` PASS, ctest 24/24, exact `ff4bad56…`, decode 60.58 tok/s. C misses acceptance (22k ≤ ~4 250, 130k ≤ ~31.5 s) → **not a candidate for promote**; loss is in the 2.14 host/engine context (see report). Daily `:8010` restored, watchdog active; no merge.
+
+**Result:** `docs/reports/106-2140-prefill-fix.md`. CED check (22k spec-OFF, `df50bee4…`/`ff4bad56…` every arm): A 4 092.6 · B 4 402.9 (+7.58 %) · B0 (B + `RADIANCE_DS41_CED=0`) 5 201.5 (+18.1 % vs B) → floor is not CED; `ced_replay` stays 1. S1 fix `libr4d/r4d_ds41_ggml.hip` (4+/3−, prefetch clamp ODD-only, ODD template kept): C's GGUF WMMA kernels are instruction-identical to 2.13 (`gg_wm_kernel<Q5_K,3,dense,u16>` 4 715, `<Q5_K,3,MOE,u16>` 4 966, `<IQ3_XXS,3,MOE,u16>` 9 865, `<Q8_0,3,dense,u16>` 10 419 instr) yet per-op times and A/B/C walls are unchanged: A 4 136.6 / 30 789.9 ms, B 4 440.7 / 32 180.9, C **4 438.7 / 32 171.0** (C/A +7.30 % / +4.49 %, C/B −0.05 % / −0.03 %); decode 57.568 / 60.438 / **60.583** tok/s; hashes exact both prompts; smoke ok all arms. Gate `9fcda5ff5d31f8c6` PASS (configure 3 139 ms, build 809 527 ms), ctest `ref_test|arch_test|deepseek41_test|engine_e2e_test` 24/24 (29.43 s). Controls: reverse order C-first 4 406.8 / A-second 4 108.5; clocks same (sclk 2.65–2.99 GHz, mclk 1 258); step log identical (6 144×3 + 768 + 13); C profile-ops ≈ B; plugin swap impossible (ABI version mismatch). Verdict: not a candidate for promote; prefill loss is outside the WMMA kernel body (host/engine context) — next steps in report. No merge.
+
+**Size:** L · **Base:** `night/105-2140-prefill-diag` (`0bffbf72`) · **Branch:** `night/106-2140-prefill-fix`
 
 ## Why
 
