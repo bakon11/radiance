@@ -3350,11 +3350,13 @@ static bool ced_split_gate(const Model& m, const RadBatch* batch, const RadKVGro
     if (wskip_out) *wskip_out = 0;
     if (!batch) return false;
     int64_t wskip = 0;
+    /* deepseek41 has no mid-step snapshot (ckpt_snap_ok 0): a checkpoint at a chunk's end is copied
+     * from the live slots after the whole step (save_checkpoints), so both CED passes have written it. */
     const bool ok = m.ced && m.ced_cut > 0 && m.aw == g.world && !m.zero &&
                     batch->draft_pass == 0 && !batch->enc &&
                     batch->phase == RAD_PHASE_PREFILL &&
                     batch->n_seq_decode == 0 && batch->n_seq == 1 && batch->n_spec <= 0 &&
-                    !batch->n_bidi && !batch->score_only && !batch->n_checkpoints &&
+                    !batch->n_bidi && !batch->score_only &&
                     !batch->control_vector && batch->n_out <= 1 &&
                     (bg.R0c >= bg.band_rows || m.c.ced_force > 0) && bg.R0c >= bg.ced_tail &&
                     wb && wb->slot_mapping &&

@@ -2212,6 +2212,11 @@ TEST(ds41_ced_prefill_splits_encoder_and_decoder_passes) {
         b_cv.control_vector = 1;
         CHECK_EQ(deepseek41::pass_key(&dummy, &b_cv, nullptr), 1ULL);
 
+        /* A chunk ending on a checkpoint boundary still splits (snapshot is after the step). */
+        RadBatch b_ckpt = k->b;
+        b_ckpt.n_checkpoints = 1;
+        CHECK_EQ(deepseek41::pass_key(&dummy, &b_ckpt, nullptr), 0ULL);
+
         auto k_noh = kit(b, {}, { 640 });
         CHECK_EQ(deepseek41::pass_key(&dummy, &k_noh->b, nullptr), 1ULL);
     }
