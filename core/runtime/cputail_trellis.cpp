@@ -1,3 +1,4 @@
+#if defined(__x86_64__)
 /* cputail_trellis.cpp -- the CPU tail's kernels for RAD_CPU_TAIL_FMT_TRELLIS_GATED: a routed expert
  * of Qwen3.8-Flash-Next's IQR-V4 container, whose gate_up is a computed trellis (rad_gpu_iqr.h:
  * kTrellisMad, f32 row scales, fmt 11 in rad_block_moe_q.h) and whose down is the w4nl64a8h
@@ -452,3 +453,11 @@ const CtFormat* ct_trellis_format(int format) {
 }
 
 }  // namespace rad
+#else
+#include "cputail_state.h"
+#include "rad_core.h"
+namespace rad {
+const CtKernel* ct_trellis_kernels(int* n) { if (n) *n = 0; return nullptr; }
+const CtFormat* ct_trellis_format(int) { return nullptr; }
+}  // namespace rad
+#endif

@@ -394,9 +394,15 @@ void int8_dn(const CtJob& jb, int64_t n0, int64_t n1, int64_t, int64_t K, const 
     int8_rows<ISA>((const int8_t*)(uintptr_t)jb.dn, (const uint16_t*)(uintptr_t)jb.dns, n0, n1, K, a,
                    0, out);
 }
+#if defined(__x86_64__)
 void int8_prep_vnni512(const int8_t* q, int n, int8_t* d, int32_t* b) { prep_row(q, n, d, b); }
 void int8_prep_vnni256(const int8_t* q, int n, int8_t* d, int32_t* b) { prep_row_256(q, n, d, b); }
 void int8_prep_avx2(const int8_t* q, int n, int8_t* d, int32_t*) { prep_row_avx2(q, n, d); }
+#else
+void int8_prep_vnni512(const int8_t*, int, int8_t*, int32_t*) {}
+void int8_prep_vnni256(const int8_t*, int, int8_t*, int32_t*) {}
+void int8_prep_avx2(const int8_t*, int, int8_t*, int32_t*) {}
+#endif
 
 const CtKernel kInt8Kernels[] = {
     { RAD_CPU_TAIL_FMT_INT8_GATED, 2, "int8 AVX-512 VNNI", int8_prep_vnni512, int8_gu<2>, int8_dn<2> },

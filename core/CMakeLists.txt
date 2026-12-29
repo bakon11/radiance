@@ -38,7 +38,7 @@ list(REMOVE_ITEM RAD_CORE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/util/simd.cpp
 # metal.cpp is Objective-C++ on Apple; a build without Metal does not compile it at all.
 if(APPLE AND RAD_WITH_METAL)
   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/device/metal.cpp
-                              PROPERTIES LANGUAGE OBJCXX)
+                              PROPERTIES LANGUAGE OBJCXX SKIP_PRECOMPILE_HEADERS ON)
   set_source_files_properties(
     ${CMAKE_CURRENT_SOURCE_DIR}/device/dispatch.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/device/metal.cpp

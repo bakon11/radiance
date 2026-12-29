@@ -280,7 +280,9 @@ int SafeTensorsFile::open_file(const std::string& path, const uint64_t* snapshot
         /* Shards are read front-to-back during checkpoint conversion; sequential advice widens
          * kernel readahead and drops behind pages instead of stalling on default 4 KiB faults. */
         (void)::madvise(map_, (size_t)map_bytes_, MADV_SEQUENTIAL);
+#if !defined(__APPLE__)
         (void)::posix_fadvise(fd_, 0, (off_t)map_bytes_, POSIX_FADV_SEQUENTIAL);
+#endif
     }
 
     uint64_t hlen = 0;

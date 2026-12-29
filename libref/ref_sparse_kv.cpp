@@ -342,7 +342,6 @@ int ref_index_score(const RadArgs* a, RadStream) {
         if (!keep || keep->dtype != RAD_I32 || keep->rank != 2 || keep->shape[0] < q.shape[0] ||
             keep->shape[1] != words || laststride(keep) != 1) return RAD_E_SHAPE;
     }
-    const int64_t row0 = part > 0 ? part * M : 0;
     const int64_t row0 = part > 0 ? (part > Mq / M + 1 ? Mq : part * M) : 0;
     const uint32_t dt = q.dtype;
     /* keep: index_candidates' bits over blocks of `block`, a row a score row */
@@ -374,7 +373,6 @@ int ref_index_score(const RadArgs* a, RadStream) {
                     continue;
                 }
             }
-            if (j < reach && col < bt.shape[1]) {
             const bool in = !kp || ((uint32_t)ld_int(kp->dtype, kp->data, rowoff(kp, i, kp->shape[1]) +
                                     j / kblk / 32 * laststride(kp)) >> (j / kblk % 32) & 1u);
             if (in && j < reach && col < bt.shape[1]) {

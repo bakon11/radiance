@@ -117,6 +117,7 @@ void xp_nap() {}
 #endif
 
 /* Intel's user-level wait (WAITPKG: CPUID leaf 7 subleaf 0 ECX bit 5). */
+#if RAD_XP_X86
 bool xp_have_waitpkg() {
     static const bool have = [] {
         unsigned a, b, c, d;
@@ -132,6 +133,11 @@ __attribute__((target("waitpkg"))) void xp_arm_u(const volatile void* line) {
 __attribute__((target("waitpkg"))) void xp_nap_u() {
     (void)_umwait(0, __rdtsc() + kXpNapCycles);
 }
+#else
+bool xp_have_waitpkg() { return false; }
+void xp_arm_u(const volatile void*) {}
+void xp_nap_u() {}
+#endif
 
 /* Waits until done() holds, `line` being where the awaited store lands. False once `limit` passed
  * or *stop was set first. A mailbox is waited on for as long as the host runs ahead of the GPU, a

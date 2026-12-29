@@ -23,44 +23,6 @@ namespace {
 
 constexpr int kSiteCount = (int)Site::Host + 1;
 
-/* A site is available for an op only if every band resolved a kernel in its domain (spec §5.1),
- * read from Band::dom rather than a flag. Every band, not just the one that runs: the same op
- * serves M=1 at decode and M=4096 at prefill (spec §2.2), and placement is decided once for all
- * steps.
- *
- * Host availability is an option the budgets may take. Device availability decides whether the
- * weight may be on a card at all; without it pin_mapped keeps it in the container's mapping.
- * Declare rejects only ops with no kernel in either domain, so a host-only op (e.g.
- * `embed_lookup_q` with no device kernel loaded) does reach the planner. */
-void resolve_sites(const Program& prog, std::vector<uint8_t>* host_ok,
-                   std::vector<uint8_t>* device_ok, bool host_backend, bool host_on_device) {
-    host_ok->assign(prog.weights.size(), 1u);
-    device_ok->assign(prog.weights.size(), 1u);
-    for (const OpInfo& o : prog.ops) {
-        /* A RAD_DOMAIN_HOST kernel runs on the CPU, which cannot dereference RAD_DOMAIN_DEVICE
-         * arena pointers on a discrete card (!host_backend). */
-        bool host = !o.bands.empty() && (host_backend || !o.device_bufs);
-        bool dev  = !o.bands.empty();
-        for (const Band& b : o.bands) {
-            if (!b.dom[RAD_DOMAIN_HOST]) host = false;
-            if (!b.dom[RAD_DOMAIN_DEVICE]) dev = false;
-        }
-        for (rad_weight w : o.weights) {
-            if (w == RAD_NULL_HANDLE || w >= host_ok->size()) continue;
-            if (!host) (*host_ok)[w] = 0u;
-            /* No device kernel leaves host as the only option. Declare rejects a band with neither
-             * kernel, so `!dev` here implies `host`. */
-            if (!dev) (*device_ok)[w] = 0u;
-        }
-    }
-    for (size_t w = 1; w < prog.weights.size(); ++w) {
-        const rad_weight bw = prog.weights[w].alias_of;
-        if (bw == 0 || bw >= host_ok->size()) continue;
-        if (!(*host_ok)[w]) (*host_ok)[bw] = 0u;
-        if (!(*device_ok)[w]) (*device_ok)[bw] = 0u;
-    }
-}
-
 }  /* namespace */
 
 /* ------------------------------------------------------------------ names */

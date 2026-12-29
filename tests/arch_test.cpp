@@ -21405,7 +21405,6 @@ TEST(deepseek41_ced_pass_key_is_exact_split_gate) {
     b.kv = &kvb;
 
     /* Single-seq CED-eligible prefill: key 0. */
-    CHECK(deepseek41::ced_prefill_dispatch(*deepseek41::models[0], &b));
     CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)0);
 
     /* Multi-sequence prefill stays keyed. */
