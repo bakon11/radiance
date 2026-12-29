@@ -101,6 +101,7 @@ static id<MTLComputePipelineState> g_pipe_g8[5] = {};
 static id<MTLComputePipelineState> g_pipe_rope[5] = {};
 static id<MTLComputePipelineState> g_pipe_ggated[5] = {};
 static id<MTLComputePipelineState> g_pipe_nb[3] = {};  /* slice 150 narrow-B verify GEMM, q8/q5/q6 */
+static id<MTLComputePipelineState> g_pipe_mrow[2][3] = {};  /* slice 179 multi-row M 7..32 GEMV */
 static std::once_flag g_init_once;
 static bool g_init_ok = false;
 
@@ -220,6 +221,10 @@ static void metal_init() {
             g_pipe_tile[1]    = make_pipe(dev, @"gg_tile_q5_bf16");
             g_pipe_tile[2]    = make_pipe(dev, @"gg_tile_q6_bf16");
             g_pipe_tile[3]    = make_pipe(dev, @"gg_tile_q6_f32");
+            g_pipe_mrow[0][0] = make_pipe(dev, @"gg_mrow_q8_bf16");
+            g_pipe_mrow[0][1] = make_pipe(dev, @"gg_mrow_q5_bf16");
+            g_pipe_mrow[0][2] = make_pipe(dev, @"gg_mrow_q6_bf16");
+            g_pipe_mrow[1][2] = make_pipe(dev, @"gg_mrow_q6_f32");
             g_pipe_moe_tile[0] = make_pipe(dev, @"gg_moe_tile_iq2_bf16");
             g_pipe_moe_tile[1] = make_pipe(dev, @"gg_moe_tile_iq3_bf16");
             g_pipe_nax_tile[0] = make_pipe(dev, @"gg_nax_dense_q8_bf16");
@@ -794,6 +799,23 @@ int gg_gemm_m(const RadArgs* a, RadStream s, const char* nN, const char* nK, boo
         const int mi = (int)M - 2;
         return metal_launch("gemm_nt_ggml", metal_pipe(30 + mi + (logits ? 5 : 0)), s, bufs, offs, 3,
                             &ma, sizeof ma, (int)N, 1, true, 32);
+    }
+    /* Slice 179: M 7..32 verify band — the multi-row shared-weight GEMV (one warp per output
+     * column and 8-row block; the whole band in one launch and one weight decode per 8 rows,
+     * bit-identical per row to the gg_warr_m* chunks it replaces). Logits stays on ty 2 f32.
+     * RADIANCE_GG_MROW=0 rolls back to the chunk / tiled dispatch. */
+    static const bool gg_mrow = [] {
+        const char* e = std::getenv("RADIANCE_GG_MROW");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    if (gg_mrow && M >= 7 && M <= 32 && K <= 8192 && ty >= 0 && ty <= 2 &&
+        (!logits || ty == 2)) {
+        if (!g_init_ok) metal_init();
+        id<MTLComputePipelineState> pm = g_init_ok ? g_pipe_mrow[logits ? 1 : 0][ty] : nil;
+        const long long gx = (N + 3) / 4, gy = (M + 7) / 8;
+        if (pm && gx * gy <= 0x7fffffffLL)
+            return metal_launch("gemm_nt_ggml", pm, s, bufs, offs, 3, &ma, sizeof ma,
+                                (int)(gx * gy), 1, true, 128);
     }
     /* M 7..63 decode batch (multi-stream rows): split into <=6-row chunks on the M<=6
      * shared-weight kernels at their row offsets, so one weight decode serves up to six rows
