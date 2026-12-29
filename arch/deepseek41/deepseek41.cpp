@@ -3573,7 +3573,7 @@ static bool ced_split_gate(const Model& m, const RadBatch* batch, const RadKVGro
     /* deepseek41 has no mid-step snapshot (ckpt_snap_ok 0): a checkpoint at a chunk's end is copied
      * from the live slots after the whole step (save_checkpoints), so both CED passes have written it. */
     const bool ok = m.ced && m.ced_cut > 0 && m.aw == g.world && !m.zero &&
-                    batch->draft_pass == 0 && !batch->enc &&
+                    batch->draft_pass == 0 && !batch->enc && batch->enc_n_patch <= 0 &&
                     batch->phase == RAD_PHASE_PREFILL &&
                     batch->n_seq_decode == 0 && batch->n_seq == 1 && batch->n_spec <= 0 &&
                     !batch->n_bidi && !batch->score_only &&
@@ -3581,8 +3581,6 @@ static bool ced_split_gate(const Model& m, const RadBatch* batch, const RadKVGro
                     (bg.R0c >= bg.band_rows || m.c.ced_force > 0) && bg.R0c >= bg.ced_tail &&
                     wb && wb->slot_mapping &&
                     ced_wskip(wb, T, bg.ced_tail, bs_w, &wskip) &&
-                    ced_taps_safe(m.dsp, m.ced_cut, bg.ced_tail,
-                                  c.window + m.dsp.block + (g.max_spec > 0 ? g.max_spec : 0));
                     ced_taps_safe(m.dsp, m.ced_cut, bg.ced_tail,
                                   c.window + m.dsp.block + (g.max_spec > 0 ? g.max_spec : 0));
     if (ok && wskip_out) *wskip_out = wskip;
@@ -3637,7 +3635,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
         return;
     }
     /* An encoder pass: one image's patches through the tower, no text tokens and no KV. */
-    if (batch->enc) {
+    if (batch->enc || batch->enc_n_patch > 0) {
         if (!m.vis.on) {
             rad_step_fail(x, "deepseek41: an encoder pass and no vision tower is declared (the "
                              "container carries no vision_config, or declare ran at max_enc_patches 0)");
@@ -3829,6 +3827,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
              *   alone at the layer's start; on the attention-zero rank it follows the collapse. */
             const bool late = !m.zero;
             const auto mix_a = [&] {
+                if (!L.pcn_a_mix || steer)
                 RAD_ISSUE_N(x, L.mix_a, T, brows(m.h0, T), RAD_W(L.hc_a_fn), RAD_W(L.hc_a_scale),
                             RAD_W(L.hc_a_base), brows(m.pre_a, T), brows(m.post, T), brows(m.comb, T));
             };
@@ -4091,7 +4090,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 if (!L.kv_f) kv_n();
                 i_q(); c_pool();
                 q_b();
-                if (L.kv_fs)
+                if (L.kv_fs && !ced)
                     RAD_ISSUE_N(x, L.kv_fs, T, brows(m.kv, T), RAD_W(L.kv_norm), brows(m.kvn, T),
                                 brows(cs, g.max_ctx), pos, wslot, kv_cache(m.win, l));
                 else if (L.kv_f)
@@ -4102,7 +4101,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 q_rope(); kv_q();
                 if (!srcw) i_qq();
                 k_gemm(); c_tab();
-                if (!L.kv_fs) kv_st();
+                if (!L.kv_fs || ced) kv_st();
                 k_norm();
                 if (srcw) i_rope();
                 l_rope(); k_rope();

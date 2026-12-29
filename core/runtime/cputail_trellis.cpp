@@ -456,8 +456,21 @@ const CtFormat* ct_trellis_format(int format) {
 #else
 #include "cputail_state.h"
 #include "rad_core.h"
+#include <string>
 namespace rad {
+/* The trellis format's descriptor (metadata only; no x86 kernels on this host). The upstream
+ * tests read ct_find_format() for its widths and fallback flag even where the tail never runs. */
+static int trellis_bind_arm(const WeightInfo&, int, int64_t, int64_t, CtFmtParams*, std::string* why) {
+    if (why) *why = "the CPU tail's trellis kernels need an x86 host";
+    return 4;
+}
+static const CtFormat kTrellisFormatArm = {
+    RAD_CPU_TAIL_FMT_TRELLIS_GATED, "IQR-V4 trellis gate_up + w4nl64 down", false, 0, 0, 128, 64,
+    trellis_bind_arm
+};
 const CtKernel* ct_trellis_kernels(int* n) { if (n) *n = 0; return nullptr; }
-const CtFormat* ct_trellis_format(int) { return nullptr; }
+const CtFormat* ct_trellis_format(int format) {
+    return format == RAD_CPU_TAIL_FMT_TRELLIS_GATED ? &kTrellisFormatArm : nullptr;
+}
 }  // namespace rad
 #endif

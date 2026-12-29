@@ -1059,8 +1059,11 @@ TEST(ds41_pcn_fold_needs_the_fold_op) {
     m.c.hc_iters = 3;
     m.c.hc_eps = 1e-6;
     m.g.world = 1;
+    /* Non-null fake handles: the builder keeps only the non-null reads/writes of an op (v2.14). */
+    m.post = 12;
+    m.comb = 13;
     const auto call = [&](RadBuilder& b, bool* folded) {
-        return deepseek41::post_collapse_norm(&b, m, 4, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, folded);
+        return deepseek41::post_collapse_norm(&b, m, 4, 1, 4, 5, 6, 7, 8, 9, 1, 1, 1, 1, folded);
     };
     bool folded = false;
     RadBuilder ok;
