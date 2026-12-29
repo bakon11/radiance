@@ -50,3 +50,30 @@ Result in task, ONE appended `MEMORY.md` line, push fork `night/119-mistral-meta
 - Mac `.rad` 55 G at `~/ai/models/mistral-5-nano-uncensored-iq8r-rtn/`; build `~/ai/src/radiance-mac/build` (2.14, night/118 tree, includes mistrallarge5.so).
 - Harbor hook: no `git push ... main` literal nor -f on the same command line; push branch by name; fork=GitHub.
 - Do NOT run anything on AMD `:8010` other than a health curl. Do not start slice 120+.
+
+## Result
+
+SERVED (correct, CPU-slow). The 55.15 GiB RAD2 `mistrallarge5` .rad (`sha256
+256aa40b5619f7c31e446a2098ddf9fdf33d060d0ca3de08fec06c8cc8f62bdc`, 59 214 630 912 B, w8a8_fwht128
+trunk + unrotated i8 lm_head + mxfp4 experts + Pixtral vision + MTP depth 3) booted on the Mac 2.14
+build `~/ai/src/radiance-mac/build/bin/radiance` at `:8020` with `deploy/mac/mistral5-nano.yaml`
+(commit `cabc97da`) + `--debug-accept-reference-kernels`: ready in **3.9 s**, 53.30 GiB on card,
+1832 ops / 60658 weights / 115 buffers / 6 KV groups, kernel selection libr4d 776 / libref(host)
+1766 / spechub 8 / spechub(host) 8, **1048 declared ops → 44 distinct host-only ops run libref**;
+no RAD_E_UNSUPPORTED after the two unlocks. Blockers/fixes (commit `4aa1c258`): (1) declare gate
+refused IQ8R because Metal libr4d had no `had_quant_act_i8g` device row — added `had_quant_act_i8g`
++ `had_quant_act_iq8r` Metal rows in `libr4d/r4d_ds41_ggml_metal_rows.cpp` as CPU launchers over
+unified memory (exact FWHT-128/RNTE int8 math); (2) `ref_gdp_update` refused the M=8
+`state_form=anchor` verify shape — `libref/ref_gdp.cpp` applied per_candidate index-width checks to
+anchor (anchor width=6 columns, rows bounded by `rad_gdp_anchor_tmax(128,64,3)=14`); fixed to apply
+them only for non-anchor. Measured profiled chat: 760-token prompt prefill 170.45 s (4.46 tok/s),
+16 gen 19.64 s (0.76 tok/s, draft 16/14); 2019-token prompt 532.06 s (3.80 tok/s), 16 gen 21.80 s
+(0.689 tok/s, draft 17/12); unprofiled 21-token short smoke ttft 11.63 s, decode 1.01 tok/s.
+Profile: `gemm_nt_q` 51.4% of 760 prefill (42.8% of 2k), `mqa_attn_sparse` 17.0%→38.5% as context
+grows, `logits_gemm` 24.7–29.5% of decode verify, `gemm_nt` (gdp_ab) 7.1% / `rmsnorm` 6.4% /
+`gdp_chunk` 4.0% / `ple_conv` 4.0% prefill, `moe_gemm_q` 2.2%, `wres_write` 1.0%, `had_quant_act_i8g`
+0.4% (our CPU row). `gemm_nt`/`rmsnorm` are existing Metal rows (`site=dev`) yet slow at Mistral's
+shapes (retune targets); all other big rows are libref/host-only. Quality smokes 4/4: Paris, 391,
+Red/green/blue, cash-at-home (no refusal). Mac daily restored (`serve-mac-daily.sh`, pid 14156,
+DeepSeek-V4.1-Flash loaded 9.6 s / 164.80 GiB), `:8000` 200, `:8010` 200 (untouched); `.rad`
+`rad-info` + sha copied to `~/m119/`. Full report `docs/reports/119-mistral-metal.md`.
