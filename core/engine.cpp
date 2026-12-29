@@ -2616,6 +2616,7 @@ int Engine::step_loop() {
 
         /* The drafter for the next step already ran on the card; what remains is to check its
          * acceptance against the host's and publish its proposals. Each driver returns
+         * immediately for a kind that is not its own. Skip publishing if draft CPU-tail lost rows. */
         if (!draft_rows_lost) {
             st = block_drafting() ? finish_block_drafter(so) : finish_serial_drafter(so);
             if (st < 0) return fail_loop(st);
