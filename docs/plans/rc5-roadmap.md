@@ -38,7 +38,10 @@ Closed 12-28 16:15: decode 70 confirmed on BB (`rc5-cand-c`), RC5 cut + tarball 
 Closed 12-28 17:53: **prefill 3k @32k/64k — 177 map (per-chunk fixed cost ~0.6–0.8 s +
 `index_score` O(N^1.79)) → 178 config-only chunk 12288 + prefill-span 2 → BB `rc6-cand` prefill
 2130/3218/3654/3654/3525 (2k/8k/16k/32k/64k), decode 73.6; RC6 cut (tag `v2.13.0-rc6`, `719bd582`).**
-Open: 8-stream TTFT p99 tail (`L8 p99 47.6 s` at 4 slots) — 8 slots works on the probe (p50 0.99 /
-p99 2.85 s) but per-req decode is 12.6 vs 22.7 at 4 slots: needs a multi-row (M≤32) shared-weight
-GEMV kernel + the MoE slot loop (168b); 8 slots on daily = user call; cut-rc.sh nit: BODY.md inside
-`$OUT` is deleted by its own `rm -rf` (pass a path outside `$OUT`).
+Closed 12-28 19:46: **179 `gg_mrow` multi-row shared-weight GEMV (M 7..32) — dense band 83.0 → 45.3
+ms/step, kernel-sum step 197.2 → 153.3 ms; BB `rc7-cand` L8 agg 59.0 → 66.4, per-req 20.4 → 23.9,
+p99 47.6 → 35.2 s; single-stream flat; RC7 cut (tag `v2.13.0-rc7`, `f878ccf9`).**
+Open: 8-slot per-req ≥21 still missed (13.05–13.34 probe; needs tensor-core dense kernel + MoE
+slot rewrite — MoE is at BW floor ~773 GB/s); 8 slots on daily = user call (probe: TTFT p50 0.86 /
+p99 1.2–3.3 s, agg 72.7–75.6, per-req ~13); cut-rc.sh nit: BODY.md inside `$OUT` is deleted by its
+own `rm -rf` (pass a path outside `$OUT`).
