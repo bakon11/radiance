@@ -1,6 +1,6 @@
 # 111 — recover the 12288-chunk decode loss via host-pool sizing (config-only)
 
-**Status:** ready · **Size:** S · **Base:** `night/110-chunk-2140` (`1a9b1419`) · **Branch:** `night/111-chunk-pool`
+**Status:** done — B1 (12288 + span 2 + host-pool-mib 80000) = 22k 3 569.9 ms (−10.8 %), 130k 26 312.7 ms (−6.4 %), decode 60.537 (−0.65 %), exact, disk spill gone; PROMOTED to `ds41-1214-v2140-ced-chunk12k-pool-20261229` (rollback v2140-ced; report `docs/reports/111-chunk-pool.md`) · **Size:** S · **Base:** `night/110-chunk-2140` (`1a9b1419`) · **Branch:** `night/111-chunk-pool`
 
 ## Why
 
