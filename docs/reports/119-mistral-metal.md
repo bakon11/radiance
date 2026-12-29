@@ -35,6 +35,34 @@ Restored daily with `cd ~/ai/src/radiance-mac && nohup ./scripts/mac/serve-mac-d
 Logs / probes: `/tmp/mac119-mistral.log` (unprofiled serve: startup + short smoke), copied to the
 Mac's `~/m119/` along with `/tmp/mac119-mistral-prof.log`, `mac119-rad-info.txt`, the sha256 file.
 
+### `.rad` descriptor (`rad-info`, 2026-12-29)
+
+- file: `~/ai/models/mistral-5-nano-uncensored-iq8r-rtn/mistral-5-nano-uncensored-iq8r-rtn.rad`,
+  **59 214 630 912 bytes (55.15 GiB)**, **sha256
+  `256aa40b5619f7c31e446a2098ddf9fdf33d060d0ca3de08fec06c8cc8f62bdc`**; format **RAD2**,
+  little-endian, architecture/model **`mistrallarge5`**, source quant **`w8a8_fwht128`**, 21-line
+  recipe, created by `rad-convert` Dec 20 2026 from `mistralai/NemoChonk-Nano-95B-A7B-Uncensored`
+  (README: `OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored`; HF: `StillDeadcode/mistral-5-nano-iq8r-rtn`).
+- shape: 72 layers, embd 3072, 16 heads (1 KV head), head_dim 256, ffn 12288, vocab 262144, train
+  ctx 1 048 576; 512 experts / top-10 + 1 shared, expert hidden 4096, latent 768,
+  `routed_scale 3.16`, `renorm_strategy NORMALIZED_SIGMOID`, `experts_fake_quant mxfp4`,
+  `ffn_type squared_relu` (tanh-clamp scale 16); expert layer pattern
+  `M-M-M*EMEMEM*EMEMEMEM*...` (hybrid GDP/SDSA/MoE; `layer_naming_convention megatron`).
+- SDSA (`dsa.*`): topk 2048, 4 heads, head_dim 128, `fp8_indexer 1`, `fp8_kv_cache 1`, sharing
+  pattern mostly `off` with a few `full` entries (pattern slots 5, 12, ...); GDP (`gdp.*`): 24 qk/v
+  heads, qk 128, v 64, conv kernel 4, `output_gate mamba2`, decay softplus, 3 Householder
+  reflections; wide residual (3 residuals, retention init 0.999/max forget 0.1).
+- **vision tower present** (Pixtral-style): 30 layers, hidden 2048, intermediate 6144, 16 heads,
+  image size 1540, patch 14, spatial merge 2, `mm_projector patch_merge`, image token ids 10/12/13
+  (vision weights 3.11 GiB placed host RAM; **not exercised** in this slice — text-only chat).
+- **MTP** (`mtp.*`): 1 layer, depth 3, `is_moe 1`, shortcut MoE, DSA topk 2048/4 heads/128,
+  `fp8_indexer 1`, `fp8_kv_cache 0`, norm strategy megatron.
+- recipe (21 lines): all trunk + MTP linears `rtn codes=i8 group=128 scale=bf16 transform=fwht128
+  clamp=sym rule=search`; `output.weight` `rtn codes=i8 group=128 scale=bf16 clamp=sym rule=search`
+  (**unrotated** lm_head, `unemb_logits_in_fp32 1`); `mtp.draft_head.weight`
+  `rtn codes=u2 zero=u8 group=128 scale=f16 rule=search`; routed experts `mxfp4`. Metadata also
+  carries `quantization.qscheme_act BLOCK / qformat_weight fp8_e4m3 / ue8m0_for_qscales 1`.
+
 ## 2. Startup highlights (`/tmp/mac119-mistral.log` / prof log)
 
 - `radiance 2.14.0`, plugins `libr4d@0.5.0,libref@0.1.0,spechub@0.1.0`, architecture plugin
