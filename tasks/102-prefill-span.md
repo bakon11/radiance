@@ -60,3 +60,24 @@ binary, three configs (same `daily-host.yaml` otherwise, only the keys below cha
   CPU-only, run it before the window or after the restore.
 - Harbor hook: never put `git push ... main` or `-f` (any `-f` flag) on the same command line; push
   branch by name. `fork` = GitHub; verify `ls-remote fork refs/heads/night/102-prefill-span` == `rev-parse HEAD`.
+
+## Result
+
+Config-only prefill chunk A/B on `:8011` with the CURRENT freeze binary (a-b-102; fixed spec-OFF
+prompts 19 213 / 130 013 tok, `cached_tokens: 0`, 16 completion tokens): **A** (max_tok 6144) 22k
+4099.1 ms / 130k 30649.0 ms / 48-token decode 57.727 tok/s; **B** (max_tok 12288 + `prefill-span: 2`,
+interval 12288 kept) 22k **3775.6 ms (−7.89 %)**, 130k **26861.5 ms (−12.36 %, −3787.5 ms)**,
+decode 46.012 tok/s (−20.29 %); **C** (max_tok 24576 + span 2) 22k 7739.4 ms / 130k 45419.6 ms /
+decode 34.843 tok/s (arena 11.0 GiB/card, 8.1 GiB/rank weights-from-disk) — rejected. B's spec-OFF
+`text_sha256` `ff4bad565851cbeb9a22394e664180984d53a9d59f0e23b7e62fb015d55907e6` and `req_sha256`
+`df50bee406…`/`0abe58c8d9…` are identical to A/C and the 99/100/101 windows; B boots clean
+(arena 5.80 GiB/card vs A 4.18, weights pool 21533 vs 25034 MiB/rank, 690 MiB–1.31 GiB
+weights-from-disk/rank; `:8011` health ok resident, no OOM; engine logs `--prefill-span 2 does
+nothing` at max_tok == interval, so the win is the chunk doubling). B meets the promotion rule
+and is promoted: freeze `ds41-1214-v2130-prefill-chunk-20261228` (`cp -a` of the 100 freeze, same
+binary sha256 `b06288a274bdc2d3…`; only `daily-host.yaml` max-num-batched-tokens 12288 +
+prefill-span 2; PROVENANCE/MANIFEST updated), `CURRENT` repointed, daily restarted via
+`serve-ds41.sh` — READY 25 s, `:8010` health ok resident, answers OK/391 PASS, pid exe new freeze,
+`oom_score_adj -900`, `serve-watchdog.timer` active/enabled; rollback
+`ds41-1214-v2130-indexer-block-20261228`. Report `docs/reports/102-prefill-span.md`; gate
+`radiance-1214-hip` PASS on final tip `e044b656d1c6143c`; branch pushed to fork (no merge).
