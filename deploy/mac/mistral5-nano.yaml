@@ -1,0 +1,39 @@
+# Mac serve config for Mistral NemoChonk-Nano (mistrallarge5) uncensored iq8r-rtn .rad.
+# Adapted from the container README's tp2/tp1 AMD blocks; tp 1 is the Mac (one M5 Ultra,
+# Metal backend). Not a daily: :8020 is a test serve, scripts/mac/serve-mac-daily.sh
+# substitutes the port into a throwaway copy.
+server:
+  host: 0.0.0.0          # LAN
+  port: 8020              # test serve (daily is 8000, AMD is 8010)
+  radiance-home: /Users/hlabs1/ai/src/radiance-mac/build/radiance_home   # Mac build tree
+  kernels: libr4d,libref,spechub   # Metal rows + libref host fallback + spechub rows
+  debug-accept-reference-kernels: true   # libref covers the Mistral ops the Metal rows do not serve yet
+models:
+  mistral-5-nano-uncensored:
+    model: /Users/hlabs1/ai/models/mistral-5-nano-uncensored-iq8r-rtn/mistral-5-nano-uncensored-iq8r-rtn.rad
+    tp: 1                  # Mac: one M5 Ultra (README: tp 2 on 2x R9700)
+    tp-wire: exact         # default; tp 1 has no cross-rank all-reduce
+    placement: expert_tiered
+    host-pool-mib: 32768   # Mac 512 GiB unified: pool and card claim share one RAM ledger; 32 GiB covers any host-tier spill (README's 64 GB host used 38912)
+    kv-cache-dtype: fp8    # container: native 528-byte FP8 cache (dsa.fp8_kv_cache 1)
+    vision-tower-placement: ram   # FFmpeg present (~/ff); Pixtral tower 3.1 GiB a rank to host RAM
+    embedding-placement: ram
+    max-model-len: 65536   # container: 1M training context; 64k is a sane first serve
+    max-num-seqs: 1
+    max-num-batched-tokens: 4096
+    prefill-span: 4
+    prefill-span-min: 0
+    prefill-span-pass: step
+    prefill-span-first: on
+    prefill-tail-snapshot: off
+    checkpoint-dtype: bf16
+    num-speculative-tokens: 7   # container: coupled 2-bit MTP draft head, depth 3 (task's window)
+    draft-coupling: on
+    draft-verify: traversal
+    draft-window: fixed
+    draft-depth: adaptive
+    draft-depth-stop: 0.90
+    draft-depth-lag: 1
+    draft-depth-load: on
+    draft-depth-load-from: 4
+    draft-hybrid: on
