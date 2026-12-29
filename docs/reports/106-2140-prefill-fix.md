@@ -97,6 +97,10 @@ Worktree build via the harbor recipe (`cmake --build build -j8`, gfx1201 release
 **Gate digest `9fcda5ff5d31f8c6` — passed** (configure 3 139 ms, build 809 527 ms; evidence
 `2026-12-29T05-04-51-468Z-radiance-1214-hip-9fcda5ff5d31f8c6.json`).
 
+Re-run on the final tip (`2811ae51`, source unchanged from the gated build; docs-only commit):
+verdict pass, digest `9d2f4aa4b2f2bab8` (configure 673 ms exit 0, build 505 ms exit 0); the recipe
+is build-only, so report/task/MEMORY commits do not change the result.
+
 Host ctest on that build:
 
 ```bash
