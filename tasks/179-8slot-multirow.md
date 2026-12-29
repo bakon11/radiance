@@ -1,6 +1,6 @@
 # 179 — 8-slot per-request decode: multi-row (M≤32) shared-weight GEMV (dense + MoE slot loop)
 
-**Status:** ready · **Size:** L · **Base:** `main` @ `dacdfb39` (rc6 + 177/178) · **Branch:** `night/179-8slot-multirow`
+**Status:** merged (review merge; merged `94b4c57f`, gate `947463b053d1a078`; bar partial — dense 83→45 ms/step, 8-slot per-req 12.9→13.1, agg 69.9→72.7–75.6, TTFT p50 ~0.86 / p99 1.2–3.3 s; 21 MISS) · **Size:** L · **Base:** `main` @ `dacdfb39` (rc6 + 177/178) · **Branch:** `night/179-8slot-multirow`
 
 ## Why
 
