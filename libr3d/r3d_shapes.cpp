@@ -1928,7 +1928,9 @@ extern "C" int r3d_shape_index_score(const RadParam* p, int n_p, int operand, Ra
         opd_idx(Mq, Mq, -1, 0, 0),                          /* positions */
         opd_idx(2, Mq, -1, (uint32_t)RAD_OPD_F_IDX_CU, 0),  /* cu_seqlens */
         opd((uint32_t)RAD_F32, M, C),                       /* score */
-        block > 0 ? opd_idx(Mq, 0, 0x00555555, 0, ((C + block - 1) / block + 31) / 32) : opd_none(), /* keep, optional: an even-block bit pattern */
+        /* keep, optional: with `block`, index_candidates' bits */
+        gi(p, n_p, "block", 0) > 0
+            ? opd_idx(M, 0x7fffffff, -1, 0, keep_words(C, gi(p, n_p, "block", 0))) : opd_none(),
     };
     R3D_PICK(l);
 }
