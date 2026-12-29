@@ -69,6 +69,8 @@ Tip `8c43b4fc` (`cmake` configure + `cmake --build build -j8`, gfx1201), harbor 
   `Checkpoint::add_lora` right after `a_deepseek_v4_release_is_imported_as_fp8_blocks_and_mxfp4_experts`;
   reproduced identically on the 106 and 107 builds (untouched by this one-line gate change). Not
   in the requested set.
+- Final-tip gate re-run on `413376a3` (report/task/MEMORY only after `8c43b4fc`, source unchanged):
+  PASS digest `5d012332d1a1152d` (configure 714 ms, build 544 ms), `gate-final.log`.
 
 ## 4. Checkpoint correctness (`:8011`, `arm-exact.yaml`, `RADIANCE_DEBUG_CKPT_HASH=1` on the kA/kC arms)
 
