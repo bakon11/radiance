@@ -39,3 +39,23 @@ Result, ONE appended `MEMORY.md` line, push fork `night/118-metal-2140-decode`. 
   `:8000` (restored 11:56); stop daily for the window, restore via `cd ~/ai/src/radiance-mac && nohup ./scripts/mac/serve-mac-daily.sh`.
 - Logs `/tmp/mac117-a.log` / `/tmp/mac117-c.log`; probes `/tmp/mac117_dec.py`, `~/m178/run178_perf.py`.
 - Harbor hook: no `git push ... main` literal / -f on the same line; push branch by name; fork=GitHub.
+
+## Result
+
+- **Root cause (merge `b83ae04a`):** `core/engine.cpp` lost v2.14's comment-terminator line
+  `* immediately for a kind that is not its own. Skip publishing if draft CPU-tail lost rows. */`, so the
+  block comment opened above swallowed the `if (!draft_rows_lost) { finish_block_drafter(so) ... }` block.
+  `block_end()` never ran; `draft_hi/lo` stayed 0/0; `draft_floor` answered `ctx_len`; reach guard
+  (`next_lo − 129 + 1 ≥ lo`) declined drafting on every step → 34 tok/s unspeculated. Spec-off A/C both
+  ~34–35 tok/s (A 35.39/34.41/34.97 vs C 35.74/35.13/35.07) so Metal rows, 117's `kv_fs !ced` change and
+  the 2.14 `spechub.so` are not the cost.
+- **Fix:** restore that one line (`core/engine.cpp`, code commit `13e1c0a8`), rebuild C (4.9 s).
+  Harbor gate PASS `c72e60fff2d4dbc5` (`radiance-1214-hip --repo <worktree>`).
+- **Numbers after fix:** decode A 66.71/47.97/65.27 vs C 66.69/48.09/65.38 (mean 59.98 vs 60.05), metrics
+  identical to A (57 steps, 0 unspec, 171 drafts, 87 accepted, 0 reach-declined); 10 further long probes
+  63.4–71.7 tok/s. HE 159/164 = A 159; GSM 197/200 = A 197 (both pass ±2 bar 157/195). Prefill 32k
+  3421.7 tok/s (+0.29 % vs A), 64k 3374.9 (+0.60 %), 6/6 md5 identical.
+- **PROMOTE:** installed via `scripts/mac/mac-build.sh` into `~/ai/src/radiance-mac`, daily restarted
+  (`serve-mac-daily.sh`, pid 13336 script / 13347 radiance) → `:8000` HTTP 200, ready, `loaded ... 16.0 s,
+  164.80 GiB`; post-promote probe 66.71/47.99/65.23. `main` fast-forwarded; fork branch
+  `night/118-metal-2140-decode` pushed; AMD `:8010` untouched, HTTP 200.
