@@ -209,7 +209,9 @@ and/or a MoE slot-kernel rewrite; noted for the next slice.
 
 ## Gate, state
 
-- Gate: see revision line below (PASS after the known ccache `__FILE__` trap on
-  `text_test`/`quant_test`/`recipe_test` objects rebuilt `CCACHE_DISABLE=1`).
+- Gate: **PASS `2c060031da0a132a`** on `6bf0e763` (`radiance-mac`, build-host after the known
+  ccache `__FILE__` trap on `text_test`/`quant_test`/`recipe_test` objects rebuilt
+  `CCACHE_DISABLE=1`; build-mac 5.1 s, smoke-mac ok). Docs follow-up (this report/task/MEMORY
+  line) is re-gated on the final tip; see the task Result for the final digest.
 - Mac: `:8020` killed, daily `:8000` left **down**, `:8010` untouched.
 - Fork `night/179-8slot-multirow` pushed, verified `ls-remote == rev-parse HEAD`; **no merge**.

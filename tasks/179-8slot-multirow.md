@@ -51,3 +51,41 @@ band (33 % of the step) scales with T and is at its floor; closing the rest need
   `build-host/tests/CMakeFiles/` and rebuild `CCACHE_DISABLE=1`.
 - Harbor hook: never put `git push ... main` or `-f` on a command line; push branch by name.
   `fork` = GitHub; verify `ls-remote fork refs/heads/night/179-8slot-multirow` == `rev-parse HEAD`.
+
+## Result (bar partial — kernel lands and pays; per-req 21 tok/s MISS)
+
+Step map at rc6 (quiet `:8020`, `--profile-ops`, 32-step dump diff): greedy 8-stream load is
+M=32 (`draft-depth-lawless 3`), probe traffic (`probe_l8_ttft.py` temp 0.7) is M≈13–18
+(adaptive depth drops under sampling). At M=32, baseline total 197.2 ms/step: dense GGUF GEMV
+`gemm_nt_ggml` **83.02 ms (42.1 %)**, 562 calls / 3162 launches — chunked sites 6 weight reads
+per call (ceil(M/6)), tiled sites 1 launch but slow (N=32768 K=1280 q6_K 14.16 ms/step, not
+the 2.39 the 168 report quoted); routed MoE `moe_gemm_ggml` **72.69 ms (36.9 %)**, already 1
+launch/call (`gg_slg_launch` slot-list indirect grid.z) at ~773 GB/s of expert weight (floor);
+logits 12.60; fold 7.85; attn 6.50; gemm_nt 13.14; moe_gemm_q 6.42. Probe band total 107.1
+ms/step: MoE 39.89 (37 %, 794 GB/s), dense 38.43 (36 %), logits 10.17, gemm_nt 8.27, fold
+7.95, host sampling 3.90.
+
+Kernel `gg_mrow_q8/q5/q6_{bf16,f32}` (`libr4d/r4d_ds41_ggml.metal` + `_metal.mm`): one warp
+per (output column, 8-row block), 4 warps/TG, grid ceil(N/4)×ceil(M/8), gated M 7..32,
+K ≤ 8192, ty 0..2 (logits ty2 f32); same unit chain/8-term group sums/5-step xor tree as
+`gg_warr_row` so one weight decode serves 8 rows; `uint4` x loads with the alignment test
+hoisted out of the body (per-row branch cost 1.9×). Rollback `RADIANCE_GG_MROW=0`. Isolated
+bench vs chunk: 1.49–2.64× faster per dense call at M=32, 1.35–2.2× at M=16. Engine profile
+(greedy M=32): dense 83.02 → **45.34 ms** (−45 %, launches 3162 → 562), logits 12.60 →
+10.36, kernel-sum step 197.2 → **153.3 ms** (−22 %). Exactness: arithmetic order is the
+chunk path's per row; bf16 outputs differ in 0.015 % elements (all 1 bf16 ulp; 0 at
+K ≤ 1024), f32 logits 1-ulp low bits on 44 % — stated as near-tie drift only.
+
+Quiet `:8020`, same build, `probe_l8_ttft.py --levels 8 --requests 48`: paired off 48/48
+206.5 s agg 69.9 TTFT 884/1193 ms dec p50 **12.92**; on runs 48/48 ×3: 200.2 s / 72.7 /
+847/2819 ms / **13.23**; 191.7 s / 75.6 / 874/1202 ms / **13.05**; 193.6 s / 74.8 /
+857/3266 ms / **13.34**. Bar: per-req p50 ≥ 21 **MISS** (13.05–13.34, +1–3 % paired, +5 % vs
+168b 12.60); agg ≥ 58 MET; TTFT p50 ≤ 5 s / p99 ≤ 10 s MET on the quiet runs (0.85–0.87 s /
+1.2–3.3 s); no cu refusal in 2 consecutive 48-req L8 runs MET (both 48/48, clean logs);
+single-stream 3/3 token md5 identical (`6cb97536`/`55451685`/`b2e5c399`), decode −0.16/−0.09/
+−0.08 % MET. Step-time probes (`/metrics` steps, 8×300): greedy 241.6 vs 277.0 ms/step
+(−12.8 %), sampling 228.5 vs 316.8 ms (−27.9 %). MoE slot loop needed no change (already one
+launch, BW floor); the shared expert is in the dense family and got the kernel. Report
+`docs/reports/179-8slot-multirow.md`, artifacts `~/m179/`. Mac: `:8020` killed, `:8000` left
+down, `:8010` untouched. Gate PASS `2c060031da0a132a` on `6bf0e763`; fork
+`night/179-8slot-multirow` pushed, no merge.
