@@ -43,3 +43,31 @@ no -f). No merge. Hard stop 90 min.
   pitfalls: skill `hyperloom-kernelforge-ops`. No repo code → no gate.
 - Harbor hook: never `git push ... main` or `-f` on the same command line; push branch by name;
   `fork` = GitHub; `ls-remote` == `rev-parse HEAD`.
+
+## Result
+
+Pack authored in study `radiance-clean` (moved to base `night/112-profile-130k` `05afb7af`), branch
+`forge-index-score`, commit `bf6ed212`: `tools/hyperloom/forge_index_score/{driver.py,harness.hip,program.md,run_example.sh}`
+for `index_score` (`ds41_index_score_wm_kernel<2,true,false>`, exact scalar oracle
+`ds41_index_score_kernel<1,true,R4dUnchained>`, SNR/allclose/case_ms/median_ms). Driver cases =
+112's production no-block mix: `r1_noblock` (`width=409601` = score-plane stride `sr`, runtime
+`C=live=73729`, `M=256`, rows `pos0=65000`, chunk end 73728, grid 577×32) and `r2_noblock`
+(`width=204801`, `C=live=36865`, grid 289×32); block-8 keep optional omitted (2.60 pp, 99/100).
+Baseline inside the daily-down window: SNR **87.20 dB**, allclose True, `r1 3.840 ms`,
+`r2 1.897 ms`, `median 2.868 ms` (forge anchor `baseline_ms 2.821`; 112 production 3.47/1.75).
+One daily-down pilot window `hl113d` 04:26:04–04:57:33 (tmux + `with-daily-down.sh`, M5Studio Mac
+`:8000`; Refuseless out of credits `insufficient_credits_for_hold`): analysis refresh timed out
+120 s twice (static fallback); Iteration 1 at 04:30:28; M5 spent 28 DSH steps (~12 min) on
+ISA/rocprof investigation (`/tmp/isa1`, `/tmp/mb`, `/tmp/prof1`) with **no edit** to
+`libr4d/r4d_ds41_sparse.hip`; aborted with one `tmux C-c` at 04:57:33 for the 90-min hard stop;
+wrapper restored daily (`restore-daily.sh` rc 0, `:8010` health ok resident at 04:58:17 READY,
+`serve-watchdog.timer` active/enabled). Result JSON `pilot-index-score-result.json`
+(mtime 04:23:35, corrected-harness zero-iteration run): `iteration_count 0`, `best_commit ""`,
+`mean_case_speedup 1.0`, `baseline_ms = best_ms = 2.821`, `case_aggregate arithmetic`,
+`remote_publication empty_diff`; candidate commit none (study branch tip `bf6ed212`). **NO-GO pilot
+(empty diff)** — no port/gate/130k A/B; 114 deferred. Break-even for the ≥5 % e2e KEEP bar from the
+17.16 pp no-block share: average kernel time reduction ≥27.7 % (≈1.38×; 24 % / ≈1.32× if the block-8
+path gains equally). Path to retry: `agent-env-refuseless-fast.sh` when credits return, or M5 with
+pre-provided analysis / larger `--profile-timeout-sec` and full ≤1 h window. No gate (no repo code),
+no merge. Report: `docs/reports/113-index-score-forge.md`; log `pilot-index-score.log`; study
+archive dirs `forge_experiments-index-score-20261229-{aborted,empty}`.
