@@ -369,6 +369,80 @@ static const RadConstraint cMetalGatherCombpost[] = {
 static const RadConstraint cHostEmbedPlanes[] = {
     C_EQ("n_embd", 256), C_EQ("group", 32), C_IN("dtype", "bf16"),
 };
+/* Slice 119: the IQ8R trunk's activation quantiser, a Metal row with a CPU-side launcher
+ * (unified memory: the same MTLBuffer is coherent host RAM). NemoChonk-Nano's plugin gates its
+ * int8 trunk on rad_op_declared("had_quant_act_i8g"), which asks for a device row even when
+ * --debug-accept-reference-kernels would let the op fall back to libref. */
+static const RadConstraint cMetalHadQuantAct[] = {
+    C_DIV("n", 128), C_EQ("group", 128), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalHadQuantActWide[] = {
+    C_DIV("n", 256), C_EQ("group", 256), C_IN("dtype", "bf16"),
+};
+
+/* The reference's block Hadamard (libref/ref_common.h fwht), in place. */
+static inline void metal_had_fwht(float* v, int64_t g) {
+    for (int64_t h = 1; h < g; h <<= 1)
+        for (int64_t i = 0; i < g; i += 2 * h)
+            for (int64_t j = i; j < i + h; ++j) {
+                const float a = v[j], b = v[j + h];
+                v[j] = a + b;
+                v[j + h] = a - b;
+            }
+}
+
+/* had_quant_act_i8g (group 128, or 256 as two 128 halves under one scale) on the host: the
+ * reference's arithmetic, bf16 -> f32 -> (128-wide FWHT per 128) -> amax/127 -> round-to-nearest
+ * even int8, row-major. The op is issued in the device band; a stream sync drains any pending
+ * Metal work before the CPU touches the shared buffers. */
+static int metal_had_quant_act_i8g(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor *x = r4d_opt(a, 0), *q = r4d_opt(a, 1), *sc = r4d_opt(a, 2);
+    if (!x || !q || !sc || !x->data || !q->data || !sc->data) return RAD_E_INVAL;
+    if (x->dtype != RAD_BF16 || q->dtype != RAD_I8 || sc->dtype != RAD_F32) return RAD_E_DTYPE;
+    const long long n = r4d_geti_or(a, "n", 0);
+    const long long g = r4d_geti_or(a, "group", 0);
+    if (n <= 0 || (g != 128 && g != 256) || n % g) return RAD_E_SHAPE;
+    const long long ngrp = n / g;
+    long long M = 0, Mq = 0, Ms = 0;
+    const long long xp = r4d_rows_pitch(x, n, &M);
+    const long long qp = r4d_rows_pitch(q, n, &Mq);
+    const long long sp = r4d_rows_pitch(sc, ngrp, &Ms);
+    if (xp < 0 || qp < 0 || sp < 0 || M < 1 || Mq < M || Ms < M) return RAD_E_SHAPE;
+    if (s) (void)rad_stream_sync(s);
+    const uint16_t* xb = (const uint16_t*)x->data;
+    int8_t* qb = (int8_t*)q->data;
+    float* sb = (float*)sc->data;
+    for (long long r = 0; r < M; ++r)
+        for (long long gi = 0; gi < ngrp; ++gi) {
+            float v[256];
+            const long long k0 = gi * g;
+            for (long long i = 0; i < g; ++i) {
+                const uint32_t u = (uint32_t)xb[r * xp + k0 + i] << 16;
+                std::memcpy(&v[i], &u, 4);
+            }
+            for (long long b = 0; b < g; b += 128) metal_had_fwht(v + b, 128);
+            float amax = 0.0f;
+            for (long long i = 0; i < g; ++i) {
+                const float m = std::fabs(v[i]);
+                if (m > amax) amax = m;
+            }
+            float scl = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
+            float inv = (scl > 0.0f && std::isfinite(scl)) ? 1.0f / scl : 0.0f;
+            if (!std::isfinite(inv)) { scl = 1.0f; inv = 0.0f; }
+            for (long long i = 0; i < g; ++i) {
+                float c = v[i] * inv;
+                if (c > 127.0f) c = 127.0f;
+                if (c < -128.0f) c = -128.0f;
+                long cv = (c == c) ? (long)std::nearbyintf(c) : 0;
+                if (cv > 127) cv = 127;
+                if (cv < -128) cv = -128;
+                qb[r * qp + k0 + i] = (int8_t)cv;
+            }
+            sb[r * sp + gi] = scl;
+        }
+    return RAD_OK;
+}
 
 static const RadKernelInfo kKernels[] = {
 #define R4D_DS41_ROWS
@@ -619,6 +693,16 @@ static const RadKernelInfo kKernels[] = {
       "u4 codes, f16 scales, i8 codebook (other dtypes: generic fallback)",
       RAD_DOMAIN_HOST, 60, ROW(cHostEmbedPlanes), NOTUNE,
       nullptr, nullptr, r4d_host_embed_planes, nullptr, nullptr, nullptr, nullptr },
+    ROW_DEV_NOTUNE("had_quant_act_i8g", "had_quant_act_i8g", "quant",
+        "a 128-wide Hadamard along K, then per-(row, 128-column) symmetric int8 quantisation; CPU launcher over unified memory (slice 119)",
+        "n a multiple of 128 and group 128",
+        "bf16 in, int8 out row-major with an f32 scale of amax/127 per (row, 128 columns); factor of 128 left to the weight's scale (dtype i8a8h)",
+        R4D_PRIO_ONLY, cMetalHadQuantAct, metal_had_quant_act_i8g),
+    ROW_DEV_NOTUNE("had_quant_act_iq8r", "had_quant_act_i8g", "quant",
+        "had_quant_act_i8g at IQ8R's group: each 128-wide half of a 256-column group rotated on its own, one int8 scale for the pair; CPU launcher over unified memory (slice 119)",
+        "n a multiple of 256 and group 256",
+        "bf16 in, int8 out row-major with an f32 scale of amax/127 per (row, 256 columns); factor of 128 left to the weight's scale",
+        R4D_PRIO_ONLY, cMetalHadQuantActWide, metal_had_quant_act_i8g),
 };
 
 static const RadPluginInfo kInfo = {
