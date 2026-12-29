@@ -430,6 +430,10 @@ Harbor gate from the worktree (`GIT_TERMINAL_PROMPT=0 bun /home/don/llms/researc
 **Gate digest: `9bd31d837dac877a` — passed** (configure 458 ms exit 0, build 466 ms exit 0,
 total 498 ms).
 
+Re-run on the report tip (`63d5039b`, identical source): `verdict: pass`, digest
+`dedd15d50ad8d924` (configure 551 ms exit 0, build 37 ms exit 0). It is a build-only recipe,
+so the docs commits after the merge do not change the result.
+
 Host tests from the gated build, regex plus the new 2.14 test `hyv4flash_dfly21_test`:
 
 ```bash
