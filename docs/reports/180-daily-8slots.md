@@ -48,4 +48,7 @@ expect 1.2 s p99 on every boot.
 `~/m180/` (`l8_a.json/txt`, `l8_b.json/txt`, `serve.log`, `m1.json/txt`, `smoke180.py`, `smoke180.log`,
 `smoke180_out.json`, `mac-daily.yaml`, `mac-8020.yaml`; host copy `~/.hermes/cache/scratch/m180/`).
 Mac: daily `:8000` stopped for the window and left **down**; `:8020` killed (smoke's exit); `:8010`
-untouched. Gate and fork state: see the task Result.
+untouched. Gate PASS `dd28f30b5c6618d8` on `fbcef60e` (build-host after the known ccache `__FILE__` trap
+`text_test`/`quant_test`/`recipe_test` objects rebuilt `CCACHE_DISABLE=1`; build-mac, smoke-mac ok);
+docs follow-up re-gated on the final tip. Fork `night/180-daily-8slots` pushed, `ls-remote == rev-parse
+HEAD`; **no merge**.
