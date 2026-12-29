@@ -1,0 +1,36 @@
+# AMD serve config for Mistral 5 Nano uncensored iq8r-rtn (mistrallarge5) on 4x R9700.
+# README tp2 block -> TP4 (4x R9700); the 55.15 GiB .rad is the Mac 119 container (sha256 256aa40b…62bdc).
+# Not a daily: :8011 is a test serve; the AMD daily is :8010, the Mac daily :8000.
+server:
+  host: 0.0.0.0
+  port: 8011
+  radiance-home: /home/don/llms/models/research/radiance/ds41-daily/ds41-1214-v2140-ced-chunk12k-pool-20261229/home   # freeze home: mistrallarge5.so + libr4d/libavx/libgeneric/spechub rows
+models:
+  mistral-5-nano-uncensored:
+    model: /home/don/llms/models/rad/mistral5/mistral-5-nano-uncensored-iq8r-rtn.rad
+    tp: 4                  # 4x R9700 (README tp2 on 2 cards)
+    tp-wire: exact
+    placement: expert_tiered
+    host-pool-mib: 6144    # README: 6 GiB pool for the host-placed embedding + vision tower
+    kv-cache-dtype: fp8    # container: native 528-byte FP8 cache
+    vision-tower-placement: ram
+    embedding-placement: ram
+    max-model-len: 262144  # container 1M; 256k first serve
+    max-num-seqs: 8
+    max-num-batched-tokens: 4096
+    prefill-span: 4
+    prefill-span-min: 0
+    prefill-span-pass: step
+    prefill-span-first: on
+    prefill-tail-snapshot: off
+    checkpoint-dtype: bf16
+    num-speculative-tokens: 7   # container: coupled 2-bit MTP draft head, depth 3
+    draft-coupling: on
+    draft-verify: traversal
+    draft-window: fixed
+    draft-depth: adaptive
+    draft-depth-stop: 0.90
+    draft-depth-lag: 1
+    draft-depth-load: on
+    draft-depth-load-from: 4
+    draft-hybrid: on
