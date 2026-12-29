@@ -1,11 +1,12 @@
 # 103 — Merge upstream Radiance v2.14.0 onto the AMD daily line
 
-**Status:** in progress — upstream `v2.14.0` (`9de96b5f`) merged into the daily line
-(`night/102-prefill-span` `6a406d60`) with a `--no-ff` merge commit; all 19 content
-conflicts resolved keeping both sides; auto-merged files audited; gate + host tests
-recorded below. **No merge;** branch pushed to `fork` as `night/103-upstream-2140`.
+**Status:** complete — upstream `v2.14.0` (`9de96b5f`) merged into the daily line
+(`night/102-prefill-span` `6a406d60`) at `d51f8a85`; all 19 content conflicts resolved
+keeping both sides; auto-merged files audited; `radiance-1214-hip` gate passed
+(`9bd31d837dac877a`); host tests 31/31 passed; no GPU opened. **No merge;** branch pushed
+to `fork` as `night/103-upstream-2140`.
 
-**Merge commit:** `MERGE_SHA` (parents `e33e8295` kickoff "tasks: open 103 merge upstream
+**Merge commit:** `d51f8a85` (parents `e33e8295` kickoff "tasks: open 103 merge upstream
 v2.14.0 onto the AMD daily line" on `6a406d60`, and `9de96b5f` `v2.14.0`)
 **Branch:** `night/103-upstream-2140`
 **Base:** `night/102-prefill-span` @ `6a406d60` (v2.13.0 + 229 daily commits)
@@ -18,7 +19,7 @@ v2.14.0 onto the AMD daily line" on `6a406d60`, and `9de96b5f` `v2.14.0`)
 - Dry `git merge-tree --write-tree night/102-prefill-span v2.14.0` → tree `7d12457660512d9baa33b8a5e497e9d9ca2c9dac`
   with exactly **19 content conflicts** (listed below).
 - `git merge --no-ff v2.14.0` in the worktree: same 19 conflicts. Resolved and committed
-  as `MERGE_SHA` with parents `e33e8295` and `9de96b5f`.
+  as `d51f8a85` with parents `e33e8295` and `9de96b5f` (`v2.14.0` and `6a406d60` both ancestors of `HEAD`).
 - `git merge-base night/102-prefill-span v2.14.0` = `fdf733d9` (`v2.13.0`).
 
 ## Conflict table (stage 1 = base `fdf733d9`, stage 2 = daily `6a406d60`, stage 3 = upstream `9de96b5f`, resolved = merge blob)
@@ -234,8 +235,15 @@ struct GgTiledArgs {
     long long xq_ld, xs_ld;
 };
 ```
-The IQ2 i8 kernel path (`gg_wm_i8_kernel`, `gg_iq2_i8_quant_kernel`, `gg_launch_wm_i8`,
-`A.xq`/`A.xs` writes) survived the auto-merge (grep below).
+The IQ2 i8 kernel path (`gg_wm_i8_kernel`, `gg_iq2_i8_quant_kernel`, `A.xq`/`A.xs` writes)
+survived the auto-merge, but upstream's `R4D_GG_PART` split left `Wqi8`/`gg_wm_i8_kernel`/
+`gg_iq2_i8_quant_kernel` (device code, inside the `5 || 6 || 13` WM part) invisible to the
+part-0 host TU that launches them, and the host `gg_launch_wm_i8` inside the part-0 block.
+Fixed the way upstream splits WM launches: `gg_wm_i8_lds` + `extern "C" r4d_gg_launch_wm_i8`
+and `extern "C" r4d_gg_iq2_i8_quant` now live in the `#if R4D_GG_PART == 5` host block
+(declared in part 0's `extern "C"` list), and part 0 calls those two entries
+(`r4d_gg_iq2_i8_quant(...)`, `r4d_gg_launch_wm_i8(s, &A, gxi, gy)`). Without this the build
+failed on `use of undeclared identifier 'Wqi8'` / `'gg_wm_i8_kernel'` at the part-0 call sites.
 
 ### `libr4d/r4d_ggml_wmma.hip` (1 hunk — MoE `gy` pick)
 Daily slice 89b's `pick_gy` lambda kept; upstream's T≥ne walking-grid extension (`sa`)
@@ -305,6 +313,15 @@ Upstream replaced the trie walk with an Aho-Corasick automaton (`fail_`/`out_nex
 ### `tests/config_test.cpp` (1 hunk)
 Took upstream's option ordering (`--prefill-staging` before `--weight-prefetch`); both
 rows present.
+
+### `tests/arch_test.cpp` (auto-merged, adapted to upstream's gate)
+The daily test `deepseek41_ced_pass_key_is_exact_split_gate` (added with 48's pass_key work)
+referenced the daily-local `ced_prefill_dispatch()` helper and the `step_ced` gate's
+`batch->enc_n_patch <= 0` check. Upstream's `ced_split_gate` uses `batch->enc` and has no
+`ced_prefill_dispatch`; the test now drops the helper CHECK and sets `b.enc = 1` / `b.enc = 0`
+in the encoder-pass case. All its `pass_key` expectations (0 at 6144/5141 tokens, 1 for
+multi-seq/mixed/spec/draft/enc/sub-band/wskip/tap/aw/ced_cut/zero) hold against upstream's
+gate.
 
 ### `tests/chatparse_test.cpp` (2 hunks) / `tests/tokenizer_test.cpp` (1 hunk) / `tests/deepseek41_test.cpp` (1 hunk)
 Both sides appended tests at the end of each file (the auto-merge interleaved half-tests).
@@ -401,9 +418,36 @@ Grep evidence in the merged tree:
 (prewarm build: `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DRAD_GPU_TARGETS=gfx1201`
 then `cmake --build build -j8`, CPU-only, no card opened)
 
-GATE_DIGEST_PLACEHOLDER
+Harbor gate from the worktree (`GIT_TERMINAL_PROMPT=0 bun /home/don/llms/research/harbor/workflow/src/cli.ts gate radiance-1214-hip --repo "$PWD" --json`):
 
-CTEST_PLACEHOLDER
+```json
+{ "verdict": "pass", "status": "passed", "recipe": "radiance-1214-hip",
+  "steps": [ { "id": "configure", "exit": 0, "ms": 458, "status": "passed" },
+             { "id": "build", "exit": 0, "ms": 466, "status": "passed" } ],
+  "digest": "9bd31d837dac877a" }
+```
+
+**Gate digest: `9bd31d837dac877a` — passed** (configure 458 ms exit 0, build 466 ms exit 0,
+total 498 ms).
+
+Host tests from the gated build, regex plus the new 2.14 test `hyv4flash_dfly21_test`:
+
+```bash
+ctest --test-dir build -R 'ref_test|arch_test|deepseek41_test|chatparse_test|config_test|sched_test|engine_e2e_test|hyv4flash_dfly21_test' --output-on-failure
+```
+
+Exact totals:
+
+```text
+100% tests passed, 0 tests failed out of 31
+Total Test time (real) = 197.94 sec
+```
+
+The regex alone matches 30 tests (up from 23 at v2.13.0: upstream adds new arch/perf variants);
+`hyv4flash_dfly21_test` is the new 2.14 test (31st). Named suites: `arch_test` 2.97 s,
+`ref_test` 0.87 s, `sched_test` 0.73 s, `deepseek41_test` 0.11 s, `chatparse_test` 3.27 s,
+`config_test` 0.05 s, `engine_e2e_test` 8 shards 20.65/22.37/13.95/23.73/28.43/28.05/22.07/24.96 s,
+`hyv4flash_dfly21_test` 0.01 s.
 
 ## GPU / daily state
 
@@ -412,6 +456,9 @@ No GPU opened (build + host ctest only). Daily `:8010` untouched.
 ## Files touched
 
 - Merge-resolved: the 19 conflict files above.
+- Merge-context fixes (outside the conflicts): `libr4d/r4d_ds41_ggml.hip` (IQ2 i8
+  `extern "C"` entries in `R4D_GG_PART 5`, part-0 declarations + calls),
+  `tests/arch_test.cpp` (CED `pass_key` test to upstream's gate: `batch->enc`).
 - Auto-merged upstream 2.14 files (1009-file surface).
 - `docs/reports/103-upstream-2140-merge.md`
 - `MEMORY.md`

@@ -1,6 +1,9 @@
 # 103 — Merge upstream Radiance v2.14.0 onto the AMD daily line
 
-**Status:** ready · **Size:** L · **Base:** `night/102-prefill-span` (`6a406d60`) · **Branch:** `night/103-upstream-2140`
+**Status:** complete — upstream `v2.14.0` (`9de96b5f`) merged at `d51f8a85`; 19 conflicts resolved; gate `9bd31d837dac877a` passed; host tests 31/31 (197.94 s); daily `:8010` unchanged; pushed `fork` `night/103-upstream-2140` (no merge).
+
+**Result:** `docs/reports/103-upstream-2140-merge.md`. Merge commit `d51f8a85` (parents `e33e8295` kickoff, `9de96b5f` v2.14.0). Conflict resolution kept both sides: upstream's unified `step()`/CED split + keep-for-any-block `ds_kept`, and the daily's `ced_replay`/`ced_band_rows`/`ced_force` knobs, `index_keep_on` block-8 gate, slice 100 KEEP WMMA gather, `pick_gy`, IQ2 i8 (`GgTiledArgs.xq/xs`, `R4D_GG_PART 5` launch entries) and 1214 tests. `radiance-1214-hip` gate digest `9bd31d837dac877a`; ctest 31/31 (100%, 197.94 s, incl. new `hyv4flash_dfly21_test`).
+**Size:** L · **Base:** `night/102-prefill-span` (`6a406d60`) · **Branch:** `night/103-upstream-2140`
 
 ## Why
 
