@@ -45,6 +45,7 @@
 #include "r4d_ds41_ggml_mr.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -4372,9 +4373,46 @@ template <int T>
 constexpr unsigned gg_wm_lds(int bm) {
     return (unsigned)(Wq<T>::TB + 2 * bm * kWmXP * 2 + (Wq<T>::XG > 0 ? 2 * (kWmS / Wq<T>::XG) * bm * 4 : 0));
 }
+/* RADIANCE_GG_LOG=1: one host line per distinct gg_wm launch (the key is the fields only, not
+ * the pointers); each call also logs its running count as gg_wm_n#<id> (the engine leaves by
+ * std::_Exit, so no static destructor runs). Off by default. */
+void gg_wm_log(int T, int MT, bool moe, bool odd, bool f32out, const GgTiledArgs& A, dim3 grid,
+               unsigned lds) {
+    static const bool on = [] { const char* e = std::getenv("RADIANCE_GG_LOG"); return e && !std::strcmp(e, "1"); }();
+    if (!on) return;
+    struct Rec { char k[256]; long long n; };
+    struct Tab { std::mutex mu; Rec r[256]; int nr = 0; };
+    static Tab L;
+    const char* nm = T == GG_Q8_0 ? "q8_0" : T == GG_Q6_K ? "q6_K" : T == GG_Q5_K ? "q5_K" :
+                     T == GG_IQ3_XXS ? "iq3_xxs" : T == GG_IQ2_XXS ? "iq2_xxs" : T == GG_IQ1_S ? "iq1_s" : "?";
+    char key[256];
+    std::snprintf(key, sizeof key,
+                  "T=%s(%d) MT=%d MOE=%d ODD=%d f32out=%d M=%d N=%d K=%d x_ld=%lld w_ld=%lld "
+                  "grid=%ux%u thr=256 lds=%u",
+                  nm, T, MT, moe ? 1 : 0, odd ? 1 : 0, f32out ? 1 : 0, A.M, A.N, A.K, A.x_ld,
+                  A.w_ld, grid.x, grid.y, lds);
+    std::lock_guard<std::mutex> lk(L.mu);
+    for (int i = 0; i < L.nr; ++i)
+        if (!std::strcmp(L.r[i].k, key)) {
+            ++L.r[i].n;
+            std::fprintf(stderr, "gg_wm_n#%d n=%lld\n", i, L.r[i].n);
+            return;
+        }
+    const int id = L.nr;
+    if (id < 256) {
+        std::strncpy(L.r[id].k, key, sizeof L.r[id].k - 1);
+        L.r[id].k[255] = 0; L.r[id].n = 1; ++L.nr;
+    }
+    std::fprintf(stderr, "gg_wm#%d %s w=%p wtab=%p x=%p y=%p w_es=%lld y_ld=%lld\n", id, key,
+                 (const void*)A.w, (const void*)A.wtab, (const void*)A.x, (const void*)A.y,
+                 A.w_es, A.y_ld);
+    std::fprintf(stderr, "gg_wm_n#%d n=1\n", id);
+    std::fflush(stderr);
+}
 template <int T, int MT = T == GG_IQ1_S ? 4 : 3>
 int gg_launch_wm_t(bool moe, bool f32out, RadStream s, const GgTiledArgs& A, dim3 grid) {
     const unsigned lds = gg_wm_lds<T>(16 * MT);
+    gg_wm_log(T, MT, moe, A.K % (2 * kWmS) != 0, f32out, A, grid, lds);
     if (A.K % (2 * kWmS) != 0) {   /* an odd count of slabs: gg_wm_k's types and output only */
         if constexpr (gg_wm_odd(T)) {
             if (A.K % kWmS == 0 && !f32out) {
