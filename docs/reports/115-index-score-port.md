@@ -121,7 +121,15 @@ Host ctest from the gated build (`ctest --test-dir build -R 'ref_test|arch_test|
 
 `bun workflow/src/review.ts --repo <worktree> --head night/115-index-score-port --base
 night/114-index-score-campaign --slice tasks/115-index-score-port.md --profile harbor-abl --json`
-on the full slice diff. **Verdict: `merge`** (record path in `.harbor/reviews/`, appended below).
+on the full slice diff → **verdict `merge`**, record
+`/home/don/llms/research/harbor/.harbor/reviews/2026-12-29T13-42-01-750Z-night-115-index-score-port-1798551704169.json`
+(17.6 s, 21 643-byte diff, not truncated). Reasons: scope is the verbatim one-file port plus the
+required report/Result/MEMORY deliverables; gate digest + host tests 16/16 + a real e2e A/B are
+present and checked; the two rewritten helpers are bit-for-bit equivalent (RNE/NaN) and the
+exactness hashes agree on both arms; no security surface; the report discloses the profile
+workaround and states the PARK verdict plainly. A first run on the port-only commit (before the
+report/Result/MEMORY existed) returned `reject` for missing deliverables (scope) — kept as
+`a-b-115/review.pre-reject.json`; the full-slice re-run above is the recorded verdict.
 
 The `harbor-abl` profile's default endpoint (Refuseless) was out of credits and the `harbor-glm`
 profile's Nous plan was unavailable, so for this review the profile's `model:` block was pointed
