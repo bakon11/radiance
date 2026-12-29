@@ -1,6 +1,6 @@
 # 102 — prefill chunk 12288/24576 via config (Metal 177/178 transfer to the AMD daily)
 
-**Status:** ready · **Size:** S · **Base:** `night/100-indexer-block-skip` (`7cf46f12`) · **Branch:** `night/102-prefill-span`
+**Status:** done — config-only prefill chunk A/B: B (12288 + span 2) = 130k 30 649 → 26 862 ms (−12.4 %), 22k −7.9 %, exact, but decode 57.7 → 46.0 (−20.3 %): promoted to freeze `ds41-1214-v2130-prefill-chunk-20261228`, then **reverted to `ds41-1214-v2130-indexer-block-20261228` by the session (decode loss > prefill gain; no gauntlet run)** — the prefill-chunk freeze stays on disk as a candidate · **Size:** S · **Base:** `night/100-indexer-block-skip` (`7cf46f12`) · **Branch:** `night/102-prefill-span`
 
 ## Why
 
