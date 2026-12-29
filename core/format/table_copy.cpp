@@ -126,7 +126,11 @@ int table_file_open(const RadFile& file, const uint8_t* src, int64_t n, int64_t 
         void* m = MAP_FAILED;
         /* Reserve backing blocks before MAP_SHARED writes so low disk space fails with ENOSPC
          * rather than raising SIGBUS asynchronously during table_copy_fill(). */
+#if defined(__APPLE__)
+        const int ferr = ::ftruncate(fd, (off_t)n);   /* no posix_fallocate on Darwin */
+#else
         const int ferr = ::posix_fallocate(fd, 0, (off_t)n);
+#endif
         if (ferr != 0) {
             errno = ferr;
         } else {

@@ -55,7 +55,11 @@ std::shared_ptr<uint8_t> map_temporary(size_t bytes) {
     if (fd < 0) return nullptr;
     unlink(path.c_str());
     void* data = MAP_FAILED;
+#if defined(__APPLE__)
+    if (ftruncate(fd, off_t(bytes)) == 0)
+#else
     if (posix_fallocate(fd, 0, off_t(bytes)) == 0)
+#endif
         data = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (data == MAP_FAILED) return nullptr;
