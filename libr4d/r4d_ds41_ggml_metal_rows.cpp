@@ -3,6 +3,8 @@
  * declared against libr4d's row ABI.  Only the rows the Metal build serves are in kKernels; the
  * launchers live in r4d_ds41_ggml_metal.mm, r4d_ds41_attn_metal.mm and r4d_ds41_moe_metal.mm. */
 #include "r4d_plugin.h"
+#include "rad_planes.h"
+#include "rad_host_planes.h"
 #include "r4d_args.h"
 #include "rad_op_schemas.h"
 #include "rad_abi_layout.h"
@@ -11,6 +13,26 @@
 
 #include <cstring>
 #include <thread>
+
+/* Slice 123: Metal launchers + the fp8_ds mqa shape hook (libref's shape fn refuses fp8_ds). */
+extern "C" int r4d_rad_mqa_attn_sparse_h256_metal(const RadArgs*, RadStream);
+extern "C" int r4d_rad_ple_conv_bf16_metal(const RadArgs*, RadStream);
+extern "C" int r4d_rad_gdp_chunk_bf16_metal(const RadArgs*, RadStream);
+extern "C" int r4d_rad_relu2_clamped_bf16_metal(const RadArgs*, RadStream);
+extern "C" int r4d_rad_wres_read_bf16_metal(const RadArgs*, RadStream);
+extern "C" int r4d_rad_wres_write_bf16_metal(const RadArgs*, RadStream);
+extern "C" int r4d_rad_rmsnorm_quant_fp8_metal(const RadArgs*, RadStream);
+extern "C" int r4d_rad_wres_read_quant_fp8_metal(const RadArgs*, RadStream);
+extern "C" int r4d_rad_embed_lookup_bf16_metal(const RadArgs*, RadStream);
+extern "C" int r4d_rad_hc_enter_bf16_metal(const RadArgs*, RadStream);
+extern "C" int r4d_rad_kv_store_fp8ds_metal(const RadArgs*, RadStream);
+extern "C" int r4d_shape_wres_read_rmsnorm_quant_fp8(const RadParam*, int, int, RadOpdDesc*);
+extern "C" int64_t r4d_rad_moe_mxfp4_scratch(const RadArgs*);
+extern "C" int r4d_rad_gdp_update_bf16_metal(const RadArgs*, RadStream);
+extern "C" int r4d_rad_had_quant_act_i8g_metal(const RadArgs*, RadStream);
+extern "C" int r4d_rad_router_sigmoid_topk(const RadArgs*, RadStream);
+extern "C" int r4d_rad_mul_weight_bf16(const RadArgs*, RadStream);
+extern "C" int r4d_shape_mqa_attn_sparse(const RadParam*, int, int, RadOpdDesc*);
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
@@ -129,6 +151,26 @@ static const RadConstraint cMetalAdd[] = {
 static const RadConstraint cMetalRmsnorm[] = {
     C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
 };
+/* Slice 120: Mistral 5 Nano's int8 trunk (gemm_nt_q i8a8h, group 128) and int8/bf16 logits head. */
+static const RadConstraint cMetalGemmI8A8H[] = {
+    C_GE("M", 1), C_GE("N", 16), C_GE("K", 128), C_DIV("K", 128),
+    C_EQ("group", 128), C_IN("dtype", "i8a8h"),
+};
+/* Slice 122: the MTP draft head's 2-bit grid, declared exactly as libr4d's HIP row cGemmNtW2A8. */
+static const RadConstraint cMetalGemmW2A8[] = {
+    C_DIV("K", 128), C_DIV("N", 16), C_EQ("group", R4D_W2_GROUP), C_IN("dtype", "w2a8"),
+};
+static const RadConstraint cMetalLogitsGemm[] = {
+    C_DIV("n_embd", 128), C_IN("dtype", "bf16"),
+};
+static int metal_layout_i8_logits(const RadParam*, int, int, const RadEncoding*, const int*,
+                                 const RadTensor*, int, RadLayout*);
+static int metal_relayout_i8_logits(const RadParam*, int, int, const RadEncoding*, const int*,
+                                    const RadTensor*, int, void*, int64_t);
+static int metal_unrelayout_i8_logits(const RadParam*, int, int, const RadEncoding*, const int*,
+                                      const void*, int64_t, const RadTensor*, int);
+extern "C" int r4d_ds41_moe_layout_mxfp4(const RadParam*, int, int, const RadEncoding*, const int*,
+                                         const RadTensor*, int, RadLayout*);
 static const RadConstraint cMetalSwiglu[] = { C_IN("dtype", "bf16") };
 /* Slice 122 decode glue: the two-linear projection wave and the window key's norm, rope, round
  * trip and cache scatter. The waves split by block size like gemm_nt_ggml's rows: the 256-value
@@ -187,10 +229,10 @@ static const RadConstraint cMetalNormRopeStore[] = {
     C_LE("n", 16384), C_DIV("n", 32), C_IN("format", "fp8_e4m3"), C_IN("scale", "ue8m0"),
     C_IN("dtype", "bf16"),
 };
-/* Slice 83 DSpark proposal row: f32 top-R, exact per-row selection as libref. */
+/* Slice 83 DSpark proposal row: exact per-row top-R selection as libref, f32 or bf16 logits. */
 static const RadConstraint cMetalRowTopkF32[] = {
     C_GE("N", 1), C_GE("M", 1), C_LE("M", 65535), C_GE("R", 1), C_LE("R", 32),
-    C_IN("dtype", "f32"),
+    C_IN("dtype", "f32 bf16"),
 };
 static const RadConstraint cMetalMhcPlain[] = {
     C_GE("M", 1), C_LE("M", 65535), C_GE("n", 1), C_LE("n", 16384),
@@ -202,6 +244,58 @@ static const RadConstraint cMetalCastBf16[] = {
 };
 static const RadConstraint cMetalSampleArgmax[] = {
     C_GE("M", 1), C_LE("M", 65535), C_GE("n_vocab", 1),
+};
+/* Slice 123: Mistral/NemoChonk prefill rows ported from the HIP tables (Metal-only additions). */
+static const RadConstraint cMetalMqaSparseBf16[] = { C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1),
+                                                     C_LE("heads", 64), C_EQ("head_dim", 256),
+                                                     C_GE("block_size", 1), C_IN("dtype", "bf16"),
+                                                     C_IN("kv_dtype", "bf16") };
+static const RadConstraint cMetalMqaSparseFp8ds[] = { C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1),
+                                                      C_LE("heads", 64), C_EQ("head_dim", 256),
+                                                      C_GE("block_size", 1), C_IN("dtype", "bf16"),
+                                                      C_IN("kv_dtype", "fp8_ds") };
+static const RadConstraint cMetalPleConv[] = { C_IN("dtype", "bf16"), C_GE("width", 1), C_LE("width", 5),
+                                               C_GE("dilation", 1), C_LE("dilation", 4) };
+static const RadConstraint cMetalGdpChunk[] = {
+    C_EQ("head_k", 128), C_GE("head_v", 32), C_LE("head_v", 128), C_DIV("head_v", 32),
+    C_GE("householder", 2), C_LE("householder", 4), C_GE("heads", 1), C_LE("heads", 65535),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalRelu2Clamped[] = {
+    C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
+};
+/* Slice 125: learned scalar / one-row gain multiply, bf16 in and out. */
+static const RadConstraint cMetalMulWeight[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("n", 1), C_LE("n", 16777216), C_IN("dtype", "bf16"),
+};
+/* Slice 125: sigmoid correction-bias routing on Metal (the scored router's sigmoid arm). */
+static const RadConstraint cRouterSigmoidMetal[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_LE("top_k", 32), C_IN("dtype", "f32"),
+};
+/* Slice 124: NemoChonk wide-residual read/write and the fused norm+fp8 quantiser. */
+static const RadConstraint cMetalWres[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("streams", 1), C_LE("streams", 8), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalWresQ[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("streams", 1), C_LE("streams", 8), C_EQ("group", 128),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalEmbedBf16[] = {
+    C_GE("M", 1), C_GE("n_embd", 1), C_LE("n_embd", 65536), C_GE("n_vocab", 1),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalHcPlain[] = {
+    C_GE("n", 1), C_LE("n", 65536), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalKvStoreFp8ds[] = {
+    C_GE("M", 1), C_GE("head_dim", 128), C_LE("head_dim", 4096), C_DIV("head_dim", 128),
+    C_GE("block_size", 1),
+};
+static const RadConstraint cMetalGdpUpdate[] = {
+    C_EQ("head_k", 128), C_GE("head_v", 32), C_LE("head_v", 128), C_DIV("head_v", 32),
+    C_GE("householder", 1), C_LE("householder", 4), C_GE("heads", 1), C_LE("heads", 65535),
+    C_IN("mode", "prefill verify"), C_IN("dtype", "bf16"),
 };
 /* Slice 91: the DS41 window cache store and the constant fill rows. */
 static const RadConstraint cMetalKvStoreBf16[] = {
@@ -369,6 +463,16 @@ static const RadConstraint cMetalGatherCombpost[] = {
 static const RadConstraint cHostEmbedPlanes[] = {
     C_EQ("n_embd", 256), C_EQ("group", 32), C_IN("dtype", "bf16"),
 };
+/* Slice 119: the IQ8R trunk's activation quantiser, a Metal row with a CPU-side launcher
+ * (unified memory: the same MTLBuffer is coherent host RAM). NemoChonk-Nano's plugin gates its
+ * int8 trunk on rad_op_declared("had_quant_act_i8g"), which asks for a device row even when
+ * --debug-accept-reference-kernels would let the op fall back to libref. */
+static const RadConstraint cMetalHadQuantAct[] = {
+    C_DIV("n", 128), C_EQ("group", 128), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalHadQuantActWide[] = {
+    C_DIV("n", 256), C_EQ("group", 256), C_IN("dtype", "bf16"),
+};
 
 static const RadKernelInfo kKernels[] = {
 #define R4D_DS41_ROWS
@@ -426,7 +530,7 @@ static const RadKernelInfo kKernels[] = {
         "canonical MXFP4 experts decoded into exact fused f32 products, scales folded per 32 values",
         "K multiple 128, parity tables, token and sorted order, parts and narrower odd experts, a_group 128 or 32",
         "E2M1 and E8M0 weights, E4M3 activations and f32 scales, bf16 output",
-        R4D_PRIO_ONLY, cMetalMoeMx, r4d_rad_moe_mxfp4, nullptr, r4d_rad_layout_moe_mxfp4, nullptr,
+        R4D_PRIO_ONLY, cMetalMoeMx, r4d_rad_moe_mxfp4, r4d_rad_moe_mxfp4_scratch, r4d_ds41_moe_layout_mxfp4, nullptr,
         r4d_shape_moe_mxfp4),
     ROW_DEV_NOTUNE("quant_act_fp8", "quant_act_fp8", "quant",
         "per-(row, 128-column) symmetric E4M3 quantisation of a bf16 activation",
@@ -446,6 +550,23 @@ static const RadKernelInfo kKernels[] = {
         "bf16 A / W / C, f32 accumulate",
         R4D_PRIO_ONLY, cMetalGemmNt, r4d_rad_gemm_nt_bf16, nullptr, nullptr, nullptr,
         r4d_shape_gemm_nt),
+    ROW_DEV_NOTUNE("gemm_i8a8h_metal", "gemm_nt_q", "gemm",
+        "int8 rotated-128 trunk GEMM: prefill M>=64 on 64x128x128 i8 tensor ops, small M one thread a column (8-row tiles), int32 sub per 128-group folded to f32",
+        "any M; K a multiple of 128; N a multiple of 16 (prefill path also wants N a multiple of 128); group 128; dtype i8a8h",
+        "i8 A with f32 scale per (row, 128 K), i8 W row-major with bf16 scale per (row, 128 K), bf16 C; fold ((sub * xs) * ws) in libref order (bit-exact)",
+        R4D_PRIO_ONLY, cMetalGemmI8A8H, r4d_rad_gemm_i8a8h_metal, nullptr, nullptr, nullptr, nullptr),
+    ROW_DEV_NOTUNE("gemm_w2a8_nt_metal", "gemm_nt_q", "gemm",
+        "2-bit asymmetric draft-head GEMM: one thread a vocabulary column, packed 16-row tiles, exact int32 per 128-group folded (dot - zero*asum) in libref order",
+        "K multiple of 128, N multiple of 16; group 128; dtype w2a8",
+        "u2 codes + f16 scale + u8 zero in r4d.w2a8.frag/sz.g128 layouts, i8 x in step order, f32 row scale, f32 group sums, bf16 y",
+        R4D_PRIO_ONLY, cMetalGemmW2A8, r4d_rad_gemm_w2a8_metal, nullptr,
+        r4d_rad_layout_w2a8, r4d_rad_relayout_w2a8, nullptr, r4d_rad_unrelayout_w2a8),
+    ROW_DEV_NOTUNE("logits_gemm_i8_metal", "logits_gemm", "vocab",
+        "one warp a vocabulary row (MT=1 prefill / MT=8 verify), int8 codes with a bf16/f16/f32 scale per (row, 128 K) or plain bf16 head",
+        "any M; n_embd a multiple of 128; int8 head unrotated joined codes+scale (group 128) or bf16 head",
+        "bf16 x, f32 logits; per-128 group dot folded with the weight scale, warp sum at the end",
+        R4D_PRIO_ONLY, cMetalLogitsGemm, r4d_rad_logits_i8_metal, nullptr,
+        metal_layout_i8_logits, metal_relayout_i8_logits, nullptr, metal_unrelayout_i8_logits),
     ROW_DEV_NOTUNE("gemm_bf16_nt_bias", "gemm_nt_bias", "gemm",
         "C = res + act(bf16(A @ W^T + bias)): four columns a warp over 8-row tiles",
         "any M, N, K; bf16 A / W / bias / C / res; res may be the output itself",
@@ -550,9 +671,9 @@ static const RadKernelInfo kKernels[] = {
         R4D_PRIO_ONLY, cMetalSwiglu, r4d_rad_swiglu_clamped, nullptr, nullptr, nullptr,
         r4d_shape_silu_mul),
     ROW_DEV_NOTUNE("rowtopk_f32", "row_topk", "select",
-        "exact per-row top-R of an f32 matrix, descending, ties to the lower column",
+        "exact per-row top-R of an f32 or bf16 matrix, descending, ties to the lower column",
         "M <= 65535, N <= 2^31-1, R <= 32; one threadgroup a row, selection replayed in scalar order",
-        "f32 in, f32 values + i32 columns out, optional f32 pairs",
+        "f32 or bf16 in, f32 values + i32 columns out, optional f32 pairs",
         R4D_PRIO_ONLY, cMetalRowTopkF32, r4d_rad_rowtopk_f32, nullptr, nullptr, nullptr,
         r4d_shape_row_topk),
     ROW_DEV_NOTUNE("mhc_post_bf16", "mhc_post", "norm",
@@ -619,6 +740,100 @@ static const RadKernelInfo kKernels[] = {
       "u4 codes, f16 scales, i8 codebook (other dtypes: generic fallback)",
       RAD_DOMAIN_HOST, 60, ROW(cHostEmbedPlanes), NOTUNE,
       nullptr, nullptr, r4d_host_embed_planes, nullptr, nullptr, nullptr, nullptr },
+    ROW_DEV_NOTUNE("had_quant_act_i8g", "had_quant_act_i8g", "quant",
+        "a 128-wide Hadamard along K, then per-(row, 128-column) symmetric int8 quantisation; one simdgroup a group on Metal (slice 125)",
+        "n a multiple of 128 and group 128",
+        "bf16 in, int8 out row-major with an f32 scale of amax/127 per (row, 128 columns); factor of 128 left to the weight's scale (dtype i8a8h)",
+        R4D_PRIO_ONLY, cMetalHadQuantAct, r4d_rad_had_quant_act_i8g_metal),
+    ROW_DEV_NOTUNE("had_quant_act_iq8r", "had_quant_act_i8g", "quant",
+        "had_quant_act_i8g at IQ8R's group: each 128-wide half of a 256-column group rotated on its own, one int8 scale for the pair; one simdgroup a group on Metal (slice 125)",
+        "n a multiple of 256 and group 256",
+        "bf16 in, int8 out row-major with an f32 scale of amax/127 per (row, 256 columns); factor of 128 left to the weight's scale",
+        R4D_PRIO_ONLY, cMetalHadQuantActWide, r4d_rad_had_quant_act_i8g_metal),
+    /* Slice 123: Mistral/NemoChonk prefill rows (mqa_attn_sparse h256, ple_conv, gdp_chunk, relu2_clamped). */
+    ROW_DEV_NOTUNE("mqa_attn_sparse_h256_bf16_metal", "mqa_attn_sparse", "attn",
+        "sparse MQA over per-row token slots, distinct K and V, no positions: one warp a (row, head), 8 dims a lane",
+        "head_dim=256, one K/V head [K | V], heads 1..64, block_size>=1, M<=65535; bf16 cache",
+        "bf16 q, cache & out, i32 slots & length; f32 online softmax, p rounded to bf16 before PV",
+        R4D_PRIO_ONLY, cMetalMqaSparseBf16, r4d_rad_mqa_attn_sparse_h256_metal, nullptr, nullptr, nullptr,
+        r4d_shape_mqa_attn_sparse),
+    ROW_DEV_NOTUNE("mqa_attn_sparse_h256_fp8ds_metal", "mqa_attn_sparse", "attn",
+        "the same over kv_store_fp8ds's 528-byte rows (K/V e4m3 + 4 f32 scales), dequantised exactly per 8-dim lane chunk",
+        "head_dim=256, kv_dtype=fp8_ds, heads 1..64, block_size>=1, M<=65535; u8 cache",
+        "bf16 q & out, u8 cache, i32 slots & length; f32 online softmax, p rounded to bf16 before PV",
+        R4D_PRIO_ONLY, cMetalMqaSparseFp8ds, r4d_rad_mqa_attn_sparse_h256_metal, nullptr, nullptr, nullptr,
+        r4d_shape_mqa_attn_sparse),
+    ROW_DEV_NOTUNE("ple_conv_bf16_metal", "ple_conv", "norm",
+        "PLE's dilated depthwise conv, silu and optional residual add; one thread a (seq, channel)",
+        "width 1..5 and dilation 1..4 ((width-1)*dilation <= 16), varlen cu; bf16 state",
+        "bf16 x/w/y/resid and conv state, i32 cu, slot index, has_init and num_accepted",
+        R4D_PRIO_ONLY, cMetalPleConv, r4d_rad_ple_conv_bf16_metal, nullptr, nullptr, nullptr, nullptr),
+    ROW_DEV_NOTUNE("gdp_chunk_k128_bf16_metal", "gdp_chunk", "gdn",
+        "gated DeltaProduct prefill: the sequential gated recurrence over a varlen sequence, one threadgroup a (seq, head), 8 lanes a head_v row with 16 state columns in registers",
+        "head_k 128, head_v a multiple of 32 up to 128, householder 2..4, any M and heads, varlen",
+        "bf16 q/k/v/a/b and out, f32 A_log/dt_bias, f32 state (3-step recurrence, f32 math)",
+        R4D_PRIO_ONLY, cMetalGdpChunk, r4d_rad_gdp_chunk_bf16_metal, nullptr, nullptr, nullptr, nullptr),
+    ROW_DEV_NOTUNE("relu2_clamped_bf16_metal", "relu2_clamped", "elem",
+        "Mistral's clamped_relu2: max(limit tanh(x / limit), 0)^2, `round` rounding the clamp to bf16 before the square",
+        "any M and n; each operand at its own row pitch",
+        "bf16 in and out, f32 arithmetic",
+        R4D_PRIO_ONLY, cMetalRelu2Clamped, r4d_rad_relu2_clamped_bf16_metal, nullptr, nullptr, nullptr,
+        r4d_shape_unary),
+    ROW_DEV_NOTUNE("mul_weight_bf16_metal", "mul_weight", "elem",
+        "activation times a learned scalar or one-row gain; one thread an element, fp32 multiply and one bf16 round",
+        "M <= 65535, n <= 2^24; weight one element or n elements (bf16 or f32, contiguous)",
+        "bf16 x and y, bf16 or f32 weight; offsets carried in the args",
+        R4D_PRIO_ONLY, cMetalMulWeight, r4d_rad_mul_weight_bf16, nullptr, nullptr, nullptr,
+        r4d_shape_mul_weight),
+    ROW_DEV_NOTUNE("router_sigmoid_topk_f32", "router_sigmoid_topk", "moe",
+        "sigmoid correction-bias routing: scores from the logits, bias selects, raw sigmoid scores weight; logit_bias 1 selects on the raw logit; one threadgroup a row",
+        "M <= 65535, n_expert <= 512, top_k <= 32; f32 logits, bias and weights; i32 ids",
+        "f32 logits, bias and weights; i32 ids",
+        R4D_PRIO_ONLY, cRouterSigmoidMetal, r4d_rad_router_sigmoid_topk, nullptr, nullptr, nullptr,
+        r4d_shape_router_sigmoid_topk),
+    /* Slice 124: the NemoChonk host rows on Metal (wres_read, wres_write, rmsnorm_quant_fp8). */
+    ROW_DEV_NOTUNE("wres_read_bf16_metal", "wres_read", "norm",
+        "NemoChonk's wide-residual read port: y = sum_k round(sigmoid(r_k)) s_k over the packed streams",
+        "any M and n, streams 1..8; f32 or bf16 logits",
+        "bf16 streams and output, f32 arithmetic, one bf16 rounding at the store",
+        R4D_PRIO_ONLY, cMetalWres, r4d_rad_wres_read_bf16_metal, nullptr, nullptr, nullptr, nullptr),
+    ROW_DEV_NOTUNE("wres_write_bf16_metal", "wres_write", "norm",
+        "NemoChonk's wide-residual write port, in place: s_k = round(round(s_k gamma_k) + U beta_k), U = u or round(u + u2)",
+        "any M and n, streams 1..8, optional u2; f32 or bf16 logits",
+        "bf16 operands and streams, f32 arithmetic, bf16 roundings as the host row",
+        R4D_PRIO_ONLY, cMetalWres, r4d_rad_wres_write_bf16_metal, nullptr, nullptr, nullptr, nullptr),
+    ROW_DEV_NOTUNE("rmsnorm_quant_fp8_bf16_metal", "rmsnorm_quant_fp8", "quant",
+        "RMS norm and the fp8 activation quantiser in one pass over the row, plus the bf16 norm output the unfused pair wrote",
+        "n a multiple of 4, group 128; gain f32 or bf16; optional residual and optional bf16 out",
+        "bf16 in, E4M3 out with an f32 scale per (row, 128 columns); codes over the bf16-rounded norm output",
+        R4D_PRIO_ONLY, cMetalQuantFp8, r4d_rad_rmsnorm_quant_fp8_metal, nullptr, nullptr, nullptr, nullptr),
+    /* Slice 124: gdp_update on Metal (fused conv + [a|b] anchor verify path, V=64). */
+    ROW_DEV_NOTUNE("gdp_update_k128_bf16_metal", "gdp_update", "gdn",
+        "gated DeltaProduct verify: fused causal conv+SiLU and [a|b] projection, anchor replay from factor records, Householder update and factor writes; one threadgroup a (seq, head)",
+        "head_k 128, head_v 64, householder 1..4, heads>=1, bf16, varlen verify rows; state_form anchor",
+        "bf16 q/k/v/out and conv/ab weights, f32 A_log/dt_bias/state, f32 math",
+        R4D_PRIO_ONLY, cMetalGdpUpdate, r4d_rad_gdp_update_bf16_metal, nullptr, nullptr, nullptr, nullptr),
+    /* Slice 126: the wres_read+rmsnorm_quant_fp8 fusion and the last host rows on Metal. */
+    ROW_DEV_NOTUNE("wres_read_quant_fp8_bf16_metal", "wres_read_rmsnorm_quant_fp8", "quant",
+        "wide-residual read port and RMSNorm + E4M3 quantiser in one pass over the streams; byte-identical to wres_read then rmsnorm_quant_fp8",
+        "n a multiple of 128, group 128, streams 1..8; optional bf16 norm out",
+        "bf16 streams, f32 or bf16 logit and gain, E4M3 out + f32 scale per (row, 128 columns)",
+        R4D_PRIO_ONLY, cMetalWresQ, r4d_rad_wres_read_quant_fp8_metal, nullptr, nullptr, nullptr,
+        r4d_shape_wres_read_rmsnorm_quant_fp8),
+    /* slice 127: the embed_lookup row is disabled -- at M=2046 the pinned host-pool table read
+     * from the GPU costs ~260 ms more than the host kernel (p821 was flat), so M is back on host. */
+    ROW_DEV_NOTUNE("hc_enter_bf16_metal", "hc_enter", "norm",
+        "hc identical copies of x into the wide residual stream; one thread an element",
+        "any M and n, hc 2..8; pitched rows honoured",
+        "bf16 x and h",
+        R4D_PRIO_ONLY, cMetalHcPlain, r4d_rad_hc_enter_bf16_metal, nullptr, nullptr, nullptr,
+        r4d_shape_hc_enter),
+    ROW_DEV_NOTUNE("kv_store_fp8ds_metal", "kv_store_fp8ds", "attn",
+        "one K/V head into the FP8 row at a power-of-two scale per 128-wide group: a threadgroup a token, a wave a group",
+        "head_dim a multiple of 128 up to 4096; cache [pages, 1, block_size, >= 2 head_dim + 8 head_dim / 128]; a negative or out-of-range slot stores nothing",
+        "bf16/f16/f32 k & v, i32/i64 slot mapping, u8 cache; libref's bytes",
+        R4D_PRIO_ONLY, cMetalKvStoreFp8ds, r4d_rad_kv_store_fp8ds_metal, nullptr, nullptr, nullptr,
+        nullptr),
 };
 
 static const RadPluginInfo kInfo = {
@@ -678,4 +893,34 @@ extern "C" int rad_kernel_concurrent(int i) {
     for (const char* p : kStateful)
         if (std::strncmp(k->name, p, std::strlen(p)) == 0) return 0;
     return 1;
+}
+
+/* Slice 120: the int8 lm_head layout the Metal logits row reads is the canonical joined-planes
+ * form ("rad.planes": header + codes i8 + scale bf16 planes): the same bytes ref_logit_rerank
+ * reads, so the weight is stored once for both. A plain bf16 head stays as it is (UNSUPPORTED). */
+static int metal_layout_i8_logits(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                                  const int* sel, const RadTensor* pl, int n, RadLayout* out) {
+    (void)p; (void)n_p;
+    if (!out || !pl) return RAD_E_INVAL;
+    if (operand != 1) return RAD_E_UNSUPPORTED;
+    if (!enc) return RAD_E_DTYPE;
+    if (rad_enc_is(enc, "plain")) {
+        const RadEncPlane* pc = rad_enc_plane(enc, "codes");
+        return (pc && pc->dtype == RAD_BF16 && n == 1) ? RAD_E_UNSUPPORTED : RAD_E_DTYPE;
+    }
+    if (!rad_host_planes::enc_scaled_rows(enc, sel, n)) return RAD_E_DTYPE;
+    if (enc->plane[sel[0]].dtype != RAD_I8 || enc->plane[sel[1]].dtype != RAD_BF16) return RAD_E_DTYPE;
+    return rad_planes_layout(enc, sel, pl, n, out);
+}
+static int metal_relayout_i8_logits(const RadParam*, int, int operand, const RadEncoding* enc,
+                                    const int* sel, const RadTensor* pl, int n, void* dst,
+                                    int64_t dst_bytes) {
+    if (operand != 1) return RAD_E_UNSUPPORTED;
+    return rad_planes_relayout(enc, sel, pl, n, dst, dst_bytes);
+}
+static int metal_unrelayout_i8_logits(const RadParam*, int, int operand, const RadEncoding* enc,
+                                      const int* sel, const void* src, int64_t src_bytes,
+                                      const RadTensor* pl, int n) {
+    if (operand != 1) return RAD_E_UNSUPPORTED;
+    return rad_planes_unrelayout(enc, sel, src, src_bytes, pl, n);
 }

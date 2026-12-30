@@ -1005,6 +1005,10 @@ int r4d_rad_kv_store_fp8    (const RadArgs*, RadStream);
 int r4d_rad_kv_store_i4r    (const RadArgs*, RadStream);   /* i4r and i6r */
 int r4d_rad_logits_gemm     (const RadArgs*, RadStream);
 int r4d_rad_logits_gemm_cols(const RadArgs*, RadStream);
+/* slice 120: Mistral 5 Nano on Radiance Mac - real Metal rows for gemm_nt_q i8a8h and logits_gemm. */
+int r4d_rad_gemm_i8a8h_metal(const RadArgs*, RadStream);
+int r4d_rad_logits_i8_metal  (const RadArgs*, RadStream);
+int r4d_rad_gemm_w2a8_metal  (const RadArgs*, RadStream);
 
 /* -- the decomposed sampler chain (r4d_sample_stages_f32.hip) --
  *

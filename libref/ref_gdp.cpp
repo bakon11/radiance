@@ -325,11 +325,16 @@ int gdp_parse(const RadArgs* a, int acc_at, bool verify, Gdp* g) {
             !rows_of_width(*os, T, (H * V) / 128, &g->o_scale))
             return RAD_E_SHAPE;
     }
-    /* Every address before any write, so a malformed batch leaves no half-committed state. */
+    /* Every address before any write, so a malformed batch leaves no half-committed state. Under
+     * `anchor` the index's columns are the six anchor/factor slots, not one state a candidate, so
+     * neither the window nor the accepted prefix is bounded by them (rec_tmax is, both checked in
+     * ref_gdp_update); the width checks belong to `per_candidate` alone. */
+    const char* sfp = p_str(a, "state_form", "per_candidate");
+    const bool anchor_form = verify && !std::strcmp(sfp, "anchor");
     for (int64_t s = 0; s < g->N; ++s) {
         const int64_t b0 = g->begin(s), e0 = g->end(s), na = g->na(s);
-        if (b0 < 0 || e0 < b0 || e0 > T || na < 1 || na > g->width ||
-            (verify && e0 - b0 > g->width))
+        if (b0 < 0 || e0 < b0 || e0 > T || na < 1 ||
+            (!anchor_form && (na > g->width || (verify && e0 - b0 > g->width))))
             return RAD_E_SHAPE;
         for (int64_t j = 0; j < g->width; ++j)
             if (g->slot(s, j) >= g->slots) return RAD_E_SHAPE;

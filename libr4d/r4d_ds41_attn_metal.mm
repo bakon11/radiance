@@ -126,6 +126,53 @@ struct DsGemmBiasA { int64_t x_ld, w_ld, y_ld, r_ld, M, N, K; int64_t xoff, woff
 struct DsActMulA { int64_t ap, bp, yp, M, n; };
 struct DsAddA { int64_t ap, bp, yp, b_last, M, n; float div; int32_t bcast; };
 struct DsEmbedAttnA { int64_t qp, kp, vp, op, M, qu; int32_t H, G, S; float scale; };
+/* Slice 123: Mistral/NemoChonk rows (layout mirrors the MSL structs). */
+struct DsMqaA {
+    int64_t q_r, q_h, o_r, o_h, oq_r, oq_h, os_r, os_h, kv_p, kv_t, sl_r, sl_c, ln_s;
+    int32_t M, heads, bs, max_sel, max_slots, oq_g;
+    float scale;
+};
+struct DsConvA {
+    int64_t xld, yld, rld, wrow, wcol, cs_slot, cs_ch, cs_tok, cus, sidx_s, hini_s, nacc_s;
+    int32_t n, wid, dil, hist, N, slen_state, has_res, has_sidx, has_hini, has_nacc, has_cs, pad;
+};
+struct DsGdpA {
+    int64_t qp, kp, vp, ap, bp, op, ss0, ss1, is0, is1;
+    int32_t H, K, V, N, slots, hh, hi, pad;
+    float scale, eps, lower;
+};
+struct DsReluA { int64_t xp, yp, total; int32_t n, round, pad; float limit; };
+/* Slice 124: wres_read/write, rmsnorm_quant_fp8, gdp_update (gdp struct added with the kernel). */
+struct DsWresReadA { int64_t M, n, ns, sld, yld, lst; int32_t lbf16, pad; };
+struct DsWresWriteA {
+    int64_t M, n, ns, uld, u2ld, sld, wst, rst;
+    int32_t wbf16, rbf16, has_u2, pad;
+    float mf;
+};
+struct DsRmQnA {
+    int64_t M, n, xp, rp, sp, qp, yp, nkb;
+    int32_t wf32, has_res, has_y, pad;
+    float eps, wadd;
+};
+struct DsGdpUA {
+    int64_t qp, kp, vp, ap, bp, op, ss0, ss1, is0, is1;
+    int64_t xp, abp, cwld, cs0, cs1, cs2;
+    int32_t H, K, V, N, slots, hh, hi, has_acc, has_cs, has_cidx, has_conv, has_ab, anchor, verify;
+    int32_t iw, cslots, cslen, Kin;
+    float scale, eps, lower;
+};
+struct DsWresQnA {
+    int64_t M, n, ns, sld, lst, qp, sp, yp, nkb;
+    int32_t lbf16, wf32, has_y, pad;
+    float eps, wadd;
+};
+struct DsEmbLookupA { int64_t M, E, wr, xr, lst; int32_t V, voff, t64, pad; float mult; };
+struct DsHcEnterA { int64_t M, n, xp, hp; int32_t hc, pad; };
+struct DsKvFp8dsA {
+    int64_t M, D, bs, slots, kvp, kvt;
+    int64_t kper, kpit, vper, vpit;
+    int32_t groups, sm64, kdt, pad;
+};
 struct WalkA {
     int64_t lpitch, astride, ppitch, kpitch, tpitch;
     int32_t S, step, steps, R, V, N, voff, succ_voff, world, has_mm;
@@ -136,7 +183,9 @@ struct WalkA {
 enum { P_SCORE, P_CAND, P_TOPK, P_ATTN, P_ATTN_S, P_ATTN_MH, P_ATTN_MH8, P_ROPE, P_ROPE_RT, P_POOL, P_COLLAPSE, P_MIX,
        P_NORM, P_QUANT, P_POST, P_POSTN, P_WALK, P_TOKMAP, P_GATE, P_QRT, P_ENTB, P_ENTF, P_RTR,
        P_VIT, P_PACK, P_SPAN, P_EMB, P_SWIGLU, P_MIX_PART, P_MIX_PART_Q, P_MIX_FIN, P_MIX2,
-       P_MIX_QF, P_CNORM, P_PCN_MIX, P_PCN_MIX_QF, P_PCN_MIX_QFW, P_PCN_MIX_QFS4, P_NRR, P_NRS, P_TOPK_PART, P_TOPK_MERGE, P_SCORE_Q4, P_GBIAS, P_EMBED_ATTN, P_ACT_MUL, P_ADD, P_COUNT };
+       P_MIX_QF, P_CNORM, P_PCN_MIX, P_PCN_MIX_QF, P_PCN_MIX_QFW, P_PCN_MIX_QFS4, P_NRR, P_NRS, P_TOPK_PART, P_TOPK_MERGE, P_SCORE_Q4, P_SCORE_ROWS4, P_GBIAS, P_EMBED_ATTN, P_ACT_MUL, P_ADD,
+       P_MQA_BF, P_MQA_FP8, P_CONV, P_GDP, P_RELU2, P_WRES_R, P_WRES_W, P_RMQ, P_GDP_U,
+       P_WRES_Q, P_EMB_BF, P_HC_ENTER, P_KV_FP8DS, P_COUNT };
 static const char* const kPipeNames[P_COUNT] = {
     "ds_index_score", "ds_index_candidates", "ds_index_topk", "ds_attn_sparse_sink",
     "ds_attn_sparse_sink_768", "ds_attn_sparse_sink_mh4_768", "ds_attn_sparse_sink_mh8_640", "ds_rope_rows", "ds_rope_rows_roundtrip", "ds_softmax_pool",
@@ -152,8 +201,12 @@ static const char* const kPipeNames[P_COUNT] = {
     "ds_pcn_mix_qfw",
     "ds_pcn_mix_qfs4",
     "ds_norm_rope_rows_roundtrip", "ds_norm_rope_store",
-    "ds_index_topk_part", "ds_index_topk_merge", "ds_index_score_q4",
+    "ds_index_topk_part", "ds_index_topk_merge", "ds_index_score_q4", "ds_index_score_rows4",
     "ds41_gemm_nt_bias_bf16", "ds41_embed_attn_bf16", "ds41_act_mul_bf16", "ds41_add_bf16",
+    "ds_mqa_sparse_h256_bf16", "ds_mqa_sparse_h256_fp8ds", "ds_ple_conv_bf16",
+    "ds_gdp_chunk_bf16", "ds_relu2_clamped_bf16", "ds_wres_read_bf16", "ds_wres_write_bf16",
+    "ds_rmsnorm_quant_fp8_bf16", "ds_gdp_update_bf16",
+    "ds_wres_read_quant_fp8_bf16", "ds_embed_lookup_bf16", "ds_hc_enter_bf16", "ds_kv_store_fp8ds",
 };
 
 static id<MTLLibrary> g_lib = nil;
@@ -410,6 +463,17 @@ static bool index_keep_on() {
     return on;
 }
 
+/* Slice 128: the four-key-per-SIMD-group scorer (ds4 #1267 pattern) replaces the q4 fast path on
+ * H=32 kf8 block-0 full-scan calls: 128-thread TG, 16 keys a TG, no threadgroup memory/barriers.
+ * RADIANCE_INDEX_SCORE_ROWS4=0 restores the q4 kernel (same-binary A/B arm and rollback). */
+static bool index_rows4_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_INDEX_SCORE_ROWS4");
+        return e && e[0] == '1' && e[1] == 0;
+    }();
+    return on;
+}
+
 int index_score_m(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 7 || !a->t) return RAD_E_INVAL;
     const RadTensor *q = r4d_opt(a, 0), *w = r4d_opt(a, 1), *kc = r4d_opt(a, 2),
@@ -492,6 +556,9 @@ int index_score_m(const RadArgs* a, RadStream s) {
     args.block = gather ? (int32_t)block : 0;
     args.bshift = 3; args.has_keep = gather ? 1 : 0; args.pad = 0;
     args.kr = keep ? keep->stride[0] : 0; args.kcs = keep ? keep->stride[1] : 1;
+    /* Slice 128: four-key SIMD-group scorer on the H=32 kf8 block-0 fast path; the block-8 gather
+     * path and every generic shape keep the q4/old kernels. */
+    const bool rows4 = index_rows4_on() && index_score_q4_on() && kf8 && H == 32 && !gather;
     /* Split each row's reach over extra threadgroups (grid.y): few rows (decode) and the prefill
      * runs' 256-row plane alike, so the reach is shared while the grid has headroom. Every column
      * is written by one part, so the score is the single-group kernel's bit for bit. 128 parts
@@ -513,8 +580,9 @@ int index_score_m(const RadArgs* a, RadStream s) {
     if (parts > cols) parts = cols;
     if (parts < 1) parts = 1;
     args.parts = parts;
-    return mrun(index_score_q4_on() ? P_SCORE_Q4 : P_SCORE, "index_score", s, bufs, offs, 8, &args,
-                sizeof args, true, M, (uint32_t)parts, 256);
+    return mrun(rows4 ? P_SCORE_ROWS4 : (index_score_q4_on() ? P_SCORE_Q4 : P_SCORE),
+                "index_score", s, bufs, offs, 8, &args, sizeof args, true, M, (uint32_t)parts,
+                256);
 }
 
 /* ---------------------------------------------------------------- index_candidates */
@@ -2066,15 +2134,8 @@ int entry_store_m75(const RadArgs* a, RadStream s) {
                 (uint32_t)total, 1, 64);
 }
 
-int router_scored_m75(const RadArgs* a, RadStream s, bool vl) {
+int router_topk_core(const RadArgs* a, RadStream s, int score, bool vl) {
     if (!a || a->n_t < (vl ? 6 : 4)) return RAD_E_INVAL;
-    const char* scs = r4d_gets(a, "score");
-    if (!scs) return RAD_E_UNSUPPORTED;
-    int score;
-    if (!std::strcmp(scs, "sigmoid")) score = 0;
-    else if (!std::strcmp(scs, "sqrtsoftplus")) score = 1;
-    else if (!std::strcmp(scs, "softmax")) score = 2;
-    else return RAD_E_UNSUPPORTED;
     const RadTensor *lg = r4d_opt(a, 0), *bias = r4d_opt(a, 1), *vi = r4d_opt(a, 2),
                     *mk = r4d_opt(a, 3), *ids = r4d_opt(a, vl ? 4 : 2), *w = r4d_opt(a, vl ? 5 : 3);
     if (!lg || !bias || !ids || !w || !lg->data || !bias->data || !ids->data || !w->data) return RAD_E_INVAL;
@@ -2116,6 +2177,23 @@ int router_scored_m75(const RadArgs* a, RadStream s, bool vl) {
     if (lg->shape[0] > UINT32_MAX) return RAD_E_SHAPE;
     return mrun(P_RTR, vl ? "router_scored_topk_vl" : "router_scored_topk", s, bufs, offs, 6,
                 &args, sizeof args, true, (uint32_t)lg->shape[0], 1, 32);
+}
+
+int router_scored_m75(const RadArgs* a, RadStream s, bool vl) {
+    const char* scs = r4d_gets(a, "score");
+    if (!scs) return RAD_E_UNSUPPORTED;
+    int score;
+    if (!std::strcmp(scs, "sigmoid")) score = 0;
+    else if (!std::strcmp(scs, "sqrtsoftplus")) score = 1;
+    else if (!std::strcmp(scs, "softmax")) score = 2;
+    else return RAD_E_UNSUPPORTED;
+    return router_topk_core(a, s, score, vl);
+}
+
+/* router_sigmoid_topk: the same sigmoid routing with no score string parameter; `logit_bias` 1
+ * selects on the raw logit with the sigmoid still the weight (ref's Score::SigmoidLogit). */
+int router_sigmoid_m75(const RadArgs* a, RadStream s) {
+    return router_topk_core(a, s, r4d_geti_or(a, "logit_bias", 0) ? 3 : 0, false);
 }
 
 int vit_rope2d_m75(const RadArgs* a, RadStream s) {
@@ -2470,14 +2548,720 @@ int add_m75(const RadArgs* a, RadStream s) {
                 (uint32_t)gx, (uint32_t)M, 256);
 }
 
+/* ---- Slice 123: Mistral/NemoChonk Metal rows ---- */
+static bool mtl_head_rows(const RadTensor* t, int64_t rows, int64_t h, int64_t d, int64_t* rs, int64_t* hs) {
+    if (!t || !t->data || t->dtype != RAD_BF16 || t->rank < 2 || t->shape[0] < rows) return false;
+    if (t->rank == 3) {
+        if (t->shape[1] != h || t->shape[2] != d || t->stride[2] != 1 ||
+            t->stride[1] < d || t->stride[0] < h * t->stride[1]) return false;
+        *rs = t->stride[0]; *hs = t->stride[1]; return true;
+    }
+    if (t->rank != 2 || t->shape[1] != h * d || t->stride[1] != 1 ||
+        t->stride[0] < h * d) return false;
+    *rs = t->stride[0]; *hs = d; return true;
+}
+
+static int mqa_m75(const RadArgs* a, RadStream s) {
+    const RadTensor *q = r4d_opt(a, 0), *kv = r4d_opt(a, 1), *slots = r4d_opt(a, 2),
+        *len = r4d_opt(a, 3), *out = r4d_opt(a, 4), *oq = r4d_opt(a, 5), *os = r4d_opt(a, 6);
+    if (!q || !kv || !slots || !len || !out) return RAD_E_INVAL;
+    if ((oq != nullptr) != (os != nullptr)) return RAD_E_INVAL;
+    int fp8 = 0;
+    const char* kvd = r4d_gets(a, "kv_dtype");
+    if (kvd && *kvd) {
+        if (!std::strcmp(kvd, "fp8_ds")) fp8 = 1;
+        else if (std::strcmp(kvd, "bf16")) return RAD_E_UNSUPPORTED;
+    }
+    const int64_t heads = r4d_geti_or(a, "heads", 0), D = r4d_geti_or(a, "head_dim", 0),
+                  bs = r4d_geti_or(a, "block_size", 0);
+    if (D != 256 || heads < 1 || heads > 64 || bs < 1) return RAD_E_SHAPE;
+    const double scale_d = r4d_getf(a, "scale", 0.0);
+    if (!std::isfinite(scale_d) || scale_d <= 0.0) return RAD_E_INVAL;
+    const int64_t Mt = q->rank >= 2 ? q->shape[0] : 0;
+    const int64_t M = std::min<int64_t>(Mt, r4d_geti_or(a, "M", Mt));
+    if (M < 1 || M > 65535) return RAD_E_SHAPE;
+    int64_t q_r = 0, q_h = 0, o_r = 0, o_h = 0;
+    if (!mtl_head_rows(q, M, heads, D, &q_r, &q_h) || !mtl_head_rows(out, M, heads, D, &o_r, &o_h))
+        return RAD_E_SHAPE;
+    if (fp8 && kv->dtype != RAD_U8) return RAD_E_DTYPE;
+    if (!fp8 && kv->dtype != RAD_BF16) return RAD_E_DTYPE;
+    const int64_t row = fp8 ? 2 * D + 8 * (D / 128) : 2 * D;
+    if (kv->rank != 4 || kv->shape[0] < 1 || kv->shape[1] != 1 || kv->shape[2] != bs ||
+        kv->shape[3] < row || kv->stride[3] != 1 || kv->stride[2] < row ||
+        kv->stride[0] < bs * kv->stride[2] || kv->shape[0] * bs > INT_MAX)
+        return RAD_E_SHAPE;
+    if (slots->dtype != RAD_I32 || slots->rank != 2 || slots->shape[0] < M || slots->shape[1] < 1 ||
+        slots->shape[1] > INT_MAX || slots->stride[1] != 1 || slots->stride[0] < slots->shape[1])
+        return RAD_E_SHAPE;
+    if (len->dtype != RAD_I32 || len->rank != 1 || len->shape[0] < M || len->stride[0] < 1)
+        return RAD_E_SHAPE;
+    int64_t oq_r = 0, oq_h = 0, os_r = 0, os_h = 0;
+    int32_t qgroup = 0;
+    if (oq) {
+        if (oq->dtype != RAD_I8 || os->dtype != RAD_F32) return RAD_E_DTYPE;
+        int64_t per = 0;
+        if (os->rank == 2) {
+            if (os->shape[0] < M || os->stride[1] != 1 || os->stride[0] < os->shape[1]) return RAD_E_SHAPE;
+            per = os->shape[1];
+            if (per != heads && per != 2 * heads) return RAD_E_SHAPE;
+            os_r = os->stride[0]; os_h = per == heads ? 1 : 2;
+        } else if (os->rank == 3) {
+            if (os->shape[0] < M || os->shape[1] != heads || os->shape[2] < 1 || os->stride[2] != 1 ||
+                os->stride[1] < 1 || os->shape[2] > 2) return RAD_E_SHAPE;
+            per = os->shape[2];
+            if (per != 1 && per != 2) return RAD_E_SHAPE;
+            os_r = os->stride[0]; os_h = os->stride[1];
+        } else return RAD_E_SHAPE;
+        qgroup = per == 2 ? 128 : 256;
+        if (oq->rank == 2) {
+            if (oq->shape[0] < M || oq->shape[1] != heads * D || oq->stride[1] != 1 ||
+                oq->stride[0] < heads * D) return RAD_E_SHAPE;
+            oq_r = oq->stride[0]; oq_h = D;
+        } else if (oq->rank == 3) {
+            if (oq->shape[1] != heads || oq->shape[2] != D || oq->stride[2] != 1 ||
+                oq->stride[1] < D || oq->stride[0] < heads * oq->stride[1]) return RAD_E_SHAPE;
+            oq_r = oq->stride[0]; oq_h = oq->stride[1];
+        } else return RAD_E_SHAPE;
+    }
+    void* bufs[7] = {nullptr};
+    int64_t offs[7] = {0};
+    if (!mslice_t(q, &bufs[0], &offs[0], "mqa q") || !mslice_t(kv, &bufs[1], &offs[1], "mqa kv") ||
+        !mslice_t(slots, &bufs[2], &offs[2], "mqa slots") || !mslice_t(len, &bufs[3], &offs[3], "mqa len") ||
+        !mslice_t(out, &bufs[4], &offs[4], "mqa out"))
+        return RAD_E_STRIDE;
+    if (oq) {
+        if (!mslice_t(oq, &bufs[5], &offs[5], "mqa oq") || !mslice_t(os, &bufs[6], &offs[6], "mqa os"))
+            return RAD_E_STRIDE;
+    } else {
+        bufs[5] = bufs[4]; offs[5] = offs[4];
+        bufs[6] = bufs[4]; offs[6] = offs[4];
+    }
+    DsMqaA aa{};
+    aa.q_r = q_r; aa.q_h = q_h; aa.o_r = o_r; aa.o_h = o_h;
+    aa.oq_r = oq_r; aa.oq_h = oq_h; aa.os_r = os_r; aa.os_h = os_h;
+    aa.kv_p = kv->stride[0] * (fp8 ? 1 : 2); aa.kv_t = kv->stride[2] * (fp8 ? 1 : 2);
+    aa.sl_r = slots->stride[0]; aa.sl_c = slots->stride[1]; aa.ln_s = len->stride[0];
+    aa.M = (int32_t)M; aa.heads = (int32_t)heads; aa.bs = (int32_t)bs;
+    aa.max_sel = (int32_t)slots->shape[1]; aa.max_slots = (int32_t)(kv->shape[0] * bs);
+    aa.oq_g = qgroup; aa.scale = (float)scale_d;
+    return mrun(fp8 ? P_MQA_FP8 : P_MQA_BF, "mqa_attn_sparse", s, bufs, offs, 7, &aa, sizeof aa, true,
+                (uint32_t)M, (uint32_t)heads, 32);
+}
+
+static int conv_m75(const RadArgs* a, RadStream s) {
+    const RadTensor *x = r4d_opt(a, 0), *w = r4d_opt(a, 1), *cs = r4d_opt(a, 2), *cu = r4d_opt(a, 3),
+        *resid = r4d_opt(a, 4), *cidx = r4d_opt(a, 5), *hini = r4d_opt(a, 6), *nacc = r4d_opt(a, 7),
+        *y = r4d_opt(a, 8);
+    if (!x || !w || !cu || !y) return RAD_E_INVAL;
+    if (x->dtype != RAD_BF16 || w->dtype != RAD_BF16 || y->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (resid && resid->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (cs && cs->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (cu->dtype != RAD_I32 || (cidx && cidx->dtype != RAD_I32) || (hini && hini->dtype != RAD_I32) ||
+        (nacc && nacc->dtype != RAD_I32)) return RAD_E_DTYPE;
+    const int64_t n = r4d_geti_or(a, "n", 0), wid = r4d_geti_or(a, "width", 0),
+                  dil = r4d_geti_or(a, "dilation", 1);
+    if (n < 1 || n > INT_MAX || wid < 1 || wid > 5 || dil < 1 || dil > 4) return RAD_E_SHAPE;
+    const int64_t hist = (wid - 1) * dil;
+    if (hist > 16 || cu->rank != 1 || cu->shape[0] < 2 || cu->stride[0] < 1) return RAD_E_SHAPE;
+    const long long N = cu->shape[0] - 1;
+    if (N < 1 || N * n > 0xffffffffLL) return RAD_E_SHAPE;
+    long long T = 0, ty = 0, tr = 0;
+    const long long xld = r4d_rows_pitch(x, n, &T);
+    const long long yld = r4d_rows_pitch(y, n, &ty);
+    if (xld < 0 || yld < 0 || T < 1 || ty < T || xld < n || yld < n) return RAD_E_SHAPE;
+    long long rld = 0;
+    if (resid) {
+        rld = r4d_rows_pitch(resid, n, &tr);
+        if (rld < 0 || tr < T || rld < n) return RAD_E_SHAPE;
+    }
+    if (w->rank != 2 || w->shape[1] != wid || w->shape[0] < n || w->stride[1] < 1 || w->stride[0] < 1)
+        return RAD_E_SHAPE;
+    int64_t sidx_s = 0, hini_s = 0, nacc_s = 0;
+    auto opt_idx = [&](const RadTensor* t, int64_t* st) -> bool {
+        if (!t) return true;
+        if (t->rank != 1 || t->shape[0] < N || t->stride[0] < 1) return false;
+        *st = t->stride[0];
+        return true;
+    };
+    if (!opt_idx(cidx, &sidx_s) || !opt_idx(hini, &hini_s) || !opt_idx(nacc, &nacc_s)) return RAD_E_SHAPE;
+    const int has_cs = (cs && hist > 0);
+    int64_t cs_slot = 0, cs_ch = 0, cs_tok = 0;
+    if (has_cs) {
+        if (cs->rank != 3 || cs->shape[1] < n || cs->shape[2] < hist || cs->stride[0] < 1 ||
+            cs->stride[1] < 1 || cs->stride[2] < 1) return RAD_E_SHAPE;
+        cs_slot = cs->stride[0]; cs_ch = cs->stride[1]; cs_tok = cs->stride[2];
+    }
+    void* bufs[9] = {nullptr};
+    int64_t offs[9] = {0};
+    if (!mslice_t(x, &bufs[0], &offs[0], "ple_conv x") || !mslice_t(w, &bufs[1], &offs[1], "ple_conv w") ||
+        !mslice_t(cu, &bufs[3], &offs[3], "ple_conv cu") || !mslice_t(y, &bufs[8], &offs[8], "ple_conv y"))
+        return RAD_E_STRIDE;
+    auto opt_m = [&](const RadTensor* t, int slot, const char* who) -> bool {
+        if (t) return mslice_t(t, &bufs[slot], &offs[slot], who);
+        bufs[slot] = bufs[8]; offs[slot] = offs[8];
+        return true;
+    };
+    if (has_cs) { if (!mslice_t(cs, &bufs[2], &offs[2], "ple_conv cs")) return RAD_E_STRIDE; }
+    else { bufs[2] = bufs[8]; offs[2] = offs[8]; }
+    if (!opt_m(resid, 4, "ple_conv resid") || !opt_m(cidx, 5, "ple_conv cidx") ||
+        !opt_m(hini, 6, "ple_conv hini") || !opt_m(nacc, 7, "ple_conv nacc")) return RAD_E_STRIDE;
+    DsConvA aa{};
+    aa.xld = xld; aa.yld = yld; aa.rld = rld; aa.wrow = w->stride[0]; aa.wcol = w->stride[1];
+    aa.cs_slot = cs_slot; aa.cs_ch = cs_ch; aa.cs_tok = cs_tok; aa.cus = cu->stride[0];
+    aa.sidx_s = sidx_s; aa.hini_s = hini_s; aa.nacc_s = nacc_s;
+    aa.n = (int32_t)n; aa.wid = (int32_t)wid; aa.dil = (int32_t)dil; aa.hist = (int32_t)hist;
+    aa.N = (int32_t)N; aa.slen_state = (int32_t)hist;
+    aa.has_res = resid ? 1 : 0; aa.has_sidx = cidx ? 1 : 0; aa.has_hini = hini ? 1 : 0;
+    aa.has_nacc = nacc ? 1 : 0; aa.has_cs = has_cs;
+    const long long total = N * n;
+    const long long gx = (total + 255) / 256;
+    if (gx < 1 || gx > UINT32_MAX) return RAD_E_SHAPE;
+    return mrun(P_CONV, "ple_conv", s, bufs, offs, 9, &aa, sizeof aa, true,
+                (uint32_t)gx, 1, 256);
+}
+
+static inline int64_t mtl_gdp_rows(const RadTensor* t, int64_t T, int64_t width) {
+    if (!t || !t->data || t->rank < 1 || t->shape[0] != T) return -1;
+    int64_t inner = 1;
+    for (uint32_t i = 1; i < t->rank; ++i) inner *= t->shape[i];
+    if (inner != width) return -1;
+    int64_t span = 1;
+    for (int i = (int)t->rank - 1; i >= 1; --i) {
+        if (t->shape[i] != 1 && t->stride[i] != span) return -1;
+        span *= t->shape[i];
+    }
+    return t->rank >= 2 ? t->stride[0] : width;
+}
+
+static int gdp_m75(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 12) return RAD_E_INVAL;
+    for (int i = 0; i < 10; ++i)
+        if (!r4d_opt(a, i)) return RAD_E_INVAL;
+    const RadTensor *q = r4d_opt(a, 0), *k = r4d_opt(a, 1), *v = r4d_opt(a, 2), *ga = r4d_opt(a, 3),
+        *gb = r4d_opt(a, 4), *al = r4d_opt(a, 5), *dt = r4d_opt(a, 6), *st = r4d_opt(a, 7),
+        *idx = r4d_opt(a, 8), *cu = r4d_opt(a, 9), *init = r4d_opt(a, 10), *o = r4d_opt(a, 11);
+    if (!o || !o->data) return RAD_E_INVAL;
+    const int64_t H = r4d_geti_or(a, "heads", 0), K = r4d_geti_or(a, "head_k", 0),
+                  V = r4d_geti_or(a, "head_v", 0), hh = r4d_geti_or(a, "householder", 0);
+    if (K != 128 || V < 32 || V > 128 || V % 32 || hh < 2 || hh > 4 || H < 1 || H > 65535)
+        return RAD_E_SHAPE;
+    if (q->dtype != RAD_BF16 || k->dtype != RAD_BF16 || v->dtype != RAD_BF16 || ga->dtype != RAD_BF16 ||
+        gb->dtype != RAD_BF16 || o->dtype != RAD_BF16 || al->dtype != RAD_F32 || dt->dtype != RAD_F32 ||
+        st->dtype != RAD_F32 || idx->dtype != RAD_I32 || cu->dtype != RAD_I32) return RAD_E_DTYPE;
+    if (init && init->dtype != RAD_I32) return RAD_E_DTYPE;
+    const double scale_d = r4d_getf(a, "scale", 1.0), eps_d = r4d_getf(a, "l2_eps", 1e-6),
+                 lower_d = r4d_getf(a, "lower_bound", -INFINITY);
+    if (!std::isfinite(scale_d) || !std::isfinite(eps_d) || eps_d <= 0.0 || std::isnan(lower_d) ||
+        lower_d > 0.0) return RAD_E_SHAPE;
+    if (cu->rank != 1 || cu->shape[0] < 2 || cu->stride[0] < 1) return RAD_E_SHAPE;
+    const int64_t N = cu->shape[0] - 1;
+    if (N < 1 || N > 65535) return RAD_E_SHAPE;
+    const int64_t T = q->rank >= 1 ? q->shape[0] : 0;
+    if (T < 1 || T * hh >= (1LL << 31)) return RAD_E_SHAPE;
+    auto fits_i32 = [](int64_t x) { return x >= 0 && x <= 0x7fffffffLL; };
+    const int64_t qp = mtl_gdp_rows(q, T, H * K), kp = mtl_gdp_rows(k, T, H * hh * K),
+                  vp = mtl_gdp_rows(v, T, H * hh * V), ap = mtl_gdp_rows(ga, T, H),
+                  bp = mtl_gdp_rows(gb, T, H * hh), op = mtl_gdp_rows(o, T, H * V);
+    if (qp < 0 || kp < 0 || vp < 0 || ap < 0 || bp < 0 || op < 0) return RAD_E_SHAPE;
+    if (!fits_i32(qp) || !fits_i32(kp) || !fits_i32(vp) || !fits_i32(ap) || !fits_i32(bp) || !fits_i32(op))
+        return RAD_E_STRIDE;
+    if (r4d_numel(al) != H || r4d_numel(dt) != H || !r4d_contig(al) || !r4d_contig(dt))
+        return RAD_E_SHAPE;
+    if (st->rank != 4 || st->shape[1] != H || st->shape[2] != V || st->shape[3] != K ||
+        !fits_i32(st->shape[0]) || st->stride[3] != 1 || st->stride[2] != K ||
+        st->stride[0] < 1 || st->stride[1] < 1 || !fits_i32(st->stride[0]) || !fits_i32(st->stride[1]))
+        return RAD_E_SHAPE;
+    if (idx->rank != 2 || idx->shape[0] < N || idx->shape[1] < 1 || !fits_i32(idx->shape[1]) ||
+        !fits_i32(idx->stride[0]) || idx->stride[1] < 1) return RAD_E_SHAPE;
+    if (init && (r4d_numel(init) < N || !r4d_contig(init))) return RAD_E_SHAPE;
+    void* bufs[12] = {nullptr};
+    int64_t offs[12] = {0};
+    if (!mslice_t(q, &bufs[0], &offs[0], "gdp q") || !mslice_t(k, &bufs[1], &offs[1], "gdp k") ||
+        !mslice_t(v, &bufs[2], &offs[2], "gdp v") || !mslice_t(ga, &bufs[3], &offs[3], "gdp a") ||
+        !mslice_t(gb, &bufs[4], &offs[4], "gdp b") || !mslice_t(al, &bufs[5], &offs[5], "gdp alog") ||
+        !mslice_t(dt, &bufs[6], &offs[6], "gdp dtb") || !mslice_t(st, &bufs[7], &offs[7], "gdp state") ||
+        !mslice_t(idx, &bufs[8], &offs[8], "gdp idx") || !mslice_t(cu, &bufs[9], &offs[9], "gdp cu") ||
+        !mslice_t(o, &bufs[11], &offs[11], "gdp out"))
+        return RAD_E_STRIDE;
+    if (init) {
+        if (!mslice_t(init, &bufs[10], &offs[10], "gdp init")) return RAD_E_STRIDE;
+    } else { bufs[10] = bufs[11]; offs[10] = offs[11]; }
+    DsGdpA aa{};
+    aa.qp = qp; aa.kp = kp; aa.vp = vp; aa.ap = ap; aa.bp = bp; aa.op = op;
+    aa.ss0 = st->stride[0]; aa.ss1 = st->stride[1]; aa.is0 = idx->stride[0]; aa.is1 = idx->stride[1];
+    aa.H = (int32_t)H; aa.K = (int32_t)K; aa.V = (int32_t)V; aa.N = (int32_t)N;
+    aa.slots = (int32_t)st->shape[0]; aa.hh = (int32_t)hh; aa.hi = init ? 1 : 0;
+    aa.scale = (float)scale_d; aa.eps = (float)eps_d; aa.lower = (float)lower_d;
+    return mrun(P_GDP, "gdp_chunk", s, bufs, offs, 12, &aa, sizeof aa, true,
+                (uint32_t)H, (uint32_t)N, (uint32_t)(V * 8));
+}
+
+static int relu2_m75(const RadArgs* a, RadStream s) {
+    const RadTensor *x = r4d_opt(a, 0), *y = r4d_opt(a, 1);
+    if (!x || !y) return RAD_E_INVAL;
+    if (x->dtype != RAD_BF16 || y->dtype != RAD_BF16) return RAD_E_DTYPE;
+    const int64_t n = r4d_geti_or(a, "n", 0);
+    const double lim = r4d_getf(a, "limit", 0.0);
+    const int round = r4d_geti_or(a, "round", 0) != 0 ? 1 : 0;
+    if (n < 1 || n > INT_MAX || !std::isfinite(lim) || lim <= 0.0) return RAD_E_SHAPE;
+    long long M = 0, Mx = 0;
+    const long long yp = r4d_rows_pitch(y, n, &M), xp = r4d_rows_pitch(x, n, &Mx);
+    if (yp < 0 || xp < 0) return RAD_E_STRIDE;
+    if (M < 1 || Mx < M || yp < n || xp < n) return RAD_E_SHAPE;
+    const int64_t total = (int64_t)M * n;
+    if (total < 1 || total > 0xffffffffLL) return RAD_E_SHAPE;
+    void* bufs[3] = {nullptr, nullptr, nullptr};
+    int64_t offs[3] = {0, 0, 0};
+    if (!mslice_t(x, &bufs[0], &offs[0], "relu2 x") || !mslice_t(y, &bufs[1], &offs[1], "relu2 y"))
+        return RAD_E_SHAPE;
+    DsReluA aa{};
+    aa.xp = xp; aa.yp = yp; aa.total = total; aa.n = (int32_t)n; aa.round = round; aa.limit = (float)lim;
+    const long long gx = (total + 255) / 256;
+    if (gx < 1 || gx > UINT32_MAX) return RAD_E_SHAPE;
+    return mrun(P_RELU2, "relu2_clamped", s, bufs, offs, 2, &aa, sizeof aa, true,
+                (uint32_t)gx, 1, 256);
+}
+
+/* Slice 124: NemoChonk wide-residual read/write and rmsnorm_quant_fp8 on Metal. */
+static int wres_read_m75(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor *st = r4d_opt(a, 0), *r = r4d_opt(a, 1), *y = r4d_opt(a, 2);
+    if (!st || !r || !y || !st->data || !r->data || !y->data) return RAD_E_INVAL;
+    if (st->dtype != RAD_BF16 || y->dtype != RAD_BF16 || (r->dtype != RAD_F32 && r->dtype != RAD_BF16))
+        return RAD_E_DTYPE;
+    const int64_t n = r4d_geti_or(a, "n", 0), ns = r4d_geti_or(a, "streams", 0);
+    if (n < 1 || ns < 1 || ns > 8 || n > INT32_MAX || ns * n > INT32_MAX) return RAD_E_SHAPE;
+    long long rows = 0, srows = 0;
+    const long long yld = r4d_rows_pitch(y, n, &rows), sld = r4d_rows_pitch(st, ns * n, &srows);
+    if (yld < 0 || sld < 0) return RAD_E_STRIDE;
+    if (rows < 1 || srows < rows || r4d_numel(r) < ns) return RAD_E_SHAPE;
+    const long long lst = r->rank >= 1 && r->stride[r->rank - 1] > 0 ? r->stride[r->rank - 1] : 1;
+    if (rows > INT32_MAX || lst > INT32_MAX) return RAD_E_STRIDE;
+    void* bufs[4] = {nullptr};
+    int64_t offs[4] = {0};
+    if (!mslice_t(st, &bufs[0], &offs[0], "wres_read s") || !mslice_t(r, &bufs[1], &offs[1], "wres_read logits") ||
+        !mslice_t(y, &bufs[2], &offs[2], "wres_read y"))
+        return RAD_E_STRIDE;
+    DsWresReadA aa{};
+    aa.M = rows; aa.n = n; aa.ns = ns; aa.sld = sld; aa.yld = yld; aa.lst = lst;
+    aa.lbf16 = r->dtype == RAD_BF16 ? 1 : 0;
+    const long long total = rows * n, gx = (total + 255) / 256;
+    if (gx < 1 || gx > UINT32_MAX) return RAD_E_SHAPE;
+    return mrun(P_WRES_R, "wres_read", s, bufs, offs, 3, &aa, sizeof aa, true,
+                (uint32_t)gx, 1, 256);
+}
+
+static int wres_write_m75(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 5) return RAD_E_INVAL;
+    const RadTensor *u = r4d_opt(a, 0), *u2 = r4d_opt(a, 1), *wl = r4d_opt(a, 2), *rl = r4d_opt(a, 3),
+                    *st = r4d_opt(a, 4);
+    if (!u || !wl || !rl || !st || !u->data || !st->data) return RAD_E_INVAL;
+    if (u->dtype != RAD_BF16 || st->dtype != RAD_BF16 || (u2 && u2->dtype != RAD_BF16) ||
+        (wl->dtype != RAD_F32 && wl->dtype != RAD_BF16) || (rl->dtype != RAD_F32 && rl->dtype != RAD_BF16))
+        return RAD_E_DTYPE;
+    const int64_t n = r4d_geti_or(a, "n", 0), ns = r4d_geti_or(a, "streams", 0);
+    if (n < 1 || ns < 1 || ns > 8 || n > INT32_MAX || ns * n > INT32_MAX) return RAD_E_SHAPE;
+    const double mf = r4d_getf(a, "max_forget", -1.0);
+    if (!(mf >= 0.0 && mf <= 1.0)) return RAD_E_INVAL;
+    long long rows = 0, urows = 0, u2rows = 0;
+    const long long sld = r4d_rows_pitch(st, ns * n, &rows), uld = r4d_rows_pitch(u, n, &urows);
+    const long long u2ld = u2 ? r4d_rows_pitch(u2, n, &u2rows) : 0;
+    if (sld < 0 || uld < 0 || u2ld < 0) return RAD_E_STRIDE;
+    if (rows < 1 || urows < rows || (u2 && u2rows < rows) || r4d_numel(wl) < ns || r4d_numel(rl) < ns)
+        return RAD_E_SHAPE;
+    const long long wst = wl->rank >= 1 && wl->stride[wl->rank - 1] > 0 ? wl->stride[wl->rank - 1] : 1;
+    const long long rst = rl->rank >= 1 && rl->stride[rl->rank - 1] > 0 ? rl->stride[rl->rank - 1] : 1;
+    if (rows > INT32_MAX || wst > INT32_MAX || rst > INT32_MAX) return RAD_E_STRIDE;
+    void* bufs[6] = {nullptr};
+    int64_t offs[6] = {0};
+    if (!mslice_t(u, &bufs[0], &offs[0], "wres_write u") || !mslice_t(wl, &bufs[2], &offs[2], "wres_write wl") ||
+        !mslice_t(rl, &bufs[3], &offs[3], "wres_write rl") || !mslice_t(st, &bufs[4], &offs[4], "wres_write s"))
+        return RAD_E_STRIDE;
+    const bool has_u2 = u2 && u2->data;
+    if (has_u2) {
+        if (!mslice_t(u2, &bufs[1], &offs[1], "wres_write u2")) return RAD_E_STRIDE;
+    } else {
+        bufs[1] = bufs[0]; offs[1] = offs[0];
+    }
+    DsWresWriteA aa{};
+    aa.M = rows; aa.n = n; aa.ns = ns; aa.uld = uld; aa.u2ld = u2ld; aa.sld = sld; aa.wst = wst; aa.rst = rst;
+    aa.wbf16 = wl->dtype == RAD_BF16 ? 1 : 0; aa.rbf16 = rl->dtype == RAD_BF16 ? 1 : 0;
+    aa.has_u2 = has_u2 ? 1 : 0; aa.mf = (float)mf;
+    const long long total = rows * n, gx = (total + 255) / 256;
+    if (gx < 1 || gx > UINT32_MAX) return RAD_E_SHAPE;
+    return mrun(P_WRES_W, "wres_write", s, bufs, offs, 5, &aa, sizeof aa, true,
+                (uint32_t)gx, 1, 256);
+}
+
+static int rmsnorm_quant_fp8_m75(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 5) return RAD_E_INVAL;
+    const RadTensor *x = r4d_opt(a, 0), *rs = r4d_opt(a, 1), *w = r4d_opt(a, 2), *q = r4d_opt(a, 3),
+                    *sc = r4d_opt(a, 4), *y = r4d_opt(a, 5);
+    if (!x || !w || !q || !sc || !x->data || !w->data || !q->data || !sc->data) return RAD_E_INVAL;
+    rs = rs && rs->data ? rs : nullptr;
+    y = y && y->data ? y : nullptr;
+    if (x->dtype != RAD_BF16 || q->dtype != RAD_F8E4M3 || sc->dtype != RAD_F32 ||
+        (w->dtype != RAD_F32 && w->dtype != RAD_BF16) || (rs && rs->dtype != RAD_BF16) ||
+        (y && y->dtype != RAD_BF16))
+        return RAD_E_DTYPE;
+    if (x->rank != 2 || q->rank != 2 || sc->rank != 2 || (rs && rs->rank != 2) || (y && y->rank != 2))
+        return RAD_E_SHAPE;
+    const int64_t M = x->shape[0], n = x->shape[1];
+    if (M < 1 || n < 1 || (n & 3) || M > INT32_MAX || n > INT32_MAX) return RAD_E_SHAPE;
+    if (r4d_geti_or(a, "group", 128) != 128 || r4d_numel(w) != n) return RAD_E_SHAPE;
+    const int64_t nkb = (n + 127) / 128;
+    if (q->shape[0] != M || q->shape[1] != n || sc->shape[0] != M || sc->shape[1] != nkb) return RAD_E_SHAPE;
+    if (y && (y->shape[0] != M || y->shape[1] != n)) return RAD_E_SHAPE;
+    if (rs && (rs->shape[0] != M || rs->shape[1] != n)) return RAD_E_SHAPE;
+    const long long xp = r4d_row_pitch(x), qp = r4d_row_pitch(q), sp = r4d_row_pitch(sc);
+    const long long yp = y ? r4d_row_pitch(y) : 0, rp = rs ? r4d_row_pitch(rs) : 0;
+    if (xp < 0 || qp < 0 || sp < 0 || yp < 0 || rp < 0) return RAD_E_STRIDE;
+    if (xp > INT32_MAX || qp > INT32_MAX || sp > INT32_MAX || yp > INT32_MAX || rp > INT32_MAX)
+        return RAD_E_STRIDE;
+    void* bufs[7] = {nullptr};
+    int64_t offs[7] = {0};
+    if (!mslice_t(x, &bufs[0], &offs[0], "rmsnorm_quant x") || !mslice_t(w, &bufs[2], &offs[2], "rmsnorm_quant w") ||
+        !mslice_t(q, &bufs[3], &offs[3], "rmsnorm_quant q") || !mslice_t(sc, &bufs[4], &offs[4], "rmsnorm_quant scale"))
+        return RAD_E_STRIDE;
+    if (rs) {
+        if (!mslice_t(rs, &bufs[1], &offs[1], "rmsnorm_quant res")) return RAD_E_STRIDE;
+    } else {
+        bufs[1] = bufs[0]; offs[1] = offs[0];
+    }
+    if (y) {
+        if (!mslice_t(y, &bufs[5], &offs[5], "rmsnorm_quant y")) return RAD_E_STRIDE;
+    } else {
+        bufs[5] = bufs[0]; offs[5] = offs[0];
+    }
+    DsRmQnA aa{};
+    aa.M = M; aa.n = n; aa.xp = xp; aa.rp = rp; aa.sp = sp; aa.qp = qp; aa.yp = yp; aa.nkb = nkb;
+    aa.wf32 = w->dtype == RAD_F32 ? 1 : 0; aa.has_res = rs ? 1 : 0; aa.has_y = y ? 1 : 0;
+    aa.eps = (float)r4d_getf(a, "eps", 1e-6); aa.wadd = (float)r4d_getf(a, "wadd", 0.0);
+    return mrun(P_RMQ, "rmsnorm_quant_fp8", s, bufs, offs, 6, &aa, sizeof aa, true,
+                (uint32_t)M, 1, 256);
+}
+
+/* Slice 126: fused wres_read + rmsnorm_quant_fp8. */
+static int wres_quant_m75(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 5) return RAD_E_INVAL;
+    const RadTensor *st = r4d_opt(a, 0), *lg = r4d_opt(a, 1), *w = r4d_opt(a, 2);
+    const RadTensor *q = r4d_opt(a, 3), *sc = r4d_opt(a, 4), *y = r4d_opt(a, 5);
+    if (!st || !lg || !w || !q || !sc || !st->data || !lg->data || !w->data || !q->data ||
+        !sc->data) return RAD_E_INVAL;
+    y = y && y->data ? y : nullptr;
+    if (st->dtype != RAD_BF16 || q->dtype != RAD_F8E4M3 || sc->dtype != RAD_F32 ||
+        (lg->dtype != RAD_F32 && lg->dtype != RAD_BF16) ||
+        (w->dtype != RAD_F32 && w->dtype != RAD_BF16) || (y && y->dtype != RAD_BF16))
+        return RAD_E_DTYPE;
+    if (st->rank != 2 || q->rank != 2 || sc->rank != 2 || (y && y->rank != 2)) return RAD_E_SHAPE;
+    const int64_t M = q->shape[0], n = q->shape[1], ns = r4d_geti_or(a, "streams", 0);
+    if (M < 1 || n < 1 || ns < 1 || ns > 8 || (n & 127) || M > INT32_MAX || n > INT32_MAX ||
+        r4d_geti_or(a, "group", 128) != 128 || rad_tensor_numel(w) != (uint64_t)n ||
+        r4d_numel(lg) < (uint64_t)ns) return RAD_E_SHAPE;
+    const int64_t nkb = n / 128;
+    if (sc->shape[0] != M || sc->shape[1] != nkb || (y && (y->shape[0] != M || y->shape[1] != n)))
+        return RAD_E_SHAPE;
+    long long srows = 0, sld = r4d_rows_pitch(st, ns * n, &srows);
+    const long long qp = r4d_row_pitch(q), sp = r4d_row_pitch(sc), yp = y ? r4d_row_pitch(y) : 0;
+    if (sld < 0 || qp < 0 || sp < 0 || yp < 0 || srows < M || sld > INT32_MAX || qp > INT32_MAX ||
+        sp > INT32_MAX || yp > INT32_MAX) return RAD_E_STRIDE;
+    const long long lst = lg->rank >= 1 && lg->stride[lg->rank - 1] > 0 ? lg->stride[lg->rank - 1] : 1;
+    void* bufs[7] = {nullptr};
+    int64_t offs[7] = {0};
+    if (!mslice_t(st, &bufs[0], &offs[0], "wres_q s") || !mslice_t(lg, &bufs[1], &offs[1], "wres_q logit") ||
+        !mslice_t(w, &bufs[2], &offs[2], "wres_q w") || !mslice_t(q, &bufs[3], &offs[3], "wres_q q") ||
+        !mslice_t(sc, &bufs[4], &offs[4], "wres_q scale")) return RAD_E_STRIDE;
+    if (y) {
+        if (!mslice_t(y, &bufs[5], &offs[5], "wres_q y")) return RAD_E_STRIDE;
+    } else { bufs[5] = bufs[0]; offs[5] = offs[0]; }
+    DsWresQnA aa{};
+    aa.M = M; aa.n = n; aa.ns = ns; aa.sld = sld; aa.lst = lst; aa.qp = qp; aa.sp = sp; aa.yp = yp;
+    aa.nkb = nkb; aa.lbf16 = lg->dtype == RAD_BF16 ? 1 : 0; aa.wf32 = w->dtype == RAD_F32 ? 1 : 0;
+    aa.has_y = y ? 1 : 0; aa.eps = (float)r4d_getf(a, "eps", 1e-6);
+    aa.wadd = (float)r4d_getf(a, "wadd", 0.0);
+    return mrun(P_WRES_Q, "wres_read_rmsnorm_quant_fp8", s, bufs, offs, 6, &aa, sizeof aa, true,
+                (uint32_t)M, 1, 256);
+}
+
+/* Slice 126: embed_lookup (plain bf16 table) on Metal. */
+static int embed_lookup_m75(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor *tok = r4d_opt(a, 0), *wte = r4d_opt(a, 1), *x = r4d_opt(a, 2);
+    if (!tok || !wte || !x || !tok->data || !wte->data || !x->data) return RAD_E_INVAL;
+    const int64_t E = r4d_geti_or(a, "n_embd", 0), V = r4d_geti_or(a, "n_vocab", 0),
+                  voff = r4d_geti_or(a, "vocab_offset", 0);
+    if (E < 1 || V < 1 || voff < 0 || E > INT32_MAX || V > INT32_MAX || voff > INT32_MAX)
+        return RAD_E_SHAPE;
+    if ((tok->dtype != RAD_I32 && tok->dtype != RAD_I64) || wte->dtype != RAD_BF16 ||
+        x->dtype != RAD_BF16) return RAD_E_DTYPE;
+    long long M = 0, wrows = 0;
+    const long long xr = r4d_rows_pitch(x, E, &M), wr = r4d_rows_pitch(wte, E, &wrows);
+    if (xr < 0 || wr < 0) return RAD_E_STRIDE;
+    if (M < 1 || wrows < V || rad_tensor_numel(tok) < (uint64_t)M || !r4d_contig(tok) ||
+        xr > INT32_MAX || wr > INT32_MAX || M * E > 0xffffffffLL) return RAD_E_SHAPE;
+    void* bufs[4] = {nullptr};
+    int64_t offs[4] = {0};
+    if (!mslice_t(tok, &bufs[0], &offs[0], "embed tok") || !mslice_t(wte, &bufs[1], &offs[1], "embed wte") ||
+        !mslice_t(x, &bufs[2], &offs[2], "embed x")) return RAD_E_STRIDE;
+    DsEmbLookupA aa{};
+    aa.M = M; aa.E = E; aa.wr = wr; aa.xr = xr; aa.lst = 1; aa.V = (int32_t)V; aa.voff = (int32_t)voff;
+    aa.t64 = tok->dtype == RAD_I64 ? 1 : 0; aa.mult = (float)r4d_getf(a, "mult", 1.0);
+    if (M * E > 0xffffffffLL) return RAD_E_SHAPE;
+    const uint32_t gx = (uint32_t)M;
+    return mrun(P_EMB_BF, "embed_lookup", s, bufs, offs, 3, &aa, sizeof aa, true,
+                gx, 1, 256);
+}
+
+/* Slice 126: hc_enter on Metal. */
+static int hc_enter_m75(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 2) return RAD_E_INVAL;
+    const RadTensor *x = r4d_opt(a, 0), *h = r4d_opt(a, 1);
+    if (!x || !h || !x->data || !h->data) return RAD_E_INVAL;
+    const int64_t n = r4d_geti_or(a, "n", 0), hc = r4d_geti_or(a, "hc", 0);
+    if (n < 1 || hc < 2 || hc > 8 || n > INT32_MAX || x->dtype != RAD_BF16 || h->dtype != RAD_BF16)
+        return RAD_E_SHAPE;
+    long long M = 0, hrows = 0;
+    const long long xp = r4d_rows_pitch(x, n, &M), hp = r4d_rows_pitch(h, hc * n, &hrows);
+    if (xp < 0 || hp < 0) return RAD_E_STRIDE;
+    if (M < 1 || hrows < M || xp < n || hp < hc * n || xp > INT32_MAX || hp > INT32_MAX ||
+        M * n > 0xffffffffLL) return RAD_E_SHAPE;
+    void* bufs[3] = {nullptr};
+    int64_t offs[3] = {0};
+    if (!mslice_t(x, &bufs[0], &offs[0], "hc_enter x") || !mslice_t(h, &bufs[1], &offs[1], "hc_enter h"))
+        return RAD_E_STRIDE;
+    DsHcEnterA aa{};
+    aa.M = M; aa.n = n; aa.xp = xp; aa.hp = hp; aa.hc = (int32_t)hc;
+    const uint32_t gx = (uint32_t)M;
+    return mrun(P_HC_ENTER, "hc_enter", s, bufs, offs, 2, &aa, sizeof aa, true,
+                gx, 1, 256);
+}
+
+/* Slice 126: kv_store_fp8ds on Metal. */
+static int kv_store_fp8ds_m75(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 4) return RAD_E_INVAL;
+    const RadTensor *k = r4d_opt(a, 0), *v = r4d_opt(a, 1), *sm = r4d_opt(a, 2), *kv = r4d_opt(a, 3);
+    if (!k || !v || !sm || !kv || !k->data || !v->data || !sm->data || !kv->data)
+        return RAD_E_INVAL;
+    const int64_t D = r4d_geti_or(a, "head_dim", 0), bs = r4d_geti_or(a, "block_size", 0);
+    if (D < 128 || D % 128 || D > 4096 || bs < 1 || bs > INT32_MAX) return RAD_E_SHAPE;
+    if ((k->dtype != RAD_BF16 && k->dtype != RAD_F16 && k->dtype != RAD_F32) || v->dtype != k->dtype)
+        return RAD_E_DTYPE;
+    if (kv->dtype != RAD_U8 || (sm->dtype != RAD_I32 && sm->dtype != RAD_I64)) return RAD_E_DTYPE;
+    const int64_t groups = 2 * D / 128, row = 2 * D + 4 * groups;
+    if (kv->rank != 4 || kv->shape[0] < 1 || kv->shape[1] != 1 || kv->shape[2] != bs ||
+        kv->shape[3] < row || kv->stride[3] != 1 || kv->stride[2] < row ||
+        kv->stride[0] < bs * kv->stride[2]) return RAD_E_SHAPE;
+    if (sm->rank < 1 || sm->stride[sm->rank - 1] != 1) return RAD_E_SHAPE;
+    for (int i = (int)sm->rank - 2; i >= 0; --i)
+        if (sm->stride[i] != sm->stride[i + 1] * sm->shape[i + 1]) return RAD_E_SHAPE;
+    const long long Mt = (long long)rad_tensor_numel(sm);
+    const int64_t pm = r4d_geti_or(a, "M", 0);
+    const long long M = pm > 0 && pm < Mt ? pm : Mt;
+    if (M < 1 || M > INT32_MAX) return RAD_E_SHAPE;
+    auto parse_rows = [&](const RadTensor* t, long long* rows, long long* per, long long* pit) -> bool {
+        if (t->rank == 3 && t->shape[0] >= 1 && t->shape[1] == 1 && t->shape[2] == D &&
+            t->stride[2] == 1 && t->stride[0] >= D) {
+            *rows = t->shape[0]; *per = 1; *pit = t->stride[0]; return true;
+        }
+        if (t->rank == 2 && t->shape[0] >= 1 && t->shape[1] >= D && t->shape[1] % D == 0 &&
+            t->stride[1] == 1 && t->stride[0] >= t->shape[1]) {
+            *rows = t->shape[0]; *per = t->shape[1] / D; *pit = t->stride[0]; return true;
+        }
+        return false;
+    };
+    long long kr = 0, vrow = 0, kper = 0, kpit = 0, vper = 0, vpit = 0;
+    if (!parse_rows(k, &kr, &kper, &kpit) || !parse_rows(v, &vrow, &vper, &vpit))
+        return RAD_E_SHAPE;
+    if (kr < M || vrow < M || kpit > INT32_MAX || vpit > INT32_MAX) return RAD_E_SHAPE;
+    const long long slots = kv->shape[0] * bs;
+    if (slots < 1 || kpit < D || vpit < D || kv->stride[0] > INT32_MAX || kv->stride[2] > INT32_MAX)
+        return RAD_E_SHAPE;
+    void* bufs[5] = {nullptr};
+    int64_t offs[5] = {0};
+    if (!mslice_t(k, &bufs[0], &offs[0], "kv_fp8 k") || !mslice_t(v, &bufs[1], &offs[1], "kv_fp8 v") ||
+        !mslice_t(sm, &bufs[2], &offs[2], "kv_fp8 slots") || !mslice_t(kv, &bufs[3], &offs[3], "kv_fp8 cache"))
+        return RAD_E_STRIDE;
+    DsKvFp8dsA aa{};
+    aa.M = M; aa.D = D; aa.bs = bs; aa.slots = slots; aa.kvp = kv->stride[0]; aa.kvt = kv->stride[2];
+    aa.kper = kper; aa.kpit = kpit; aa.vper = vper; aa.vpit = vpit;
+    aa.groups = (int32_t)groups; aa.sm64 = sm->dtype == RAD_I64 ? 1 : 0;
+    aa.kdt = k->dtype == RAD_BF16 ? 0 : (k->dtype == RAD_F16 ? 1 : 2);
+    return mrun(P_KV_FP8DS, "kv_store_fp8ds", s, bufs, offs, 4, &aa, sizeof aa, true,
+                (uint32_t)M, 1, 128);
+}
+
+/* Slice 124: gdp_update on Metal (fused conv + fused [a|b] anchor verify path; V=64). */
+static int gdp_update_m75(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 13) return RAD_E_INVAL;
+    const RadTensor *q = r4d_opt(a, 0), *k = r4d_opt(a, 1), *v = r4d_opt(a, 2), *ga = r4d_opt(a, 3),
+                    *gb = r4d_opt(a, 4), *al = r4d_opt(a, 5), *dt = r4d_opt(a, 6), *st = r4d_opt(a, 7),
+                    *idx = r4d_opt(a, 8), *cu = r4d_opt(a, 9), *acc = r4d_opt(a, 10), *hini = r4d_opt(a, 11),
+                    *o = r4d_opt(a, 12);
+    if (!q || !k || !v || !al || !dt || !st || !idx || !cu || !o || !q->data || !o->data) return RAD_E_INVAL;
+    if (q->dtype != RAD_BF16 || k->dtype != RAD_BF16 || v->dtype != RAD_BF16 || o->dtype != RAD_BF16 ||
+        al->dtype != RAD_F32 || dt->dtype != RAD_F32 || st->dtype != RAD_F32 || idx->dtype != RAD_I32 ||
+        cu->dtype != RAD_I32 || (acc && acc->dtype != RAD_I32) || (hini && hini->dtype != RAD_I32))
+        return RAD_E_DTYPE;
+    const RadTensor* cw = a->n_t > 13 ? r4d_opt(a, 13) : nullptr;
+    const RadTensor* cs = a->n_t > 14 ? r4d_opt(a, 14) : nullptr;
+    const RadTensor* cidx = a->n_t > 15 ? r4d_opt(a, 15) : nullptr;
+    const RadTensor* in_x = a->n_t > 16 ? r4d_opt(a, 16) : nullptr;
+    const RadTensor* ab_w = a->n_t > 17 ? r4d_opt(a, 17) : nullptr;
+    const RadTensor* zg = a->n_t > 18 ? r4d_opt(a, 18) : nullptr;
+    const RadTensor* gw = a->n_t > 19 ? r4d_opt(a, 19) : nullptr;
+    const RadTensor* oq = a->n_t > 20 ? r4d_opt(a, 20) : nullptr;
+    const RadTensor* os = a->n_t > 21 ? r4d_opt(a, 21) : nullptr;
+    if ((zg && zg->data) || (gw && gw->data) || (oq && oq->data) || (os && os->data))
+        return RAD_E_UNSUPPORTED;
+    const int64_t H = r4d_geti_or(a, "heads", 0), K = r4d_geti_or(a, "head_k", 0),
+                  V = r4d_geti_or(a, "head_v", 0), hh = r4d_geti_or(a, "householder", 0);
+    if (K != 128 || V != 64 || hh < 1 || hh > 4 || H < 1 || H > 65535) return RAD_E_SHAPE;
+    const char* mds = r4d_gets(a, "mode");
+    const int verify = mds && !std::strcmp(mds, "verify");
+    const char* sfs = r4d_gets(a, "state_form");
+    const int anchor = sfs && !std::strcmp(sfs, "anchor");
+    const double scale_d = r4d_getf(a, "scale", 1.0), eps_d = r4d_getf(a, "l2_eps", 1e-6),
+                 lower_d = r4d_getf(a, "lower_bound", -INFINITY);
+    if (!std::isfinite(scale_d) || !std::isfinite(eps_d) || eps_d <= 0.0 || std::isnan(lower_d) ||
+        lower_d > 0.0) return RAD_E_SHAPE;
+    if (!cu->data || cu->rank != 1 || cu->shape[0] < 2 || cu->stride[0] != 1) return RAD_E_SHAPE;
+    const long long N = cu->shape[0] - 1;
+    if (N < 1 || N > 65535) return RAD_E_SHAPE;
+    const long long T = q->rank >= 1 ? q->shape[0] : 0;
+    if (T < 1 || T * hh >= (1LL << 31)) return RAD_E_SHAPE;
+    auto fits_i32 = [](long long x) { return x >= 0 && x <= 0x7fffffffLL; };
+    const long long qp = mtl_gdp_rows(q, T, H * K), kp = mtl_gdp_rows(k, T, H * hh * K),
+                  vp = mtl_gdp_rows(v, T, H * hh * V), op = mtl_gdp_rows(o, T, H * V);
+    if (qp < 0 || kp < 0 || vp < 0 || op < 0) return RAD_E_SHAPE;
+    const bool has_ab = in_x && in_x->data && ab_w && ab_w->data;
+    if ((in_x && in_x->data) && !(ab_w && ab_w->data)) return RAD_E_INVAL;
+    if ((ab_w && ab_w->data) && !(in_x && in_x->data)) return RAD_E_INVAL;
+    long long ap = 0, bp = 0;
+    if (!has_ab) {
+        if (!ga || !gb || !ga->data || !gb->data || ga->dtype != RAD_BF16 || gb->dtype != RAD_BF16)
+            return RAD_E_INVAL;
+        ap = mtl_gdp_rows(ga, T, H);
+        bp = mtl_gdp_rows(gb, T, H * hh);
+        if (ap < 0 || bp < 0) return RAD_E_SHAPE;
+    }
+    const bool has_conv = cw || cs || cidx;
+    long long cwld = 0, cs0 = 0, cs1 = 0, cs2 = 0, cslots = 0, cslen = 0;
+    if (has_conv) {
+        if (!cw || !cs || !cw->data || !cs->data) return RAD_E_INVAL;
+        if (cw->dtype != RAD_BF16 || cs->dtype != RAD_BF16 || (cidx && cidx->dtype != RAD_I32))
+            return RAD_E_DTYPE;
+        const long long conv_dim = H * K + H * hh * K + H * hh * V;
+        if (cw->rank != 2 || cw->shape[0] < conv_dim || cw->shape[1] != 4 || cw->stride[1] != 1)
+            return RAD_E_SHAPE;
+        cwld = cw->stride[0];
+        if (cs->rank != 3 || cs->shape[1] < conv_dim || cs->shape[2] < 3) return RAD_E_SHAPE;
+        cs0 = cs->stride[0]; cs1 = cs->stride[1]; cs2 = cs->stride[2];
+        cslots = cs->shape[0]; cslen = cs->shape[2];
+        if (cidx && (r4d_numel(cidx) < N || cidx->stride[cidx->rank - 1] != 1)) return RAD_E_SHAPE;
+    }
+    long long xp = 0, abp = 0, Kin = 0;
+    if (has_ab) {
+        if (in_x->dtype != RAD_BF16 || ab_w->dtype != RAD_BF16) return RAD_E_DTYPE;
+        if (in_x->rank != 2 || in_x->shape[0] != T || in_x->shape[1] < 1 || in_x->stride[1] != 1)
+            return RAD_E_SHAPE;
+        Kin = in_x->shape[1];
+        if (ab_w->rank != 2 || ab_w->shape[0] != H + H * hh || ab_w->shape[1] != Kin ||
+            ab_w->stride[1] != 1) return RAD_E_SHAPE;
+        xp = in_x->stride[0]; abp = ab_w->stride[0];
+    }
+    if (!fits_i32(qp) || !fits_i32(kp) || !fits_i32(vp) || !fits_i32(ap) || !fits_i32(bp) ||
+        !fits_i32(op) || !fits_i32(cwld) || !fits_i32(cs0) || !fits_i32(cs1) || !fits_i32(cs2) ||
+        !fits_i32(xp) || !fits_i32(abp) || !fits_i32(Kin) || Kin > INT32_MAX)
+        return RAD_E_STRIDE;
+    if (r4d_numel(al) != H || r4d_numel(dt) != H || !r4d_contig(al) || !r4d_contig(dt))
+        return RAD_E_SHAPE;
+    if (st->rank != 4 || st->shape[1] != H || st->shape[2] != V || st->shape[3] != K ||
+        st->stride[3] != 1 || st->stride[2] != K) return RAD_E_SHAPE;
+    if (idx->rank != 2 || idx->shape[0] < N || idx->shape[1] < (anchor ? 4 : 1)) return RAD_E_SHAPE;
+    if (acc && (r4d_numel(acc) < (uint64_t)N || !r4d_contig(acc))) return RAD_E_SHAPE;
+    if (hini && (r4d_numel(hini) < (uint64_t)N || !r4d_contig(hini))) return RAD_E_SHAPE;
+    void* bufs[18] = {nullptr};
+    int64_t offs[18] = {0};
+    bool ok = mslice_t(q, &bufs[0], &offs[0], "gdp q") && mslice_t(k, &bufs[1], &offs[1], "gdp k") &&
+              mslice_t(v, &bufs[2], &offs[2], "gdp v") && mslice_t(al, &bufs[5], &offs[5], "gdp alog") &&
+              mslice_t(dt, &bufs[6], &offs[6], "gdp dtb") && mslice_t(st, &bufs[7], &offs[7], "gdp state") &&
+              mslice_t(idx, &bufs[8], &offs[8], "gdp idx") && mslice_t(cu, &bufs[9], &offs[9], "gdp cu") &&
+              mslice_t(o, &bufs[12], &offs[12], "gdp out");
+    if (!ok) return RAD_E_STRIDE;
+    if (has_ab) {
+        ok = mslice_t(in_x, &bufs[16], &offs[16], "gdp in_x") && mslice_t(ab_w, &bufs[17], &offs[17], "gdp ab_w");
+        if (!ok) return RAD_E_STRIDE;
+        bufs[3] = bufs[0]; offs[3] = offs[0];
+        bufs[4] = bufs[0]; offs[4] = offs[0];
+    } else {
+        ok = mslice_t(ga, &bufs[3], &offs[3], "gdp a") && mslice_t(gb, &bufs[4], &offs[4], "gdp b");
+        if (!ok) return RAD_E_STRIDE;
+        bufs[16] = bufs[0]; offs[16] = offs[0];
+        bufs[17] = bufs[0]; offs[17] = offs[0];
+    }
+    if (has_conv) {
+        ok = mslice_t(cw, &bufs[13], &offs[13], "gdp cw") && mslice_t(cs, &bufs[14], &offs[14], "gdp cs");
+        if (!ok) return RAD_E_STRIDE;
+        if (cidx && cidx->data) {
+            if (!mslice_t(cidx, &bufs[15], &offs[15], "gdp cidx")) return RAD_E_STRIDE;
+        } else {
+            bufs[15] = bufs[0]; offs[15] = offs[0];
+        }
+    } else {
+        bufs[13] = bufs[0]; offs[13] = offs[0];
+        bufs[14] = bufs[0]; offs[14] = offs[0];
+        bufs[15] = bufs[0]; offs[15] = offs[0];
+    }
+    const bool has_acc = acc && acc->data;
+    if (has_acc) {
+        if (!mslice_t(acc, &bufs[10], &offs[10], "gdp acc")) return RAD_E_STRIDE;
+    } else {
+        bufs[10] = bufs[0]; offs[10] = offs[0];
+    }
+    const bool has_hini = hini && hini->data;
+    if (has_hini) {
+        if (!mslice_t(hini, &bufs[11], &offs[11], "gdp init")) return RAD_E_STRIDE;
+    } else {
+        bufs[11] = bufs[0]; offs[11] = offs[0];
+    }
+    DsGdpUA aa{};
+    aa.qp = qp; aa.kp = kp; aa.vp = vp; aa.ap = ap; aa.bp = bp; aa.op = op;
+    aa.ss0 = st->stride[0]; aa.ss1 = st->stride[1];
+    aa.is0 = idx->stride[0]; aa.is1 = idx->stride[1];
+    aa.xp = xp; aa.abp = abp; aa.cwld = cwld; aa.cs0 = cs0; aa.cs1 = cs1; aa.cs2 = cs2;
+    aa.H = (int32_t)H; aa.K = (int32_t)K; aa.V = (int32_t)V; aa.N = (int32_t)N;
+    aa.slots = (int32_t)st->shape[0]; aa.hh = (int32_t)hh; aa.hi = has_hini ? 1 : 0;
+    aa.has_acc = has_acc ? 1 : 0; aa.has_cs = has_conv ? 1 : 0;
+    aa.has_cidx = (cidx && cidx->data) ? 1 : 0; aa.has_conv = has_conv ? 1 : 0;
+    aa.has_ab = has_ab ? 1 : 0; aa.anchor = anchor; aa.verify = verify;
+    aa.iw = (int32_t)idx->shape[1]; aa.cslots = (int32_t)cslots; aa.cslen = (int32_t)cslen;
+    aa.Kin = (int32_t)Kin;
+    aa.scale = (float)scale_d; aa.eps = (float)eps_d; aa.lower = (float)lower_d;
+    return mrun(P_GDP_U, "gdp_update", s, bufs, offs, 18, &aa, sizeof aa, true,
+                (uint32_t)H, (uint32_t)N, (uint32_t)(V * 8));
+}
+
 }  // namespace
 
 extern "C" int r4d_rad_token_map(const RadArgs* a, RadStream s) { return token_map_m75(a, s); }
+extern "C" int r4d_rad_mqa_attn_sparse_h256_metal(const RadArgs* a, RadStream s) { return mqa_m75(a, s); }
+extern "C" int r4d_rad_ple_conv_bf16_metal(const RadArgs* a, RadStream s) { return conv_m75(a, s); }
+extern "C" int r4d_rad_gdp_chunk_bf16_metal(const RadArgs* a, RadStream s) { return gdp_m75(a, s); }
+extern "C" int r4d_rad_relu2_clamped_bf16_metal(const RadArgs* a, RadStream s) { return relu2_m75(a, s); }
+extern "C" int r4d_rad_wres_read_bf16_metal(const RadArgs* a, RadStream s) { return wres_read_m75(a, s); }
+extern "C" int r4d_rad_wres_write_bf16_metal(const RadArgs* a, RadStream s) { return wres_write_m75(a, s); }
+extern "C" int r4d_rad_rmsnorm_quant_fp8_metal(const RadArgs* a, RadStream s) { return rmsnorm_quant_fp8_m75(a, s); }
+extern "C" int r4d_rad_wres_read_quant_fp8_metal(const RadArgs* a, RadStream s) { return wres_quant_m75(a, s); }
+extern "C" int r4d_rad_embed_lookup_bf16_metal(const RadArgs* a, RadStream s) { return embed_lookup_m75(a, s); }
+extern "C" int r4d_rad_hc_enter_bf16_metal(const RadArgs* a, RadStream s) { return hc_enter_m75(a, s); }
+extern "C" int r4d_rad_kv_store_fp8ds_metal(const RadArgs* a, RadStream s) { return kv_store_fp8ds_m75(a, s); }
+extern "C" int r4d_rad_gdp_update_bf16_metal(const RadArgs* a, RadStream s) { return gdp_update_m75(a, s); }
 extern "C" int r4d_rad_stream_gate_add(const RadArgs* a, RadStream s) { return stream_gate_m75(a, s); }
 extern "C" int r4d_rad_quant_roundtrip(const RadArgs* a, RadStream s) { return quant_roundtrip_m75(a, s); }
 extern "C" int r4d_rad_entry_store(const RadArgs* a, RadStream s) { return entry_store_m75(a, s); }
 extern "C" int r4d_rad_router_scored_topk(const RadArgs* a, RadStream s) { return router_scored_m75(a, s, false); }
 extern "C" int r4d_rad_router_scored_topk_vl(const RadArgs* a, RadStream s) { return router_scored_m75(a, s, true); }
+extern "C" int r4d_rad_router_sigmoid_topk(const RadArgs* a, RadStream s) { return router_sigmoid_m75(a, s); }
 extern "C" int r4d_rad_ds41_vit_rope2d(const RadArgs* a, RadStream s) { return vit_rope2d_m75(a, s); }
 extern "C" int r4d_rad_ds41_pack3x3(const RadArgs* a, RadStream s) { return pack3x3_m75(a, s); }
 extern "C" int r4d_rad_ds41_span_rows(const RadArgs* a, RadStream s) { return span_rows_m75(a, s); }

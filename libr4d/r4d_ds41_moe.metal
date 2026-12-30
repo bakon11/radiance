@@ -319,28 +319,58 @@ struct DsMxMoeA {
     long T, N, K, ag, ar, asr, yr, arows;
     long wstep[2], wrow[2], sstep[2], srow[2];
     int ne, top, parts, sorted_a, nn0, nn1, kk0, kk1;
+    int has_map, map_pad;
 };
+/* r is in the expert-sorted row order: the first q with r < off[q+1] (binary search of the
+ * monotone offsets; the same e the linear scan picks, including q = 0 for r below off[0]). */
+static inline long ds_mx_expert(const device int* off, long r, int ne) {
+    int lo = 0, hi = ne - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (r < (long)off[mid + 1]) hi = mid; else lo = mid + 1;
+    }
+    return (long)lo;
+}
+/* Slice 126: one pass maps each expert-sorted row to its expert and activation row; the GEMM
+ * kernels read the (expert, activation row) pair instead of repeating the binary search. */
+[[kernel]] void ds_moe_mxfp4_map(device const int* sorted [[buffer(0)]], device const int* off [[buffer(1)]],
+                                 device int* map [[buffer(2)]], constant DsMxMoeA* a [[buffer(3)]],
+                                 uint gid [[thread_position_in_grid]]) {
+    const long r = (long)gid;
+    if (r >= a->T) return;
+    const int flat = sorted[r];
+    long e = -1, ar = -1;
+    if (flat >= 0) {
+        e = (long)off[a->ne] <= r ? -1 : ds_mx_expert(off, r, a->ne);
+        if (e >= 0) {
+            ar = a->sorted_a ? r : (long)flat / a->top;
+            if (ar < 0 || ar >= a->arows) { e = -1; ar = -1; }
+        }
+    }
+    map[2 * r] = (int)e;
+    map[2 * r + 1] = (int)ar;
+}
 [[kernel]] void ds_moe_gemm_mxfp4(device const uchar* aq [[buffer(0)]], device const float* as [[buffer(1)]],
                                   device const uchar* w0 [[buffer(2)]], device const uchar* s0 [[buffer(3)]],
                                   device const uchar* w1 [[buffer(4)]], device const uchar* s1 [[buffer(5)]],
-                                  device const int* sorted [[buffer(6)]], device const int* off [[buffer(7)]],
+                                  device const int* rin [[buffer(6)]], device const int* off [[buffer(7)]],
                                   device ushort* y [[buffer(8)]], constant DsMxMoeA* a [[buffer(9)]],
                                   uint gid [[thread_position_in_grid]]) {
     const long T = a->T, N = a->N;
     const long r = (long)gid / N, n0 = (long)gid % N;
     if (r >= T) return;
-    const long flat = sorted[r];
-    long e = -1;
-    if (flat >= 0) {
-        for (int q = 0; q < a->ne; ++q) {
-            if (r < (long)off[q + 1]) { e = q; break; }
+    long e = -1, ar = -1;
+    if (a->has_map) {
+        e = (long)rin[2 * r]; ar = (long)rin[2 * r + 1];
+    } else {
+        const long flat = rin[r];
+        if (flat >= 0) {
+            e = (long)off[a->ne] <= r ? -1 : ds_mx_expert(off, r, a->ne);
+            if (e >= 0) ar = a->sorted_a ? r : flat / a->top;
         }
-        if (e >= 0 && (long)off[a->ne] <= r) e = -1;
     }
-    if (e < 0) { y[r * a->yr + n0] = 0; return; }
+    if (e < 0 || ar < 0 || ar >= a->arows) { y[r * a->yr + n0] = 0; return; }
     const int cls = (int)(e & 1);
-    const long ar = a->sorted_a ? r : flat / a->top;
-    if (ar < 0 || ar >= a->arows) { y[r * a->yr + n0] = 0; return; }
     const long pw = N / a->parts;
     const long nclass = cls ? a->nn1 : a->nn0;
     const long cw = nclass / a->parts;
@@ -403,7 +433,7 @@ struct DsMxMoeA {
 [[kernel]] void ds_moe_gemm_mxfp4_v(device const uchar* aq [[buffer(0)]], device const float* as [[buffer(1)]],
                                     device const uchar* w0 [[buffer(2)]], device const uchar* s0 [[buffer(3)]],
                                     device const uchar* w1 [[buffer(4)]], device const uchar* s1 [[buffer(5)]],
-                                    device const int* sorted [[buffer(6)]], device const int* off [[buffer(7)]],
+                                    device const int* rin [[buffer(6)]], device const int* off [[buffer(7)]],
                                     device ushort* y [[buffer(8)]], constant DsMxMoeA* a [[buffer(9)]],
                                     uint gid [[thread_position_in_grid]],
                                     uint tid [[thread_index_in_threadgroup]]) {
@@ -414,18 +444,18 @@ struct DsMxMoeA {
     const long r = (long)gid / NH, nc = (long)gid % NH;
     const long n0 = nc * 2, n1 = n0 + 1;
     if (r >= T) return;
-    const long flat = sorted[r];
-    long e = -1;
-    if (flat >= 0) {
-        for (int q = 0; q < a->ne; ++q) {
-            if (r < (long)off[q + 1]) { e = q; break; }
+    long e = -1, ar = -1;
+    if (a->has_map) {
+        e = (long)rin[2 * r]; ar = (long)rin[2 * r + 1];
+    } else {
+        const long flat = rin[r];
+        if (flat >= 0) {
+            e = (long)off[a->ne] <= r ? -1 : ds_mx_expert(off, r, a->ne);
+            if (e >= 0) ar = a->sorted_a ? r : flat / a->top;
         }
-        if (e >= 0 && (long)off[a->ne] <= r) e = -1;
     }
-    if (e < 0) { y[r * a->yr + n0] = 0; y[r * a->yr + n1] = 0; return; }
+    if (e < 0 || ar < 0 || ar >= a->arows) { y[r * a->yr + n0] = 0; y[r * a->yr + n1] = 0; return; }
     const int cls = (int)(e & 1);
-    const long ar = a->sorted_a ? r : flat / a->top;
-    if (ar < 0 || ar >= a->arows) { y[r * a->yr + n0] = 0; y[r * a->yr + n1] = 0; return; }
     const long pw = N / a->parts;
     const long nclass = cls ? a->nn1 : a->nn0;
     const long cw = nclass / a->parts;
@@ -594,6 +624,134 @@ struct DsTopkA { long ld; int M, N, R, off, has_pairs; };
         int bi = -1;
         for (int i = (int)tid; i < N; i += NT) {
             const float v = x[i];
+            if (isnan(v)) continue;
+            if (v > pvv) continue;
+            if (v == pvv && i <= pii) continue;
+            if (bi < 0 || v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+        }
+        for (uint o = 16; o > 0; o >>= 1) {
+            const float ov = simd_shuffle_xor(bv, o);
+            const int oi = simd_shuffle_xor(bi, o);
+            if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) { bv = ov; bi = oi; }
+        }
+        if ((tid & 31u) == 0) { cv[tid >> 5] = bv; ci[tid >> 5] = bi; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            float rv = 0.0f;
+            int ri = -1;
+            for (int t = 0; t < NT / 32; ++t) {
+                const int ti = ci[t];
+                if (ti < 0) continue;
+                const float tv = cv[t];
+                if (ri < 0 || tv > rv || (tv == rv && ti < ri)) { rv = tv; ri = ti; }
+            }
+            const long o = m * R + r;
+            int id = -1;
+            float ov = -INFINITY;
+            if (ri >= 0) { id = ri + a->off; ov = rv; pv = rv; pi = ri; }
+            OV[o] = ov;
+            OI[o] = id;
+            if (a->has_pairs) {
+                OP[2 * o] = as_type<float>(id);
+                OP[2 * o + 1] = ov;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+
+/* ---------------- had_quant_act_i8g: one simdgroup a group (128 or 256 columns), lane l holding
+ * 4 columns of each 128-wide block; block FWHT by stages 1,2 inside the lane then 4..64 by
+ * simd_shuffle_xor, amax over the group, scale amax/127 and round-to-nearest-even int8. */
+struct DsHadA { long M, xp, qp, sp; int ngrp, grp, n128, pad; };
+[[kernel]] void ds_had_quant_act_i8g(device const ushort* x [[buffer(0)]], device char* q [[buffer(1)]],
+                                     device float* sc [[buffer(2)]], constant DsHadA* a [[buffer(3)]],
+                                     uint gid [[thread_position_in_grid]]) {
+    const long g = (long)(gid >> 5);
+    const int lane = (int)(gid & 31u);
+    const long r = g / a->ngrp;
+    const int gi = (int)(g - r * a->ngrp);
+    if (r >= a->M) return;
+    const int n128 = a->grp >> 7;
+    float v[8];
+    const long k0 = (long)gi * a->grp + (long)lane * 4;
+    const device ushort* xr = x + r * a->xp + k0;
+    v[0] = ds_bf(xr[0]); v[1] = ds_bf(xr[1]); v[2] = ds_bf(xr[2]); v[3] = ds_bf(xr[3]);
+    if (n128 > 1) {
+        v[4] = ds_bf(xr[128]); v[5] = ds_bf(xr[129]); v[6] = ds_bf(xr[130]); v[7] = ds_bf(xr[131]);
+    } else {
+        v[4] = v[5] = v[6] = v[7] = 0.0f;
+    }
+    for (int hb = 0; hb < n128; ++hb) {
+        float* u = v + hb * 4;
+        { const float a0 = u[0], a1 = u[1], a2 = u[2], a3 = u[3];
+          u[0] = a0 + a1; u[1] = a0 - a1; u[2] = a2 + a3; u[3] = a2 - a3; }
+        { const float a0 = u[0], a1 = u[1], a2 = u[2], a3 = u[3];
+          u[0] = a0 + a2; u[2] = a0 - a2; u[1] = a1 + a3; u[3] = a1 - a3; }
+        for (ushort st = 1; st <= 16; st <<= 1) {
+            const bool lower = (lane & (int)st) == 0;
+#pragma unroll
+            for (int jj = 0; jj < 4; ++jj) {
+                const float o = simd_shuffle_xor(u[jj], st);
+                u[jj] = lower ? (u[jj] + o) : (o - u[jj]);
+            }
+        }
+    }
+    float amax = 0.0f;
+    for (int jj = 0; jj < n128 * 4; ++jj) {
+        const float m = fabs(v[jj]);
+        if (m > amax) amax = m;
+    }
+    for (ushort st = 16; st > 0; st >>= 1) {
+        const float o = simd_shuffle_xor(amax, st);
+        if (o > amax) amax = o;
+    }
+    const float amax_r = amax;
+    float scl = amax_r > 0.0f ? amax_r * (1.0f / 127.0f) : 1.0f;
+    const bool scl_fin = (scl == scl) && scl != INFINITY && scl != -INFINITY;
+    float inv = (scl > 0.0f && scl_fin) ? precise::divide(1.0f, scl) : 0.0f;
+    const bool inv_fin = (inv == inv) && inv != INFINITY && inv != -INFINITY;
+    if (!inv_fin) { scl = 1.0f; inv = 0.0f; }
+    if (lane == 0) sc[r * a->sp + gi] = scl;
+    for (int jj = 0; jj < n128 * 4; ++jj) {
+        float c = v[jj] * inv;
+        if (c > 127.0f) c = 127.0f;
+        if (c < -128.0f) c = -128.0f;
+        long cv = (c == c) ? (long)rint(c) : 0;
+        if (cv > 127) cv = 127;
+        if (cv < -128) cv = -128;
+        q[r * a->qp + k0 + (jj < 4 ? jj : 128 + jj - 4)] = (char)cv;
+    }
+}
+
+/* ---------------- row_topk bf16: the f32 selection replayed in scalar order on bf16 logits,
+ * descending, ties to the lower column, NaN skipped. */
+[[kernel]] void ds_rowtopk_bf16(device const ushort* X [[buffer(0)]],
+                                device float* OV [[buffer(1)]],
+                                device int* OI [[buffer(2)]],
+                                device float* OP [[buffer(3)]],
+                                constant DsTopkA* a [[buffer(4)]],
+                                uint row [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int NT = 1024;
+    if ((long)row >= (long)a->M) return;
+    const long m = (long)row;
+    const int N = a->N, R = a->R;
+    const device ushort* x = X + m * a->ld;
+    threadgroup float cv[NT / 32];
+    threadgroup int ci[NT / 32];
+    threadgroup float pv;
+    threadgroup int pi;
+    if (tid == 0) { pv = INFINITY; pi = -1; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int r = 0; r < R; ++r) {
+        const float pvv = pv;
+        const int pii = pi;
+        float bv = 0.0f;
+        int bi = -1;
+        for (int i = (int)tid; i < N; i += NT) {
+            const float v = ds_bf(x[i]);
             if (isnan(v)) continue;
             if (v > pvv) continue;
             if (v == pvv && i <= pii) continue;

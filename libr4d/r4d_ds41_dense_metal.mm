@@ -24,9 +24,10 @@
 namespace {
 
 struct DsDenseGemmA { int64_t x_ld, w_ld, y_ld, M, N, K, ng; int64_t xoff, woff, yoff; int32_t yf32; int32_t wmode; };
-struct DsDenseNormA { int64_t x_ld, y_ld, n, M; int32_t wmode; float eps, wadd, mult; };
+struct DsDenseNormA { int64_t x_ld, y_ld, n, M; int32_t wmode; float eps, wadd, mult; int64_t xoff, woff, yoff; };
 struct DsMhcPostA { int64_t M, n, hc, xp, hp, pp, cp, op; };
-struct DsCastA { int64_t xp, yp, n, M; };
+struct DsCastA { int64_t xp, yp, n, M, yoff; };
+struct DsMulWA { int64_t xp, yp, n, M, xoff, woff, yoff; int32_t has_row; int32_t wf32; };
 struct DsArgmaxA { int64_t ld, n, tp, M; };
 struct DsKvA { int64_t hd, kp, vp, sb, sh, so, sd, M; int32_t block; };
 struct DsFillA { int64_t yp, n, M; float val; };
@@ -40,7 +41,7 @@ enum {
     P_GB = 0, P_GB1 = 1, P_GB2 = 2, P_GB3 = 3, P_GB4 = 4, P_GB5 = 5, P_GB6 = 6,
     P_GF = 7, P_GF1 = 8, P_GF2 = 9, P_GF3 = 10, P_GF4 = 11, P_GF5 = 12, P_GF6 = 13,
     P_FT1, P_FT2, P_FT3, P_FT4, P_NORM, P_MHC, P_CAST, P_ARGMAX, P_KVSTORE, P_FILL_BF16, P_FILL_F32,
-    P_GATHER, P_CONTRACT, P_QSA_TAIL, P_QSA_WORK, P_NAX_F32, P_CAST_F32,
+    P_GATHER, P_CONTRACT, P_QSA_TAIL, P_QSA_WORK, P_NAX_F32, P_CAST_F32, P_MULW,
     P_COUNT
 };
 static const char* const kPipeNames[P_COUNT] = {
@@ -52,7 +53,7 @@ static const char* const kPipeNames[P_COUNT] = {
     "ds_rmsnorm_bf16", "ds_mhc_post_bf16", "ds_cast_bf16", "ds_sample_argmax_f32",
     "ds_kv_store_bf16", "ds_fill_bf16", "ds_fill_f32",
     "ds_gather_rows_bf16", "ds_mhc_contract_bf16", "ds_qsa_tail_store_f32", "ds_qsa_work_f32",
-    "ds_nax_gemm_nt_f32", "ds_cast_f32_bf16",
+    "ds_nax_gemm_nt_f32", "ds_cast_f32_bf16", "ds_mul_weight_bf16",
 };
 
 static id<MTLLibrary> g_lib = nil;
@@ -261,10 +262,10 @@ int dense_gemm_m(const RadArgs* a, RadStream s, bool f32_op) {
                 int rc = mrun(P_NAX_F32, who, s, sbuf, soffs, 3, &ga, sizeof ga,
                               (uint32_t)nm, (uint32_t)nb, 128);
                 if (rc == RAD_OK) {
-                    DsCastA ca{N, y_ld, N, M};
-                    /* y's slice offset rode in args.yoff (the NAX scratch starts at 0) */
+                    DsCastA ca{N, y_ld, N, M, args.yoff};
+                    /* y's slice offset rides in args (cast binds at 0; a huge setBuffer offset cold-maps GBs) */
                     void* cbuf[3] = {sb, bufs[2], nullptr};
-                    int64_t coffs[3] = {0, args.yoff, 0};
+                    int64_t coffs[3] = {0, 0, 0};
                     rc = mrun(P_CAST_F32, who, s, cbuf, coffs, 2, &ca, sizeof ca,
                               (uint32_t)((N + 255) / 256), (uint32_t)M, 256);
                 }
@@ -351,6 +352,8 @@ int dense_rmsnorm_m(const RadArgs* a, RadStream s) {
     args.x_ld = x_ld; args.y_ld = y_ld; args.n = n; args.M = M;
     args.wmode = !w ? 2 : (w->dtype == RAD_F32 ? 1 : 0);
     args.eps = eps; args.wadd = wadd; args.mult = mult;
+    args.xoff = offs[0]; args.woff = offs[1]; args.yoff = offs[2];
+    offs[0] = offs[1] = offs[2] = 0;
     return mrun(P_NORM, "rmsnorm", s, bufs, offs, 3, &args, sizeof args,
                 (uint32_t)M, 1, 256);
 }
@@ -365,6 +368,40 @@ extern "C" int r4d_rad_gemm_nt_f32_bf16(const RadArgs* a, RadStream s) {
 }
 extern "C" int r4d_rad_rmsnorm_bf16(const RadArgs* a, RadStream s) {
     return dense_rmsnorm_m(a, s);
+}
+
+/* mul_weight (slice 125): y = bf16(x * w), w a scalar or one row, bf16 all through. */
+extern "C" int r4d_rad_mul_weight_bf16(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor *x = r4d_opt(a, 0), *w = r4d_opt(a, 1), *y = r4d_opt(a, 2);
+    if (!x || !w || !y || !x->data || !w->data || !y->data) return RAD_E_INVAL;
+    if (x->dtype != RAD_BF16 || y->dtype != RAD_BF16 ||
+        (w->dtype != RAD_BF16 && w->dtype != RAD_F32)) return RAD_E_DTYPE;
+    const int64_t n = r4d_geti_or(a, "n", y->rank >= 1 ? y->shape[y->rank - 1] : 0);
+    if (n < 1 || n > INT_MAX) return RAD_E_SHAPE;
+    long long M = 0, Mx = 0, My = 0;
+    const long long xp = r4d_rows_pitch(x, n, &Mx), yp = r4d_rows_pitch(y, n, &My);
+    if (xp < 0 || yp < 0 || Mx < 1 || My < Mx || xp < n || yp < n) return RAD_E_STRIDE;
+    M = Mx;
+    if (M > 65535) return RAD_E_SHAPE;
+    const int64_t wn = (int64_t)rad_tensor_numel(w);
+    const int has_row = wn == n ? 1 : 0;
+    if (wn != 1 && wn != n) return RAD_E_SHAPE;
+    if (has_row && !r4d_contig(w)) return RAD_E_STRIDE;
+    void* bufs[3] = {nullptr, nullptr, nullptr};
+    int64_t offs[3] = {0, 0, 0};
+    if (!mslice_t(x, &bufs[0], &offs[0], "mul_weight x") ||
+        !mslice_t(w, &bufs[1], &offs[1], "mul_weight w") ||
+        !mslice_t(y, &bufs[2], &offs[2], "mul_weight y")) return RAD_E_STRIDE;
+    DsMulWA args{};
+    args.xp = xp; args.yp = yp; args.n = n; args.M = M;
+    args.xoff = offs[0]; args.woff = offs[1]; args.yoff = offs[2];
+    args.has_row = has_row; args.wf32 = w->dtype == RAD_F32 ? 1 : 0;
+    offs[0] = offs[1] = offs[2] = 0;
+    const int64_t gx = (n + 255) / 256;
+    if (gx < 1 || gx > UINT32_MAX) return RAD_E_SHAPE;
+    return mrun(P_MULW, "mul_weight", s, bufs, offs, 3, &args, sizeof args,
+                (uint32_t)gx, (uint32_t)M, 256);
 }
 
 /* mhc_post (slice 83): out = bf16(comb * h + post * x) in the reference's accumulation order. */

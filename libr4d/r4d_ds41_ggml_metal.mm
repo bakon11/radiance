@@ -6,7 +6,9 @@
  * dequantised by llama.cpp's formula for the type (Gg<T> mirrors the HIP template field for field).
  */
 #include "r4d_plugin.h"
+#include "r4d_args.h"
 #include "rad_metal.h"
+#include "rad_planes.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -87,6 +89,12 @@ static id<MTLComputePipelineState> g_pipe_qx = nil;
 static id<MTLComputePipelineState> g_pipe_qx128 = nil;
 static id<MTLComputePipelineState> g_pipe_dense_i8 = nil;
 static id<MTLComputePipelineState> g_pipe_dense_i8_q128 = nil;
+/* slice 120: Mistral i8a8h GEMM + logits_gemm Metal rows. */
+static id<MTLComputePipelineState> g_pipe_i8a8h_nax = nil;
+static id<MTLComputePipelineState> g_pipe_i8a8h_row = nil;
+static id<MTLComputePipelineState> g_pipe_lg_i8 = nil;
+/* slice 122: w2a8 2-bit draft-head GEMM (M 1, 2, 4-row kernel variants). */
+static id<MTLComputePipelineState> g_pipe_w2a8[3] = {nil, nil, nil};
 static id<MTLComputePipelineState> g_pipe_dec[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_col[5] = {};  /* slice 112 dense column GEMV, M 2..6 */
 static id<MTLComputePipelineState> g_pipe_slot[2] = {nil, nil};
@@ -256,6 +264,12 @@ static void metal_init() {
             g_pipe_qx128 = make_pipe_i8(dev, @"gg_quant_x_i8_128");
             g_pipe_dense_i8 = make_pipe_i8(dev, @"gg_nax_dense_i8");
             g_pipe_dense_i8_q128 = make_pipe_i8(dev, @"gg_nax_dense_i8_q128");
+            g_pipe_i8a8h_nax = make_pipe_i8(dev, @"gg_nax_gemm_i8a8h");
+            g_pipe_i8a8h_row = make_pipe_i8(dev, @"gg_i8a8h_row");
+            g_pipe_lg_i8 = make_pipe_i8(dev, @"gg_logits_i8");
+            g_pipe_w2a8[0] = make_pipe_i8(dev, @"gg_w2a8_gemv1");
+            g_pipe_w2a8[1] = make_pipe_i8(dev, @"gg_w2a8_gemv2");
+            g_pipe_w2a8[2] = make_pipe_i8(dev, @"gg_w2a8_gemv4");
             if (g_lib_dec) {
                 id<MTLFunction> fd0 = [g_lib_dec newFunctionWithName:@"gg_dec_moe_iq2_bf16"];
                 id<MTLFunction> fd1 = [g_lib_dec newFunctionWithName:@"gg_dec_moe_iq3_bf16"];
@@ -1514,10 +1528,172 @@ int gg_embed_m(const RadArgs* a, RadStream s) {
                         sizeof ma, (int)(E / 8), (int)M);
 }
 
+/* Slice 120: gemm_nt_q dtype i8a8h (Mistral trunk). Weights are plane views ("codes" i8 and
+ * "scale" bf16, group 128); xq/xs are had_quant_act_i8g's row-major pair. Bind every buffer at
+ * offset 0 (byte offsets ride in args) so no cold setBuffer offset mapping. */
+struct I8A8HA { long x_ld, w_ld, y_ld, xs_ld, ws_ld, M, N, K;
+                long xoff, woff, xsoff, wsoff, yoff; };
+struct GgW2A8A { long x_ld, y_ld, xs_ld, M, N, K;
+                 long xoff, woff, xsoff, wsoff, yoff, asumoff; };
+struct GgLogitsA { long x_ld, w_ld, ws_ld, y_ld, M, N, K;
+                   long xoff, woff, wsoff, yoff; int wmode; int smode; };
+
+static int i8a8h_gemm_m(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 5) return RAD_E_INVAL;
+    const RadTensor *x = r4d_opt(a, 0), *xs = r4d_opt(a, 1), *w = r4d_opt(a, 2),
+                    *ws = r4d_opt(a, 3), *y = r4d_opt(a, 4);
+    if (!x || !xs || !w || !ws || !y || !x->data || !xs->data || !w->data ||
+        !ws->data || !y->data) return RAD_E_INVAL;
+    if (x->dtype != RAD_I8 || xs->dtype != RAD_F32 || w->dtype != RAD_I8 ||
+        ws->dtype != RAD_BF16 || y->dtype != RAD_BF16) return RAD_E_DTYPE;
+    const long long N = r4d_geti_or(a, "N", 0), K = r4d_geti_or(a, "K", 0);
+    const long long ngg = r4d_geti_or(a, "group", 128);
+    if (N < 1 || K < 1 || (K % 128) || ngg != 128) return RAD_E_SHAPE;
+    const long long ns4 = K / 128;
+    long long M = 0, My = 0, Mw = 0, Mxs = 0, Mws = 0;
+    const long long x_ld = r4d_rows_pitch(x, K, &M);
+    const long long y_ld = r4d_rows_pitch(y, N, &My);
+    const long long w_ld = r4d_rows_pitch(w, K, &Mw);
+    const long long xs_ld = r4d_rows_pitch(xs, ns4, &Mxs);
+    const long long ws_ld = r4d_rows_pitch(ws, ns4, &Mws);
+    if (x_ld < 0 || y_ld < 0 || w_ld < 0 || xs_ld < 0 || ws_ld < 0) return RAD_E_STRIDE;
+    if (M < 1 || My < M || Mxs < M || Mw < N || Mws < N) return RAD_E_SHAPE;
+    void* bufs[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    int64_t offs[5] = {0, 0, 0, 0, 0};
+    if (metal_slice(x->data, ((M - 1) * x_ld + K), &bufs[0], &offs[0], "i8a8h x") != RAD_OK ||
+        metal_slice(xs->data, (((M - 1) * xs_ld + ns4) * 4), &bufs[1], &offs[1], "i8a8h xs") != RAD_OK ||
+        metal_slice(w->data, ((N - 1) * w_ld + K), &bufs[2], &offs[2], "i8a8h w") != RAD_OK ||
+        metal_slice(ws->data, (((N - 1) * ws_ld + ns4) * 2), &bufs[3], &offs[3], "i8a8h ws") != RAD_OK ||
+        metal_slice(y->data, (((M - 1) * y_ld + N) * 2), &bufs[4], &offs[4], "i8a8h y") != RAD_OK)
+        return RAD_E_STRIDE;
+    I8A8HA arg{};
+    arg.x_ld = x_ld; arg.w_ld = w_ld; arg.y_ld = y_ld;
+    arg.xs_ld = xs_ld; arg.ws_ld = ws_ld; arg.M = M; arg.N = N; arg.K = K;
+    arg.xoff = offs[0]; arg.woff = offs[2]; arg.xsoff = offs[1]; arg.wsoff = offs[3]; arg.yoff = offs[4];
+    const int64_t z5[5] = {0, 0, 0, 0, 0};
+    if (!g_init_ok) metal_init();
+    if (g_init_ok && g_pipe_i8a8h_nax && M >= 64 && (N % 128) == 0) {
+        const long long nm = (M + 63) / 64, nb = N / 128;
+        if (nm <= INT32_MAX && nb <= INT32_MAX)
+            return metal_launch("gemm_nt_q_i8a8h", g_pipe_i8a8h_nax, s, bufs, z5, 5,
+                                &arg, sizeof arg, (int)nm, (int)nb, true, 256);
+    }
+    if (g_init_ok && g_pipe_i8a8h_row)
+        return metal_launch("gemm_nt_q_i8a8h", g_pipe_i8a8h_row, s, bufs, z5, 5,
+                            &arg, sizeof arg, (int)((N + 3) / 4), (int)((M + 7) / 8), true, 128);
+    return RAD_E_DEVICE;
+}
+
+/* Slice 122: gemm_nt_q dtype w2a8 (MTP 2-bit draft head). Weight = r4d.w2a8.frag.g128 bytes
+ * (N*K/4), b_scale = r4d.w2a8.sz.g128 (N*(K/128)*4) dwords; activation x i8 in quant_act_i8's
+ * step order, xs f32 one per row, asum f32 [K/128][mpad]. Fold in libref order (bit-exact). */
+static int w2a8_gemm_m(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 6) return RAD_E_INVAL;
+    const RadTensor *x = r4d_opt(a, 0), *xs = r4d_opt(a, 1), *w = r4d_opt(a, 2),
+                    *ws = r4d_opt(a, 3), *y = r4d_opt(a, 4), *asum = r4d_opt(a, 5);
+    if (!x || !xs || !w || !ws || !y || !asum || !x->data || !xs->data || !w->data ||
+        !ws->data || !y->data || !asum->data) return RAD_E_INVAL;
+    if (x->dtype != RAD_I8 || xs->dtype != RAD_F32 || y->dtype != RAD_BF16 ||
+        asum->dtype != RAD_F32) return RAD_E_DTYPE;
+    const long long N = r4d_geti_or(a, "N", 0), K = r4d_geti_or(a, "K", 0);
+    const long long ngg = r4d_geti_or(a, "group", 0);
+    if (N < 1 || K < 1 || (K % 128) || (N % 16) || ngg != 128) return RAD_E_SHAPE;
+    long long M = 0, My = 0, Mxs = 0;
+    const long long x_ld = r4d_rows_pitch(x, K, &M);
+    const long long y_ld = r4d_rows_pitch(y, N, &My);
+    const long long xs_ld = r4d_rows_pitch(xs, 1, &Mxs);
+    if (x_ld < 0 || y_ld < 0 || xs_ld < 0) return RAD_E_STRIDE;
+    if (M < 1 || My < M || Mxs < M) return RAD_E_SHAPE;
+    const long long G = K / 128, mpad = (M + 15) / 16 * 16;
+    if (!r4d_contig(asum) || rad_tensor_numel(asum) < G * mpad) return RAD_E_SHAPE;
+    void* bufs[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    int64_t offs[6] = {0, 0, 0, 0, 0, 0};
+    if (metal_slice(x->data, ((M - 1) * x_ld + K), &bufs[0], &offs[0], "w2a8 x") != RAD_OK ||
+        metal_slice(xs->data, (M * xs_ld * 4), &bufs[1], &offs[1], "w2a8 xs") != RAD_OK ||
+        metal_slice(w->data, (N * K / 4), &bufs[2], &offs[2], "w2a8 w") != RAD_OK ||
+        metal_slice(ws->data, (N * G * 4), &bufs[3], &offs[3], "w2a8 ws") != RAD_OK ||
+        metal_slice(y->data, (((M - 1) * y_ld + N) * 2), &bufs[4], &offs[4], "w2a8 y") != RAD_OK ||
+        metal_slice(asum->data, (G * mpad * 4), &bufs[5], &offs[5], "w2a8 asum") != RAD_OK)
+        return RAD_E_STRIDE;
+    GgW2A8A arg{};
+    arg.x_ld = x_ld; arg.y_ld = y_ld; arg.xs_ld = xs_ld; arg.M = M; arg.N = N; arg.K = K;
+    arg.xoff = offs[0]; arg.woff = offs[2]; arg.xsoff = offs[1]; arg.wsoff = offs[3];
+    arg.yoff = offs[4]; arg.asumoff = offs[5];
+    if (!g_init_ok) metal_init();
+    const int which = M == 1 ? 0 : M == 2 ? 1 : 2;
+    const int MT = M == 1 ? 1 : M == 2 ? 2 : 4;
+    const id<MTLComputePipelineState> p = g_pipe_w2a8[which];
+    if (!g_init_ok || !p) return RAD_E_DEVICE;
+    const int64_t z6[6] = {0, 0, 0, 0, 0, 0};
+    return metal_launch("gemm_nt_q_w2a8", p, s, bufs, z6, 6, &arg, sizeof arg,
+                        (int)((N + 127) / 128), (int)((M + MT - 1) / MT), true, 128);
+}
+
+/* Slice 120: logits_gemm over an int8 joined head (codes i8 + scale bf16 per (row,128 K), no
+ * transform) or a plain bf16 head. One warp a vocabulary row, MT=1 for single-token prefill. */
+static int logits_i8_m(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 2) return RAD_E_INVAL;
+    const RadTensor *x = r4d_opt(a, 0), *w = r4d_opt(a, 1), *y = r4d_opt(a, 2);
+    if (!x || !w || !y || !x->data || !w->data || !y->data) return RAD_E_INVAL;
+    if (x->dtype != RAD_BF16 || y->dtype != RAD_F32) return RAD_E_DTYPE;
+    const long long N = r4d_geti_or(a, "n_vocab", 0), K = r4d_geti_or(a, "n_embd", 0);
+    if (N < 1 || K < 256 || (K % 128)) return RAD_E_SHAPE;
+    long long M = 0, My = 0;
+    const long long x_ld = r4d_rows_pitch(x, K, &M);
+    const long long y_ld = r4d_rows_pitch(y, N, &My);
+    if (x_ld < 0 || y_ld < 0) return RAD_E_STRIDE;
+    if (M < 1 || My < M) return RAD_E_SHAPE;
+    void* bufs[4] = {nullptr, nullptr, nullptr, nullptr};
+    int64_t offs[4] = {0, 0, 0, 0};
+    if (metal_slice(x->data, (((M - 1) * x_ld + K) * 2), &bufs[0], &offs[0], "logits x") != RAD_OK ||
+        metal_slice(y->data, (((M - 1) * y_ld + N) * 4), &bufs[3], &offs[3], "logits y") != RAD_OK)
+        return RAD_E_STRIDE;
+    GgLogitsA arg{};
+    arg.x_ld = x_ld; arg.y_ld = y_ld; arg.M = M; arg.N = N; arg.K = K;
+    arg.xoff = offs[0]; arg.yoff = offs[3];
+    const RadPlanesHeader* h = rad_planes_header(w->data);
+    if (h) {
+        const RadPlanesEntry *ec = nullptr, *es = nullptr;
+        rad_planes_find(w->data, "codes", &ec);
+        rad_planes_find(w->data, "scale", &es);
+        if (!ec || !es || h->transform[0] != '\0' || ec->dtype != RAD_I8 ||
+            ec->block[0] != 1 || ec->block[1] != 1 || es->block[0] != 1 || es->block[1] != 128 ||
+            ec->rows != N || ec->cols != K || es->rows != N || es->cols != K / 128)
+            return RAD_E_DTYPE;
+        if (metal_slice(w->data, h->bytes, &bufs[1], &offs[1], "logits w") != RAD_OK)
+            return RAD_E_STRIDE;
+        bufs[2] = bufs[1]; offs[2] = offs[1];
+        arg.woff = offs[1] + ec->offset;
+        arg.wsoff = offs[1] + es->offset;
+        arg.w_ld = ec->row_bytes;
+        arg.ws_ld = es->row_bytes;
+        arg.wmode = 1;
+        arg.smode = es->dtype == RAD_BF16 ? 0 : es->dtype == RAD_F16 ? 1 : es->dtype == RAD_F32 ? 2 : -1;
+        if (arg.smode < 0) return RAD_E_DTYPE;
+    } else {
+        return RAD_E_DTYPE;
+    }
+    if (!g_init_ok) metal_init();
+    const id<MTLComputePipelineState> p = g_pipe_lg_i8;
+    if (!g_init_ok || !p) return RAD_E_DEVICE;
+    const int64_t z4[4] = {0, 0, 0, 0};
+    return metal_launch("logits_gemm_i8", p, s, bufs, z4, 4, &arg, sizeof arg,
+                        (int)((N + 3) / 4), (int)((M + 31) / 32), true, 128);
+}
+
 }  // namespace
 
 extern "C" int r4d_rad_gemm_nt_ggml_gemv(const RadArgs* a, RadStream s) {
     return gg_gemm_m(a, s, "N", "K", false);
+}
+extern "C" int r4d_rad_gemm_i8a8h_metal(const RadArgs* a, RadStream s) {
+    return i8a8h_gemm_m(a, s);
+}
+extern "C" int r4d_rad_gemm_w2a8_metal(const RadArgs* a, RadStream s) {
+    return w2a8_gemm_m(a, s);
+}
+extern "C" int r4d_rad_logits_i8_metal(const RadArgs* a, RadStream s) {
+    return logits_i8_m(a, s);
 }
 extern "C" int r4d_rad_gemm_nt_ggml_tiled(const RadArgs* a, RadStream s) {
     return gg_gemm_m(a, s, "N", "K", false);

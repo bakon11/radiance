@@ -36,8 +36,9 @@ struct DsDenseNorm {
     long x_ld, y_ld, n, M;
     int wmode;                 /* 0 bf16 gain, 1 f32 gain, 2 absent gain */
     float eps, wadd, mult;
+    long xoff, woff, yoff;     /* bound-base byte offsets, added in-shader (setBuffer:offset: cold maps GBs) */
 };
-struct DsCastA { long xp, yp, n, M; };
+struct DsCastA { long xp, yp, n, M, yoff; };
 struct DsArgmaxA { long ld, n, tp, M; };
 
 /* gemm_nt: C[M,N] = A[M,K] @ W[N,K]^T. One warp a column (n), the lane sums k = lane + 32*t in
@@ -312,6 +313,9 @@ kernel void ds_rmsnorm_bf16(device const ushort* x [[buffer(0)]],
                             constant DsDenseNorm* a [[buffer(3)]],
                             uint row [[threadgroup_position_in_grid]],
                             uint tid [[thread_index_in_threadgroup]]) {
+    x = (const device ushort*)((const device uchar*)x + a->xoff);
+    w = (const device void*)((const device uchar*)w + a->woff);
+    y = (device ushort*)((device uchar*)y + a->yoff);
     const long m = (long)row;
     if (m >= a->M) return;
     const long n = a->n;
@@ -382,9 +386,27 @@ kernel void ds_cast_f32_bf16(device const float* x [[buffer(0)]],
                              device ushort* y [[buffer(1)]],
                              constant DsCastA* a [[buffer(2)]],
                              uint2 gid [[thread_position_in_grid]]) {
+    y = (device ushort*)((device uchar*)y + a->yoff);
     const long m = (long)gid.y, i = (long)gid.x;
     if (m >= a->M || i >= a->n) return;
     y[m * a->yp + i] = ds77_bf16(x[m * a->xp + i]);
+}
+
+/* mul_weight: y = x * w, w a scalar or one row (bf16), fp32 multiply, one bf16 round. */
+struct DsMulWA { long xp, yp, n, M, xoff, woff, yoff; int has_row; int wf32; };
+kernel void ds_mul_weight_bf16(device const ushort* x [[buffer(0)]],
+                               device const void* wb [[buffer(1)]],
+                               device ushort* y [[buffer(2)]],
+                               constant DsMulWA* a [[buffer(3)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+    x = (const device ushort*)((const device uchar*)x + a->xoff);
+    const device uchar* w = (const device uchar*)wb + a->woff;
+    y = (device ushort*)((device uchar*)y + a->yoff);
+    const long m = (long)gid.y, i = (long)gid.x;
+    if (m >= a->M || i >= a->n) return;
+    const long wi = a->has_row ? i : 0;
+    const float wv = a->wf32 ? ((const device float*)w)[wi] : ds77_bf(((const device ushort*)w)[wi]);
+    y[m * a->yp + i] = ds77_bf16(ds77_bf(x[m * a->xp + i]) * wv);
 }
 
 /* sample_argmax: greedy pick, ties to the lowest id, NaN skipped; one threadgroup per row. */

@@ -78,9 +78,17 @@ ${R4D_MOE_SOURCE}
 ${R4D_DENSE_SOURCE}
 )RADMSL\";
 ")
+  # w2a8's load-time relayout (r4d_layout.cpp -> rad_gpu_layout.h) uses r4d_hsimd::w2a8_tile.
+  include(${CMAKE_CURRENT_LIST_DIR}/../cmake/RadSimdLevels.cmake)
+  rad_simd_level_objects(r4d_hsimd ${CMAKE_CURRENT_SOURCE_DIR}/r4d_hsimd_kernels.cpp R4D_HSIMD_OBJS
+                         DEFINE R4D_HSIMD_LEVEL INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
   set(R4D_METAL_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_ggml_metal_rows.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_ggml_layout.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_layout.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_fp8_layout.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_hsimd.cpp
+    ${R4D_HSIMD_OBJS}
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_shapes.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_fuse.cpp
     ${R4D_GGML_DIR}/lq_ggml_planes.cpp
