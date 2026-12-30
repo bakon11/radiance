@@ -1,15 +1,15 @@
 # 132 — P1.6 prefix-KV layer 1: layout fingerprint + session-chain inventory + engine-side probe
 
-**Status:** ready · **Size:** L · **Base:** `main` (`715e169d`, slice 118 line) · **Branch:** `night/132-prefix-kv-layer1` · **Date:** 2026-12-30
+**Status:** ready · **Size:** L · **Base:** `main` (`ed60c377`, after 132-merge-all) · **Branch:** `night/132-prefix-kv-layer1` · **Date:** 2026-12-30
 
 ## Why
 
 Harmonic Compute Labs' P1.6 gateway roadmap is blocked on Radiance layer 1: the gateway now sends a
 stable `session_id` label on every request (body field → `x-session-id` → conversation fingerprint),
 but the engine still gives it no compatible-layout proof, no chain inventory and no prefix probe.
-PR #1 (`docs/p1.6-prefix-kv-sharing`, head `30aa536`, open/mergeable) was written against `f5a03ba`;
-main moved to `715e169d` (slice 118 line). Rebase the PR doc onto `715e169d`, refresh its revision
-header, then land layer 1 on the same main line. Layers 2/3 ride on layer 1.
+PR #1's doc (`docs/p1.6-prefix-kv-sharing`, head `30aa536`, written against `f5a03ba`) is merged
+into main by `night/132-merge-all`; main is now `ed60c377`. Refresh its revision header and line
+refs for `ed60c377`, then land layer 1 on the same main line. Layers 2/3 ride on layer 1.
 
 ## What (one slice, cap 2026-12-30 23:59 CST)
 

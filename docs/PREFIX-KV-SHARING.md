@@ -1,7 +1,7 @@
 # Cross-node prefix-KV sharing (proposal)
 
 Status: proposal for review — requested to unblock P1.6 of the Harmonic Compute Labs gateway roadmap.
-Revised 2026-12-30 on main (`715e169d`, slice 118 line): layer 1 (visibility) is the first slice and
+Revised 2026-12-30 on main (`ed60c377`, after `night/132-merge-all`): layer 1 (visibility) is the first slice and
 is committed as slice 132 (`night/132-prefix-kv-layer1`); layers 2/3 ride on it. Gateway side now
 sends a stable `session_id` label on every upstream request (body field preserved → `x-session-id`
 header → conversation fingerprint).
@@ -46,7 +46,7 @@ Ultra, TP1) — both with the prefix cache and host tier on, load-balanced by th
   `26,558,720` on `amd-tp4` vs `6,639,680` on the Mac (4×, one shard per rank) — TP4↔TP1 snapshot
   slots differ.
 - No export/import of a cached conversation's KV blocks, no cross-node lookup; `prefix-cache-dir`
-  and `prefix-cache-disk-mib` are currently *removed* flags (`config.cpp:1540`;
+  and `prefix-cache-disk-mib` are currently *removed* flags (`core/config.cpp:1891`;
   `tests/config_test.cpp` expects `RAD_E_INVAL`); `memory.disk-tier` is `dev_page_spill` for parked
   model pages, not a prefix-cache tier.
 
@@ -137,7 +137,7 @@ stays the owner of tokenization, cache layout and KV correctness.
 - `docs/GUIDE.md` config table `prefix-cache-mib`, `prefix-cache-ttl`, `prefix-cache-save`
 - `docs/KV-STREAMING.md` §1 — idle tiers: host-authoritative KV, blocks copied between identical
   layouts on publish and admission
-- source: `core/server/oai.cpp:916-918` (`session_id` label), `core/server/dashboard.cpp:333-424`
-  (`/sessions` rows/fields), `core/server/engine.cpp:4302` (`prefix_file_identity`),
-  `config.cpp:1540` (removed prefix-cache-dir flags)
+- source: `core/server/oai.cpp:937-939` (`session_id` label), `core/server/dashboard.cpp:333-424`
+  (`/sessions` rows/fields), `core/engine.cpp:4302` (`prefix_file_identity`),
+  `core/config.cpp:1891` (removed prefix-cache-dir flags)
 - `/stats` / `/metrics` prefix-cache counters
