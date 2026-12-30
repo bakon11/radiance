@@ -63,7 +63,7 @@ Diffstat against `0752e275`: `arch/deepseek41/deepseek41.cpp` 8 +/− (4/4),
 
 ## e2e window (`:8011`, daily config chunk 12288 + pool 80000 + CED)
 
-One daily-down window `w130` (`08:16:06`–`--:--:--`), daily `:8010` down inside the wrapper and restored
+One daily-down window `w130` (`08:16:06`–`08:49:14`), daily `:8010` down inside the wrapper and restored
 by trap. Shared arm recipe: `a-b-130/arm-{freeze,base,cand}.yaml` (= daily-host copy at `:8011`,
 `127.0.0.1`, chunk 12288 + span 2 + pool 80000, spec ON 5 tokens); spec-OFF arms `arm-off.yaml`
 (`num-speculative-tokens: 0`, `draft-expert-placement` dropped). All arms booted resident
@@ -84,7 +84,7 @@ by trap. Shared arm recipe: `a-b-130/arm-{freeze,base,cand}.yaml` (= daily-host 
 |---|---|---|---|---|
 | F freeze | **160/164** | **196/200** | 239.0 | 414.7 |
 | B base | 159/164* | 196/200* | — | — |
-| C base+129 | **159/164** | **196/200** | ? | ? |
+| C base+129 | **159/164** | **196/200** | 231.0 | 406.0 |
 
 \* B quality was **not re-run in-window** to keep the 75-min cap; `0752e275` is the identical
 source measured as 115's candidate in `a-b-115` (HE 159/164, GSM 196/200). B's own in-window
@@ -121,6 +121,10 @@ All fixed and cold 130k outputs `text_sha256 ff4bad565851cbeb…`, req `0abe58c8
 | T fused tail | temp `kArPcnMaxRows=65535` (not committed) | **25,840.5 ms** | -3.23 % | -3.24 % | 0 | `ff4bad565851cbeb…` |
 | W fused wide | T + `RADIANCE_AR_PCN_WIDE=1` | **27,625.9 ms** | -10.37 % | -10.37 % | 0 | `ff4bad565851cbeb…` |
 | CW C default + wide env | committed candidate + `RADIANCE_AR_PCN_WIDE=1` | **25,425.5 ms** | -1.58 % | -1.58 % | 0 | `ff4bad565851cbeb…` |
+
+CW env is inert at the committed `kArPcnMaxRows=32`: `RADIANCE_AR_PCN_WIDE` only changes `mhc_tail_nbt`
+for rows > 32, so its single-fixed 25 425.5 ms vs C 25 029.8 ms is one-session noise (C's cold median
+25 273.6 ms was stable across three reps).
 
 ### Decode (spec-ON daily recipe, 48-token greedy ×3; req `8817ea7fc7a23b2d…`)
 
