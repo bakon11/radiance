@@ -587,6 +587,422 @@ struct DsScoreA {
     }
 }
 
+/* Slice 128: exact four-key scorer (ds4 #1267 pattern): one SIMD group scores four key columns
+ * at a time; 4 SIMD groups cover 16 keys per 128-thread threadgroup. Every lane holds its four
+ * E4M3 key values of each of the four key rows in registers, loads the query's four dims once per
+ * head and reuses them for four dots. No threadgroup memory or barriers. Per-head math is the
+ * q4 kernel's: four fma in dim order (same E4M3*scale operands), simd_sum, bf16 round of the dot,
+ * then the doubly-rounded relu(dot)*wh term, accumulated in head order on lane 0 with
+ * fp contract(off). The dot reduction is a lane tree (order differs from the scalar chain at f32
+ * ulp); bf16 rounding keeps the score exact but for rare ties: row-bench diff reported. */
+constant u32 DS_E4TAB[256] = {
+0x00000000u,
+0x3b000000u,
+0x3b800000u,
+0x3bc00000u,
+0x3c000000u,
+0x3c200000u,
+0x3c400000u,
+0x3c600000u,
+0x3c800000u,
+0x3c900000u,
+0x3ca00000u,
+0x3cb00000u,
+0x3cc00000u,
+0x3cd00000u,
+0x3ce00000u,
+0x3cf00000u,
+0x3d000000u,
+0x3d100000u,
+0x3d200000u,
+0x3d300000u,
+0x3d400000u,
+0x3d500000u,
+0x3d600000u,
+0x3d700000u,
+0x3d800000u,
+0x3d900000u,
+0x3da00000u,
+0x3db00000u,
+0x3dc00000u,
+0x3dd00000u,
+0x3de00000u,
+0x3df00000u,
+0x3e000000u,
+0x3e100000u,
+0x3e200000u,
+0x3e300000u,
+0x3e400000u,
+0x3e500000u,
+0x3e600000u,
+0x3e700000u,
+0x3e800000u,
+0x3e900000u,
+0x3ea00000u,
+0x3eb00000u,
+0x3ec00000u,
+0x3ed00000u,
+0x3ee00000u,
+0x3ef00000u,
+0x3f000000u,
+0x3f100000u,
+0x3f200000u,
+0x3f300000u,
+0x3f400000u,
+0x3f500000u,
+0x3f600000u,
+0x3f700000u,
+0x3f800000u,
+0x3f900000u,
+0x3fa00000u,
+0x3fb00000u,
+0x3fc00000u,
+0x3fd00000u,
+0x3fe00000u,
+0x3ff00000u,
+0x40000000u,
+0x40100000u,
+0x40200000u,
+0x40300000u,
+0x40400000u,
+0x40500000u,
+0x40600000u,
+0x40700000u,
+0x40800000u,
+0x40900000u,
+0x40a00000u,
+0x40b00000u,
+0x40c00000u,
+0x40d00000u,
+0x40e00000u,
+0x40f00000u,
+0x41000000u,
+0x41100000u,
+0x41200000u,
+0x41300000u,
+0x41400000u,
+0x41500000u,
+0x41600000u,
+0x41700000u,
+0x41800000u,
+0x41900000u,
+0x41a00000u,
+0x41b00000u,
+0x41c00000u,
+0x41d00000u,
+0x41e00000u,
+0x41f00000u,
+0x42000000u,
+0x42100000u,
+0x42200000u,
+0x42300000u,
+0x42400000u,
+0x42500000u,
+0x42600000u,
+0x42700000u,
+0x42800000u,
+0x42900000u,
+0x42a00000u,
+0x42b00000u,
+0x42c00000u,
+0x42d00000u,
+0x42e00000u,
+0x42f00000u,
+0x43000000u,
+0x43100000u,
+0x43200000u,
+0x43300000u,
+0x43400000u,
+0x43500000u,
+0x43600000u,
+0x43700000u,
+0x43800000u,
+0x43900000u,
+0x43a00000u,
+0x43b00000u,
+0x43c00000u,
+0x43d00000u,
+0x43e00000u,
+0x7fc00000u,
+0x80000000u,
+0xbb000000u,
+0xbb800000u,
+0xbbc00000u,
+0xbc000000u,
+0xbc200000u,
+0xbc400000u,
+0xbc600000u,
+0xbc800000u,
+0xbc900000u,
+0xbca00000u,
+0xbcb00000u,
+0xbcc00000u,
+0xbcd00000u,
+0xbce00000u,
+0xbcf00000u,
+0xbd000000u,
+0xbd100000u,
+0xbd200000u,
+0xbd300000u,
+0xbd400000u,
+0xbd500000u,
+0xbd600000u,
+0xbd700000u,
+0xbd800000u,
+0xbd900000u,
+0xbda00000u,
+0xbdb00000u,
+0xbdc00000u,
+0xbdd00000u,
+0xbde00000u,
+0xbdf00000u,
+0xbe000000u,
+0xbe100000u,
+0xbe200000u,
+0xbe300000u,
+0xbe400000u,
+0xbe500000u,
+0xbe600000u,
+0xbe700000u,
+0xbe800000u,
+0xbe900000u,
+0xbea00000u,
+0xbeb00000u,
+0xbec00000u,
+0xbed00000u,
+0xbee00000u,
+0xbef00000u,
+0xbf000000u,
+0xbf100000u,
+0xbf200000u,
+0xbf300000u,
+0xbf400000u,
+0xbf500000u,
+0xbf600000u,
+0xbf700000u,
+0xbf800000u,
+0xbf900000u,
+0xbfa00000u,
+0xbfb00000u,
+0xbfc00000u,
+0xbfd00000u,
+0xbfe00000u,
+0xbff00000u,
+0xc0000000u,
+0xc0100000u,
+0xc0200000u,
+0xc0300000u,
+0xc0400000u,
+0xc0500000u,
+0xc0600000u,
+0xc0700000u,
+0xc0800000u,
+0xc0900000u,
+0xc0a00000u,
+0xc0b00000u,
+0xc0c00000u,
+0xc0d00000u,
+0xc0e00000u,
+0xc0f00000u,
+0xc1000000u,
+0xc1100000u,
+0xc1200000u,
+0xc1300000u,
+0xc1400000u,
+0xc1500000u,
+0xc1600000u,
+0xc1700000u,
+0xc1800000u,
+0xc1900000u,
+0xc1a00000u,
+0xc1b00000u,
+0xc1c00000u,
+0xc1d00000u,
+0xc1e00000u,
+0xc1f00000u,
+0xc2000000u,
+0xc2100000u,
+0xc2200000u,
+0xc2300000u,
+0xc2400000u,
+0xc2500000u,
+0xc2600000u,
+0xc2700000u,
+0xc2800000u,
+0xc2900000u,
+0xc2a00000u,
+0xc2b00000u,
+0xc2c00000u,
+0xc2d00000u,
+0xc2e00000u,
+0xc2f00000u,
+0xc3000000u,
+0xc3100000u,
+0xc3200000u,
+0xc3300000u,
+0xc3400000u,
+0xc3500000u,
+0xc3600000u,
+0xc3700000u,
+0xc3800000u,
+0xc3900000u,
+0xc3a00000u,
+0xc3b00000u,
+0xc3c00000u,
+0xc3d00000u,
+0xc3e00000u,
+0xffc00000u
+};
+static inline float ds_e4c(u32 b) { return as_type<float>(DS_E4TAB[b & 255u]); }
+
+[[kernel]] void ds_index_score_rows4(device const ushort* q [[buffer(0)]], device const ushort* w [[buffer(1)]],
+                                     device const ushort* kc [[buffer(2)]], device const int* bt [[buffer(3)]],
+                                     device const int* pos [[buffer(4)]], device const int* cu [[buffer(5)]],
+                                     device float* sc [[buffer(6)]], device const int* keep [[buffer(7)]],
+                                     constant DsScoreA* a [[buffer(8)]],
+                                     uint2 row [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]]) {
+    const long m = (long)row.x;
+    if (m >= a->M) return;
+    const long what = a->C;
+    const long reach = (m < a->Mv) ? (((long)pos[m * a->ps] + 1) / a->ratio) : 0;
+    const long limit = reach < what ? reach : what;
+    const int parts = a->parts > 0 ? a->parts : 1;
+    const long chunk = (limit + parts - 1) / parts;
+    const long jbeg = (long)row.y * chunk;
+    const long jend = jbeg + chunk < limit ? jbeg + chunk : limit;
+    device float* srow = sc + m * a->sr;
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5;
+    if (m < a->Mv && limit > 0 && jbeg < jend) {
+        const int s = ds_seq_of_row(cu, a->cs, a->S, a->row0 + m);
+        threadgroup uint4 q4[512];
+        threadgroup float wh[32];
+        {
+            const device u32* qrow = (const device u32*)(q + m * a->qr);
+            threadgroup u32* qsu = (threadgroup u32*)q4;
+            for (int i = (int)tid; i < 2048; i += 256) qsu[i] = qrow[i];
+            if (tid < 32) wh[tid] = ds_round_bf16(ds_bf((w + m * a->wr)[(long)tid * a->wc]) * a->wscale);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const threadgroup u32* qsu = (const threadgroup u32*)q4;
+        for (long jb = jbeg + (long)sg * 4; jb < jend; jb += 32) {
+            const long j0 = jb, j1 = jb + 1, j2 = jb + 2, j3 = jb + 3;
+            const bool jv0 = j0 < jend, jv1 = j1 < jend, jv2 = j2 < jend, jv3 = j3 < jend;
+            const device uchar* b0 = nullptr; const device uchar* b1 = nullptr;
+            const device uchar* b2 = nullptr; const device uchar* b3 = nullptr;
+            if (jv0) {
+                const long col = (j0 * a->ratio) / a->cbs;
+                if (col < a->nbt) {
+                    const long blk = bt[(long)s * a->btr + col * a->btc];
+                    if (blk >= 0 && blk < a->nblk)
+                        b0 = (const device uchar*)kc + (blk * a->cbs + (j0 * a->ratio) % a->cbs) * (long)a->slot;
+                }
+            }
+            if (jv1) {
+                const long col = (j1 * a->ratio) / a->cbs;
+                if (col < a->nbt) {
+                    const long blk = bt[(long)s * a->btr + col * a->btc];
+                    if (blk >= 0 && blk < a->nblk)
+                        b1 = (const device uchar*)kc + (blk * a->cbs + (j1 * a->ratio) % a->cbs) * (long)a->slot;
+                }
+            }
+            if (jv2) {
+                const long col = (j2 * a->ratio) / a->cbs;
+                if (col < a->nbt) {
+                    const long blk = bt[(long)s * a->btr + col * a->btc];
+                    if (blk >= 0 && blk < a->nblk)
+                        b2 = (const device uchar*)kc + (blk * a->cbs + (j2 * a->ratio) % a->cbs) * (long)a->slot;
+                }
+            }
+            if (jv3) {
+                const long col = (j3 * a->ratio) / a->cbs;
+                if (col < a->nbt) {
+                    const long blk = bt[(long)s * a->btr + col * a->btc];
+                    if (blk >= 0 && blk < a->nblk)
+                        b3 = (const device uchar*)kc + (blk * a->cbs + (j3 * a->ratio) % a->cbs) * (long)a->slot;
+                }
+            }
+            float k00 = 0.f, k01 = 0.f, k02 = 0.f, k03 = 0.f;
+            float k10 = 0.f, k11 = 0.f, k12 = 0.f, k13 = 0.f;
+            float k20 = 0.f, k21 = 0.f, k22 = 0.f, k23 = 0.f;
+            float k30 = 0.f, k31 = 0.f, k32 = 0.f, k33 = 0.f;
+            if (b0) {
+                const u32 cw = ((const device u32*)(b0 + lane * 4))[0];
+                const float scv = ds_ue8m0(((const device u32*)(b0 + 128))[0] >> (8 * (lane >> 3)));
+                k00 = ds_e4c(cw & 255u) * scv; k01 = ds_e4c((cw >> 8) & 255u) * scv;
+                k02 = ds_e4c((cw >> 16) & 255u) * scv; k03 = ds_e4c((cw >> 24) & 255u) * scv;
+            }
+            if (b1) {
+                const u32 cw = ((const device u32*)(b1 + lane * 4))[0];
+                const float scv = ds_ue8m0(((const device u32*)(b1 + 128))[0] >> (8 * (lane >> 3)));
+                k10 = ds_e4c(cw & 255u) * scv; k11 = ds_e4c((cw >> 8) & 255u) * scv;
+                k12 = ds_e4c((cw >> 16) & 255u) * scv; k13 = ds_e4c((cw >> 24) & 255u) * scv;
+            }
+            if (b2) {
+                const u32 cw = ((const device u32*)(b2 + lane * 4))[0];
+                const float scv = ds_ue8m0(((const device u32*)(b2 + 128))[0] >> (8 * (lane >> 3)));
+                k20 = ds_e4c(cw & 255u) * scv; k21 = ds_e4c((cw >> 8) & 255u) * scv;
+                k22 = ds_e4c((cw >> 16) & 255u) * scv; k23 = ds_e4c((cw >> 24) & 255u) * scv;
+            }
+            if (b3) {
+                const u32 cw = ((const device u32*)(b3 + lane * 4))[0];
+                const float scv = ds_ue8m0(((const device u32*)(b3 + 128))[0] >> (8 * (lane >> 3)));
+                k30 = ds_e4c(cw & 255u) * scv; k31 = ds_e4c((cw >> 8) & 255u) * scv;
+                k32 = ds_e4c((cw >> 16) & 255u) * scv; k33 = ds_e4c((cw >> 24) & 255u) * scv;
+            }
+            float acc = 0.0f;
+            for (int h = 0; h < 32; ++h) {
+                const u32 qx = qsu[(long)h * 64 + 2 * lane];
+                const u32 qy = qsu[(long)h * 64 + 2 * lane + 1];
+                const float q0 = ds_bf_lo(qx), q1 = ds_bf_hi(qx);
+                const float q2 = ds_bf_lo(qy), q3 = ds_bf_hi(qy);
+                float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+                d0 = fma(q0, k00, d0); d0 = fma(q1, k01, d0); d0 = fma(q2, k02, d0); d0 = fma(q3, k03, d0);
+                d1 = fma(q0, k10, d1); d1 = fma(q1, k11, d1); d1 = fma(q2, k12, d1); d1 = fma(q3, k13, d1);
+                d2 = fma(q0, k20, d2); d2 = fma(q1, k21, d2); d2 = fma(q2, k22, d2); d2 = fma(q3, k23, d2);
+                d3 = fma(q0, k30, d3); d3 = fma(q1, k31, d3); d3 = fma(q2, k32, d3); d3 = fma(q3, k33, d3);
+                const float g0 = simd_sum(d0), g1 = simd_sum(d1);
+                const float g2 = simd_sum(d2), g3 = simd_sum(d3);
+                float gsel = (lane == 0u) ? g0 : ((lane == 1u) ? g1 : ((lane == 2u) ? g2 : g3));
+                const float dot = ds_round_bf16(gsel);
+                const float c = ds_round_bf16((dot < 0.0f ? 0.0f : dot) * wh[h]);
+                {
+#pragma clang fp contract(off)
+                    acc = acc + c;
+                }
+            }
+            if (lane < 4u) {
+                const long jj = jb + (long)lane;
+                const bool jv = jj < jend;
+                const bool ok = (lane == 0u) ? (b0 != nullptr) : ((lane == 1u) ? (b1 != nullptr) :
+                                ((lane == 2u) ? (b2 != nullptr) : (b3 != nullptr)));
+                if (jv) srow[jj * a->scs] = ok ? ds_round_bf16(acc) : -INFINITY;
+            }
+        }
+    }
+    /* every column >= reach is -inf; same tail fill as ds_index_score_q4 with 128 threads. */
+    if (row.y == 0u && limit < what) {
+        if (a->scs == 1) {
+            const long e0 = m * a->sr;
+            const long aligned = (4L - ((e0 + limit) & 3L)) & 3L;
+            const long start = limit + aligned < what ? limit + aligned : what;
+            if ((long)tid < start - limit) srow[limit + (long)tid] = -INFINITY;
+            if (start < what) {
+                const long nvec = (what - start) >> 2;
+                for (long v = (long)tid; v < nvec; v += 256) {
+                    device float4* p4 = (device float4*)(srow + start + 4L * v);
+                    p4->x = -INFINITY; p4->y = -INFINITY; p4->z = -INFINITY; p4->w = -INFINITY;
+                }
+                const long done = start + 4L * nvec;
+                if ((long)tid < what - done) srow[done + (long)tid] = -INFINITY;
+            }
+        } else {
+            for (long j = limit + (long)tid; j < what; j += 256) srow[j * a->scs] = -INFINITY;
+        }
+    }
+}
+
 
 /* ===================================================== index_candidates (one thread a row) */
 struct DsCandA {

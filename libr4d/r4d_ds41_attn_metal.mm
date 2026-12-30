@@ -183,7 +183,7 @@ struct WalkA {
 enum { P_SCORE, P_CAND, P_TOPK, P_ATTN, P_ATTN_S, P_ATTN_MH, P_ATTN_MH8, P_ROPE, P_ROPE_RT, P_POOL, P_COLLAPSE, P_MIX,
        P_NORM, P_QUANT, P_POST, P_POSTN, P_WALK, P_TOKMAP, P_GATE, P_QRT, P_ENTB, P_ENTF, P_RTR,
        P_VIT, P_PACK, P_SPAN, P_EMB, P_SWIGLU, P_MIX_PART, P_MIX_PART_Q, P_MIX_FIN, P_MIX2,
-       P_MIX_QF, P_CNORM, P_PCN_MIX, P_PCN_MIX_QF, P_PCN_MIX_QFW, P_PCN_MIX_QFS4, P_NRR, P_NRS, P_TOPK_PART, P_TOPK_MERGE, P_SCORE_Q4, P_GBIAS, P_EMBED_ATTN, P_ACT_MUL, P_ADD,
+       P_MIX_QF, P_CNORM, P_PCN_MIX, P_PCN_MIX_QF, P_PCN_MIX_QFW, P_PCN_MIX_QFS4, P_NRR, P_NRS, P_TOPK_PART, P_TOPK_MERGE, P_SCORE_Q4, P_SCORE_ROWS4, P_GBIAS, P_EMBED_ATTN, P_ACT_MUL, P_ADD,
        P_MQA_BF, P_MQA_FP8, P_CONV, P_GDP, P_RELU2, P_WRES_R, P_WRES_W, P_RMQ, P_GDP_U,
        P_WRES_Q, P_EMB_BF, P_HC_ENTER, P_KV_FP8DS, P_COUNT };
 static const char* const kPipeNames[P_COUNT] = {
@@ -201,7 +201,7 @@ static const char* const kPipeNames[P_COUNT] = {
     "ds_pcn_mix_qfw",
     "ds_pcn_mix_qfs4",
     "ds_norm_rope_rows_roundtrip", "ds_norm_rope_store",
-    "ds_index_topk_part", "ds_index_topk_merge", "ds_index_score_q4",
+    "ds_index_topk_part", "ds_index_topk_merge", "ds_index_score_q4", "ds_index_score_rows4",
     "ds41_gemm_nt_bias_bf16", "ds41_embed_attn_bf16", "ds41_act_mul_bf16", "ds41_add_bf16",
     "ds_mqa_sparse_h256_bf16", "ds_mqa_sparse_h256_fp8ds", "ds_ple_conv_bf16",
     "ds_gdp_chunk_bf16", "ds_relu2_clamped_bf16", "ds_wres_read_bf16", "ds_wres_write_bf16",
@@ -463,6 +463,17 @@ static bool index_keep_on() {
     return on;
 }
 
+/* Slice 128: the four-key-per-SIMD-group scorer (ds4 #1267 pattern) replaces the q4 fast path on
+ * H=32 kf8 block-0 full-scan calls: 128-thread TG, 16 keys a TG, no threadgroup memory/barriers.
+ * RADIANCE_INDEX_SCORE_ROWS4=0 restores the q4 kernel (same-binary A/B arm and rollback). */
+static bool index_rows4_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_INDEX_SCORE_ROWS4");
+        return e && e[0] == '1' && e[1] == 0;
+    }();
+    return on;
+}
+
 int index_score_m(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 7 || !a->t) return RAD_E_INVAL;
     const RadTensor *q = r4d_opt(a, 0), *w = r4d_opt(a, 1), *kc = r4d_opt(a, 2),
@@ -545,6 +556,9 @@ int index_score_m(const RadArgs* a, RadStream s) {
     args.block = gather ? (int32_t)block : 0;
     args.bshift = 3; args.has_keep = gather ? 1 : 0; args.pad = 0;
     args.kr = keep ? keep->stride[0] : 0; args.kcs = keep ? keep->stride[1] : 1;
+    /* Slice 128: four-key SIMD-group scorer on the H=32 kf8 block-0 fast path; the block-8 gather
+     * path and every generic shape keep the q4/old kernels. */
+    const bool rows4 = index_rows4_on() && index_score_q4_on() && kf8 && H == 32 && !gather;
     /* Split each row's reach over extra threadgroups (grid.y): few rows (decode) and the prefill
      * runs' 256-row plane alike, so the reach is shared while the grid has headroom. Every column
      * is written by one part, so the score is the single-group kernel's bit for bit. 128 parts
@@ -566,8 +580,9 @@ int index_score_m(const RadArgs* a, RadStream s) {
     if (parts > cols) parts = cols;
     if (parts < 1) parts = 1;
     args.parts = parts;
-    return mrun(index_score_q4_on() ? P_SCORE_Q4 : P_SCORE, "index_score", s, bufs, offs, 8, &args,
-                sizeof args, true, M, (uint32_t)parts, 256);
+    return mrun(rows4 ? P_SCORE_ROWS4 : (index_score_q4_on() ? P_SCORE_Q4 : P_SCORE),
+                "index_score", s, bufs, offs, 8, &args, sizeof args, true, M, (uint32_t)parts,
+                256);
 }
 
 /* ---------------------------------------------------------------- index_candidates */
