@@ -2144,8 +2144,18 @@ struct GgLogitsArgs {
 #undef GG_I8AH_STORE
 }
 
-/* Small-M (decode/verify) i8a8h GEMM: one thread a weight column, 8 rows tiled per threadgroup.
- * The dot is ascending k per 128-group, int32 then folded in libref order. */
+static inline int gg_wsum(int v) {
+    v += simd_shuffle_xor(v, (ushort)16);
+    v += simd_shuffle_xor(v, (ushort)8);
+    v += simd_shuffle_xor(v, (ushort)4);
+    v += simd_shuffle_xor(v, (ushort)2);
+    v += simd_shuffle_xor(v, (ushort)1);
+    return v;
+}
+
+/* Small-M (decode/verify) i8a8h GEMM: one simdgroup a weight column (coalesced 128-group row
+ * reads), 8 rows tiled per threadgroup. Lane l owns 4 K; the int32 partial is reduced across
+ * the warp and folded in libref order, so bit-exact with the reference. */
 [[kernel]] void gg_i8a8h_row(device signed char* xq [[buffer(0)]],
                              device const float* xs [[buffer(1)]],
                              device signed char* wq [[buffer(2)]],
@@ -2160,7 +2170,8 @@ struct GgLogitsArgs {
     ws = (device const ushort*)((const device uchar*)ws + a->wsoff);
     y  = (device ushort*)((device uchar*)y + a->yoff);
     const int M = (int)a->M, N = (int)a->N, K = (int)a->K;
-    const int n = (int)tg.x * 128 + (int)tid;
+    const uint lane = tid & 31u, warp = tid >> 5;
+    const int n = (int)tg.x * 4 + (int)warp;
     if (n >= N) return;
     const int m0 = (int)tg.y * 8;
     const int cnt = gg_tile_min(8, M - m0);
@@ -2175,15 +2186,18 @@ struct GgLogitsArgs {
         int dot[8];
 #pragma unroll
         for (int t = 0; t < 8; ++t) dot[t] = 0;
-        const int k0 = g * 128;
-#pragma unroll 4
-        for (int q = 0; q < 128; ++q) {
-            const int wc = (int)wr[k0 + q];
+        const int k0 = g * 128 + (int)lane * 4;
+        const int wc0 = wr[k0 + 0], wc1 = wr[k0 + 1], wc2 = wr[k0 + 2], wc3 = wr[k0 + 3];
 #pragma unroll
-            for (int t = 0; t < 8; ++t) {
-                if (t < cnt) dot[t] += (int)xq[(long)(m0 + t) * a->x_ld + k0 + q] * wc;
+        for (int t = 0; t < 8; ++t) {
+            if (t < cnt) {
+                const device signed char* xr = xq + (long)(m0 + t) * a->x_ld + k0;
+                dot[t] = wc0 * (int)xr[0] + wc1 * (int)xr[1] + wc2 * (int)xr[2] + wc3 * (int)xr[3];
             }
         }
+#pragma unroll
+        for (int t = 0; t < 8; ++t)
+            if (t < cnt) dot[t] = gg_wsum(dot[t]);
         const float wsv = gg_bf2f(wsr[g]);
 #pragma unroll
         for (int t = 0; t < 8; ++t) {
@@ -2194,11 +2208,110 @@ struct GgLogitsArgs {
             }
         }
     }
-    device bfloat* yb = (device bfloat*)(y + (long)m0 * a->y_ld + n);
+    if (lane == 0) {
+        device bfloat* yb = (device bfloat*)(y + (long)m0 * a->y_ld + n);
 #pragma unroll
-    for (int t = 0; t < 8; ++t)
-        if (t < cnt) yb[(long)t * a->y_ld] = bfloat(acc[t]);
+        for (int t = 0; t < 8; ++t)
+            if (t < cnt) yb[(long)t * a->y_ld] = bfloat(acc[t]);
+    }
 }
+
+/* ---- w2a8 (Mistral's 2-bit MTP draft head): the weight is libr4d's r4d.w2a8.frag.g128
+ * tile-major layout and the (scale, zero) operand r4d.w2a8.sz.g128. One thread owns one
+ * vocabulary column, its tile row r = n % 16; the group's 16-row tile block is 512 bytes =
+ * 32 lanes of 16 bytes (lane lh*16+r, dwords d=0..3, sixteen 2-bit fields each). Field
+ * 4q+hi+2h of dword d at lane lh*16+r is column 32d+16h+8hi+4lh+q; the activation holds
+ * quant_act_i8's step order (bits 2,3 swapped), which lands four consecutive bytes per
+ * (d,h,hi,lh) at 32d+16h+8lh+4hi+q, so a dword's 16 codes are 8 coalesced 4-byte reads.
+ * The dot is exact int32 per 128-group and folded in libref's order, so bit-exact. */
+struct GgW2A8Args {
+    long x_ld, y_ld, xs_ld, M, N, K;
+    long xoff, woff, xsoff, wsoff, yoff, asumoff;
+};
+
+template <int MT>
+static inline void gg_w2a8_body(device const signed char* xq, device const float* xs,
+                                device const uchar* wq, device const uint* ws,
+                                device ushort* y, device const float* asum,
+                                constant GgW2A8Args* a, uint2 tg, uint tid) {
+    xq = (device const signed char*)((const device uchar*)xq + a->xoff);
+    xs = (device const float*)((const device uchar*)xs + a->xsoff);
+    wq = wq + a->woff;
+    ws = (device const uint*)((const device uchar*)ws + a->wsoff);
+    y  = (device ushort*)((device uchar*)y + a->yoff);
+    asum = (device const float*)((const device uchar*)asum + a->asumoff);
+    const int M = (int)a->M, N = (int)a->N;
+    const long K = a->K, kpb = K / 128;
+    const int n = (int)tg.x * 128 + (int)tid;
+    if (n >= N) return;
+    const int m0 = (int)tg.y * MT;
+    const int cnt = gg_tile_min(MT, M - m0);
+    if (cnt <= 0) return;
+    const long t = n / 16, r = n % 16;
+    const long mpad = ((long)M + 15) / 16 * 16;
+    const device uchar* wbase = wq + t * kpb * 512;
+    float acc[MT];
+#pragma unroll
+    for (int j = 0; j < MT; ++j) acc[j] = 0.0f;
+    for (long kb = 0; kb < kpb; ++kb) {
+        const device uchar* blk = wbase + kb * 512;
+        int is[MT];
+#pragma unroll
+        for (int j = 0; j < MT; ++j) is[j] = 0;
+#pragma unroll
+        for (int d = 0; d < 4; ++d) {
+#pragma unroll
+            for (int lh = 0; lh < 2; ++lh) {
+                const uint w = *(const device uint*)(blk + (lh ? 256 : 0) + r * 16 + d * 4);
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const uint c4 = (w >> (2 * s)) & 0x03030303u;
+                    const long xb = kb * 128 + 32 * d + 16 * (s >> 1) + 8 * lh + 4 * (s & 1);
+#pragma unroll
+                    for (int j = 0; j < MT; ++j) {
+                        if (j < cnt) {
+                            const device signed char* xr = xq + (long)(m0 + j) * a->x_ld + xb;
+                            is[j] += (int)(c4 & 3u) * (int)xr[0] + (int)((c4 >> 8) & 3u) * (int)xr[1] +
+                                     (int)((c4 >> 16) & 3u) * (int)xr[2] + (int)(c4 >> 24) * (int)xr[3];
+                        }
+                    }
+                }
+            }
+        }
+        const uint dw = ws[(t * kpb + kb) * 16 + r];
+        const float wsc = gg_h2f(dw & 0xffffu);
+        const float zp = -gg_h2f(dw >> 16) - 1024.0f;
+#pragma unroll
+        for (int j = 0; j < MT; ++j) {
+            if (j < cnt) {
+                const float xsv = xs[(long)(m0 + j) * a->xs_ld];
+                const float sub = (float)is[j] - zp * asum[kb * mpad + m0 + j];
+                acc[j] = acc[j] + ((sub * xsv) * wsc);
+            }
+        }
+    }
+    device bfloat* yb = (device bfloat*)y;
+#pragma unroll
+    for (int j = 0; j < MT; ++j)
+        if (j < cnt) yb[(long)(m0 + j) * a->y_ld + n] = bfloat(acc[j]);
+}
+
+#define GG_W2A8_KERNEL(NAME, MT)                                                              \
+[[kernel]] void NAME(device const signed char* xq [[buffer(0)]],                             \
+                     device const float* xs [[buffer(1)]],                                   \
+                     device const uchar* wq [[buffer(2)]],                                   \
+                     device const uint* ws [[buffer(3)]],                                    \
+                     device ushort* y [[buffer(4)]],                                         \
+                     device const float* asum [[buffer(5)]],                                 \
+                     constant GgW2A8Args* a [[buffer(6)]],                                   \
+                     uint2 tg [[threadgroup_position_in_grid]],                              \
+                     uint tid [[thread_index_in_threadgroup]]) {                             \
+    gg_w2a8_body<MT>(xq, xs, wq, ws, y, asum, a, tg, tid);                                   \
+}
+GG_W2A8_KERNEL(gg_w2a8_gemv1, 1)
+GG_W2A8_KERNEL(gg_w2a8_gemv2, 2)
+GG_W2A8_KERNEL(gg_w2a8_gemv4, 4)
+#undef GG_W2A8_KERNEL
 
 /* logits_gemm: an int8 vocab row per warp; one lane a token row; k ascending with one f32 chain
  * per output (the reference's plain core over per-element codes*scale decode), so bit-exact. */

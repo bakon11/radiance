@@ -1,6 +1,6 @@
 # 122 — Mistral on Metal rows #2: `w2a8` draft_head, small-M i8a8h fast path, `mqa_attn_sparse`
 
-**Status:** ready · **Size:** L · **Base:** `night/120-mistral-metal-rows` (`cf11cbce`) · **Branch:** `night/122-mistral-metal-rows2` · **Date:** 2026-12-30
+**Status:** done · **Size:** L · **Base:** `night/120-mistral-metal-rows` (`cf11cbce`) · **Branch:** `night/122-mistral-metal-rows2` · **Date:** 2026-12-30
 
 ## Why
 
@@ -47,3 +47,34 @@ Where the time still is (120 profile):
   the Mac daily). Restore Mac daily at the end even if partial.
 - Harbor hook: no literal `git push ... main` / `-f`; fork=GitHub; push branch name.
 - Hard stop 120 min.
+
+## Result
+
+**Status:** done (partial scope — w2a8 + small-M i8a8h landed, mqa/ple/gdp recorded next) · 2026-12-29 · branch `night/122-mistral-metal-rows2` (fork, pushed)
+
+- **`gemm_nt_q` w2a8 Metal row** added: MSL `gg_w2a8_gemv1/2/4` + `w2a8_gemm_m` launcher +
+  `ROW_DEV gemm_w2a8_nt_metal` with `cGemmNtW2A8` (`K%128`, `N%16`, `group 128`, `dtype w2a8`)
+  copied exactly; Metal build now links the shared `r4d_rad_layout/relayout/unrelayout_w2a8`
+  hooks (`r4d_layout.cpp` + `r4d_fp8_layout.cpp` + `r4d_hsimd` scalar in the Metal-only CMake
+  branch; Metal mxfp4 layout renamed `r4d_ds41_moe_layout_mxfp4` to avoid a duplicate symbol).
+  **Bit-exact to libref**: `rad-kbench -m <mistral .rad> --op gemm_nt_q --max-cases 0` →
+  **2166 checked, 2166 passed, 0 failed, worst rel_l2 0.000e+00**; 2 of 494 declared rows ran
+  (i8a8h + w2a8; 120 ran 1 of 492). In the served profile the draft head is now **dev**:
+  21 calls, 13.51 ms total, **643 µs/call** (120 host: 1.107 s over 3 calls, 369 ms/call).
+- **small-M `gg_i8a8h_row`** rewritten to one simdgroup per weight column (lane owns 4 K per
+  128-group, xor warp reduction, same per-group fold order, lane 0 store; grid
+  `ceil(N/4) × ceil(M/8)`): **still bit-exact** (same 2166-case run, worst rel_l2 0.0).
+- **Mac :8020 measure vs 120** (own prompts here: 769 and 2046 tokens vs 120 821/2138; compare
+  rates): prefill 59.88 s **12.84 tok/s** vs 12.32 (+4.2 %), 296.11 s **6.91 tok/s** vs 6.60
+  (+4.7 %); decode 16 @~800 **4.48 s, 3.35 tok/s** (draft 22/10) vs 12.16 s, 1.23 (2.72×);
+  decode 16 @~2k **5.44 s, 2.76 tok/s** (draft 15/11) vs 18.15 s, 0.83 (3.32×). Profile
+  (profiled 769 prompt): `mqa_attn_sparse` 51.6 %, `ple_conv` 11.4 %, `gdp_chunk` 10.9 %,
+  `relu2_clamped` 7.0 %, `gemm_nt_q` 7.0 % (i8a8h prefill; w2a8 0.02 %).
+- **Not landed / next**: `mqa_attn_sparse` (51.6 % prefill) or `ple_conv` + `gdp_chunk`
+  (21.5 % combined) Metal rows; `logits_gemm` i8 exactness untouched.
+- **Gate**: harbor `radiance-1214-hip` **PASS** `ab702ae30beb5784` (828.2 s) on the clean base
+  tree before edits; later edits Metal-only (Metal CMake branch, `.metal`/`.mm`, prototype, row
+  table), HIP compile path unchanged. Report `docs/reports/122-mistral-metal-rows2.md`;
+  artifacts `~/m120/122_*`.
+- **Mac state restored**: `:8020` down, `:8000` daily HTTP 200 (loaded 9.7 s, 164.80 GiB),
+  `:8010` 200 untouched.

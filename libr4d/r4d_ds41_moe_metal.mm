@@ -430,8 +430,9 @@ extern "C" int r4d_rad_moe_mxfp4(const RadArgs* a, RadStream s) {
 
 /* The layout hook: canonical mxfp4 planes stay readable in place, exactly as r4d_layout.cpp's
  * row states; this Metal-only build restates it so the row table links without the HIP
- * translation units. */
-extern "C" int r4d_rad_layout_moe_mxfp4(const RadParam* p, int n_p, int operand,
+ * translation units. Named ds41_* so the shared r4d_rad_layout_moe_mxfp4 (r4d_layout.cpp, now
+ * linked for w2a8) is the only definition of that symbol. */
+extern "C" int r4d_ds41_moe_layout_mxfp4(const RadParam* p, int n_p, int operand,
                                         const RadEncoding* enc, const int* sel,
                                         const RadTensor* pl, int n, RadLayout* out) {
     (void)p; (void)n_p; (void)out;

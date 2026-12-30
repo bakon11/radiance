@@ -136,6 +136,10 @@ static const RadConstraint cMetalGemmI8A8H[] = {
     C_GE("M", 1), C_GE("N", 16), C_GE("K", 128), C_DIV("K", 128),
     C_EQ("group", 128), C_IN("dtype", "i8a8h"),
 };
+/* Slice 122: the MTP draft head's 2-bit grid, declared exactly as libr4d's HIP row cGemmNtW2A8. */
+static const RadConstraint cMetalGemmW2A8[] = {
+    C_DIV("K", 128), C_DIV("N", 16), C_EQ("group", R4D_W2_GROUP), C_IN("dtype", "w2a8"),
+};
 static const RadConstraint cMetalLogitsGemm[] = {
     C_DIV("n_embd", 128), C_IN("dtype", "bf16"),
 };
@@ -145,6 +149,8 @@ static int metal_relayout_i8_logits(const RadParam*, int, int, const RadEncoding
                                     const RadTensor*, int, void*, int64_t);
 static int metal_unrelayout_i8_logits(const RadParam*, int, int, const RadEncoding*, const int*,
                                       const void*, int64_t, const RadTensor*, int);
+extern "C" int r4d_ds41_moe_layout_mxfp4(const RadParam*, int, int, const RadEncoding*, const int*,
+                                         const RadTensor*, int, RadLayout*);
 static const RadConstraint cMetalSwiglu[] = { C_IN("dtype", "bf16") };
 /* Slice 122 decode glue: the two-linear projection wave and the window key's norm, rope, round
  * trip and cache scatter. The waves split by block size like gemm_nt_ggml's rows: the 256-value
@@ -516,7 +522,7 @@ static const RadKernelInfo kKernels[] = {
         "canonical MXFP4 experts decoded into exact fused f32 products, scales folded per 32 values",
         "K multiple 128, parity tables, token and sorted order, parts and narrower odd experts, a_group 128 or 32",
         "E2M1 and E8M0 weights, E4M3 activations and f32 scales, bf16 output",
-        R4D_PRIO_ONLY, cMetalMoeMx, r4d_rad_moe_mxfp4, nullptr, r4d_rad_layout_moe_mxfp4, nullptr,
+        R4D_PRIO_ONLY, cMetalMoeMx, r4d_rad_moe_mxfp4, nullptr, r4d_ds41_moe_layout_mxfp4, nullptr,
         r4d_shape_moe_mxfp4),
     ROW_DEV_NOTUNE("quant_act_fp8", "quant_act_fp8", "quant",
         "per-(row, 128-column) symmetric E4M3 quantisation of a bf16 activation",
@@ -541,6 +547,12 @@ static const RadKernelInfo kKernels[] = {
         "any M; K a multiple of 128; N a multiple of 16 (prefill path also wants N a multiple of 128); group 128; dtype i8a8h",
         "i8 A with f32 scale per (row, 128 K), i8 W row-major with bf16 scale per (row, 128 K), bf16 C; fold ((sub * xs) * ws) in libref order (bit-exact)",
         R4D_PRIO_ONLY, cMetalGemmI8A8H, r4d_rad_gemm_i8a8h_metal, nullptr, nullptr, nullptr, nullptr),
+    ROW_DEV_NOTUNE("gemm_w2a8_nt_metal", "gemm_nt_q", "gemm",
+        "2-bit asymmetric draft-head GEMM: one thread a vocabulary column, packed 16-row tiles, exact int32 per 128-group folded (dot - zero*asum) in libref order",
+        "K multiple of 128, N multiple of 16; group 128; dtype w2a8",
+        "u2 codes + f16 scale + u8 zero in r4d.w2a8.frag/sz.g128 layouts, i8 x in step order, f32 row scale, f32 group sums, bf16 y",
+        R4D_PRIO_ONLY, cMetalGemmW2A8, r4d_rad_gemm_w2a8_metal, nullptr,
+        r4d_rad_layout_w2a8, r4d_rad_relayout_w2a8, nullptr, r4d_rad_unrelayout_w2a8),
     ROW_DEV_NOTUNE("logits_gemm_i8_metal", "logits_gemm", "vocab",
         "one warp a vocabulary row (MT=1 prefill / MT=8 verify), int8 codes with a bf16/f16/f32 scale per (row, 128 K) or plain bf16 head",
         "any M; n_embd a multiple of 128; int8 head unrotated joined codes+scale (group 128) or bf16 head",
