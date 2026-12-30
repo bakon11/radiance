@@ -171,8 +171,9 @@ ctest --preset full   # host + gpu + out-of-tree plugin rebuild (oot)
 | [`docs/MULTIMODEL.md`](docs/MULTIMODEL.md) | Multi-model fleet serving, parking/eviction, pools, hot reload |
 | [`docs/DOCKER.md`](docs/DOCKER.md) | Docker image, compose files, `docker run` flags, custom builds |
 | [`docs/PREPARING_YOUR_RIG.md`](docs/PREPARING_YOUR_RIG.md) | Bare-metal setup guide for a multi-GPU AMD Linux host |
-| [`docs/MAC-METAL.md`](docs/MAC-METAL.md) | Run the `mac/metal` branch on Apple Silicon (Metal backend): clone, build, serve, benches |
-| [`docs/AGENT-CONTRIBUTING.md`](docs/AGENT-CONTRIBUTING.md) | Agent contributors on `mac/metal`: the slice loop, the DeepSeek‑V4.1 kernel-tuning map, env rollback flags, measurement rules |
+| [`docs/MAC-METAL.md`](docs/MAC-METAL.md) | Run the Metal backend on Apple Silicon (main branch): clone, build, serve, benches |
+| [`docs/MISTRAL-METAL.md`](docs/MISTRAL-METAL.md) | Mistral 5 Nano on Apple Silicon: model download, serve config, kernel map, tuning loop |
+| [`docs/AGENT-CONTRIBUTING.md`](docs/AGENT-CONTRIBUTING.md) | Agent contributors on the Metal backend: the slice loop, the DeepSeek‑V4.1 kernel-tuning map, env rollback flags, measurement rules |
 | [`docs/TOOLS.md`](docs/TOOLS.md) | CLI tools (`rad-convert`, `rad-info`, `rad-kbench`, `rad-tune`, `rad-sidecar`, `rad-yaml`, etc.) and recipe syntax |
 | [`docs/ARCHITECTURES.md`](docs/ARCHITECTURES.md) | Supported model plugins, geometry and per-family notes |
 | [`docs/PLUGIN.md`](docs/PLUGIN.md) | Writing kernel, architecture and quantiser `.so` plugins (ABI 51) |

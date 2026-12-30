@@ -1,6 +1,6 @@
 # Run Radiance on Apple Silicon (Metal backend)
 
-The `mac/metal` branch runs DeepSeek‑V4.1‑Flash (1214, iq2xxs/iq3xxs) on a single Apple Silicon Mac
+The `main` branch runs DeepSeek‑V4.1‑Flash (1214, iq2xxs/iq3xxs) on a single Apple Silicon Mac
 with the Metal device backend (`libr4d` Metal rows + `libref` fallback + `spechub` speculative rows).
 Reference machine: M5 Ultra (512 GB unified RAM), macOS; needs only Apple clang (Xcode CLT) + Metal — no Python, no extra deps. Numbers below are from that machine (`docs/reports/141..144`); current release numbers are in [`docs/plans/rc2-roadmap.md`](plans/rc2-roadmap.md).
 
@@ -9,12 +9,11 @@ Reference machine: M5 Ultra (512 GB unified RAM), macOS; needs only Apple clang 
 ## 1. Clone and build
 
 ```bash
-# shallow clone of the branch — the full history pack is ~250 MiB and Codeberg's
-# gateway times out on it (HTTP 504); retry once if the clone call itself 504s
-git clone --depth 1 -b mac/metal https://github.com/bakon11/radiance.git
+# shallow clone — the full history pack is ~250 MiB (skip it if the clone is slow)
+git clone --depth 1 -b main https://github.com/bakon11/radiance.git
 cd radiance
 # no git? the source snapshot works too (~90 MiB, same tree):
-#   curl -L -o mac-metal.tar.gz https://github.com/bakon11/radiance/archive/refs/heads/mac/metal.tar.gz
+#   curl -L -o mac-metal.tar.gz https://github.com/bakon11/radiance/archive/refs/heads/main.tar.gz
 
 # Apple clang, make (no ninja needed), Metal backend on, HIP off, FFmpeg AUTO
 # (text-only unless ~/ff exists -- see "Vision tower" below)
@@ -27,7 +26,8 @@ build/bin/radiance --help
 
 Build products used at serve time: `build/bin/radiance`, plugins
 `build/radiance_home/kernels/libr4d.so`, `libref.so`, `spechub.so`, and
-`build/radiance_home/architectures/deepseek41.so`.
+`build/radiance_home/architectures/deepseek41.so` (and `mistrallarge5.so` for the Mistral
+5 Nano guide, [`docs/MISTRAL-METAL.md`](MISTRAL-METAL.md)).
 
 ### Vision tower (images/video/audio input) — `~/ff`
 

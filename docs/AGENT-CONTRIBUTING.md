@@ -1,8 +1,9 @@
-# AGENTS — contributing to `mac/metal`
+# AGENTS — contributing to the Metal backend (`main`)
 
 You are an agent (human: you are welcome too) changing the **Metal backend of Radiance**.
-`mac/metal` runs DeepSeek‑V4.1‑Flash 1214 (iq2xxs/iq3xxs `.rad`, vision tower, DSpark drafter) on one
-Apple Silicon Mac — `libr4d` Metal rows, `libref` host fallback, `spechub` speculative rows.
+`main` runs DeepSeek‑V4.1‑Flash 1214 (iq2xxs/iq3xxs `.rad`, vision tower, DSpark drafter) and
+Mistral 5 Nano (see [`docs/MISTRAL-METAL.md`](MISTRAL-METAL.md)) on one Apple Silicon Mac —
+`libr4d` Metal rows, `libref` host fallback, `spechub` speculative rows.
 Run/build basics live in [`docs/MAC-METAL.md`](MAC-METAL.md); this file is the contract for
 **how a change lands**, and the map from a hot profile family to the file that owns it.
 
@@ -31,11 +32,11 @@ levers), `docs/reports/NNN-*.md` (per-slice evidence), `tasks/NNN-*.md` (slice c
    (`curl :8000/v1/models` → 200; ask for "back online."). Before a bench, look for leftovers:
    a stuck `./benchNNN` or second `radiance` process silently costs ~20 % of the machine
    (`ps -axo pid,etime,%cpu,command | grep -E 'bench|bin/radiance'`).
-6. **Rebase before you edit.** `git fetch && git rebase fork/mac/metal`. On conflict, abort and
+6. **Rebase before you edit.** `git fetch && git rebase fork/main`. On conflict, abort and
    note it in the report — do not smuggle someone else's fix into your slice.
 7. **Never merge your own branch.** Push `night/<NNN>-<slug>` to `fork` (github.com/bakon11/radiance —
    the main repo; `mirror` = codeberg.org/bakon/radiance, `origin` = StillDeadcode upstream), leave the
-   merge to the integrator. `mac/metal` is the only branch the daily is built from.
+   merge to the integrator. `main` is the only branch the daily is built from.
 
 ---
 
@@ -102,7 +103,7 @@ or `-m model.rad --record FILE`; replay with `--all-rows`, write the coverage fi
 
 ## 3. The slice loop (do it in this order)
 
-1. **Cut the branch** `night/<NNN>-<slug>` off `mac/metal`; open `tasks/NNN-<slug>.md` from the
+1. **Cut the branch** `night/<NNN>-<slug>` off `main`; open `tasks/NNN-<slug>.md` from the
    previous task file (What / How / Acceptance bar / Result). Write the goals as *family + %*.
 2. **Profile first, on a quiet `:8020`, before any edit.** Temp copy of `deploy/mac/mac-daily.yaml`
    with `profile-ops: true` under the model, then
@@ -184,7 +185,7 @@ pattern (read once, default on, honest name).
 - `docs/reports/NNN-slug.md`: header line — branch, rebase base, **Rollback env**, code commit —
   then sections: profile → lever → row bench → serve A/B (both arms, ms) → correctness → honest
   misses. Markdown tables, real numbers, no screenshots.
-- `tasks/NNN-slug.md`: `Status: done`, `Size: S/M/L`, `Base: mac/metal @ <sha>`, `Branch`, and a
+- `tasks/NNN-slug.md`: `Status: done`, `Size: S/M/L`, `Base: main @ <sha>`, `Branch`, and a
   `Result` bullet list that mirrors the report.
 - Commit messages: `145: index_score candidate-block gather (block 8, kf8, H32, live>=32k)` — slice
   number first, one line. Docs commit after the code commit. Push to `fork night/NNN-slug`.
