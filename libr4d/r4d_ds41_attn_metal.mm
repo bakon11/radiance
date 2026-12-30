@@ -2105,15 +2105,8 @@ int entry_store_m75(const RadArgs* a, RadStream s) {
                 (uint32_t)total, 1, 64);
 }
 
-int router_scored_m75(const RadArgs* a, RadStream s, bool vl) {
+int router_topk_core(const RadArgs* a, RadStream s, int score, bool vl) {
     if (!a || a->n_t < (vl ? 6 : 4)) return RAD_E_INVAL;
-    const char* scs = r4d_gets(a, "score");
-    if (!scs) return RAD_E_UNSUPPORTED;
-    int score;
-    if (!std::strcmp(scs, "sigmoid")) score = 0;
-    else if (!std::strcmp(scs, "sqrtsoftplus")) score = 1;
-    else if (!std::strcmp(scs, "softmax")) score = 2;
-    else return RAD_E_UNSUPPORTED;
     const RadTensor *lg = r4d_opt(a, 0), *bias = r4d_opt(a, 1), *vi = r4d_opt(a, 2),
                     *mk = r4d_opt(a, 3), *ids = r4d_opt(a, vl ? 4 : 2), *w = r4d_opt(a, vl ? 5 : 3);
     if (!lg || !bias || !ids || !w || !lg->data || !bias->data || !ids->data || !w->data) return RAD_E_INVAL;
@@ -2155,6 +2148,23 @@ int router_scored_m75(const RadArgs* a, RadStream s, bool vl) {
     if (lg->shape[0] > UINT32_MAX) return RAD_E_SHAPE;
     return mrun(P_RTR, vl ? "router_scored_topk_vl" : "router_scored_topk", s, bufs, offs, 6,
                 &args, sizeof args, true, (uint32_t)lg->shape[0], 1, 32);
+}
+
+int router_scored_m75(const RadArgs* a, RadStream s, bool vl) {
+    const char* scs = r4d_gets(a, "score");
+    if (!scs) return RAD_E_UNSUPPORTED;
+    int score;
+    if (!std::strcmp(scs, "sigmoid")) score = 0;
+    else if (!std::strcmp(scs, "sqrtsoftplus")) score = 1;
+    else if (!std::strcmp(scs, "softmax")) score = 2;
+    else return RAD_E_UNSUPPORTED;
+    return router_topk_core(a, s, score, vl);
+}
+
+/* router_sigmoid_topk: the same sigmoid routing with no score string parameter; `logit_bias` 1
+ * selects on the raw logit with the sigmoid still the weight (ref's Score::SigmoidLogit). */
+int router_sigmoid_m75(const RadArgs* a, RadStream s) {
+    return router_topk_core(a, s, r4d_geti_or(a, "logit_bias", 0) ? 3 : 0, false);
 }
 
 int vit_rope2d_m75(const RadArgs* a, RadStream s) {
@@ -3069,6 +3079,7 @@ extern "C" int r4d_rad_quant_roundtrip(const RadArgs* a, RadStream s) { return q
 extern "C" int r4d_rad_entry_store(const RadArgs* a, RadStream s) { return entry_store_m75(a, s); }
 extern "C" int r4d_rad_router_scored_topk(const RadArgs* a, RadStream s) { return router_scored_m75(a, s, false); }
 extern "C" int r4d_rad_router_scored_topk_vl(const RadArgs* a, RadStream s) { return router_scored_m75(a, s, true); }
+extern "C" int r4d_rad_router_sigmoid_topk(const RadArgs* a, RadStream s) { return router_sigmoid_m75(a, s); }
 extern "C" int r4d_rad_ds41_vit_rope2d(const RadArgs* a, RadStream s) { return vit_rope2d_m75(a, s); }
 extern "C" int r4d_rad_ds41_pack3x3(const RadArgs* a, RadStream s) { return pack3x3_m75(a, s); }
 extern "C" int r4d_rad_ds41_span_rows(const RadArgs* a, RadStream s) { return span_rows_m75(a, s); }

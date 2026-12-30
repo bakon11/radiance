@@ -23,6 +23,8 @@ extern "C" int r4d_rad_wres_read_bf16_metal(const RadArgs*, RadStream);
 extern "C" int r4d_rad_wres_write_bf16_metal(const RadArgs*, RadStream);
 extern "C" int r4d_rad_rmsnorm_quant_fp8_metal(const RadArgs*, RadStream);
 extern "C" int r4d_rad_gdp_update_bf16_metal(const RadArgs*, RadStream);
+extern "C" int r4d_rad_had_quant_act_i8g_metal(const RadArgs*, RadStream);
+extern "C" int r4d_rad_router_sigmoid_topk(const RadArgs*, RadStream);
 extern "C" int r4d_shape_mqa_attn_sparse(const RadParam*, int, int, RadOpdDesc*);
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -220,10 +222,10 @@ static const RadConstraint cMetalNormRopeStore[] = {
     C_LE("n", 16384), C_DIV("n", 32), C_IN("format", "fp8_e4m3"), C_IN("scale", "ue8m0"),
     C_IN("dtype", "bf16"),
 };
-/* Slice 83 DSpark proposal row: f32 top-R, exact per-row selection as libref. */
+/* Slice 83 DSpark proposal row: exact per-row top-R selection as libref, f32 or bf16 logits. */
 static const RadConstraint cMetalRowTopkF32[] = {
     C_GE("N", 1), C_GE("M", 1), C_LE("M", 65535), C_GE("R", 1), C_LE("R", 32),
-    C_IN("dtype", "f32"),
+    C_IN("dtype", "f32 bf16"),
 };
 static const RadConstraint cMetalMhcPlain[] = {
     C_GE("M", 1), C_LE("M", 65535), C_GE("n", 1), C_LE("n", 16384),
@@ -254,6 +256,11 @@ static const RadConstraint cMetalGdpChunk[] = {
 };
 static const RadConstraint cMetalRelu2Clamped[] = {
     C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
+};
+/* Slice 125: sigmoid correction-bias routing on Metal (the scored router's sigmoid arm). */
+static const RadConstraint cRouterSigmoidMetal[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_LE("top_k", 32), C_IN("dtype", "f32"),
 };
 /* Slice 124: NemoChonk wide-residual read/write and the fused norm+fp8 quantiser. */
 static const RadConstraint cMetalWres[] = {
@@ -440,70 +447,6 @@ static const RadConstraint cMetalHadQuantAct[] = {
 static const RadConstraint cMetalHadQuantActWide[] = {
     C_DIV("n", 256), C_EQ("group", 256), C_IN("dtype", "bf16"),
 };
-
-/* The reference's block Hadamard (libref/ref_common.h fwht), in place. */
-static inline void metal_had_fwht(float* v, int64_t g) {
-    for (int64_t h = 1; h < g; h <<= 1)
-        for (int64_t i = 0; i < g; i += 2 * h)
-            for (int64_t j = i; j < i + h; ++j) {
-                const float a = v[j], b = v[j + h];
-                v[j] = a + b;
-                v[j + h] = a - b;
-            }
-}
-
-/* had_quant_act_i8g (group 128, or 256 as two 128 halves under one scale) on the host: the
- * reference's arithmetic, bf16 -> f32 -> (128-wide FWHT per 128) -> amax/127 -> round-to-nearest
- * even int8, row-major. The op is issued in the device band; a stream sync drains any pending
- * Metal work before the CPU touches the shared buffers. */
-static int metal_had_quant_act_i8g(const RadArgs* a, RadStream s) {
-    if (!a || a->n_t < 3) return RAD_E_INVAL;
-    const RadTensor *x = r4d_opt(a, 0), *q = r4d_opt(a, 1), *sc = r4d_opt(a, 2);
-    if (!x || !q || !sc || !x->data || !q->data || !sc->data) return RAD_E_INVAL;
-    if (x->dtype != RAD_BF16 || q->dtype != RAD_I8 || sc->dtype != RAD_F32) return RAD_E_DTYPE;
-    const long long n = r4d_geti_or(a, "n", 0);
-    const long long g = r4d_geti_or(a, "group", 0);
-    if (n <= 0 || (g != 128 && g != 256) || n % g) return RAD_E_SHAPE;
-    const long long ngrp = n / g;
-    long long M = 0, Mq = 0, Ms = 0;
-    const long long xp = r4d_rows_pitch(x, n, &M);
-    const long long qp = r4d_rows_pitch(q, n, &Mq);
-    const long long sp = r4d_rows_pitch(sc, ngrp, &Ms);
-    if (xp < 0 || qp < 0 || sp < 0 || M < 1 || Mq < M || Ms < M) return RAD_E_SHAPE;
-    if (s) (void)rad_stream_sync(s);
-    const uint16_t* xb = (const uint16_t*)x->data;
-    int8_t* qb = (int8_t*)q->data;
-    float* sb = (float*)sc->data;
-    for (long long r = 0; r < M; ++r)
-        for (long long gi = 0; gi < ngrp; ++gi) {
-            float v[256];
-            const long long k0 = gi * g;
-            for (long long i = 0; i < g; ++i) {
-                const uint32_t u = (uint32_t)xb[r * xp + k0 + i] << 16;
-                std::memcpy(&v[i], &u, 4);
-            }
-            for (long long b = 0; b < g; b += 128) metal_had_fwht(v + b, 128);
-            float amax = 0.0f;
-            for (long long i = 0; i < g; ++i) {
-                const float m = std::fabs(v[i]);
-                if (m > amax) amax = m;
-            }
-            float scl = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
-            float inv = (scl > 0.0f && std::isfinite(scl)) ? 1.0f / scl : 0.0f;
-            if (!std::isfinite(inv)) { scl = 1.0f; inv = 0.0f; }
-            for (long long i = 0; i < g; ++i) {
-                float c = v[i] * inv;
-                if (c > 127.0f) c = 127.0f;
-                if (c < -128.0f) c = -128.0f;
-                long cv = (c == c) ? (long)std::nearbyintf(c) : 0;
-                if (cv > 127) cv = 127;
-                if (cv < -128) cv = -128;
-                qb[r * qp + k0 + i] = (int8_t)cv;
-            }
-            sb[r * sp + gi] = scl;
-        }
-    return RAD_OK;
-}
 
 static const RadKernelInfo kKernels[] = {
 #define R4D_DS41_ROWS
@@ -702,9 +645,9 @@ static const RadKernelInfo kKernels[] = {
         R4D_PRIO_ONLY, cMetalSwiglu, r4d_rad_swiglu_clamped, nullptr, nullptr, nullptr,
         r4d_shape_silu_mul),
     ROW_DEV_NOTUNE("rowtopk_f32", "row_topk", "select",
-        "exact per-row top-R of an f32 matrix, descending, ties to the lower column",
+        "exact per-row top-R of an f32 or bf16 matrix, descending, ties to the lower column",
         "M <= 65535, N <= 2^31-1, R <= 32; one threadgroup a row, selection replayed in scalar order",
-        "f32 in, f32 values + i32 columns out, optional f32 pairs",
+        "f32 or bf16 in, f32 values + i32 columns out, optional f32 pairs",
         R4D_PRIO_ONLY, cMetalRowTopkF32, r4d_rad_rowtopk_f32, nullptr, nullptr, nullptr,
         r4d_shape_row_topk),
     ROW_DEV_NOTUNE("mhc_post_bf16", "mhc_post", "norm",
@@ -772,15 +715,15 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_HOST, 60, ROW(cHostEmbedPlanes), NOTUNE,
       nullptr, nullptr, r4d_host_embed_planes, nullptr, nullptr, nullptr, nullptr },
     ROW_DEV_NOTUNE("had_quant_act_i8g", "had_quant_act_i8g", "quant",
-        "a 128-wide Hadamard along K, then per-(row, 128-column) symmetric int8 quantisation; CPU launcher over unified memory (slice 119)",
+        "a 128-wide Hadamard along K, then per-(row, 128-column) symmetric int8 quantisation; one simdgroup a group on Metal (slice 125)",
         "n a multiple of 128 and group 128",
         "bf16 in, int8 out row-major with an f32 scale of amax/127 per (row, 128 columns); factor of 128 left to the weight's scale (dtype i8a8h)",
-        R4D_PRIO_ONLY, cMetalHadQuantAct, metal_had_quant_act_i8g),
+        R4D_PRIO_ONLY, cMetalHadQuantAct, r4d_rad_had_quant_act_i8g_metal),
     ROW_DEV_NOTUNE("had_quant_act_iq8r", "had_quant_act_i8g", "quant",
-        "had_quant_act_i8g at IQ8R's group: each 128-wide half of a 256-column group rotated on its own, one int8 scale for the pair; CPU launcher over unified memory (slice 119)",
+        "had_quant_act_i8g at IQ8R's group: each 128-wide half of a 256-column group rotated on its own, one int8 scale for the pair; one simdgroup a group on Metal (slice 125)",
         "n a multiple of 256 and group 256",
         "bf16 in, int8 out row-major with an f32 scale of amax/127 per (row, 256 columns); factor of 128 left to the weight's scale",
-        R4D_PRIO_ONLY, cMetalHadQuantActWide, metal_had_quant_act_i8g),
+        R4D_PRIO_ONLY, cMetalHadQuantActWide, r4d_rad_had_quant_act_i8g_metal),
     /* Slice 123: Mistral/NemoChonk prefill rows (mqa_attn_sparse h256, ple_conv, gdp_chunk, relu2_clamped). */
     ROW_DEV_NOTUNE("mqa_attn_sparse_h256_bf16_metal", "mqa_attn_sparse", "attn",
         "sparse MQA over per-row token slots, distinct K and V, no positions: one warp a (row, head), 8 dims a lane",
@@ -810,6 +753,12 @@ static const RadKernelInfo kKernels[] = {
         "bf16 in and out, f32 arithmetic",
         R4D_PRIO_ONLY, cMetalRelu2Clamped, r4d_rad_relu2_clamped_bf16_metal, nullptr, nullptr, nullptr,
         r4d_shape_unary),
+    ROW_DEV_NOTUNE("router_sigmoid_topk_f32", "router_sigmoid_topk", "moe",
+        "sigmoid correction-bias routing: scores from the logits, bias selects, raw sigmoid scores weight; logit_bias 1 selects on the raw logit; one threadgroup a row",
+        "M <= 65535, n_expert <= 512, top_k <= 32; f32 logits, bias and weights; i32 ids",
+        "f32 logits, bias and weights; i32 ids",
+        R4D_PRIO_ONLY, cRouterSigmoidMetal, r4d_rad_router_sigmoid_topk, nullptr, nullptr, nullptr,
+        r4d_shape_router_sigmoid_topk),
     /* Slice 124: the NemoChonk host rows on Metal (wres_read, wres_write, rmsnorm_quant_fp8). */
     ROW_DEV_NOTUNE("wres_read_bf16_metal", "wres_read", "norm",
         "NemoChonk's wide-residual read port: y = sum_k round(sigmoid(r_k)) s_k over the packed streams",

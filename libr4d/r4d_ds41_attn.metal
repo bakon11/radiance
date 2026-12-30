@@ -3668,16 +3668,18 @@ struct DsRtrA { long lp, bp, bpv, mp, ip, wp, m; int ne, k, score, norm, has_vl,
     const device float* bsel = swap ? bias_vl : bias;
     const long bst = swap ? a->bpv : a->bp;
     threadgroup float p[512];
+    threadgroup float rawv[512];
     threadgroup float mx_s, den_s;
     threadgroup u64 lane_best[32], best_s;
     threadgroup int chosen_e[32];
     threadgroup float chosen_w[32];
     for (int e = (int)lane; e < ne; e += 32) {
         const float x = logits[r * a->lp + e];
+        rawv[e] = x;
         if (a->score == 2) {
             p[e] = x;
-        } else if (a->score == 0) {
-            p[e] = 1.0f / (1.0f + precise::exp(-x));
+        } else if (a->score == 0 || a->score == 3) {
+            p[e] = precise::divide(1.0f, 1.0f + precise::exp(-x));
         } else {
             const float sx = precise::exp(x);
             const float lp = precise::log(1.0f + sx);
@@ -3707,7 +3709,8 @@ struct DsRtrA { long lp, bp, bpv, mp, ip, wp, m; int ne, k, score, norm, has_vl,
     for (int j = 0; j < k; ++j) {
         u64 best = 0;
         for (int e = (int)lane; e < ne; e += 32) {
-            const u64 key = ds_rank_key75(p[e] + bsel[(long)e * bst], e);
+            const float base = a->score == 3 ? rawv[e] : p[e];
+            const u64 key = ds_rank_key75(base + bsel[(long)e * bst], e);
             const u64 c = key < below ? key : 0ull;
             if (c > best) best = c;
         }

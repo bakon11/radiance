@@ -30,14 +30,16 @@ struct DsMxMoeA {
     int32_t ne, top, parts, sorted_a, nn0, nn1, kk0, kk1;
 };
 struct DsQActA { int64_t M, K, xld, qld, sld; int32_t grp, ue8m0, nkb; };
+struct DsHadA { int64_t M, xp, qp, sp; int32_t ngrp, grp, n128, pad; };
 struct DsTopkA { int64_t ld; int32_t M, N, R, off, has_pairs; };
 
 enum { P_SCAT, P_GCLR, P_GSCAT, P_GATH, P_MX, P_MX_TG, P_QACT, P_TOPK,
-       P_SCAT_CNT, P_SCAT_PRE, P_SCAT_PLACE, P_COUNT };
+       P_SCAT_CNT, P_SCAT_PRE, P_SCAT_PLACE, P_HADQ, P_TOPK_BF, P_COUNT };
 static const char* const kPipeNames[P_COUNT] = {
     "ds_moe_scatter", "ds_gather_inv_clear", "ds_gather_inv_scatter", "ds_moe_gather",
     "ds_moe_gemm_mxfp4", "ds_moe_gemm_mxfp4_v", "ds_quant_act_fp8", "ds_rowtopk_f32",
     "ds_moe_scatter_count", "ds_moe_scatter_prefix", "ds_moe_scatter_place",
+    "ds_had_quant_act_i8g", "ds_rowtopk_bf16",
 };
 
 static id<MTLLibrary> g_lib = nil;
@@ -488,7 +490,8 @@ extern "C" int r4d_rad_rowtopk_f32(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
     const RadTensor *x = r4d_opt(a, 0), *idx = r4d_opt(a, 1), *val = r4d_opt(a, 2);
     if (!x || !idx || !val || !x->data || !idx->data || !val->data) return RAD_E_INVAL;
-    if (x->dtype != RAD_F32 || idx->dtype != RAD_I32 || val->dtype != RAD_F32) return RAD_E_DTYPE;
+    if ((x->dtype != RAD_F32 && x->dtype != RAD_BF16) || idx->dtype != RAD_I32 ||
+        val->dtype != RAD_F32) return RAD_E_DTYPE;
     const RadTensor* pairs = r4d_opt(a, 3);
     if (pairs && !pairs->data) pairs = nullptr;
     if (pairs && pairs->dtype != RAD_F32) return RAD_E_DTYPE;
@@ -516,8 +519,36 @@ extern "C" int r4d_rad_rowtopk_f32(const RadArgs* a, RadStream s) {
     args.ld = ld; args.M = (int32_t)M; args.N = (int32_t)N; args.R = (int32_t)R;
     args.off = (int32_t)r4d_geti_or(a, "vocab_off", 0);
     args.has_pairs = pairs ? 1 : 0;
-    return mrun(P_TOPK, "row_topk", s, bufs, offs, 4, &args, sizeof args,
-                (uint32_t)M * 1024u, 1, 1024);
+    return mrun(x->dtype == RAD_F32 ? P_TOPK : P_TOPK_BF, "row_topk", s, bufs, offs, 4, &args,
+                sizeof args, (uint32_t)M * 1024u, 1, 1024);
+}
+
+/* ---- had_quant_act_i8g (slice 125): FWHT-128 + per-(row,128) int8 quant on Metal, one simdgroup
+ * a 128/256-column group. Same arithmetic as the host launcher it replaces. */
+extern "C" int r4d_rad_had_quant_act_i8g_metal(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor *x = r4d_opt(a, 0), *q = r4d_opt(a, 1), *sc = r4d_opt(a, 2);
+    if (!x || !q || !sc || !x->data || !q->data || !sc->data) return RAD_E_INVAL;
+    if (x->dtype != RAD_BF16 || q->dtype != RAD_I8 || sc->dtype != RAD_F32) return RAD_E_DTYPE;
+    const int64_t n = r4d_geti_or(a, "n", 0), g = r4d_geti_or(a, "group", 0);
+    if (n <= 0 || (g != 128 && g != 256) || n % g) return RAD_E_SHAPE;
+    const int64_t ngrp = n / g;
+    int64_t M = 0, Mq = 0, Ms = 0;
+    const int64_t xp = r4d_rows_pitch(x, n, &M), qp = r4d_rows_pitch(q, n, &Mq),
+                  sp = r4d_rows_pitch(sc, ngrp, &Ms);
+    if (xp < 0 || qp < 0 || sp < 0 || M < 1 || Mq < M || Ms < M) return RAD_E_SHAPE;
+    const int64_t total = M * ngrp;
+    if (total < 1 || total > (int64_t)UINT32_MAX / 32) return RAD_E_SHAPE;
+    void* bufs[3] = {nullptr, nullptr, nullptr};
+    int64_t offs[3] = {0, 0, 0};
+    if (!mslice_t(x, &bufs[0], &offs[0], "had_quant x") ||
+        !mslice_t(q, &bufs[1], &offs[1], "had_quant q") ||
+        !mslice_t(sc, &bufs[2], &offs[2], "had_quant s")) return RAD_E_STRIDE;
+    DsHadA args{};
+    args.M = M; args.xp = xp; args.qp = qp; args.sp = sp;
+    args.ngrp = (int32_t)ngrp; args.grp = (int32_t)g; args.n128 = (int32_t)(g >> 7);
+    return mrun(P_HADQ, "had_quant_act_i8g", s, bufs, offs, 3, &args, sizeof args,
+                (uint32_t)(total * 32), 1, 32);
 }
 
 /* Slice 87: compile the MoE MSL library at plugin open (load) rather than on the first prefill. */
