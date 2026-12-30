@@ -52,8 +52,8 @@ and the `site` column are quoted.)
   match to HIP `wres_write_bf16`: `U = u` or `round(u+u2)`, `beta = rnd(2*sigm(wl))`,
   `gamma = rnd(1 - mf*sigm(-rl))`, `kept = rnd(s_k * gamma_k)`, `s_k = rne(kept + U*beta_k)`.
   Allows `u2` tensor to be a null operand (0 data) like the model issues it.
-- **`wres_read`** (`wres_read_bf16`): `out = sum_k s_k * beta_k` with the dual-`wres_write`
-  logits (`du + rl`, `u2` path) from the HIP row; bit-exact vs libref.
+- **`wres_read`** (`wres_read_bf16`): `f_k = rnd(sigm(logit_k))`, `y = rne(sum_k f_k * s_k)`
+  matching HIP `wres_read_kernel`; bit-exact vs libref.
 - **`rmsnorm_quant_fp8`**: one threadgroup per row (256 threads), group-128 E4M3 quantised codes over
   BF16-rounded norm output, optional residual alias + optional bf16 `y`; scalar order matches HIP.
 - **`gdp_update`** (`verify`, `state_form=anchor`, heads=24 head_k=128 head_v=64 householder=3):
