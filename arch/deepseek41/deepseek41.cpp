@@ -1379,6 +1379,14 @@ static int64_t keep_words(int64_t width, int64_t block) {
     return block < 1 || width < 1 ? 0 : ((width + block - 1) / block + 31) / 32;
 }
 
+/* Slice 99: candidate-block gather on the candidate-consuming indexer layers. RADIANCE_INDEX_KEEP=0
+ * restores the 7-operand full scan (A/B arm and rollback); the same predicate gates declaration,
+ * the `block` param, and the issue operand. */
+static bool index_keep_on() {
+    const char* e = std::getenv("RADIANCE_INDEX_KEEP");
+    return !(e && e[0] == '0' && e[1] == 0);
+}
+
 /* The indexer's score plane is a row's score of every compressed position, [rows, cmax] f32 with
  * cmax = max_ctx / (the smallest ratio) + 1: at ratio 1, 8192-row chunks and 256k of context a
  * whole step's plane would be 8 GiB, and the candidates' mask (live from the candidate layer to the
@@ -1680,11 +1688,7 @@ static int kv_fmt(int kvf, int64_t n, int64_t r) {
 static const char* kv_fmt_name(int kvf) {
     return kvf == RAD_KVF_E4M3_E4M3_16 ? "e4m3_e4m3_16" : (kvf == RAD_KVF_E4M3_UE8M0_32 ? "e4m3_ue8m0_32" : nullptr);
 }
-/* A compressed or index group: bf16 rows of n values, or (kvf) E4M3 rows of the entry's bytes.
- * Every rank computes the whole compressed/index latent, so these bytes are alike on every rank
- * and the host tier keeps each group once a slot (rad_kv_group_replicated). Not when an
- * attention-zero rank exists: that rank zeroes the group (rad_kv_group_zero) and a group
- * replicated on one rank but zero on another is refused at bringup. */
+/* A compressed or index group: bf16 rows of n values, or (kvf) E4M3 rows of the entry's bytes. */
 static rad_kvgroup full_group(RadBuilder* b, Model& m, const char* fmt, int64_t n, int64_t r, int kvf) {
     RadKVGroupDecl d{};
     d.kind = RAD_KV_FULL;
@@ -2261,13 +2265,16 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                                 "another ratio (%lld) or there are none\n", l, (long long)r);
                 return RAD_E_UNSUPPORTED;
             }
-            const bool gather = index_keep_on() && uses && m.keep && c.cand_block == 8 && c.cand_blocks <= 2048;
+            const bool gather = index_keep_on() && uses && m.keep && c.cand_block == 8 &&
+                                c.cand_blocks <= 2048;
             for (int64_t p = 0; p < m.iparts; ++p) {
                 std::vector<RadParam> ps = { RAD_RANGE("M", 1, IR), RAD_INT("heads", c.ih), RAD_INT("dim", c.idim),
                                              RAD_INT("ratio", r), RAD_INT("width", width),
                                              RAD_F64("wscale", 1.0 / std::sqrt((double)c.idim * (double)c.ih)),
                                              RAD_STR("dtype", "bf16"), RAD_INT("row_part", p) };
                 if (ikf) ps.push_back(RAD_STR("key_format", ikf));
+                /* Under a candidate layer only the kept blocks are scored: index_topk takes no
+                 * other position, and they are at most cand_blocks however long the context. */
                 if (gather) ps.push_back(RAD_INT("block", c.cand_block));
                 const rad_op h = gather
                     ? op(b, "index_score", ps, {}, { m.iq, m.iw, m.keep }, { m.score })
@@ -2363,10 +2370,10 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     L.pcn_f = post_collapse_norm(b, m, T, L.ffn_norm, m.attn_out, m.h0, m.h1, m.pre_a, m.xcol,
                                   m.act.x, L.hc_f_fn, L.hc_f_scale, L.hc_f_base, m.pre_f,
                                   &L.pcn_f_mix);
-    /* Three ranks, opted in (ar_pcn_world), the attention's all-reduce goes into it as the MoE's
-     * goes into ar_pcn_a. Every rank declares pcn_f, so every rank declares this collective.
-     * Not at four ranks, whose program stays the stock one. */
-    if (L.pcn_f && L.ar_attn && (g.world == 3 || m.ar_pcn6))
+    /* Four ranks on the exact wire (lossy keeps the pair), three ranks, or six opted in
+     * (ar_pcn_world): the attention's all-reduce goes into it as the MoE's goes into ar_pcn_a.
+     * Every rank declares pcn_f, so every rank declares this collective. */
+    if (L.pcn_f && L.ar_attn && (g.world == 3 || m.ar_pcn6 || (g.world == 4 && g.wire_exact)))
         L.ar_pcn_f = ar_post_collapse_norm(b, m, T, 0, L.ffn_norm, m.attn_out, m.h0, m.post,
                                            m.comb, m.h1, m.pre_a, m.xcol, m.act.x);
     if (!L.pcn_f) L.cn_f = collapse_norm(b, m, T, L.ffn_norm, m.h1, m.pre_a, m.xcol, m.act.x);
@@ -2730,14 +2737,6 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     mw.sorted = decl_b(b, nm.f("dspark_expert_sorted"), RAD_I32, { Q * d.top_k });
     mw.egu = bf("dspark_expert_gate_up", { Q * d.top_k, 2 * c.n_ff });
     mw.eff.x = bf("dspark_expert_ff", { Q * d.top_k, c.n_ff });
-    /* The down GEMM of a quantised expert reads the gated product's codes, so declare them; the
-     * block's gate quantiser writes them. A bf16 or GGUF-block drafter reads eff.x alone. */
-    mw.eff.group = RAD_SCALE_GROUP;
-    mw.eff.q = decl_b(b, nm.f("dspark_expert_ff.q"), RAD_F8E4M3, { Q * d.top_k, c.n_ff },
-                      RAD_BUF_TRANSIENT);
-    mw.eff.s = decl_b(b, nm.f("dspark_expert_ff.s"), RAD_F32,
-                      { Q * d.top_k, (c.n_ff + RAD_SCALE_GROUP - 1) / RAD_SCALE_GROUP },
-                      RAD_BUF_TRANSIENT);
     mw.edn = bf("dspark_expert_down", { Q * d.top_k, D });
     if (g.n_ff > 0) {
         mw.sgu = bf("dspark_shared_gate_up", { Q, 2 * g.n_ff });
@@ -4036,7 +4035,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
                         g.max_ctx / r + 1, ((int64_t)batch->max_ctx_len + batch->max_q_len) / r + 1);
                     const int64_t kw = keep_words(live, c.cand_block);
                     const bool uses = c.cand >= 0 && c.cand < l;
-                    const bool cand_gather = index_keep_on() && uses && m.keep && c.cand_block == 8 && c.cand_blocks <= 2048;
+                    const bool cand_gather = index_keep_on() && uses && m.keep &&
+                                             c.cand_block == 8 && c.cand_blocks <= 2048;
                     /* Run by run (index_runs()): score R rows into the plane, then select from them
                      * before the next run overwrites it. Rows are independent, so each row's score,
                      * candidates and selection are the whole step's. */
@@ -4048,12 +4048,12 @@ static void step(RadCtx* x, const RadBatch* batch) {
                                     kv_cache(m.index[r], src),
                                     praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch), pos, cu,
                                     bcol(m.score, 0, live, R),
-                                    cand_gather ? bcol_at(m.keep, Rb, m.kwords, 0, kw, T) : RAD_NONE);
+                                    cand_gather ? bcol_at(m.keep, Rb + r0, m.kwords, 0, kw, rows) : RAD_NONE);
                         if (L.i_cand)
                             RAD_ISSUE_N(x, L.i_cand, rows, bcol(m.score, 0, live, rows), prow,
                                         bcol_at(m.keep, Rb + r0, m.kwords, 0, kw, rows));
                         RAD_ISSUE_N(x, L.i_topk, rows, bcol(m.score, 0, live, rows),
-                                    uses ? bcol_at(m.keep, Rb + r0, m.kwords, 0, kw, rows) : RAD_NONE, prow,
+                                    cand_gather ? bcol_at(m.keep, Rb + r0, m.kwords, 0, kw, rows) : RAD_NONE, prow,
                                     brow_slice(out, (out == m.sel ? Rb : 0) + r0 - base, rows, c.itopk));
                     };
                     if (rk) {

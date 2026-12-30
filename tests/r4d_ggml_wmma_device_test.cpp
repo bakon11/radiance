@@ -529,6 +529,139 @@ void moe_rank(const RadKernelInfo* km, const RadKernelInfo* kg, int N, int K, Ra
     }
 }
 
+/* RADIANCE_MOE_IQ2_I8=1: the MoE IQ2_XXS prefill path on the signed int8 WMMA (gg_moe's WMMA
+ * branch, T > kMdMaxT so the decode kernel does not take it). 40 tokens at top 9 over 64 experts
+ * (T = 360 > 288): the activation rows are pre-quantised once by gg_iq2_i8_quant_kernel to
+ * symmetric int8, one scale per 32 values, then gg_wm_i8_kernel accumulates each 32-value sub-block
+ * in int32 and folds the combined scale once. Every live output row is checked against:
+ *   1. the unquantised double dequant reference (the same reference the bf16 arm uses) with the
+ *      named tolerance kI8QuantTol = 0.5 * 1.001 * sum_k |w| * scale_k  (the per-element
+ *      quantisation error is at most scale/2, plus 0.1% arithmetic slack)
+ *      + 4 * eps32 * K * l1 + 0.008 * max(|g|, |r|)  (f32 accumulation, bf16 output rounding);
+ *   2. the double sum of the quantised operands (q * scale) with the accumulation/output terms
+ *      alone, which holds the kernel's scale and fragment mapping to the reference. */
+void moe_i8(const RadKernelInfo* km, int N, int K, RadStream s, int ne = 64) {
+    const int top_k = 9, tok = 40, T = tok * top_k;
+    const auto x = acts(tok, K, 0x77u);
+    std::mt19937 g(5);
+    std::vector<std::vector<int>> by(ne);
+    for (int t = 0; t < tok; ++t) {
+        std::vector<int> p(ne);
+        for (int i = 0; i < ne; ++i) p[i] = i;
+        std::shuffle(p.begin(), p.end(), g);
+        for (int j = 0; j < top_k; ++j) by[p[j]].push_back(t * top_k + j);
+    }
+    std::vector<int32_t> sorted, off(ne + 1, 0);
+    for (int e = 0; e < ne; ++e) {
+        off[e] = (int32_t)sorted.size();
+        for (int f : by[e]) sorted.push_back(f);
+    }
+    off[ne] = (int32_t)sorted.size();
+    const int dropped = 3;
+    sorted[dropped] = -1;
+    std::vector<Weight> ex;
+    std::vector<uint8_t> all;
+    for (int e = 0; e < ne; ++e) {
+        ex.emplace_back(kIq2, N, K, 0x900u + (unsigned)e);
+        all.insert(all.end(), ex.back().w.begin(), ex.back().w.end());
+    }
+    const long long rb = ex[0].rb;
+    Dev d;
+    void* dw = d.put(all.data(), all.size(), s);
+    void* dx = d.put(x.data(), x.size() * 2, s);
+    void* dso = d.put(sorted.data(), sorted.size() * 4, s);
+    void* dof = d.put(off.data(), off.size() * 4, s);
+    void* dy = d.put(nullptr, (size_t)T * N * 2, s);
+    RadTensor W{};
+    W.data = dw;
+    W.dtype = RAD_U8;
+    W.rank = 3;
+    W.shape[0] = ne; W.shape[1] = N; W.shape[2] = rb;
+    W.stride[0] = N * rb; W.stride[1] = rb; W.stride[2] = 1;
+    RadTensor so{}, of{};
+    so.data = dso; so.dtype = RAD_I32; so.rank = 1; so.shape[0] = T; so.stride[0] = 1;
+    of.data = dof; of.dtype = RAD_I32; of.rank = 1; of.shape[0] = ne + 1; of.stride[0] = 1;
+    RadTensor t[5] = { rad_tensor_2d(dx, RAD_BF16, tok, K), W, so, of, rad_tensor_2d(dy, RAD_BF16, T, N) };
+    std::vector<RadParam> p = { RAD_STR("type", "iq2_xxs"), RAD_INT("N", N), RAD_INT("K", K),
+                                RAD_INT("n_expert", ne), RAD_INT("top_k", top_k),
+                                RAD_STR("a_order", "token"), RAD_STR("dtype", "bf16") };
+    RadArgs a{};
+    a.t = t;
+    a.n_t = 5;
+    a.p = p.data();
+    a.n_p = p.size();
+    {
+        struct I8Env {
+            I8Env() { setenv("RADIANCE_MOE_IQ2_I8", "1", 1); }
+            ~I8Env() { unsetenv("RADIANCE_MOE_IQ2_I8"); }
+        } env;
+        REQUIRE_OK(km->launch(&a, s));
+    }
+    std::vector<uint16_t> y((size_t)T * N);
+    REQUIRE_OK(rad_memcpy_async(y.data(), dy, y.size() * 2, s));
+    REQUIRE_OK(rad_stream_sync(s));
+
+    /* The host's copy of the activation quantisation: symmetric int8, one f32 scale per 32
+     * values, same float arithmetic as gg_iq2_i8_quant_kernel. */
+    const int nblk = K / 32;
+    std::vector<float> sc((size_t)tok * nblk);
+    std::vector<int8_t> q8((size_t)tok * K);
+    for (int row = 0; row < tok; ++row)
+        for (int sb = 0; sb < nblk; ++sb) {
+            float mx = 0.0f;
+            for (int i = 0; i < 32; ++i)
+                mx = std::fmax(mx, std::fabs(rad_bf16_to_f32(x[(size_t)row * K + sb * 32 + i])));
+            const float scl = mx > 0.0f ? mx / 127.0f : 1.0f;
+            const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
+            sc[(size_t)row * nblk + sb] = scl;
+            for (int i = 0; i < 32; ++i) {
+                int qi = (int)std::nearbyintf(rad_bf16_to_f32(x[(size_t)row * K + sb * 32 + i]) * inv);
+                qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
+                q8[(size_t)row * K + sb * 32 + i] = (int8_t)qi;
+            }
+        }
+    const double eps32 = 1.1982616e-7, outr = 0.008, kI8QuantTol = 0.5 * 1.001;
+    long long checks = 0;
+    double worst1 = 0, worst2 = 0;
+    for (int e = 0; e < ne; ++e) {
+        if (off[e + 1] == off[e]) continue;
+        for (int i = off[e]; i < off[e + 1]; ++i) {
+            const uint16_t* yr = &y[(size_t)i * N];
+            if (i == dropped) {
+                CHECK(std::all_of(yr, yr + N, [](uint16_t v) { return v == 0; }));
+                continue;
+            }
+            const int trow = sorted[i] / top_k;
+            for (int n = 0; n < N; n += (n % 97 == 0 ? 1 : 13)) {
+                double r = 0, l1 = 0, qsum = 0, rq = 0, l1q = 0;
+                for (int k = 0; k < K; ++k) {
+                    const double w = ex[e].val(n, k);
+                    const double xv = rad_bf16_to_f32(x[(size_t)trow * K + k]);
+                    const double sd = sc[(size_t)trow * nblk + k / 32];
+                    const double dq = (double)q8[(size_t)trow * K + k] * sd;
+                    const double t0 = w * xv, t1 = w * dq;
+                    r += t0; l1 += std::fabs(t0);
+                    rq += t1; l1q += std::fabs(t1);
+                    qsum += std::fabs(w) * sd;
+                }
+                const double got = rad_bf16_to_f32(yr[n]);
+                REQUIRE(std::isfinite(got));
+                const double b1 = kI8QuantTol * qsum + 4.0 * eps32 * K * l1 +
+                                  outr * std::fmax(std::fabs(got), std::fabs(r)) + 1e-30;
+                const double b2 = 4.0 * eps32 * K * l1q +
+                                  outr * std::fmax(std::fabs(got), std::fabs(rq)) + 1e-30;
+                CHECK(std::fabs(got - r) <= b1);
+                CHECK(std::fabs(got - rq) <= b2);
+                worst1 = std::max(worst1, std::fabs(got - r) / b1);
+                worst2 = std::max(worst2, std::fabs(got - rq) / b2);
+                ++checks;
+            }
+        }
+    }
+    fprintf(stderr, "    moe i8 iq2_xxs N=%d K=%d, %d experts: %lld checks, worst/dequant tol %.3f, "
+            "worst/quantised tol %.3g\n", N, K, ne, checks, worst1, worst2);
+}
+
 }  // namespace
 
 TEST(ggml_wmma_device_rows_match_the_dequant_and_keep_their_bits) {
@@ -560,6 +693,18 @@ TEST(ggml_wmma_device_rows_match_the_dequant_and_keep_their_bits) {
     moe_rank(m256, g256, 1024, 2560, s);
     moe_rank(m256, g256, 5120, 2304, s);   /* nine blocks a row: DeepSeek V4's down */
     moe(m256, g256, 64, 512, s, 1000, true);   /* a wave fills several words of the experts' bits */
+}
+
+TEST(ggml_wmma_device_i8_moe_matches_the_dequant_within_quant_tolerance) {
+    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    KernelPlugin lib;
+    lib.open_named_or_throw("libr4d", false);
+    auto* m256 = lib.row_or_throw("moe_gemm_ggml_qk256_gemv");
+    RadStreamGuard s;
+    /* The same two IQ2_XXS MoE shapes as the bf16 arm, with T > kMdMaxT so the prefill WMMA
+     * branch (gg_wm_i8_kernel) runs, under RADIANCE_MOE_IQ2_I8=1. */
+    moe_i8(m256, 1024, 2560, s);
+    moe_i8(m256, 2560, 1024, s);
 }
 
 /* IQ3_XXS has no WMMA form: gemm_nt_ggml's rows are the decode kernel's at every M of the band, and

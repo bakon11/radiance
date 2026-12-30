@@ -21363,10 +21363,10 @@ TEST(deepseek41_ced_taps_safe_requires_band_to_cover_drafter_window) {
     CHECK(ced_taps_safe(d, 20, 0, 138));
 }
 
-/* rad_arch_pass_key returns 0 exactly when step() routes a pass to step_ced() AND step_ced()'s
- * split gate takes the CED split (where ced_bounds() is issued outside the op graph). Multi-seq,
- * mixed/decode, spec/draft/encoder, sub-band, wskip/tap-refused and non-CED/attention-zero
- * passes stay keyed (1) so tape replay is preserved. */
+/* rad_arch_pass_key returns 0 exactly when step()'s CED split gate takes the split (where
+ * ced_bounds() is issued outside the op graph). Multi-seq, mixed/decode, spec/draft/encoder,
+ * sub-band, wskip/tap-refused and non-CED/attention-zero passes stay keyed (1) so tape replay is
+ * preserved. */
 TEST(deepseek41_ced_pass_key_is_exact_split_gate) {
     auto saved = std::move(deepseek41::models[0]);
     auto m = std::make_unique<deepseek41::Model>();
@@ -21435,9 +21435,9 @@ TEST(deepseek41_ced_pass_key_is_exact_split_gate) {
     b.draft_pass = 3;
     CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
     b.draft_pass = 0;
-    b.enc_n_patch = 9;
+    b.enc = 1;
     CHECK_EQ(deepseek41::pass_key(&ctx, &b, nullptr), (uint64_t)1);
-    b.enc_n_patch = 0;
+    b.enc = 0;
 
     /* Sub-band chunk: 5,140 refuses (R0c 2560 < tail 2580); 5,141 splits. */
     b.n_tok = 5141;

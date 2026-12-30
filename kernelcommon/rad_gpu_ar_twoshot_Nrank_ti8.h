@@ -243,7 +243,8 @@ void RAD_AR_F(twoshot_4rank_ti8)(long peer_scratch0, long peer_scratch1, long pe
                               long slot_stride_bytes, long inp, long out, long n_elem,
                               long dtype, long rank, long stream, long nblocks,
                               long nthreads, long drain, long acq, long pub, long gate,
-                              long gate_ctr) {
+                              long gate_ctr, const int* weights) {
+  (void)weights;
   const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
   const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
   ar_twoshot_ti8_launch<4>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride_bytes, inp,

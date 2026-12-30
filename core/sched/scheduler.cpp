@@ -525,8 +525,8 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                      "temperature 0); use --draft-window fixed for deterministic output");
     }
     /* Depth 0, its probes and the hybrid (draft.h; hybrid_ in scheduler.h): --draft-depth0,
-     * --draft-probe, --draft-probe-backoff, --draft-hybrid and --draft-hybrid-match, each off
-     * (the plain adaptive window) by default. */
+     * --draft-probe, --draft-probe-backoff, --draft-hybrid and --draft-hybrid-match: the hybrid
+     * is on by default beside a chain head; the plain adaptive window is the other default. */
     draft_head_ = cfg.n_spec > 0 && (prog.drafter.kind == RAD_DRAFT_SERIAL ||
                                      prog.drafter.kind == RAD_DRAFT_BLOCK) &&
                   prog.drafter.depth > 0 && !tree_;

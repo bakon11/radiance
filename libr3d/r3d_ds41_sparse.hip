@@ -29,6 +29,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 /* The dynamic shared memory of this unit: index_score's HS > 1 head partials, [H][EPB] floats. */
 extern __shared__ __align__(16) unsigned char r3d_ds41_sparse_dyn[];
@@ -407,13 +408,11 @@ struct DsScoreArgs {
     const int* bt;
     const int* pos;
     const int* cu;
+    const int* keep;
     float* sc;
-    long qr, wr, wc, btr, btc, nblk, ps, cs, sr, scs, row0;
-    int nbt, S, M, Mv, C, H, ratio, cbs, slot;     /* slot: cache elements (KF8: bytes) a slot */
+    long qr, wr, wc, btr, btc, nblk, ps, cs, sr, scs, row0, kr;
+    int nbt, S, M, Mv, C, H, ratio, cbs, slot, block;  /* slot: cache elements (KF8: bytes) a slot */
     float wscale;
-    const int* keep;                               /* null, or index_candidates' bits, a row a score row */
-    long kr;
-    int block;
 };
 
 /* Whether keep holds entry j of row m. */
@@ -887,9 +886,11 @@ int index_score_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 7 || !a->t) return RAD_E_INVAL;
     const RadTensor &q = a->t[0], &w = a->t[1], &kc = a->t[2], &bt = a->t[3];
     const RadTensor &pos = a->t[4], &cu = a->t[5], &sc = a->t[6];
+    const RadTensor* keep = (a->n_t > 7 && a->t[7].data) ? &a->t[7] : nullptr;
     const long long H = r3d_geti_or(a, "heads", 0), Dm = r3d_geti_or(a, "dim", 0);
     const long long ratio = r3d_geti_or(a, "ratio", 0);
     const long long part = r3d_geti_or(a, "row_part", -1);
+    const long long block = r3d_geti_or(a, "block", 0);
     const float wscale = (float)r3d_getf(a, "wscale", 0.0);
     /* key_format e4m3_ue8m0_32: E4M3 entries (rad_kv_fp8.h), kslots bytes */
     const int kf = rad_kvf_parse(r3d_gets(a, "key_format"));
@@ -925,6 +926,15 @@ int index_score_body(const RadArgs* a, RadStream stream) {
                                                                        : (long)sc.shape[0])
                         : 0;
     const long r0 = Mv > 0 ? row0 : 0;              /* no pointer past the operands */
+    if (block > 0) {
+        const long long words = keep_words(sc.shape[1], block);
+        if (block > INT_MAX || !keep || keep->dtype != RAD_I32 || keep->rank != 2 ||
+            keep->shape[0] < Mv || keep->shape[1] != words || keep->stride[1] != 1 ||
+            keep->stride[0] < words)
+            return R3D_NO(RAD_E_SHAPE);
+    } else if (keep) {
+        return R3D_NO(RAD_E_SHAPE);
+    }
     DsScoreArgs s{};
     s.q = (const uint16_t*)q.data + r0 * (long)q.stride[0];
     s.w = (const uint16_t*)w.data + r0 * (long)w.stride[0];
@@ -954,17 +964,9 @@ int index_score_body(const RadArgs* a, RadStream stream) {
     s.cbs = (int)kc.shape[2];
     s.slot = (int)(kslots / ratio);
     s.wscale = wscale;
-    if (a->n_t > 7 && a->t[7].data) {
-        const RadTensor& kp = a->t[7];
-        const long long block = r3d_geti_or(a, "block", 0);
-        if (block < 1 || block > INT_MAX || kp.rank != 2 || kp.shape[0] < Mv || kp.stride[1] != 1 ||
-            kp.shape[1] != keep_words(sc.shape[1], block))
-            return R3D_NO(RAD_E_SHAPE);
-        if (kp.dtype != RAD_I32) return R3D_NO(RAD_E_DTYPE);
-        s.keep = (const int*)kp.data;
-        s.kr = (long)kp.stride[0];
-        s.block = (int)block;
-    }
+    s.keep = keep ? (const int*)keep->data : nullptr;
+    s.kr = keep ? (long)keep->stride[0] : 0;
+    s.block = keep ? (int)block : 1;
     /* Head split: more workgroups while the grid is short of the card. The head sum is closed in
      * head order either way, so every split gives the same bits. (r4d's WMMA prefill form is not
      * ported -- the scalar kernel serves every height; see the header comment.) */

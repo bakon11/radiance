@@ -1394,9 +1394,9 @@ TEST(the_draft_window_is_fixed_or_adaptive) {
     CHECK_EQ(std::string(draft_window_name(DraftWindow::Fixed)), std::string("fixed"));
 }
 
-/* --draft-depth is fixed unless asked for. adaptive switches the coupled drafting on (its rule reads
- * the draft's laws), excludes the fixed block verify and --draft-window adaptive, and takes its knobs
- * in range. */
+/* --draft-depth is fixed unless asked for. adaptive switches the coupled drafting and traversal
+ * verification on (its rule reads the draft's laws), excludes block verify and --draft-window
+ * adaptive, and takes its knobs in range. */
 TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
     Config c;
     CHECK_EQ(parse({}, &c), RAD_OK);
@@ -1514,8 +1514,8 @@ TEST(the_draft_suffix_flags_default_off_and_parse) {
 }
 
 
-/* --draft-verify is token (alias rowwise) unless asked for; block and traversal parse. block
- * implies the coupled drafting and refuses coupling off; traversal needs the coupling and says so. */
+/* --draft-verify is token (alias rowwise) unless asked for; block and traversal parse and both
+ * imply the coupled drafting, refusing an explicit --draft-coupling off. */
 TEST(the_draft_verify_is_token_block_or_traversal) {
     Config d;
     CHECK_EQ(parse({}, &d), RAD_OK);

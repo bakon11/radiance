@@ -17,6 +17,7 @@
 #include <cstddef>
 #include "rad_test.h"
 #include "rad_abi.h"
+#include "../libr4d/r4d_ds41_sparse.h"   /* block plan for the WMMA index_score gather */
 #include "../libref/ref_common.h"
 #include "../core/sample/host_ref.h"   /* the host chain, for the whitelist's op-for-op form */
 #include "rad_sample.h"
@@ -1095,6 +1096,138 @@ TEST(index_score_runs_are_the_unsplit_rows) {
     T short_(RAD_F32, {R, C});
     CHECK_EQ(run("index_score", A().t(q).t(w).t(kc).t(bt).t(pos).t(cu).t(short_).i("M", R).i("heads", H).i("dim", D)
         .i("ratio", 2).i("width", C).d("wscale", 0.5).s("dtype", "bf16")), RAD_E_SHAPE);
+}
+
+/* index_score's optional keep mask (block 8): the 8-operand form with keep strides only the kept
+ * blocks, writing exact -inf for unkept columns while every kept position holds the 7-operand
+ * full scan's bits. The 7-operand form stays valid, a run reads its own mask rows, and a
+ * malformed keep is refused. */
+TEST(index_score_keep_mask_keeps_kept_positions_and_neg_infs_unkept) {
+    const int64_t H = 2, D = 4, M = 4, C = 20, block = 8, R = 2;
+    T q(RAD_BF16, {M, H * D}), w(RAD_BF16, {M, H}), kc(RAD_BF16, {4, 1, 1, D});
+    for (int64_t i = 0; i < M * H * D; ++i) q.set(i, std::sin(1.3f * (float)i));
+    for (int64_t i = 0; i < M * H; ++i) w.set(i, std::cos(0.9f * (float)i));
+    for (int64_t i = 0; i < 4 * D; ++i) kc.set(i, std::cos(0.8f * (float)i + 0.2f));
+    T bt(RAD_I32, {1, 4}); bt.n({3, 2, 1, 0});
+    T pos(RAD_I32, {M}); pos.n({17, 15, 5, 3});
+    T cu(RAD_I32, {2}); cu.n({0, M});
+    T full(RAD_F32, {M, C});
+    /* The 7-operand form: block, keep and the block param absent. */
+    REQUIRE_EQ(run("index_score", A().t(q).t(w).t(kc).t(bt).t(pos).t(cu).t(full)
+        .i("M", M).i("heads", H).i("dim", D).i("ratio", 1).i("width", C)
+        .d("wscale", 0.5).s("dtype", "bf16")), RAD_OK);
+    /* Blocks of 8: row 0 keeps blocks 0 and 2 (0x5), row 1 block 1 (0x2), row 2 none, row 3
+     * block 1 (0x2). */
+    T keep(RAD_I32, {M, 1}); keep.n({0x5, 0x2, 0x0, 0x2});
+    T masked(RAD_F32, {M, C});
+    REQUIRE_EQ(run("index_score", A().t(q).t(w).t(kc).t(bt).t(pos).t(cu).t(masked).t(keep)
+        .i("M", M).i("heads", H).i("dim", D).i("ratio", 1).i("width", C)
+        .d("wscale", 0.5).s("dtype", "bf16").i("block", block)), RAD_OK);
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t j = 0; j < C; ++j) {
+            const float got = masked.at(m * C + j);
+            if ((keep.iat(m) >> (j / block)) & 1) {
+                const float want = full.at(m * C + j);
+                CHECK(std::memcmp(&got, &want, 4) == 0);
+            } else {
+                CHECK(std::isinf(got) && got < 0);
+            }
+        }
+    /* A run (row_part 1) carries its own two mask rows. */
+    T part(RAD_F32, {R, C});
+    T keep1(RAD_I32, {R, 1}); keep1.n({0x0, 0x2});
+    REQUIRE_EQ(run("index_score", A().t(q).t(w).t(kc).t(bt).t(pos).t(cu).t(part).t(keep1)
+        .i("M", R).i("heads", H).i("dim", D).i("ratio", 1).i("width", C)
+        .d("wscale", 0.5).s("dtype", "bf16").i("row_part", 1).i("block", block)), RAD_OK);
+    for (int64_t i = 0; i < R; ++i)
+        for (int64_t j = 0; j < C; ++j) {
+            const float got = part.at(i * C + j);
+            if ((keep1.iat(i) >> (j / block)) & 1) {
+                const float want = full.at((R + i) * C + j);
+                CHECK(std::memcmp(&got, &want, 4) == 0);
+            } else {
+                CHECK(std::isinf(got) && got < 0);
+            }
+        }
+    /* Malformed keep: absent, wrong word count, wrong dtype, too few rows. */
+    CHECK_EQ(run("index_score", A().t(q).t(w).t(kc).t(bt).t(pos).t(cu).t(masked)
+        .i("M", M).i("heads", H).i("dim", D).i("ratio", 1).i("width", C)
+        .d("wscale", 0.5).s("dtype", "bf16").i("block", block)), RAD_E_SHAPE);
+    T badw(RAD_I32, {M, 2});
+    CHECK_EQ(run("index_score", A().t(q).t(w).t(kc).t(bt).t(pos).t(cu).t(masked).t(badw)
+        .i("M", M).i("heads", H).i("dim", D).i("ratio", 1).i("width", C)
+        .d("wscale", 0.5).s("dtype", "bf16").i("block", block)), RAD_E_SHAPE);
+    T badd(RAD_F32, {M, 1});
+    CHECK_EQ(run("index_score", A().t(q).t(w).t(kc).t(bt).t(pos).t(cu).t(masked).t(badd)
+        .i("M", M).i("heads", H).i("dim", D).i("ratio", 1).i("width", C)
+        .d("wscale", 0.5).s("dtype", "bf16").i("block", block)), RAD_E_SHAPE);
+    T badr(RAD_I32, {M - 1, 1}); badr.n({0x5, 0x2, 0x0});
+    CHECK_EQ(run("index_score", A().t(q).t(w).t(kc).t(bt).t(pos).t(cu).t(masked).t(badr)
+        .i("M", M).i("heads", H).i("dim", D).i("ratio", 1).i("width", C)
+        .d("wscale", 0.5).s("dtype", "bf16").i("block", block)), RAD_E_SHAPE);
+}
+
+/* Slice 100: the WMMA index_score gather's block plan (block 8, kIwEB 128 = 16 blocks).
+ * It proves ordering, count and mapped original segment offsets for all kept / unkept,
+ * alternating masks whose every 16-entry tile is partial, odd kept-block counts, a full
+ * 16-block segment, and partial segments/reach not aligned to 8 or 16. */
+TEST(index_score_block_plan_maps_kept_blocks_in_order) {
+    int plan[16];
+    /* All kept: the full 128-entry / 16-block segment maps every block in ascending order. */
+    const unsigned int all = 0xffffu;
+    CHECK_EQ(r4d_ds41_keep_plan8(&all, 1, 0, 128, plan), 16);
+    for (int i = 0; i < 16; ++i) CHECK_EQ(plan[i], i * 8);
+    /* All unkept: no blocks, no positions. */
+    const unsigned int none = 0u;
+    CHECK_EQ(r4d_ds41_keep_plan8(&none, 1, 0, 128, plan), 0);
+    /* Alternating masks: every 16-entry tile (two 8-entry blocks) is partial. */
+    const unsigned int even = 0x5555u;
+    CHECK_EQ(r4d_ds41_keep_plan8(&even, 1, 0, 128, plan), 8);
+    for (int i = 0; i < 8; ++i) CHECK_EQ(plan[i], i * 16);
+    const unsigned int odd = 0xaaaau;
+    CHECK_EQ(r4d_ds41_keep_plan8(&odd, 1, 0, 128, plan), 8);
+    for (int i = 0; i < 8; ++i) CHECK_EQ(plan[i], i * 16 + 8);
+    /* Odd kept-block count: sparse blocks keep their mask order and original positions. */
+    const unsigned int sparse = (1u << 1) | (1u << 5) | (1u << 15);
+    CHECK_EQ(r4d_ds41_keep_plan8(&sparse, 1, 0, 128, plan), 3);
+    CHECK_EQ(plan[0], 8);
+    CHECK_EQ(plan[1], 40);
+    CHECK_EQ(plan[2], 120);
+    /* Partial reach / segment end not aligned to 8 or 16: an 83-entry reach lists blocks
+     * 0..10 (the block at 80 straddles the reach and stays listed for its in-reach entries);
+     * bits past the reach are ignored. */
+    CHECK_EQ(r4d_ds41_keep_plan8(&all, 1, 0, 83, plan), 11);
+    for (int i = 0; i < 11; ++i) CHECK_EQ(plan[i], i * 8);
+    /* 21 entries: three blocks (odd count), the last starts at 16 before the 21-entry end. */
+    CHECK_EQ(r4d_ds41_keep_plan8(&all, 1, 0, 21, plan), 3);
+    for (int i = 0; i < 3; ++i) CHECK_EQ(plan[i], i * 8);
+    /* One entry: only the block starting at 0 can be listed; a later bit is past the reach. */
+    CHECK_EQ(r4d_ds41_keep_plan8(&all, 1, 0, 1, plan), 1);
+    CHECK_EQ(plan[0], 0);
+    const unsigned int later = 1u << 5;
+    CHECK_EQ(r4d_ds41_keep_plan8(&later, 1, 0, 45, plan), 1);
+    CHECK_EQ(plan[0], 40);
+    CHECK_EQ(r4d_ds41_keep_plan8(&later, 1, 0, 40, plan), 0);
+    /* Empty/oversized segments clamp: no entries -> none; beyond 128 stays 16 blocks. */
+    CHECK_EQ(r4d_ds41_keep_plan8(&all, 1, 0, 0, plan), 0);
+    CHECK_EQ(r4d_ds41_keep_plan8(&all, 1, 0, -4, plan), 0);
+    CHECK_EQ(r4d_ds41_keep_plan8(&all, 1, 0, 999, plan), 16);
+    CHECK_EQ(r4d_ds41_keep_plan8(nullptr, 1, 0, 128, plan), 0);
+    /* Keep word extraction: b0 is a segment's first global block (multiple of 16), and a
+     * row's word stride selects its keep row. */
+    const unsigned int offset_word = 0x00050000u;   /* blocks 16 and 18 of the row */
+    CHECK_EQ(r4d_ds41_keep_plan8(&offset_word, 1, 16, 128, plan), 2);
+    CHECK_EQ(plan[0], 0);
+    CHECK_EQ(plan[1], 16);
+    const unsigned int words[2] = {0x0u, 0x7u};     /* blocks 32, 33, 34 */
+    CHECK_EQ(r4d_ds41_keep_plan8(words, 1, 32, 128, plan), 3);
+    CHECK_EQ(plan[0], 0);
+    CHECK_EQ(plan[1], 8);
+    CHECK_EQ(plan[2], 16);
+    const unsigned int strided[3] = {0x0u, 0xffffu, 0x3u};
+    CHECK_EQ(r4d_ds41_keep_plan8(strided, 2, 32, 128, plan), 2);
+    CHECK_EQ(plan[0], 0);
+    CHECK_EQ(plan[1], 8);
 }
 
 /* entry_store writes whole blocks at their pages and skips a negative page. */

@@ -5,6 +5,7 @@
 #include "arch_fakes.h"
 #include "../arch/deepseek41/rad_deepseek41_chat.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <string>
@@ -33,7 +34,8 @@ struct Ds41Meta {
      * 1 and 2. `n_layer`: layers at ratios 0, r, r, ... (the decode-switch tests take 4).
      * `engram`: an Engram block at layer 1 (2-grams and 3-grams, two heads each, 32 wide). */
     explicit Ds41Meta(int r, bool vision_cfg = false, bool dspark = false, int n_layer = 3,
-                      bool engram = false, int stages = 1, int block = 3) {
+                      bool engram = false, int stages = 1, int block = 3,
+                      int cand = -1, int cand_block = 8, int cand_blocks = 4) {
         std::string ratios = "0";
         for (int l = 1; l < n_layer; ++l) ratios += "," + std::to_string(r);
         const std::string layers = std::to_string(n_layer);
@@ -84,6 +86,14 @@ struct Ds41Meta {
                 { "deepseek41.ple.head_vocab_sizes", "16,16,16,16" },
             };
             for (const auto& e : ek) { k.push_back(e.first); v.push_back(e.second); }
+        }
+        if (cand >= 0) {
+            k.push_back("deepseek41.attention.indexer.candidate_source_layer");
+            v.push_back(std::to_string(cand));
+            k.push_back("deepseek41.attention.indexer.candidate_block_size");
+            v.push_back(std::to_string(cand_block));
+            k.push_back("deepseek41.attention.indexer.candidate_top_k_blocks");
+            v.push_back(std::to_string(cand_blocks));
         }
         for (size_t i = 0; i < k.size(); ++i) { kp.push_back(k[i].c_str()); vp.push_back(v[i].c_str()); }
         meta.arch_id = "deepseek41";
@@ -368,6 +378,43 @@ TEST(ds41_sizing_declares_keep_the_real_model_and_the_work_rows) {
         auto passes = run_passes(full, deepseek41::step, { k.get() }, rank, world);
         CHECK(steps_ok(passes));
     }
+}
+
+/* Slice 99: on candidate-consuming index layers (uses && keep && block 8 && blocks <= 2048)
+ * index_score declares the block param and the optional keep input; the candidate producer and
+ * models without candidates keep the 7-operand form, and RADIANCE_INDEX_KEEP=0 restores it. */
+TEST(ds41_index_score_gather_declares_block_and_keep_only_on_candidate_layers) {
+    for (int keep_on : { 1, 0 }) {
+        if (keep_on) unsetenv("RADIANCE_INDEX_KEEP");
+        else setenv("RADIANCE_INDEX_KEEP", "0", 1);
+        Ds41Meta dm(1, false, false, 3, false, 1, 3, 1, 8, 4);
+        for (size_t i = 0; i < dm.k.size(); ++i)
+            if (dm.k[i] == "deepseek41.attention.indexer.source_layers") dm.vp[i] = "1,2";
+        RadBuilder b;
+        b.kv_block = 1;
+        ds41_encs(b);
+        const RadBuildCtx build = ds41_ctx(RAD_F8E4M3, 0, 1);
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+        if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+        REQUIRE_EQ(rc, RAD_OK);
+        int gathers = 0, plain = 0;
+        for (const auto& o : b.ops) {
+            if (o.op != "index_score") continue;
+            const RecParam* bp = param(&o, "block");
+            if (bp != nullptr) {
+                ++gathers;
+                CHECK_EQ(bp->ival, 8);
+                CHECK_EQ(o.reads.size(), (size_t)3);
+            } else {
+                ++plain;
+                CHECK_EQ(o.reads.size(), (size_t)2);
+            }
+        }
+        CHECK_EQ(gathers, keep_on ? 1 : 0);
+        CHECK_EQ(plain, keep_on ? 1 : 2);
+    }
+    unsetenv("RADIANCE_INDEX_KEEP");
 }
 
 /* rank_split: the ranks' runs cover a step's rows once and in order, stay within the runs declared, the
@@ -1910,10 +1957,10 @@ TEST(ds41_tp4_attention_zero_ranks_declare_fused_ar_pcn_a) {
         for (const auto& o : b.ops)
             if (o.op == "ar_mhc_post_collapse_rmsnorm") ++ar_pcn_count[rank];
     }
-    CHECK_EQ(ar_pcn_count[0], 2);
-    CHECK_EQ(ar_pcn_count[1], 2);
-    CHECK_EQ(ar_pcn_count[2], 2);
-    CHECK_EQ(ar_pcn_count[3], 2);
+    CHECK_EQ(ar_pcn_count[0], 5);
+    CHECK_EQ(ar_pcn_count[1], 5);
+    CHECK_EQ(ar_pcn_count[2], 5);
+    CHECK_EQ(ar_pcn_count[3], 5);
 }
 
 /* When DSpark and the vision tower are both present, the vision tower's layer movement groups

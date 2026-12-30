@@ -39,6 +39,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 extern __shared__ __align__(16) unsigned char r4d_ds41_sparse_dyn[];
 
@@ -51,10 +52,16 @@ constexpr float kDsInf = __builtin_huge_valf();
 /* rad_f32_to_bf16 (abi/rad_plugin.h): NaN quieted, everything else to nearest even. */
 __device__ __forceinline__ uint32_t ds_bf16_bits(float f) {
     const uint32_t u = __float_as_uint(f);
-    if ((u & 0x7fffffffu) > 0x7f800000u) return ((u >> 16) | 0x0040u) & 0xffffu;
-    return ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16) & 0xffffu;
+    const uint32_t q = ((u >> 16) | 0x0040u) & 0xffffu;
+    const uint32_t r = ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16) & 0xffffu;
+    return (u & 0x7fffffffu) > 0x7f800000u ? q : r;
 }
-__device__ __forceinline__ float ds_round_bf16(float f) { return __uint_as_float(ds_bf16_bits(f) << 16); }
+__device__ __forceinline__ float ds_round_bf16(float f) {
+    const uint32_t u = __float_as_uint(f);
+    const uint32_t q = (u & 0xffff0000u) | 0x00400000u;
+    const uint32_t r = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
+    return __uint_as_float((u & 0x7fffffffu) > 0x7f800000u ? q : r);
+}
 __device__ __forceinline__ float ds_bf(uint32_t h) { return __uint_as_float((h & 0xffffu) << 16); }
 
 /* libref's seq_of_row: the s with cu[s] <= row < cu[s+1], by bisection. */
@@ -211,11 +218,28 @@ __device__ __forceinline__ void ds_dual_cvt8(uint4 (&o)[8], const uint4 (&r)[8],
         o[i] = f8 ? x : r[i];
     }
 }
+/* A tile-uniform raw load of the eight 16-byte pieces a lane needs: a bf16 key row, or (f8) an
+ * E4M3 entry (4 distinct uint4; the widen path reads each twice, so mirror them in registers)
+ * plus its four scale bytes. */
+__device__ __forceinline__ void ds_wm_ld_bf16(uint4 (&r)[8], const uint16_t* p, int c) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) r[i] = ds_gld16(p, (long)(c + i) * 16);
+}
+__device__ __forceinline__ void ds_wm_ld_f8(uint4 (&r)[8], uint32_t& s, const uint16_t* p, int c) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) r[i] = ds_gld16(p, (long)c * 8 + i * 16);
+#pragma unroll
+    for (int i = 4; i < 8; ++i) r[i] = r[i - 4];
+    s = ds_gld32(p, kDsLatScales + c / 2);
+}
 
 /* ================================================================== index_score */
 /* q, w and pos start at the run's first row (row_part); row0 is that row's index in cu_seqlens.
  * M is the score's rows (the pass height, which picks the form), Mv how many of them the step
- * holds: a row from Mv on is past the step and scores -inf without a read. */
+ * holds: a row from Mv on is past the step and scores -inf without a read.
+ * keep (optional): index_candidates' mask for the run's rows, an i32 [Mv, words] with a bit a
+ * block of `block` compressed positions (bit b % 32 of word b / 32 of the row). A clear bit is a
+ * -inf score whose key is neither read nor dotted; kept positions keep the original rounding. */
 struct DsScoreArgs {
     const uint16_t* q;
     const uint16_t* w;
@@ -223,13 +247,11 @@ struct DsScoreArgs {
     const int* bt;
     const int* pos;
     const int* cu;
+    const int* keep;
     float* sc;
-    long qr, wr, wc, btr, btc, nblk, ps, cs, sr, scs, row0;
-    int nbt, S, M, Mv, C, H, ratio, cbs, slot;     /* slot: cache elements (KF8: bytes) a slot */
+    long qr, wr, wc, btr, btc, nblk, ps, cs, sr, scs, row0, kr, kcs;
+    int nbt, S, M, Mv, C, H, ratio, cbs, slot, block;  /* slot: cache elements (KF8: bytes) a slot */
     float wscale;
-    const int* keep;                               /* null, or index_candidates' bits, a row a score row */
-    long kr;
-    int block;
 };
 
 /* Whether keep holds entry j of row m. */
@@ -1623,35 +1645,51 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(DsAttnArg
         float mrun = -1e30f, den = 0.0f;
         uint4 kn[8], kr[8];
         uint32_t ks = 0;
+        const int lc = (c0 + 64 * hf) / 8;
         if constexpr (LF8) {
-            ds_dual_ld8(kr, ks, kp[kq], (c0 + 64 * hf) / 8, kq >= a.win);
+            if (16 <= a.win) ds_wm_ld_bf16(kr, kp[kq], lc);
+            else if (0 >= a.win) ds_wm_ld_f8(kr, ks, kp[kq], lc);
+            else ds_dual_ld8(kr, ks, kp[kq], lc, kq >= a.win);
         } else {
             const uint16_t* pk = kp[kq] + c0 + 64 * hf;
 #pragma unroll
             for (int i = 0; i < 8; ++i) kn[i] = *(const uint4*)(pk + 8 * i);
         }
         for (int t = 0; t < nkt; ++t) {
+            const bool t_win = (t + 1) * 16 <= a.win;
+            const bool t_f8 = t * 16 >= a.win;
             uint4 kt[8];
             if constexpr (LF8) {
                 /* tile t's rows widened (lane: key kq, columns 64 hf + 8 i), through the wave's
                  * LDS rows into K^T as global_load_tr gives it: lane L column 16 j + L%16, keys
-                 * 8 (L/16) + e */
-                ds_dual_cvt8(kn, kr, ks, t * 16 + kq >= a.win);
-                unsigned char* tb = r4d_ds41_sparse_dyn + ds_wm_sbuf_off(nkt) + kWmSbufBytes + wave * kWmTrBytes;
+                 * 8 (L/16) + e. A tile wholly in the window needs neither the widen nor the LDS
+                 * round-trip: its rows are already bf16 and global_load_tr reads them directly. */
+                if (t_win) {
 #pragma unroll
-                for (int i = 0; i < 8; ++i) *(uint4*)(tb + kq * kWmTrPitch + hf * 128 + i * 16) = kn[i];
-                ds_wave_sync();
+                    for (int i = 0; i < 8; ++i) kn[i] = kr[i];
+                    const uint16_t* pt = kp[t * 16 + ktr] + dtr;
 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    uint32_t w[4];
+                    for (int j = 0; j < 8; ++j) kt[j] = ds_load_tr(pt + 16 * j);
+                } else {
+                    if (t_f8) ds_dual_cvt8(kn, kr, ks, true);
+                    else ds_dual_cvt8(kn, kr, ks, t * 16 + kq >= a.win);
+                    unsigned char* tb =
+                        r4d_ds41_sparse_dyn + ds_wm_sbuf_off(nkt) + kWmSbufBytes + wave * kWmTrBytes;
 #pragma unroll
-                    for (int q = 0; q < 4; ++q) {
-                        const unsigned char* c = tb + (16 * j + (lane & 15)) * 2;
-                        const uint32_t e0 = *(const uint16_t*)(c + (8 * hf + 2 * q) * kWmTrPitch);
-                        const uint32_t e1 = *(const uint16_t*)(c + (8 * hf + 2 * q + 1) * kWmTrPitch);
-                        w[q] = e0 | (e1 << 16);
+                    for (int i = 0; i < 8; ++i) *(uint4*)(tb + kq * kWmTrPitch + hf * 128 + i * 16) = kn[i];
+                    ds_wave_sync();
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        uint32_t w[4];
+#pragma unroll
+                        for (int q = 0; q < 4; ++q) {
+                            const unsigned char* c = tb + (16 * j + (lane & 15)) * 2;
+                            const uint32_t e0 = *(const uint16_t*)(c + (8 * hf + 2 * q) * kWmTrPitch);
+                            const uint32_t e1 = *(const uint16_t*)(c + (8 * hf + 2 * q + 1) * kWmTrPitch);
+                            w[q] = e0 | (e1 << 16);
+                        }
+                        kt[j] = make_uint4(w[0], w[1], w[2], w[3]);
                     }
-                    kt[j] = make_uint4(w[0], w[1], w[2], w[3]);
                 }
             } else {
                 const uint16_t* pt = kp[t * 16 + ktr] + dtr;
@@ -1663,7 +1701,11 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(DsAttnArg
             for (int i = 0; i < 8; ++i) sp = ds_wmma(kn[i], qf[i], sp);
             if (t + 1 < nkt) {
                 if constexpr (LF8) {
-                    ds_dual_ld8(kr, ks, kp[(t + 1) * 16 + kq], (c0 + 64 * hf) / 8, (t + 1) * 16 + kq >= a.win);
+                    const int tn = t + 1;
+                    const uint16_t* pk = kp[tn * 16 + kq];
+                    if ((tn + 1) * 16 <= a.win) ds_wm_ld_bf16(kr, pk, lc);
+                    else if (tn * 16 >= a.win) ds_wm_ld_f8(kr, ks, pk, lc);
+                    else ds_dual_ld8(kr, ks, pk, lc, tn * 16 + kq >= a.win);
                 } else {
                     const uint16_t* pk = kp[(t + 1) * 16 + kq] + c0 + 64 * hf;
 #pragma unroll
@@ -1708,27 +1750,15 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(DsAttnArg
                 for (int j = 0; j < 8; ++j) o[j] *= alpha;
             }
             mrun = mnew;
-            uint32_t hw[4], lw[4];
+            uint32_t hw[4];
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
                 const float p0 = pe[2 * q], p1 = pe[2 * q + 1];
-                if constexpr (LO) {
-                    const uint32_t u0 = __float_as_uint(p0) & 0xffff0000u, u1 = __float_as_uint(p1) & 0xffff0000u;
-                    hw[q] = __builtin_amdgcn_perm(u1, u0, 0x07060302u);
-                    lw[q] = __builtin_amdgcn_perm(ds_rne_hi(p1 - __uint_as_float(u1)),
-                                                  ds_rne_hi(p0 - __uint_as_float(u0)), 0x07060302u);
-                } else {
-                    hw[q] = __builtin_amdgcn_perm(ds_rne_hi(p1), ds_rne_hi(p0), 0x07060302u);
-                }
+                hw[q] = __builtin_amdgcn_perm(ds_rne_hi(p1), ds_rne_hi(p0), 0x07060302u);
             }
             const uint4 ph = make_uint4(hw[0], hw[1], hw[2], hw[3]);
 #pragma unroll
             for (int j = 0; j < 8; ++j) o[j] = ds_wmma(kt[j], ph, o[j]);
-            if constexpr (LO) {
-                const uint4 pl = make_uint4(lw[0], lw[1], lw[2], lw[3]);
-#pragma unroll
-                for (int j = 0; j < 8; ++j) o[j] = ds_wmma(kt[j], pl, o[j]);
-            }
         }
         /* ---- den over both key halves, the sink, one rounding: lane L holds head L%16 at
          * columns c0 + 16 j + 8 hf + e */
@@ -1756,10 +1786,16 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(DsAttnArg
  * 16 dims, q held in registers), D lane L = entry L%16, heads 8(L/16)+e. Then libref's roundings:
  * the dot to bf16, relu x the rounded head weight, rounded, summed in head order (the running sum
  * hops lanes L <-> L^16 between 8-head runs), rounded. Only the dot's summation order differs
- * from libref, so a score moves only where the f32 dot sat at a bf16 rounding boundary. */
+ * from libref, so a score moves only where the f32 dot sat at a bf16 rounding boundary.
+ *
+ * KEEP (slice 100): the candidate-block gather compacts the row wave's 16-block (8 entries each)
+ * segment to the kept blocks only. Each 16-entry WMMA tile takes two kept blocks (a dummy zero
+ * block for an odd count), mapping its columns back to the kept blocks' original score positions;
+ * every unkept column is written -inf without loading its key or dotting it. The compile-time
+ * split keeps maskless rows on a no-keep instantiation with no keep field reads or per-tile tests. */
 constexpr int kIwEB = 128;                           /* entries a workgroup */
 
-template <int HT, bool KF8>
+template <int HT, bool KF8, bool KEEP>
 __global__ __launch_bounds__(256) void ds41_index_score_wm_kernel(DsScoreArgs a) {
     constexpr int DM = 128;
     const int lane = threadIdx.x & 31, hf = lane >> 4;
@@ -1792,65 +1828,128 @@ __global__ __launch_bounds__(256) void ds41_index_score_wm_kernel(DsScoreArgs a)
             wh[t][e] = hh < a.H ? ds_round_bf16(ds_bf(a.w[m * a.wr + (long)hh * a.wc]) * a.wscale) : 0.0f;
         }
     }
-    for (long j0 = jb; j0 < jend; j0 += 16) {
-        if (j0 >= reach) {                           /* wave-uniform: the rest is past the row */
-            for (long j = j0 + lane; j < jend; j += 32) srow[j * a.scs] = -kDsInf;
-            break;
-        }
-        const long j = j0 + (lane & 15);
-        const uint16_t* kp = nullptr;
-        /* a tile wholly outside keep: no key read, no dot */
-        if (a.keep && !__builtin_amdgcn_ballot_w32(j < jend && j < reach && ds_kept(a, m, j))) {
-            if (hf == 1 && j < jend) srow[j * a.scs] = -kDsInf;
-            continue;
-        }
-        if (j < jend && j < reach && ds_kept(a, m, j)) {
-            const long col = (j * a.ratio) / a.cbs;
-            if (col < a.nbt) {
-                const long blk = a.bt[(long)s * a.btr + col * a.btc];
-                if (blk >= 0 && blk < a.nblk) kp = ds_iptr<KF8>(a, blk, j);
-            }
-        }
-        uint4 kb[8];
-        if constexpr (KF8) {
-            /* columns 64 hf + 8 i: code bytes 64 hf .. + 63, scales 2 hf + i / 4 (a block of 32) */
-            const unsigned char* b = (const unsigned char*)(kp ? kp : kDsZeroKey);
-            uint4 r[4];
-#pragma unroll
-            for (int t = 0; t < 4; ++t) r[t] = *(const uint4*)(b + 64 * hf + 16 * t);
-            const uint32_t s4 = *(const uint32_t*)(b + kDsIdxScales) >> (16 * hf);
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const uint4 w = r[i >> 1];
-                kb[i] = ds_f8x8((i & 1) ? w.z : w.x, (i & 1) ? w.w : w.y, ds_ue8m0s(s4 >> (8 * (i >> 2))));
-            }
-        } else {
-            const uint16_t* pk = (kp ? kp : kDsZeroKey) + 64 * hf;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) kb[i] = *(const uint4*)(pk + 8 * i);
-        }
-        ds_v8f d[HT];
-#pragma unroll
-        for (int t = 0; t < HT; ++t) {
-            d[t] = (ds_v8f)(0.0f);
-#pragma unroll
-            for (int i = 0; i < 8; ++i) d[t] = ds_wmma(qf[t][i], kb[i], d[t]);
-        }
-        /* heads 0-7 in lane L, 8-15 in L^16, then 16-23 back in L and 24-31 in L^16 */
-        float acc = 0.0f;
-#pragma unroll
-        for (int t = 0; t < HT; ++t) {
-#pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                if (t + half > 0) acc = ds_xor16(acc);
-#pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    const float dot = ds_round_bf16(d[t][e]);
-                    acc = acc + ds_round_bf16((dot < 0.0f ? 0.0f : dot) * wh[t][e]);
+    if constexpr (KEEP) {
+        /* Block-granular gather: write the segment -inf, then compact kept blocks two to a tile. */
+        for (long j = jb + lane; j < jend; j += 32) srow[j * a.scs] = -kDsInf;
+        const long lim = reach < jend ? reach : jend;
+        int plan[16];
+        const int nk = r4d_ds41_keep_plan8((const unsigned int*)(a.keep + m * a.kr),
+                                           (int)a.kcs, (int)(jb / 8), (int)(lim - jb), plan);
+        for (int k = 0; k < nk; k += 2) {
+            const int cc = lane & 15;
+            const int pi = k + (cc >> 3);
+            const long j = pi < nk ? jb + plan[pi] + (cc & 7) : -1;
+            const uint16_t* kp = nullptr;
+            if (j >= 0 && j < lim) {
+                const long col = (j * a.ratio) / a.cbs;
+                if (col < a.nbt) {
+                    const long blk = a.bt[(long)s * a.btr + col * a.btc];
+                    if (blk >= 0 && blk < a.nblk) kp = ds_iptr<KF8>(a, blk, j);
                 }
             }
+            uint4 kb[8];
+            if constexpr (KF8) {
+                /* columns 64 hf + 8 i: code bytes 64 hf .. + 63, scales 2 hf + i / 4 (a block of 32) */
+                const unsigned char* b = (const unsigned char*)(kp ? kp : kDsZeroKey);
+                uint4 r[4];
+#pragma unroll
+                for (int t = 0; t < 4; ++t) r[t] = *(const uint4*)(b + 64 * hf + 16 * t);
+                const uint32_t s4 = *(const uint32_t*)(b + kDsIdxScales) >> (16 * hf);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint4 w = r[i >> 1];
+                    kb[i] = ds_f8x8((i & 1) ? w.z : w.x, (i & 1) ? w.w : w.y, ds_ue8m0s(s4 >> (8 * (i >> 2))));
+                }
+            } else {
+                const uint16_t* pk = (kp ? kp : kDsZeroKey) + 64 * hf;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) kb[i] = *(const uint4*)(pk + 8 * i);
+            }
+            ds_v8f d[HT];
+#pragma unroll
+            for (int t = 0; t < HT; ++t) {
+                d[t] = (ds_v8f)(0.0f);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) d[t] = ds_wmma(qf[t][i], kb[i], d[t]);
+            }
+            /* heads 0-7 in lane L, 8-15 in L^16, then 16-23 back in L and 24-31 in L^16 */
+            float acc = 0.0f;
+#pragma unroll
+            for (int t = 0; t < HT; ++t) {
+#pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    if (t + half > 0) acc = ds_xor16(acc);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const float dot = ds_round_bf16(d[t][e]);
+                        acc = acc + ds_round_bf16((dot < 0.0f ? 0.0f : dot) * wh[t][e]);
+                    }
+                }
+            }
+            if (hf == 1 && j >= 0 && j < lim)
+                srow[j * a.scs] = kp ? ds_round_bf16(acc) : -kDsInf;
         }
-        if (hf == 1 && j < jend) srow[j * a.scs] = kp ? ds_round_bf16(acc) : -kDsInf;
+    } else {
+        for (long j0 = jb; j0 < jend; j0 += 16) {
+            if (j0 >= reach) {                       /* wave-uniform: the rest is past the row */
+                for (long j = j0 + lane; j < jend; j += 32) srow[j * a.scs] = -kDsInf;
+                break;
+            }
+            const long j = j0 + (lane & 15);
+            const uint16_t* kp = nullptr;
+            /* a tile wholly outside keep: no key read, no dot */
+            if (a.keep && !__builtin_amdgcn_ballot_w32(j < jend && j < reach && ds_kept(a, m, j))) {
+                if (hf == 1 && j < jend) srow[j * a.scs] = -kDsInf;
+                continue;
+            }
+            if (j < jend && j < reach && ds_kept(a, m, j)) {
+                const long col = (j * a.ratio) / a.cbs;
+                if (col < a.nbt) {
+                    const long blk = a.bt[(long)s * a.btr + col * a.btc];
+                    if (blk >= 0 && blk < a.nblk) kp = ds_iptr<KF8>(a, blk, j);
+                }
+            }
+            uint4 kb[8];
+            if constexpr (KF8) {
+                /* columns 64 hf + 8 i: code bytes 64 hf .. + 63, scales 2 hf + i / 4 (a block of 32) */
+                const unsigned char* b = (const unsigned char*)(kp ? kp : kDsZeroKey);
+                uint4 r[4];
+#pragma unroll
+                for (int t = 0; t < 4; ++t) r[t] = *(const uint4*)(b + 64 * hf + 16 * t);
+                const uint32_t s4 = *(const uint32_t*)(b + kDsIdxScales) >> (16 * hf);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint4 w = r[i >> 1];
+                    kb[i] = ds_f8x8((i & 1) ? w.z : w.x, (i & 1) ? w.w : w.y, ds_ue8m0s(s4 >> (8 * (i >> 2))));
+                }
+            } else {
+                const uint16_t* pk = (kp ? kp : kDsZeroKey) + 64 * hf;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) kb[i] = *(const uint4*)(pk + 8 * i);
+            }
+            ds_v8f d[HT];
+#pragma unroll
+            for (int t = 0; t < HT; ++t) {
+                d[t] = (ds_v8f)(0.0f);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) d[t] = ds_wmma(qf[t][i], kb[i], d[t]);
+            }
+            /* heads 0-7 in lane L, 8-15 in L^16, then 16-23 back in L and 24-31 in L^16 */
+            float acc = 0.0f;
+#pragma unroll
+            for (int t = 0; t < HT; ++t) {
+#pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    if (t + half > 0) acc = ds_xor16(acc);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const float dot = ds_round_bf16(d[t][e]);
+                        acc = acc + ds_round_bf16((dot < 0.0f ? 0.0f : dot) * wh[t][e]);
+                    }
+                }
+            }
+            if (hf == 1 && j < jend) srow[j * a.scs] = kp ? ds_round_bf16(acc) : -kDsInf;
+        }
     }
 }
 
@@ -1914,9 +2013,11 @@ int index_score_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 7 || !a->t) return RAD_E_INVAL;
     const RadTensor &q = a->t[0], &w = a->t[1], &kc = a->t[2], &bt = a->t[3];
     const RadTensor &pos = a->t[4], &cu = a->t[5], &sc = a->t[6];
+    const RadTensor* keep = (a->n_t > 7 && a->t[7].data) ? &a->t[7] : nullptr;
     const long long H = r4d_geti_or(a, "heads", 0), Dm = r4d_geti_or(a, "dim", 0);
     const long long ratio = r4d_geti_or(a, "ratio", 0);
     const long long part = r4d_geti_or(a, "row_part", -1);
+    const long long block = r4d_geti_or(a, "block", 0);
     const float wscale = (float)r4d_getf(a, "wscale", 0.0);
     /* key_format e4m3_ue8m0_32: E4M3 entries (rad_kv_fp8.h), kslots bytes */
     const int kf = rad_kvf_parse(r4d_gets(a, "key_format"));
@@ -1952,6 +2053,15 @@ int index_score_body(const RadArgs* a, RadStream stream) {
                                                                        : (long)sc.shape[0])
                         : 0;
     const long r0 = Mv > 0 ? row0 : 0;               /* no pointer past the operands */
+    if (block > 0) {
+        const long long words = keep_words(sc.shape[1], block);
+        if (block > INT_MAX || !keep || keep->dtype != RAD_I32 || keep->rank != 2 ||
+            keep->shape[0] < Mv || keep->shape[1] != words || keep->stride[1] != 1 ||
+            keep->stride[0] < words)
+            return R4D_NO(RAD_E_SHAPE);
+    } else if (keep) {
+        return R4D_NO(RAD_E_SHAPE);
+    }
     DsScoreArgs s{};
     s.q = (const uint16_t*)q.data + r0 * (long)q.stride[0];
     s.w = (const uint16_t*)w.data + r0 * (long)w.stride[0];
@@ -1971,17 +2081,6 @@ int index_score_body(const RadArgs* a, RadStream stream) {
     s.cs = cs;
     s.sr = (long)sc.stride[0];
     s.scs = (long)sc.stride[1];
-    if (a->n_t > 7 && a->t[7].data) {
-        const RadTensor& kp = a->t[7];
-        const long long block = r4d_geti_or(a, "block", 0);
-        if (block < 1 || block > INT_MAX || kp.rank != 2 || kp.shape[0] < Mv || kp.stride[1] != 1 ||
-            kp.shape[1] != keep_words(sc.shape[1], block))
-            return R4D_NO(RAD_E_SHAPE);
-        if (kp.dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
-        s.keep = (const int*)kp.data;
-        s.kr = (long)kp.stride[0];
-        s.block = (int)block;
-    }
     s.nbt = (int)bt.shape[1];
     s.S = (int)(r4d_numel(&cu) - 1);
     s.M = (int)sc.shape[0];
@@ -1992,6 +2091,10 @@ int index_score_body(const RadArgs* a, RadStream stream) {
     s.cbs = (int)kc.shape[2];
     s.slot = (int)(kslots / ratio);
     s.wscale = wscale;
+    s.keep = keep ? (const int*)keep->data : nullptr;
+    s.kr = keep ? (long)keep->stride[0] : 0;
+    s.kcs = keep ? (long)keep->stride[1] : 1;
+    s.block = keep ? (int)block : 1;
     if (kf8 && s.S >= 1 && s.M <= 8 && H == 32 &&
         s.C >= 2048 && s.C <= 65535 * 64 && s.cbs == ratio && ratio <= 2 &&
         s.btc == 1 && s.wc == 1 && s.scs == 1 && s.qr % 8 == 0 && aligned(s.q, 16)) {
@@ -2006,12 +2109,23 @@ int index_score_body(const RadArgs* a, RadStream stream) {
     if (s.M > kWmRows && H <= 32 && s.qr % 8 == 0 && aligned(s.q, 16) &&
         (s.M + 7) / 8 <= 65535) {
         const dim3 grid((unsigned)((s.C + kIwEB - 1) / kIwEB), (unsigned)((s.M + 7) / 8));
+        /* Slice 100's KEEP form reads the block-8 keep plan; other blocks run upstream's per-tile
+         * ds_kept in the no-KEEP form. */
+        const bool keep_on = s.keep && s.block == 8;
         if (kf8) {
-            if (H > 16) return R4D_EMIT(stream, (ds41_index_score_wm_kernel<2, true>), grid, dim3(256), 0u, s);
-            return R4D_EMIT(stream, (ds41_index_score_wm_kernel<1, true>), grid, dim3(256), 0u, s);
+            if (H > 16) {
+                if (keep_on) return R4D_EMIT(stream, (ds41_index_score_wm_kernel<2, true, true>), grid, dim3(256), 0u, s);
+                return R4D_EMIT(stream, (ds41_index_score_wm_kernel<2, true, false>), grid, dim3(256), 0u, s);
+            }
+            if (keep_on) return R4D_EMIT(stream, (ds41_index_score_wm_kernel<1, true, true>), grid, dim3(256), 0u, s);
+            return R4D_EMIT(stream, (ds41_index_score_wm_kernel<1, true, false>), grid, dim3(256), 0u, s);
         }
-        if (H > 16) return R4D_EMIT(stream, (ds41_index_score_wm_kernel<2, false>), grid, dim3(256), 0u, s);
-        return R4D_EMIT(stream, (ds41_index_score_wm_kernel<1, false>), grid, dim3(256), 0u, s);
+        if (H > 16) {
+            if (keep_on) return R4D_EMIT(stream, (ds41_index_score_wm_kernel<2, false, true>), grid, dim3(256), 0u, s);
+            return R4D_EMIT(stream, (ds41_index_score_wm_kernel<2, false, false>), grid, dim3(256), 0u, s);
+        }
+        if (keep_on) return R4D_EMIT(stream, (ds41_index_score_wm_kernel<1, false, true>), grid, dim3(256), 0u, s);
+        return R4D_EMIT(stream, (ds41_index_score_wm_kernel<1, false, false>), grid, dim3(256), 0u, s);
     }
     /* Head split: more workgroups while the grid is short of the card. The head sum is closed in
      * head order either way, so every split gives the same bits. */

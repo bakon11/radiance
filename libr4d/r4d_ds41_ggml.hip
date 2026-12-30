@@ -45,7 +45,10 @@
 #include "r4d_ds41_ggml_mr.h"
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <type_traits>
 
 #ifndef R4D_GG_PART
@@ -106,6 +109,12 @@ struct GgTiledArgs {
     const int32_t* off;
     int M, N, K;                         /* MoE: M is T, the output rows */
     int n_expert, top_k, a_sorted, AR, x_al, tab_bytes;
+    /* IQ2_XXS MoE int8 path (RADIANCE_MOE_IQ2_I8=1): the quantised activation rows [AR, K]
+     * (int8, K bytes a row) and their one f32 scale per 32 values (K / 32 a row). Unused by
+     * the stock kernels. */
+    const int8_t* xq;
+    const float* xs;
+    long long xq_ld, xs_ld;
 };
 
 namespace {
@@ -2772,6 +2781,17 @@ __device__ __forceinline__ gg_v8f gg_wmma(r4d_u32x4 a, r4d_u32x4 b, gg_v8f c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(__builtin_bit_cast(gg_v8bf, a),
                                                              __builtin_bit_cast(gg_v8bf, b), c);
 }
+/* Integer 16x16x16 WMMA over signed int8 operands (gfx12 iu8 form), accumulating into int32:
+ * two of these over the 32 K values of one IQ2_XXS sub-block sum the whole sub-block exactly in
+ * int32, so the sub-block's combined scale is folded once. Fragment maps are the bf16 kernel's:
+ * A lane L = row L % 16 and its K half L / 16, B lane L = column L % 16 and its K half L / 16,
+ * D lane L = column L % 16, rows 8 (L / 16) + e. */
+typedef int gg_v2i __attribute__((ext_vector_type(2)));
+typedef int gg_v8i __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ gg_v8i gg_wmma_i8(gg_v2i a, gg_v2i b, gg_v8i c) {
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
+}
 /* Keep eight values computed here (an empty asm reading and writing each, one VGPR apiece). */
 __device__ __forceinline__ void gg_pin8(gg_v8f& v) {
     float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3], a4 = v[4], a5 = v[5], a6 = v[6], a7 = v[7];
@@ -2886,7 +2906,10 @@ template <> struct Wq<GG_IQ2_XXS> : WqBase {
     __device__ static __forceinline__ int xoff(int J, int h) { return 16 * J + 8 * h; }
     __device__ static __forceinline__ void load(const uint8_t* row, int s, int, uint32_t* r) {
         const uint8_t* b = row + (long long)(s >> 1) * 66 + 32 * (s & 1);
-        r[0] = gg_u16(row + (long long)(s >> 1) * 66);
+        /* d * 0.25 once a slab (the scale's constant): the per-sub-block factor is exact in f32,
+         * and h2f / the inf->NaN fold are done here once for the slab's four scale calls. */
+        const float d = gg_wm_fin(gg_h2f(gg_u16(row + (long long)(s >> 1) * 66)));
+        r[0] = __float_as_uint(d * 0.25f);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const gg_u32x2 q = *(gg_gu64a2)(const void*)(b + 2 + 8 * i);
@@ -2895,15 +2918,17 @@ template <> struct Wq<GG_IQ2_XXS> : WqBase {
         }
     }
     __device__ static __forceinline__ float scale(const uint32_t* r, int q, int) {
-        return gg_wm_fin(gg_h2f(r[0])) * (0.5f + (float)(r[2 + 2 * q] >> 28)) * 0.25f;   /* exact; inf d -> NaN either way */
+        const float d = __uint_as_float(r[0]);
+        /* d (0.5 + s) = fma(d, s, 0.5 d); both terms are exact (f16 d x 4-bit s), so bit-identical. */
+        return __builtin_fmaf(d, (float)(r[2 + 2 * q] >> 28), 0.5f * d);
     }
     struct Pf { r4d_u32x4 sel; uint32_t sq; };
     template <int J>
     __device__ static __forceinline__ void pre(const uint32_t* r, int h, const uint8_t* tab, Pf& f) {
         constexpr int SB = J >> 1;
         const int G = 2 * (J & 1) + h;
-        const uint32_t gi = (r[1 + 2 * SB] >> (8 * G)) & 0xffu;
-        const uint32_t sx = (r[2 + 2 * SB] >> (7 * G)) & 127u;
+        const uint32_t gi = __builtin_amdgcn_ubfe(r[1 + 2 * SB], 8 * G, 8);
+        const uint32_t sx = __builtin_amdgcn_ubfe(r[2 + 2 * SB], 7 * G, 7);
         f.sel = *(const r4d_u32x4*)(const void*)(tab + 16 * gi);
         /* sg: the seven sign bits, their parity at bit 7 (bits 8-9, the rest of the count, are never
          * read); sq: sg twice, 15 bits apart, so sq << (15 - 2p) has sign 2p at bit 15 and 2p + 1 at 31. */
@@ -2936,6 +2961,62 @@ template <> struct Wq<GG_IQ2_XXS> : WqBase {
                 v[p] = w;
             }
             ((r4d_u32x4*)(void*)lds)[i] = v;
+        }
+    }
+};
+
+/* IQ2_XXS on the signed int8 WMMA (gg_wm_i8_kernel, RADIANCE_MOE_IQ2_I8=1). Same 32-value
+ * sub-block layout as Wq<GG_IQ2_XXS>: four grid bytes and the seven-bit sign mask from r, one
+ * 4-bit sub-scale. The B fragment is eight signed int8 values (2 dwords): the grid entry's 8
+ * magnitude bytes (8 / 25 / 43) byte-wise negated by the sign mask. Table: 256 grid entries of
+ * 8 bytes (2,048 B), then 128 sign entries of 16 bytes: 8 bytes of 0xFF/0x00 mask followed by
+ * 8 bytes of 0x01/0x00 +1 flag. (grid ^ mask) + flag is exact two's complement per byte; each
+ * byte's sum is <= 255, so the packed 32-bit add carries nothing between bytes. */
+struct Wqi8 {
+    static constexpr int RAW = 9, SPG = 2, TB = 256 * 8 + 128 * 16;
+    static constexpr uint32_t EARLY = 0xffffffffu;
+    static constexpr int PIPE = 1, XG = 0, MINS = 0, CINIT = 0, ROLL = 0, GUARD = 0;
+    static constexpr float XGK = 0.0f;
+    struct Pf { gg_u32x2 g; r4d_u32x4 sf; };
+    __device__ static __forceinline__ int xoff(int J, int h) { return 16 * J + 8 * h; }
+    __device__ static __forceinline__ void load(const uint8_t* row, int s, int, uint32_t* r) {
+        Wq<GG_IQ2_XXS>::load(row, s, 0, r);
+    }
+    __device__ static __forceinline__ float scale(const uint32_t* r, int q, int s) {
+        return Wq<GG_IQ2_XXS>::scale(r, q, s);
+    }
+    template <int J>
+    __device__ static __forceinline__ void pre(const uint32_t* r, int h, const uint8_t* tab, Pf& f) {
+        constexpr int SB = J >> 1;
+        const int G = 2 * (J & 1) + h;
+        const uint32_t gi = __builtin_amdgcn_ubfe(r[1 + 2 * SB], 8 * G, 8);
+        const uint32_t sx = __builtin_amdgcn_ubfe(r[2 + 2 * SB], 7 * G, 7);
+        f.g = *(const gg_u32x2*)(const void*)(tab + (size_t)(8 * gi));
+        f.sf = *(const r4d_u32x4*)(const void*)(tab + 2048 + (size_t)(16 * sx));
+    }
+    template <int J>
+    __device__ static __forceinline__ gg_v2i bfrag(const uint32_t*, int, const Pf& f, int) {
+        gg_v2i b;
+        b.x = (int)((f.g.x ^ f.sf[0]) + f.sf[2]);
+        b.y = (int)((f.g.y ^ f.sf[1]) + f.sf[3]);
+        return b;
+    }
+    __device__ static __forceinline__ void table(uint8_t* lds) {
+        const int tid = (int)threadIdx.x;
+        for (int i = tid; i < 256; i += (int)blockDim.x) ((uint64_t*)(void*)lds)[i] = kGgIq2xxsGrid[i];
+        for (int i = tid; i < 128; i += (int)blockDim.x) {
+            const uint32_t sg = (uint32_t)i | ((__builtin_popcount((uint32_t)i) & 1u) << 7);
+            uint32_t m[2] = { 0u, 0u }, fl[2] = { 0u, 0u };
+#pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                if ((sg >> p) & 1u) {
+                    m[p >> 2] |= 0xffu << (8 * (p & 3));
+                    fl[p >> 2] |= 0x01u << (8 * (p & 3));
+                }
+            }
+            r4d_u32x4 v;
+            v[0] = m[0]; v[1] = m[1]; v[2] = fl[0]; v[3] = fl[1];
+            ((r4d_u32x4*)(void*)(lds + 2048))[i] = v;
         }
     }
 };
@@ -3721,6 +3802,334 @@ __global__ __launch_bounds__(256) void gg_wm_kernel(GgTiledArgs A) {
     }
 }
 
+/* ================================================================== IQ2_XXS int8 MoE WMMA
+ *
+ * gg_wm_i8_kernel: the same slot-mapped pipelined MoE loop as gg_wm_kernel<GG_IQ2_XXS, MT=3,
+ * moe=true>, with the bf16 inner step replaced by the signed int8 WMMA on pre-quantised
+ * activations (RADIANCE_MOE_IQ2_I8=1). Geometry, expert/tile mapping, token rows, N block, slab
+ * double buffer, barriers and the D store are the stock kernel's; it is MoE-only and IQ2_XXS-only.
+ *
+ * A staged slab is the quantised activation rows [BM][128] bytes (row pitch 136 B, rows 2 banks
+ * apart) plus one f32 scale per 32 values ([4 sub-blocks][BM] floats), staged a slab ahead the
+ * way gg_wm_kernel stages its bf16 slab. One K step J (16 values) takes 8 int8 values a lane from
+ * the staged slab; the two steps of a 32-value sub-block accumulate into one int32 v_wmma_i32
+ * fragment, then the sub-block's combined scale (activation scale a row x weight scale a column)
+ * folds into the f32 accumulator once. Two WMMAs per sub-block, one scale FMA a value. */
+constexpr int kWmI8P = kWmS + 8;              /* int8 a staged activation row: 136 bytes */
+
+template <int MT, typename OT>
+__global__ __launch_bounds__(256) void gg_wm_i8_kernel(GgTiledArgs A) {
+    using W = Wqi8;
+    using Pf = typename W::Pf;
+    constexpr int BM = 16 * MT;
+    constexpr int XE = BM * kWmI8P;                              /* int8 a staged slab, bytes */
+    constexpr int XS = 4 * BM;                                   /* floats a staged slab's scales */
+    extern __shared__ __attribute__((aligned(16))) uint8_t gg_smem[];
+    __shared__ int s_e, s_r0, s_r1, s_nmt, s_any;
+    __shared__ int s_tok[BM];
+    const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    if (wave == 0) {
+        if (lane == 0) s_e = -1;
+        const uint32_t slot = blockIdx.x;
+        uint32_t base = 0;
+        for (int e0 = 0; e0 < A.n_expert; e0 += 32) {
+            const int ee = e0 + lane;
+            int s = 0, t = 0;
+            if (ee < A.n_expert) gg_range(A.off, ee, A.n_expert, A.M, &s, &t);
+            const uint32_t tiles = (uint32_t)((t - s + BM - 1) / BM);
+            const uint32_t inc = r4d_wave_prefix_u32(tiles, lane);
+            const uint32_t tot = (uint32_t)__builtin_amdgcn_readlane((int)inc, 31);
+            if (slot < base + tot) {
+                if (slot >= base + inc - tiles && slot < base + inc) {
+                    s_e = ee;
+                    s_r0 = s + (int)(slot - (base + inc - tiles)) * BM;
+                    s_r1 = min(s_r0 + BM, t);
+                }
+                break;
+            }
+            base += tot;
+        }
+    }
+    __syncthreads();
+    const int e = s_e;
+    if (e < 0) return;
+    const int r0 = s_r0, r1 = s_r1;
+    if (tid == 0) {
+        s_nmt = 0;
+        s_any = 0;
+    }
+    if (tid < BM) {
+        const int i = r0 + tid;
+        int tk = -1;
+        if (i < r1) tk = gg_moe_tok(A.sorted, i, A.top_k, A.a_sorted, A.AR);
+        s_tok[tid] = tk;
+    }
+    __syncthreads();
+    if (tid < BM && s_tok[tid] >= 0) {
+        atomicMax(&s_nmt, tid / 16 + 1);
+        atomicMax(&s_any, s_tok[tid]);
+    }
+    __syncthreads();
+    const int nmt = __builtin_amdgcn_readfirstlane(s_nmt);
+    const int n0 = (int)blockIdx.y * kWmBN;
+    if (nmt == 0) {
+        for (int i = tid; i < (r1 - r0) * kWmBN; i += 256) {
+            const int n = n0 + (i & (kWmBN - 1));
+            if (n < A.N) gg_put((OT*)A.y + (long long)(r0 + i / kWmBN) * A.y_ld + n, 0.0f);
+        }
+        return;
+    }
+    W::table(gg_smem);
+    uint8_t* Xs8 = gg_smem + W::TB;
+    float* Xsc = (float*)(void*)(gg_smem + W::TB + 2 * XE);
+    const uint8_t* wb = A.wtab ? A.wtab[e] : A.w + (long long)e * A.w_es;
+    const int h = lane >> 4, c16 = lane & 15;
+    const uint8_t* wr[2];
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+        const int n = n0 + wave * 32 + nt * 16 + c16;
+        wr[nt] = wb + (long long)(n < A.N ? n : A.N - 1) * A.w_ld;
+    }
+    /* Activation staging: the same MT 8-value chunks a thread a slab as gg_wm_kernel's bf16
+     * staging; each chunk's 32-value sub-block scale travels in a register alongside it (only
+     * chunk c & 3 == 0 stores the scale, once per sub-block). A dead row stages a live row. */
+    const int tany = s_any;
+    const uint8_t* xsrc[MT];
+    const float* xssrc[MT];
+    int xdo[MT], xrow[MT], xsb[MT];
+    bool xsw[MT];
+#pragma unroll
+    for (int i = 0; i < MT; ++i) {
+        const int q = tid + 256 * i, row = q >> 4, c = q & 15, kc = c * 8;
+        const int tk = s_tok[row];
+        const int tok = tk >= 0 ? tk : tany;
+        xsrc[i] = (const uint8_t*)A.xq + (long long)tok * A.xq_ld + kc;
+        xsb[i] = c >> 2;
+        xssrc[i] = A.xs + (long long)tok * A.xs_ld + xsb[i];
+        xdo[i] = row * kWmI8P + kc;
+        xrow[i] = row;
+        xsw[i] = (c & 3) == 0;
+    }
+    gg_u32x2 xr[MT];
+    float xsreg[MT];
+    auto xload = [&](int s) {
+#pragma unroll
+        for (int i = 0; i < MT; ++i) {
+            xr[i] = *(const gg_u32x2*)(const void*)(xsrc[i] + (long long)s * kWmS);
+            xsreg[i] = xssrc[i][4 * s];
+        }
+    };
+    auto xstore = [&](int b) {
+        uint8_t* xs = Xs8 + b * XE;
+        float* xsf = Xsc + b * XS;
+#pragma unroll
+        for (int i = 0; i < MT; ++i) {
+            *(gg_u32x2*)(void*)(xs + xdo[i]) = xr[i];
+            if (xsw[i]) xsf[xsb[i] * BM + xrow[i]] = xsreg[i];
+        }
+    };
+    const int S = A.K / kWmS;
+    const uint8_t* prow = gg_sptr(wb + (long long)(n0 + __builtin_amdgcn_readfirstlane(wave) * 32) * A.w_ld);
+    const int prmax = __builtin_amdgcn_readfirstlane(A.N - 1 - (n0 + wave * 32));
+    const long long psb = A.w_ld / S;
+    const int pfl = (int)min(31LL, (2 * psb + 127) / 128);
+    auto prefetch = [&](int s) {
+        const uint8_t* p = prow + (long long)min(s + 3, S - 1) * psb;
+#pragma unroll 1
+        for (int i = 0; i < 32; ++i) {
+            __builtin_amdgcn_s_prefetch_data(p, pfl);
+            if (i < prmax) p += A.w_ld;
+        }
+    };
+    const uint8_t* xa = Xs8 + c16 * kWmI8P;
+    auto run = [&](auto nmc) {
+        constexpr int NM = decltype(nmc)::value;
+        gg_v8f acc[NM][2];
+#pragma unroll
+        for (int i = 0; i < NM; ++i)
+#pragma unroll
+            for (int j = 0; j < 2; ++j) acc[i][j] = (gg_v8f)(0.0f);
+        uint32_t rE[2][2][W::RAW];
+        xload(0);
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            uint32_t t[W::RAW];
+            W::load(wr[nt], 0, h, t);
+#pragma unroll
+            for (int k = 0; k < W::RAW; ++k) rE[0][nt][k] = t[k];
+        }
+        xstore(0);
+        xload(1);
+        gg_v2i bf[2][2];
+        Pf pf[2];
+        lds_barrier();
+        {
+            uint32_t rc[2][W::RAW];
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+                for (int k = 0; k < W::RAW; ++k) rc[nt][k] = rE[0][nt][k];
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) W::template pre<0>(rc[nt], h, gg_smem, pf[nt]);
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) bf[0][nt] = W::template bfrag<0>(rc[nt], h, pf[nt], 0);
+        }
+        auto slab = [&](auto pc, int s) {
+            constexpr int PB = decltype(pc)::value;
+            uint32_t rc[2][W::RAW];
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+                for (int k = 0; k < W::RAW; ++k) rc[nt][k] = rE[PB][nt][k];
+            const int sn = s + 1 < S ? s + 1 : s;
+            if constexpr (PB == 0) prefetch(s);
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                uint32_t t[W::RAW];
+                W::load(wr[nt], sn, h, t);
+#pragma unroll
+                for (int k = 0; k < W::RAW; ++k) rE[PB ^ 1][nt][k] = t[k];
+            }
+            const uint8_t* xb = xa + PB * XE;
+            const float* xsf = Xsc + PB * XS;
+            gg_v8i P[NM][2];
+            gg_v2i af[2][NM];
+#pragma unroll
+            for (int mt = 0; mt < NM; ++mt)
+                af[0][mt] = *(const gg_v2i*)(const void*)(xb + mt * 16 * kWmI8P + W::xoff(0, h));
+            gg_for<8>([&](auto jc) {
+                constexpr int J = decltype(jc)::value, C = J & 1;
+                /* (a) the next step's A fragments and LDS table reads */
+                if constexpr (J < 7) {
+#pragma unroll
+                    for (int mt = 0; mt < NM; ++mt)
+                        af[C ^ 1][mt] = *(const gg_v2i*)(const void*)(xb + mt * 16 * kWmI8P + W::xoff(J + 1, h));
+#pragma unroll
+                    for (int nt = 0; nt < 2; ++nt) W::template pre<J + 1>(rc[nt], h, gg_smem, pf[nt]);
+                } else {
+#pragma unroll
+                    for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+                        for (int k = 0; k < W::RAW; ++k) rc[nt][k] = rE[PB ^ 1][nt][k];
+                        W::template pre<0>(rc[nt], h, gg_smem, pf[nt]);
+                    }
+                }
+                /* (b) two int8 WMMAs accumulate a 32-value sub-block exactly in int32: J even
+                 * starts the sum, J odd completes it */
+#pragma unroll
+                for (int mt = 0; mt < NM; ++mt)
+#pragma unroll
+                    for (int nt = 0; nt < 2; ++nt) {
+                        if constexpr ((J & 1) == 0)
+                            P[mt][nt] = gg_wmma_i8(af[C][mt], bf[C][nt], (gg_v8i)(0));
+                        else
+                            P[mt][nt] = gg_wmma_i8(af[C][mt], bf[C][nt], P[mt][nt]);
+                    }
+                /* (d) the next step's B fragments */
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt)
+                    bf[C ^ 1][nt] = W::template bfrag<(J + 1) & 7>(rc[nt], h, pf[nt], J < 7 ? s : sn);
+                /* (e) one scale fold per 32-value sub-block */
+                if constexpr ((J & 1) == 1) {
+                    float wsc[2];
+#pragma unroll
+                    for (int nt = 0; nt < 2; ++nt) {
+                        uint32_t ro[W::RAW];
+#pragma unroll
+                        for (int k = 0; k < W::RAW; ++k) ro[k] = (J < 7) ? rc[nt][k] : rE[PB][nt][k];
+                        wsc[nt] = W::scale(ro, J / 2, s);
+                    }
+#pragma unroll
+                    for (int mt = 0; mt < NM; ++mt) {
+                        const float* sp = xsf + (J / 2) * BM + mt * 16 + 8 * h;
+                        const float4 sa0 = *(const float4*)(const void*)(sp);
+                        const float4 sa1 = *(const float4*)(const void*)(sp + 4);
+                        const float sa[8] = { sa0.x, sa0.y, sa0.z, sa0.w, sa1.x, sa1.y, sa1.z, sa1.w };
+#pragma unroll
+                        for (int nt = 0; nt < 2; ++nt) {
+                            const float w = wsc[nt];
+#pragma unroll
+                            for (int q = 0; q < 8; ++q)
+                                acc[mt][nt][q] = __builtin_fmaf((float)P[mt][nt][q], sa[q] * w, acc[mt][nt][q]);
+                        }
+                    }
+#pragma unroll
+                    for (int mt = 0; mt < NM; ++mt)
+#pragma unroll
+                        for (int nt = 0; nt < 2; ++nt) gg_pin8(acc[mt][nt]);
+                }
+                if constexpr (J == 3) {
+                    xstore(PB ^ 1);
+                    xload(s + 2 < S ? s + 2 : S - 1);
+                }
+                __builtin_amdgcn_sched_barrier(0);
+            });
+            lds_barrier();
+        };
+        for (int s = 0; s < S; s += 2) {
+            slab(std::integral_constant<int, 0>{}, s);
+            slab(std::integral_constant<int, 1>{}, s + 1);
+        }
+        gg_for<MT>([&](auto mc) {
+            constexpr int mt = decltype(mc)::value;
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int n = n0 + wave * 32 + nt * 16 + c16;
+                if (n >= A.N) continue;
+#pragma unroll
+                for (int q = 0; q < 8; ++q) {
+                    const int lr = mt * 16 + 8 * h + q, row = r0 + lr;
+                    if (row >= r1) continue;
+                    float v = 0.0f;
+                    if constexpr (mt < NM) v = s_tok[lr] >= 0 ? acc[mt][nt][q] : 0.0f;
+                    gg_put((OT*)A.y + (long long)row * A.y_ld + n, v);
+                }
+            }
+        });
+    };
+    gg_for<MT>([&](auto ic) {
+        constexpr int NM = decltype(ic)::value + 1;
+        if (nmt == NM) run(std::integral_constant<int, NM>{});
+    });
+}
+
+/* Pre-quantise the MoE call's bf16 activation rows once to symmetric int8: one thread a 32-value
+ * sub-block, scale = max(|v|) / 127 (1 when the sub-block is zero), codes rounded to nearest and
+ * clamped to [-127, 127]. Row-major [AR, K] int8 and [AR, K / 32] f32 scales. */
+__global__ __launch_bounds__(256) void gg_iq2_i8_quant_kernel(const uint16_t* x, long long x_ld,
+                                                             int8_t* q, long long q_ld,
+                                                             float* sc, long long sc_ld,
+                                                             long long nsub, int nblk) {
+    const long long id = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= nsub) return;
+    const long long row = id / nblk, sb = id - row * nblk;
+    const uint16_t* src = x + row * x_ld + sb * 32;
+    const r4d_u32x4* p = (const r4d_u32x4*)(const void*)src;
+    float v[32];
+    float mx = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const r4d_u32x4 w = p[i];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float a = bf16w_lo(w[k]), b = bf16w_hi(w[k]);
+            v[8 * i + 2 * k] = a;
+            v[8 * i + 2 * k + 1] = b;
+            mx = fmaxf(mx, fmaxf(fabsf(a), fabsf(b)));
+        }
+    }
+    const float s = mx > 0.0f ? mx / 127.0f : 1.0f;
+    const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
+    int8_t* dst = q + row * q_ld + sb * 32;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        int qi = (int)__builtin_rintf(v[i] * inv);
+        qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
+        dst[i] = (int8_t)qi;
+    }
+    sc[row * sc_ld + sb] = s;
+}
+
 /* ================================================================== embed_lookup */
 #endif  /* R4D_GG_PART == 5 || R4D_GG_PART == 6 || R4D_GG_PART == 13 */
 
@@ -3964,9 +4373,46 @@ template <int T>
 constexpr unsigned gg_wm_lds(int bm) {
     return (unsigned)(Wq<T>::TB + 2 * bm * kWmXP * 2 + (Wq<T>::XG > 0 ? 2 * (kWmS / Wq<T>::XG) * bm * 4 : 0));
 }
+/* RADIANCE_GG_LOG=1: one host line per distinct gg_wm launch (the key is the fields only, not
+ * the pointers); each call also logs its running count as gg_wm_n#<id> (the engine leaves by
+ * std::_Exit, so no static destructor runs). Off by default. */
+void gg_wm_log(int T, int MT, bool moe, bool odd, bool f32out, const GgTiledArgs& A, dim3 grid,
+               unsigned lds) {
+    static const bool on = [] { const char* e = std::getenv("RADIANCE_GG_LOG"); return e && !std::strcmp(e, "1"); }();
+    if (!on) return;
+    struct Rec { char k[256]; long long n; };
+    struct Tab { std::mutex mu; Rec r[256]; int nr = 0; };
+    static Tab L;
+    const char* nm = T == GG_Q8_0 ? "q8_0" : T == GG_Q6_K ? "q6_K" : T == GG_Q5_K ? "q5_K" :
+                     T == GG_IQ3_XXS ? "iq3_xxs" : T == GG_IQ2_XXS ? "iq2_xxs" : T == GG_IQ1_S ? "iq1_s" : "?";
+    char key[256];
+    std::snprintf(key, sizeof key,
+                  "T=%s(%d) MT=%d MOE=%d ODD=%d f32out=%d M=%d N=%d K=%d x_ld=%lld w_ld=%lld "
+                  "grid=%ux%u thr=256 lds=%u",
+                  nm, T, MT, moe ? 1 : 0, odd ? 1 : 0, f32out ? 1 : 0, A.M, A.N, A.K, A.x_ld,
+                  A.w_ld, grid.x, grid.y, lds);
+    std::lock_guard<std::mutex> lk(L.mu);
+    for (int i = 0; i < L.nr; ++i)
+        if (!std::strcmp(L.r[i].k, key)) {
+            ++L.r[i].n;
+            std::fprintf(stderr, "gg_wm_n#%d n=%lld\n", i, L.r[i].n);
+            return;
+        }
+    const int id = L.nr;
+    if (id < 256) {
+        std::strncpy(L.r[id].k, key, sizeof L.r[id].k - 1);
+        L.r[id].k[255] = 0; L.r[id].n = 1; ++L.nr;
+    }
+    std::fprintf(stderr, "gg_wm#%d %s w=%p wtab=%p x=%p y=%p w_es=%lld y_ld=%lld\n", id, key,
+                 (const void*)A.w, (const void*)A.wtab, (const void*)A.x, (const void*)A.y,
+                 A.w_es, A.y_ld);
+    std::fprintf(stderr, "gg_wm_n#%d n=1\n", id);
+    std::fflush(stderr);
+}
 template <int T, int MT = T == GG_IQ1_S ? 4 : 3>
 int gg_launch_wm_t(bool moe, bool f32out, RadStream s, const GgTiledArgs& A, dim3 grid) {
     const unsigned lds = gg_wm_lds<T>(16 * MT);
+    gg_wm_log(T, MT, moe, A.K % (2 * kWmS) != 0, f32out, A, grid, lds);
     if (A.K % (2 * kWmS) != 0) {   /* an odd count of slabs: gg_wm_k's types and output only */
         if constexpr (gg_wm_odd(T)) {
             if (A.K % kWmS == 0 && !f32out) {
@@ -3993,6 +4439,21 @@ extern "C" int r4d_gg_launch_wm_iq(RadStream s, int ty, int mt, int moe, int f32
     case GG_IQ3_XXS: return gg_launch_wm_t<GG_IQ3_XXS>(moe != 0, f32out != 0, s, *A, grid);
     default: return R4D_NO(RAD_E_DTYPE);
     }
+}
+/* MoE IQ2_XXS int8 (RADIANCE_MOE_IQ2_I8=1): Wqi8 and its kernels are in this part's device code;
+ * the host side (part 0) reaches them through these two entries. */
+constexpr unsigned gg_wm_i8_lds(int bm) {
+    return (unsigned)(Wqi8::TB + 2 * bm * kWmI8P + 2 * 4 * bm * 4);
+}
+extern "C" int r4d_gg_launch_wm_i8(RadStream s, const GgTiledArgs* A, unsigned gx, unsigned gy) {
+    const unsigned lds = gg_wm_i8_lds(16 * 3);
+    return R4D_EMIT(s, (gg_wm_i8_kernel<3, uint16_t>), dim3(gx, gy), dim3(256), lds, *A);
+}
+extern "C" int r4d_gg_iq2_i8_quant(RadStream s, const uint16_t* x, long long x_ld, int8_t* q,
+                                   long long q_ld, float* sc, long long sc_ld, long long nsub,
+                                   int nblk, unsigned grid) {
+    return R4D_EMIT(s, gg_iq2_i8_quant_kernel, dim3(grid), dim3(256), 0, x, x_ld, q, q_ld, sc, sc_ld,
+                    nsub, nblk);
 }
 #elif R4D_GG_PART == 6
 extern "C" int r4d_gg_launch_wm_q(RadStream s, int ty, int mt, int moe, int f32out,
@@ -4049,6 +4510,9 @@ int r4d_gg_launch_wm_q(RadStream s, int ty, int mt, int moe, int f32out, const G
                        unsigned gx, unsigned gy);
 int r4d_gg_launch_wm_q2(RadStream s, int ty, int mt, int moe, int f32out, const GgTiledArgs* A,
                         unsigned gx, unsigned gy);
+int r4d_gg_launch_wm_i8(RadStream s, const GgTiledArgs* A, unsigned gx, unsigned gy);
+int r4d_gg_iq2_i8_quant(RadStream s, const uint16_t* x, long long x_ld, int8_t* q, long long q_ld,
+                        float* sc, long long sc_ld, long long nsub, int nblk, unsigned grid);
 }
 
 namespace {
@@ -4171,6 +4635,39 @@ int gg_launch_wm(RadStream s, int ty, int mt, bool moe, bool f32out, const GgTil
     return r4d_gg_launch_wm_q(s, ty, mt, moe ? 1 : 0, f32out ? 1 : 0, &A, grid.x, grid.y);
 }
 
+/* RADIANCE_MOE_IQ2_I8=1 opts into the int8 WMMA MoE IQ2_XXS kernel; unset keeps the stock path.
+ * Read per call so a test can toggle it inside one process. */
+bool gg_moe_i8_on() {
+    const char* e = std::getenv("RADIANCE_MOE_IQ2_I8");
+    return e && !std::strcmp(e, "1");
+}
+/* Device scratch per rank for the quantised activations. A larger call allocates another
+ * buffer and keeps the old one (a freed one could still be read by a kernel queued on the
+ * stream, and a device synchronise here would stall the rank threads against each other);
+ * the GEMM's two shapes leave at most two generations, tens of MiB each. It lives for the
+ * process (the engine allocates its own pools at init, so this isn't counted in its
+ * free-VRAM measurement). */
+struct GgI8Scratch {
+    void* p[8] = {};
+    size_t cap[8] = {};
+    int n = 0;
+};
+GgI8Scratch g_gg_i8_scratch[16];
+std::mutex g_gg_i8_mu;
+void* gg_i8_scratch(int dev, size_t bytes) {
+    std::lock_guard<std::mutex> lk(g_gg_i8_mu);
+    GgI8Scratch& b = g_gg_i8_scratch[dev & 15];
+    for (int i = 0; i < b.n; ++i)
+        if (b.cap[i] >= bytes) return b.p[i];
+    if (b.n >= 8) return nullptr;
+    void* p = nullptr;
+    if (hipMalloc(&p, bytes) != hipSuccess) return nullptr;
+    b.p[b.n] = p;
+    b.cap[b.n] = bytes;
+    ++b.n;
+    return p;
+}
+
 int gg_launch_embed(RadStream s, int ty, const int32_t* tok, const uint8_t* w, long long w_ld,
                     uint16_t* x, long long x_ld, int M, int E, int V, long long voff, float mult, bool chain) {
     const unsigned grid = (unsigned)(M < 4096 ? M : 4096);
@@ -4217,14 +4714,19 @@ int gg_weight2(const RadTensor* w, const GgType* gt, long long N, long long K, i
     return R4D_NO(RAD_E_DTYPE);
 }
 
-/* r4d_ggml_wmma.hip: the decode band over IQ2_XXS and Q8_0 with the bf16 WMMA; 1 = not served. */
-extern "C" int r4d_ggml_wmma_gemm(int iq2, const void* w, long long w_ld, const void* x, long long x_ld,
+/* r4d_ggml_wmma.hip: the decode band over IQ2_XXS, IQ3_XXS and Q8_0 with the bf16 WMMA; 1 = not
+ * served. ty: 1 = IQ2_XXS, 2 = IQ3_XXS, 0 = Q8_0. */
+extern "C" int r4d_ggml_wmma_gemm(int ty, const void* w, long long w_ld, const void* x, long long x_ld,
                                   void* y, long long y_ld, int f32out, int M, int N, int K, RadStream s,
                                   int chain);
 extern "C" int r4d_ggml_wmma_moe(const void* W, const void* const* Wtab, long long w_ld, long long w_es,
                                  const void* x, long long x_ld, const int32_t* sorted, const int32_t* off,
                                  int T, int ne, int top_k, int a_sorted, int AR, void* y, long long y_ld,
                                  int N, int K, RadStream s, int chain);
+extern "C" int r4d_ggml_wmma_moe_iq3(const void* W, const void* const* Wtab, long long w_ld, long long w_es,
+                                     const void* x, long long x_ld, const int32_t* sorted, const int32_t* off,
+                                     int T, int ne, int top_k, int a_sorted, int AR, void* y, long long y_ld,
+                                     int N, int K, RadStream s, int chain);
 
 /* gemm_nt_ggml and logits_gemm_ggml: y[M, N] = x[M, K] . w[N, K]^T. */
 int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool logits, bool gemv) {
@@ -4257,8 +4759,9 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
     (void)gemv;
     /* IQ2_XXS and Q8_0 over the whole decode band: the bf16 WMMA of r4d_ggml_wmma.hip (exact
      * products, a sum order that depends on K alone, so a row keeps its bits at every M here). */
-    if (M <= kGgDecodeRows && x_al && (ty == GG_IQ2_XXS || ty == GG_Q8_0)) {
-        const int wr = r4d_ggml_wmma_gemm(ty == GG_IQ2_XXS, w->data, w_ld, x->data, x_ld, y->data, y_ld,
+    if (M <= kGgDecodeRows && x_al && (ty == GG_IQ2_XXS || ty == GG_Q8_0 || ty == GG_IQ3_XXS)) {
+        const int wr = r4d_ggml_wmma_gemm(ty == GG_IQ2_XXS ? 1 : ty == GG_IQ3_XXS ? 2 : 0,
+                                          w->data, w_ld, x->data, x_ld, y->data, y_ld,
                                           logits ? 1 : 0, (int)M, (int)N, (int)K, s, chain ? 1 : 0);
         if (wr != 1) return wr;
     }
@@ -4373,6 +4876,16 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
                                          (const int32_t*)of->data, (int)T, (int)ne, (int)top_k,
                                          a_sorted ? 1 : 0, (int)AR, Y->data, y_ld, (int)N, (int)K, s,
                                          chain ? 1 : 0);
+        if (wr != 1) return wr;
+    }
+    /* IQ3_XXS one-token rows over the decode band: the IQ3 tile of r4d_ggml_wmma.hip (the same
+     * tile code as gemm_nt_ggml's IQ3 band, so a row's bits match it). */
+    if (T <= kMdMaxT && ty == GG_IQ3_XXS && gg_al16(A_->data, x_ld)) {
+        const int wr = r4d_ggml_wmma_moe_iq3(table ? nullptr : W->data, table ? (const void* const*)W->data : nullptr,
+                                             w_ld, w_es, A_->data, x_ld, (const int32_t*)so->data,
+                                             (const int32_t*)of->data, (int)T, (int)ne, (int)top_k,
+                                             a_sorted ? 1 : 0, (int)AR, Y->data, y_ld, (int)N, (int)K, s,
+                                             chain ? 1 : 0);
         if (wr != 1) return wr;
     }
     if (T <= kMdMaxT && (ty == GG_IQ1_S || ty == GG_IQ2_XXS)) {
@@ -4523,6 +5036,36 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
         const int mt = gg_wm_mt(ty, true, T, L, N, K), bmw = 16 * mt;
         const long long gx = (T + bmw - 1) / bmw + L, gy = (N + kWmBN - 1) / kWmBN;
         if (gy > 65535 || gx > 0x7fffffffLL) return R4D_NO(RAD_E_SHAPE);
+        /* RADIANCE_MOE_IQ2_I8=1: pre-quantise the call's activation rows once (symmetric int8, one
+         * scale per 32 values) and run the int8 WMMA kernel; the stock kernel stays for every other
+         * type and for the flag unset. All MoE outputs are bf16 here. */
+        if (ty == GG_IQ2_XXS && gg_moe_i8_on()) {
+            const long long nblk = K / 32, rows = AR;
+            const long long nsub = rows * nblk;
+            const size_t qb = (size_t)rows * (size_t)K;
+            const size_t qp = (qb + 255) & ~(size_t)255;
+            const size_t sbytes = (size_t)rows * (size_t)nblk * sizeof(float);
+            const size_t total = qp + ((sbytes + 255) & ~(size_t)255);
+            int dev = 0;
+            if (nsub > 0 && nsub <= 0x7fffffffLL && total > 0 && hipGetDevice(&dev) == hipSuccess) {
+                void* sp = gg_i8_scratch(dev, total);
+                if (sp) {
+                    int8_t* xq = (int8_t*)sp;
+                    float* xsc = (float*)(void*)((uint8_t*)sp + qp);
+                    const long long grid = (nsub + 255) / 256;
+                    const int qrc = r4d_gg_iq2_i8_quant(s, (const uint16_t*)A.x, (long long)A.x_ld, xq,
+                                                        (long long)K, xsc, nblk, nsub, (int)nblk,
+                                                        (unsigned)grid);
+                    if (qrc != RAD_OK) return qrc;
+                    A.xq = xq; A.xs = xsc; A.xq_ld = K; A.xs_ld = nblk;
+                    /* gg_wm_i8_kernel is the 3-row-tile form (MT = 3): its grid is sized by
+                     * that tile height, not the stock path's mt. */
+                    const long long gxi = (T + 16 * 3 - 1) / (16 * 3) + L;
+                    if (gxi > 0x7fffffffLL) return R4D_NO(RAD_E_SHAPE);
+                    return r4d_gg_launch_wm_i8(s, &A, (unsigned)gxi, (unsigned)gy);
+                }
+            }
+        }
         return gg_launch_wm(s, ty, mt, true, false, A, dim3((unsigned)gx, (unsigned)gy));
     }
     /* 32-row tiles while the experts' runs average under 64 rows (prefill over many experts). */

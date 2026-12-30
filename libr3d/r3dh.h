@@ -284,7 +284,7 @@ void r3dh_ar_twoshot_4rank_ti8(long peer_scratch0, long peer_scratch1, long peer
                               long slot_stride_bytes, long inp, long out, long n_elem,
                               long dtype, long rank, long stream, long nblocks,
                               long nthreads, long drain, long acq, long pub, long gate,
-                              long gate_ctr);
+                              long gate_ctr, const int* weights = nullptr);
 void r3dh_ar_ti8_dims(int* group, int* group_bytes);  // tiered-int8 wire only
 
 // The same norm with the preceding tensor-parallel all-reduce folded in. Every row-parallel

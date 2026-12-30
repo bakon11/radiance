@@ -86,8 +86,13 @@ void r4d_gemm_mxfp4a8_gemv_kernel(
 #pragma unroll
       for (int c = 0; c < 4; ++c) acc[m][t][c] = 0.f;
 
+  // Each wave owns a contiguous, evenly balanced span of k-groups (ceil/floor split of
+  // groups over KW) so its weight loads stream a contiguous span of the tile.
+  const int gq = groups / KW, gr = groups % KW;
+  const int gstart = wave * gq + (wave < gr ? wave : gr);
+  const int gend = gstart + gq + (wave < gr ? 1 : 0);
 #pragma unroll 4
-  for (int gi = wave; gi < groups; gi += KW) {
+  for (int gi = gstart; gi < gend; ++gi) {
     const int kstep = gi * 4 + j;
     const int k0 = kstep * 16 + khalf * 8;
     const int kb = gi >> 1;                      // the wave's 128 block (a group is 64 of K)
@@ -216,17 +221,15 @@ void r4d_gemm_mxfp4a8_gemvw_kernel(
     for (int r = 0; r < RT; ++r) {
       const int row = r * 16 + col;               // A fragment: this lane's row in tile r
       const bool live = row < M;
+      const int rr = live ? row : M - 1;
+      const unsigned* pa = (const unsigned*)(A + (size_t)rr * lda + ch * 128 + khalf * 8);
       mxg_v2i af[8];
 #pragma unroll
       for (int s = 0; s < 8; ++s) {
-        if (live) {
-          const unsigned* pa = (const unsigned*)(A + (size_t)row * lda + (ch * 8 + s) * 16 + khalf * 8);
-          af[s][0] = (int)pa[0]; af[s][1] = (int)pa[1];
-        } else {
-          af[s][0] = 0; af[s][1] = 0;
-        }
+        af[s][0] = (int)pa[4 * s]; af[s][1] = (int)pa[4 * s + 1];
       }
-      const float sc = ABLK ? (live ? As[(size_t)row * as_rs + ch] : 0.f) : 1.f;
+      asm volatile("" ::: "memory");
+      const float sc = ABLK ? (live ? As[(size_t)rr * as_rs + ch] : 0.f) : (live ? 1.f : 0.f);
 #pragma unroll
       for (int t = 0; t < TN; ++t) {
         mxg_v8f acc = (mxg_v8f)(0.f);

@@ -352,6 +352,9 @@ int64_t keep_words(int64_t width, int64_t block);   /* below, by index_candidate
  * scores -inf, as in libref. So does a position outside `keep`, a row of bits a score row. */
 AVX_KERNEL(index_score) {
     if (!rad_args_have(a, 7)) return RAD_E_INVAL;
+    /* The optional 8th operand (index_candidates' keep bits with `block`) is ignored here on
+     * purpose: the skip is a GPU-path saving, and this row accepts the 8-operand form while
+     * scoring the maskless full scan. */
     const RadTensor &q = a->t[0], &w = a->t[1], &kc = a->t[2], &bt = a->t[3];
     const RadTensor &pos = a->t[4], &cu = a->t[5], &sc = a->t[6];
     const int64_t H = p_int(a, "heads", 0), Dm = p_int(a, "dim", 0), ratio = p_int(a, "ratio", 0);

@@ -14,10 +14,9 @@
 // that work per head, and at decode (one token) would be partial waves either way. At prefill the
 // grid is thousands of tokens; at decode the kernel is negligible beside the gather that follows.
 //
-// `mixed % vocab_sizes[h]` is a 64-bit division by a runtime value (~70 cycles on this part),
-// sixteen per token. Magic-number division would need the architecture to compute a multiplier
-// and shift per head and pass them as a second weight; not worth it at this head count, but the
-// change to make if a model hashes at prefill width with many more heads.
+// `mixed % vocab_sizes[h]` is a runtime 64-bit division. The common 4-gram / 6-heads-per-block
+// shape stages an exact reciprocal per head in shared memory once per block and unrolls all heads
+// so the modulo chains overlap; every other shape and optional mode keeps the generic path.
 #include "gen_chain.h"
 
 #include <cstdint>
@@ -35,7 +34,29 @@ __device__ __forceinline__ long long ng_floor_mod(long long a, long long b) {
     return r < 0 ? r + b : r;
 }
 
-enum { kNgMaxShift = 8, kNgThreads = 256 };
+struct NgFastHead {
+    unsigned long long magic;  /* floor((2^64 - 1) / d) */
+    unsigned int d;            /* positive divisor <= UINT32_MAX */
+    unsigned int off;          /* low 32 bits of offset, all that the int32 result needs */
+};
+
+/* Exact floor_mod(a, d) for d in [1, 2^32 - 1] with precomputed magic.
+ * mulhi(x, magic) is floor(x/d) or floor(x/d) - 1, so one conditional subtraction restores
+ * the exact unsigned remainder. For a < 0, floor_mod(a, d) = d - 1 - ((~a) mod d). */
+__device__ __forceinline__ int ng_fast_head(long long a, const NgFastHead& t) {
+    const long long mask = a >> 63;
+    const unsigned long long x = (unsigned long long)a ^ (unsigned long long)mask;
+    const unsigned long long q =
+        (unsigned long long)(((__uint128_t)x * (__uint128_t)t.magic) >> 64);
+    const unsigned long long d = (unsigned long long)t.d;
+    unsigned long long r = x - q * d;
+    if (r >= d) r -= d;
+    const unsigned long long rn = d - 1ULL - r;
+    r = mask ? rn : r;
+    return (int32_t)((unsigned int)r + t.off);
+}
+
+enum { kNgMaxShift = 8, kNgThreads = 256, kNgFastHeads = 18 };
 
 /* One workgroup per (token tile, sequence), with the window write-back in the same launch.
  *
@@ -71,12 +92,90 @@ __device__ __forceinline__ void ngram_ids_body(NGRAM_IDS_PARAMS) {
     const long long o = nacc ? (long long)nacc[s] - 1 : 0;
     const uint32_t lt = blockIdx.x * kNgThreads + threadIdx.x;   /* this thread's row, in-sequence */
 
+    /* Block-uniform fast path for the common 4-gram / 6-head-block shape: stage exact
+     * reciprocals per head once per block and unroll all heads so the independent modulo
+     * chains overlap. Every other shape and mode keeps the generic body below. */
+    const bool fast = ngram == 4u && per == 6u && heads == (uint32_t)kNgFastHeads;
+    __shared__ __align__(16) NgFastHead s_tab[kNgFastHeads];
+    __shared__ int s_fast_ok;
+    if (fast) {
+        if (threadIdx.x < 32u) {
+            long long d = 1;
+            bool bad = false;
+            if (threadIdx.x < (uint32_t)kNgFastHeads) {
+                d = vsz[threadIdx.x];
+                bad = d <= 0 || (unsigned long long)d > 0xffffffffULL;
+                if (!bad) {
+                    s_tab[threadIdx.x].magic = ~0ULL / (unsigned long long)d;
+                    s_tab[threadIdx.x].d = (unsigned int)d;
+                    s_tab[threadIdx.x].off = (unsigned int)(unsigned long long)off[threadIdx.x];
+                }
+            }
+            const unsigned badmask = __ballot(bad);
+            if (threadIdx.x == 0u) s_fast_ok = badmask == 0u ? 1 : 0;
+        }
+        __syncthreads();
+    }
+
+    /* The window write-back by tile 0's thread 0 only needs the tokens of the sequence's tail.
+     * Prefetch them before the hashing work so their latency overlaps the tile's compute. */
+    int32_t pf0 = 0, pf1 = 0, pf2 = 0;
+    if (fast && s_fast_ok && !nacc && blockIdx.x == 0u && threadIdx.x == 0u && slen >= 3u) {
+        const uint32_t src = bos + slen - 3u;
+        pf0 = tok[src];
+        pf1 = tok[src + 1u];
+        pf2 = tok[src + 2u];
+        asm volatile("" : "+v"(pf0), "+v"(pf1), "+v"(pf2));
+    }
+
     /* The following prompt continues the last sequence: its tokens sit in `tok` after the step's,
      * so a row past the sequence's end hashes exactly as it will when the next step runs it, and
      * lands in `ahead` instead of `ids`. The window below is the step's own and never sees them. */
     const uint32_t reach = slen + ((ahead && s + 1u == gridDim.y) ? n_ahead : 0u);
     if (lt < reach) {
         const uint32_t t = bos + lt;
+        if (fast && s_fast_ok) {
+            /* Unrolled 4-gram, 6-heads-per-block path (ctx == 3). Only the first three rows
+             * read the state window. */
+            const long long sh0 = (long long)tok[t];
+            const long long prev2 = (warm && lt < 3u)
+                ? (long long)state[(long long)slot * W + o + 2] : eos;
+            const long long prev1 = (warm && lt < 2u)
+                ? (long long)state[(long long)slot * W + o + 1] : eos;
+            const long long prev0 = (warm && lt == 0u)
+                ? (long long)state[(long long)slot * W + o] : eos;
+            const long long sh1 = sh0 == eos ? eos
+                : (lt == 0u ? prev2 : (long long)tok[t - 1u]);
+            const long long sh2 = sh1 == eos ? eos
+                : (lt < 2u ? (lt == 0u ? prev1 : prev2) : (long long)tok[t - 2u]);
+            const long long sh3 = sh2 == eos ? eos
+                : (lt < 3u ? (lt == 0u ? prev0 : (lt == 1u ? prev1 : prev2))
+                           : (long long)tok[t - 3u]);
+            int32_t* const row = lt < slen ? ids + (long long)t * ids_ld
+                                           : ahead + (long long)(lt - slen) * ahead_ld;
+            long long mixed = ng_wrap_mul(sh0, mult[0]);
+            mixed ^= ng_wrap_mul(sh1, mult[1]);
+            row[0] = ng_fast_head(mixed, s_tab[0]);
+            row[1] = ng_fast_head(mixed, s_tab[1]);
+            row[2] = ng_fast_head(mixed, s_tab[2]);
+            row[3] = ng_fast_head(mixed, s_tab[3]);
+            row[4] = ng_fast_head(mixed, s_tab[4]);
+            row[5] = ng_fast_head(mixed, s_tab[5]);
+            mixed ^= ng_wrap_mul(sh2, mult[2]);
+            row[6] = ng_fast_head(mixed, s_tab[6]);
+            row[7] = ng_fast_head(mixed, s_tab[7]);
+            row[8] = ng_fast_head(mixed, s_tab[8]);
+            row[9] = ng_fast_head(mixed, s_tab[9]);
+            row[10] = ng_fast_head(mixed, s_tab[10]);
+            row[11] = ng_fast_head(mixed, s_tab[11]);
+            mixed ^= ng_wrap_mul(sh3, mult[3]);
+            row[12] = ng_fast_head(mixed, s_tab[12]);
+            row[13] = ng_fast_head(mixed, s_tab[13]);
+            row[14] = ng_fast_head(mixed, s_tab[14]);
+            row[15] = ng_fast_head(mixed, s_tab[15]);
+            row[16] = ng_fast_head(mixed, s_tab[16]);
+            row[17] = ng_fast_head(mixed, s_tab[17]);
+        } else {
         /* The `ctx` committed ids before this sequence's first row. A cold slot's window is EOS,
          * not its stale contents and not zero (a real token id). */
         long long prev[kNgMaxShift];
@@ -111,6 +210,7 @@ __device__ __forceinline__ void ngram_ids_body(NGRAM_IDS_PARAMS) {
                 row[h] = (int32_t)(ng_floor_mod(mixed, vsz[h]) + off[h]);
             }
         }
+        }
     }
 
     /* The window this step leaves, in libref/ref_ngram.cpp's two layouts.
@@ -127,9 +227,19 @@ __device__ __forceinline__ void ngram_ids_body(NGRAM_IDS_PARAMS) {
      * One thread, not one per slot: a thread per (sequence, k) races within the sequence (at
      * ctx = 2 and slen = 1, thread 0 reads slot o+1 while thread 1 writes slot 1), and at decode
      * the serial loop is only ctx - 1 + slen stores. */
-    __syncthreads();
+    if (fast && s_fast_ok) {
+        __syncwarp();
+    } else if (blockIdx.x == 0u) {
+        __syncthreads();
+    }
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
     int32_t* const win = state + (long long)slot * W;
+    if (fast && s_fast_ok && !nacc && slen >= 3u) {
+        win[0] = pf0;
+        win[1] = pf1;
+        win[2] = pf2;
+        return;
+    }
     if (nacc) {
         for (uint32_t k = 0; k + 1 < ctx; ++k)
             win[k] = warm ? win[o + k + 1] : (int32_t)eos;
