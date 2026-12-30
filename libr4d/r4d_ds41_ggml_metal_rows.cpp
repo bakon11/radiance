@@ -820,12 +820,8 @@ static const RadKernelInfo kKernels[] = {
         "bf16 streams, f32 or bf16 logit and gain, E4M3 out + f32 scale per (row, 128 columns)",
         R4D_PRIO_ONLY, cMetalWresQ, r4d_rad_wres_read_quant_fp8_metal, nullptr, nullptr, nullptr,
         r4d_shape_wres_read_rmsnorm_quant_fp8),
-    ROW_DEV_NOTUNE("embed_lookup_bf16_metal", "embed_lookup", "vocab",
-        "plain bf16 table gather with optional mult; one thread an element",
-        "M >= 1, n_embd <= 65536, n_vocab >= 1, contiguous i32/i64 token ids",
-        "bf16 wte and x, i32/i64 token ids, f32 mult; out-of-range ids zeroed",
-        R4D_PRIO_ONLY, cMetalEmbedBf16, r4d_rad_embed_lookup_bf16_metal, nullptr, nullptr, nullptr,
-        r4d_shape_embed_lookup),
+    /* slice 127: the embed_lookup row is disabled -- at M=2046 the pinned host-pool table read
+     * from the GPU costs ~260 ms more than the host kernel (p821 was flat), so M is back on host. */
     ROW_DEV_NOTUNE("hc_enter_bf16_metal", "hc_enter", "norm",
         "hc identical copies of x into the wide residual stream; one thread an element",
         "any M and n, hc 2..8; pitched rows honoured",
