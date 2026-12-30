@@ -3,7 +3,7 @@
 **Status:** complete — base `night/115-index-score-port` (`0752e2757c3e5db1f554205b76dfbf09f84c3678`,
 daily-line tip); port commit `be6f5b35be3fbf888860067554b905f8203a692c`. 129's engine changes
 re-ported verbatim in substance; clean-base gate `a3c6204fd8a342d0`, ported-tree gate
-**`62ed8f668d4ff175`** PASS; ctest 4/4 suites passed; full-slice review verdict `see follow-up review record commit`.
+**`62ed8f668d4ff175`** PASS; ctest 4/4 suites passed; full-slice review verdict `merge` (record `2026-12-30T14-50-25-056Z-night-130-amd-ar-fusion-dailybase-1798642214876.json`, 10.5 s, 30 567-byte diff, not truncated).
 Matched-base three-arm e2e in one `:8011` window (freeze `eebb369678e1eae9…`, base build,
 base+129): 130k spec-OFF cold medians F `26,597.5` ms / B `25,283.0` ms / C `25,273.6` ms
 (C vs F +4.98 %, C vs B +0.04 %). **Verdict: PARK** — acceptance ≥5 % at 130k over
@@ -57,7 +57,9 @@ Diffstat against `0752e275`: `arch/deepseek41/deepseek41.cpp` 8 +/− (4/4),
 - `ctest --test-dir build -R '^(ref_test|arch_test|deepseek41_test|config_test)$'`: **4/4 passed**
   (100 %, 3.16 s; `deepseek41_test` 0.11 s, `config_test` 0.12 s, `ref_test` 0.97 s,
   `arch_test` 3.05 s).
-- Full-slice review: `see follow-up review record commit`
+- Full-slice review (`review.ts --profile harbor-abl`, text-only `--agent review_direct.py` fallback because `hermes -z` looped): **verdict `merge`**, record
+  `/home/don/llms/research/harbor/.harbor/reviews/2026-12-30T14-50-25-056Z-night-130-amd-ar-fusion-dailybase-1798642214876.json`
+  (10.5 s, diff 30 567 bytes, not truncated; reasons: scope exact, test count 2→5, M<=65535 consistent across entry/shape/launch/descriptor, `weights` ignored/defaulted, gate+ctest+3-arm e2e backed by artifacts; B-quality gap disclosed).
 
 ## e2e window (`:8011`, daily config chunk 12288 + pool 80000 + CED)
 
@@ -138,7 +140,7 @@ C vs F **+4.98 %**, C vs B **+0.04 %** (cold medians; fixed C vs F
 +4.93 %, C vs B +0.01 %).
 Matched-base delta of the 129 fusion port itself: default C (fusion off) +0.01 %;
 fused tail T -3.23 %; fused wide W -10.37 %.
-Freeze is slower than the matched base by +4.94 % on cold median.
+Matched base is faster than freeze by +4.94 % on cold median.
 Daily untouched (freeze stays `ds41-1214-v2140-ced-chunk12k-pool-20261229`).
 
 ## Daily state after window
