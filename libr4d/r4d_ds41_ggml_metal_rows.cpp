@@ -19,6 +19,10 @@ extern "C" int r4d_rad_mqa_attn_sparse_h256_metal(const RadArgs*, RadStream);
 extern "C" int r4d_rad_ple_conv_bf16_metal(const RadArgs*, RadStream);
 extern "C" int r4d_rad_gdp_chunk_bf16_metal(const RadArgs*, RadStream);
 extern "C" int r4d_rad_relu2_clamped_bf16_metal(const RadArgs*, RadStream);
+extern "C" int r4d_rad_wres_read_bf16_metal(const RadArgs*, RadStream);
+extern "C" int r4d_rad_wres_write_bf16_metal(const RadArgs*, RadStream);
+extern "C" int r4d_rad_rmsnorm_quant_fp8_metal(const RadArgs*, RadStream);
+extern "C" int r4d_rad_gdp_update_bf16_metal(const RadArgs*, RadStream);
 extern "C" int r4d_shape_mqa_attn_sparse(const RadParam*, int, int, RadOpdDesc*);
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -250,6 +254,15 @@ static const RadConstraint cMetalGdpChunk[] = {
 };
 static const RadConstraint cMetalRelu2Clamped[] = {
     C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
+};
+/* Slice 124: NemoChonk wide-residual read/write and the fused norm+fp8 quantiser. */
+static const RadConstraint cMetalWres[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("streams", 1), C_LE("streams", 8), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalGdpUpdate[] = {
+    C_EQ("head_k", 128), C_GE("head_v", 32), C_LE("head_v", 128), C_DIV("head_v", 32),
+    C_GE("householder", 1), C_LE("householder", 4), C_GE("heads", 1), C_LE("heads", 65535),
+    C_IN("mode", "prefill verify"), C_IN("dtype", "bf16"),
 };
 /* Slice 91: the DS41 window cache store and the constant fill rows. */
 static const RadConstraint cMetalKvStoreBf16[] = {
@@ -797,6 +810,28 @@ static const RadKernelInfo kKernels[] = {
         "bf16 in and out, f32 arithmetic",
         R4D_PRIO_ONLY, cMetalRelu2Clamped, r4d_rad_relu2_clamped_bf16_metal, nullptr, nullptr, nullptr,
         r4d_shape_unary),
+    /* Slice 124: the NemoChonk host rows on Metal (wres_read, wres_write, rmsnorm_quant_fp8). */
+    ROW_DEV_NOTUNE("wres_read_bf16_metal", "wres_read", "norm",
+        "NemoChonk's wide-residual read port: y = sum_k round(sigmoid(r_k)) s_k over the packed streams",
+        "any M and n, streams 1..8; f32 or bf16 logits",
+        "bf16 streams and output, f32 arithmetic, one bf16 rounding at the store",
+        R4D_PRIO_ONLY, cMetalWres, r4d_rad_wres_read_bf16_metal, nullptr, nullptr, nullptr, nullptr),
+    ROW_DEV_NOTUNE("wres_write_bf16_metal", "wres_write", "norm",
+        "NemoChonk's wide-residual write port, in place: s_k = round(round(s_k gamma_k) + U beta_k), U = u or round(u + u2)",
+        "any M and n, streams 1..8, optional u2; f32 or bf16 logits",
+        "bf16 operands and streams, f32 arithmetic, bf16 roundings as the host row",
+        R4D_PRIO_ONLY, cMetalWres, r4d_rad_wres_write_bf16_metal, nullptr, nullptr, nullptr, nullptr),
+    ROW_DEV_NOTUNE("rmsnorm_quant_fp8_bf16_metal", "rmsnorm_quant_fp8", "quant",
+        "RMS norm and the fp8 activation quantiser in one pass over the row, plus the bf16 norm output the unfused pair wrote",
+        "n a multiple of 4, group 128; gain f32 or bf16; optional residual and optional bf16 out",
+        "bf16 in, E4M3 out with an f32 scale per (row, 128 columns); codes over the bf16-rounded norm output",
+        R4D_PRIO_ONLY, cMetalQuantFp8, r4d_rad_rmsnorm_quant_fp8_metal, nullptr, nullptr, nullptr, nullptr),
+    /* Slice 124: gdp_update on Metal (fused conv + [a|b] anchor verify path, V=64). */
+    ROW_DEV_NOTUNE("gdp_update_k128_bf16_metal", "gdp_update", "gdn",
+        "gated DeltaProduct verify: fused causal conv+SiLU and [a|b] projection, anchor replay from factor records, Householder update and factor writes; one threadgroup a (seq, head)",
+        "head_k 128, head_v 64, householder 1..4, heads>=1, bf16, varlen verify rows; state_form anchor",
+        "bf16 q/k/v/out and conv/ab weights, f32 A_log/dt_bias/state, f32 math",
+        R4D_PRIO_ONLY, cMetalGdpUpdate, r4d_rad_gdp_update_bf16_metal, nullptr, nullptr, nullptr, nullptr),
 };
 
 static const RadPluginInfo kInfo = {
