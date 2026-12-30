@@ -6338,7 +6338,7 @@ struct DsConvA {
  * 8 lanes a head_v row with 16 state columns in registers. */
 struct DsGdpA {
     long qp, kp, vp, ap, bp, op, ss0, ss1, is0, is1;
-    int H, K, V, N, slots, hh, hi, pad;
+    int H, K, V, N, slots, hh, hi, pad, rpg;
     float scale, eps, lower;
 };
 
@@ -6351,10 +6351,10 @@ struct DsGdpA {
                                   constant DsGdpA* a [[buffer(12)]],
                                   uint2 wg [[threadgroup_position_in_grid]],
                                   uint tid [[thread_index_in_threadgroup]]) {
-    const int h = (int)wg.x, s = (int)wg.y;
+    const int h = (int)wg.x % a->H, s = (int)wg.y, rb = (int)wg.x / a->H;
     if (h >= a->H || s >= a->N) return;
     const int V = a->V, K = a->K, hh = a->hh;
-    const int row = (int)tid >> 3, sub = (int)tid & 7, d0 = sub * 16;
+    const int row = rb * a->rpg + ((int)tid >> 3), sub = (int)tid & 7, d0 = sub * 16;
     const int bos = cu[s], eot = cu[s + 1];
     threadgroup float sh[128];
     float S[16];
@@ -6382,8 +6382,8 @@ struct DsGdpA {
 #pragma unroll
             for (int i = 0; i < 16; ++i) S[i] *= alpha;
             for (int j = 0; j < hh; ++j) {
-                if (tid < 128u)
-                    sh[tid] = ds_bf(k[(long)t * a->kp + (long)(h * hh + j) * K + (long)tid]);
+                for (uint i = tid; i < 128u; i += (uint)(a->rpg * 8))
+                    sh[i] = ds_bf(k[(long)t * a->kp + (long)(h * hh + j) * K + (long)i]);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 float kv[16];
                 float ss = 0.0f;
@@ -6409,7 +6409,8 @@ struct DsGdpA {
                 for (int i = 0; i < 16; ++i) S[i] = S[i] + u * kv[i];
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            if (tid < 128u) sh[tid] = ds_bf(q[(long)t * a->qp + (long)h * K + (long)tid]);
+            for (uint i = tid; i < 128u; i += (uint)(a->rpg * 8))
+                sh[i] = ds_bf(q[(long)t * a->qp + (long)h * K + (long)i]);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float qn[16];
             float ss = 0.0f;

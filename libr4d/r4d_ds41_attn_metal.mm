@@ -138,7 +138,7 @@ struct DsConvA {
 };
 struct DsGdpA {
     int64_t qp, kp, vp, ap, bp, op, ss0, ss1, is0, is1;
-    int32_t H, K, V, N, slots, hh, hi, pad;
+    int32_t H, K, V, N, slots, hh, hi, pad, rpg;
     float scale, eps, lower;
 };
 struct DsReluA { int64_t xp, yp, total; int32_t n, round, pad; float limit; };
@@ -2791,9 +2791,11 @@ static int gdp_m75(const RadArgs* a, RadStream s) {
     aa.ss0 = st->stride[0]; aa.ss1 = st->stride[1]; aa.is0 = idx->stride[0]; aa.is1 = idx->stride[1];
     aa.H = (int32_t)H; aa.K = (int32_t)K; aa.V = (int32_t)V; aa.N = (int32_t)N;
     aa.slots = (int32_t)st->shape[0]; aa.hh = (int32_t)hh; aa.hi = init ? 1 : 0;
+    const int64_t splits = (V % 16) == 0 ? V / 16 : 1, rpg = V / splits;
+    aa.rpg = (int32_t)rpg;
     aa.scale = (float)scale_d; aa.eps = (float)eps_d; aa.lower = (float)lower_d;
     return mrun(P_GDP, "gdp_chunk", s, bufs, offs, 12, &aa, sizeof aa, true,
-                (uint32_t)H, (uint32_t)N, (uint32_t)(V * 8));
+                (uint32_t)(H * splits), (uint32_t)N, (uint32_t)(rpg * 8));
 }
 
 static int relu2_m75(const RadArgs* a, RadStream s) {

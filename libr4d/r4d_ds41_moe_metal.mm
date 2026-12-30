@@ -449,7 +449,7 @@ extern "C" int r4d_rad_moe_mxfp4(const RadArgs* a, RadStream s) {
     }();
     const bool v_form = !moeq_off && (N & 127) == 0;
     return mrun(v_form ? P_MX_TG : P_MX, "moe_gemm_mxfp4a8", s, bufs, offs, 9, &args, sizeof args,
-                (uint32_t)(v_form ? total / 2 : total), 1, 64);
+                (uint32_t)(v_form ? total / 2 : total), 1, 32);
 }
 
 /* The layout hook: canonical mxfp4 planes stay readable in place, exactly as r4d_layout.cpp's
