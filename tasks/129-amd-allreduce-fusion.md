@@ -38,3 +38,17 @@ fallback is `all_reduce` then `rmsnorm_had_quant_i8`."
   daily `:8010` back 200 + watchdog active before ending. **Never touch Mac `:8000` (stays 200).**
 - Harbor gate before edits, armed tree; no literal `git push ... main` / `-f`; fork=GitHub; push
   branch; ls-remote == HEAD. Hard stop 110 min.
+
+## Result
+
+**PARK.** Profile confirmed 6,380 all_reduce calls (81 geometry instances, 4-rank 13.74 s) with TP4
+exact graph fusing only `ar_pcn_a` for T<=32 and omitting `ar_pcn_f` at 4 ranks. Wired TP4 exact
+`ar_pcn_f`; extended `ar_mhc_post_collapse_rmsnorm` 3/4/6-rank rows to M<=65535 (two-shot tail
+epilogue for rows>32, one-shot wide behind `RADIANCE_AR_PCN_WIDE=1`) and fixed the 4-rank ti8
+`weights` ABI symbol plus the HIP `gemm_nt_ggml_gated` declare guard. Gate PASS `925e690a7b03a9cb`;
+ctest 19/19. 130k prefill fusion is slower with the existing exact junction (tail 32.07 s / wide
+33.70 s vs freeze 26.55 s) and the branch base itself is ~5 s behind the daily freeze because it
+lacks the daily-line slice-87 gemm_nt_ggml form table (`gemm_nt_ggml` 41.4 s vs 23.1 s; engram row
+2.85 vs 0.58 s). Quality held (HE 158/164 vs 159/164; GSM 198/200 vs 195/200); decode median 59.64
+vs 59.94 tok/s; candidate 130k 31.62 s (same exact hashes) vs freeze 26.55 s. Acceptance >=5% not
+met => PARK, daily untouched; :8010 restored READY + watchdog active.

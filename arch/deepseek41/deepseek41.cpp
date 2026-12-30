@@ -2363,10 +2363,10 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     L.pcn_f = post_collapse_norm(b, m, T, L.ffn_norm, m.attn_out, m.h0, m.h1, m.pre_a, m.xcol,
                                   m.act.x, L.hc_f_fn, L.hc_f_scale, L.hc_f_base, m.pre_f,
                                   &L.pcn_f_mix);
-    /* Three ranks, opted in (ar_pcn_world), the attention's all-reduce goes into it as the MoE's
-     * goes into ar_pcn_a. Every rank declares pcn_f, so every rank declares this collective.
-     * Not at four ranks, whose program stays the stock one. */
-    if (L.pcn_f && L.ar_attn && (g.world == 3 || m.ar_pcn6))
+    /* Four ranks on the exact wire (lossy keeps the pair), three ranks, or six opted in
+     * (ar_pcn_world): the attention's all-reduce goes into it as the MoE's goes into ar_pcn_a.
+     * Every rank declares pcn_f, so every rank declares this collective. */
+    if (L.pcn_f && L.ar_attn && (g.world == 3 || m.ar_pcn6 || (g.world == 4 && g.wire_exact)))
         L.ar_pcn_f = ar_post_collapse_norm(b, m, T, 0, L.ffn_norm, m.attn_out, m.h0, m.post,
                                            m.comb, m.h1, m.pre_a, m.xcol, m.act.x);
     if (!L.pcn_f) L.cn_f = collapse_norm(b, m, T, L.ffn_norm, m.h1, m.pre_a, m.xcol, m.act.x);

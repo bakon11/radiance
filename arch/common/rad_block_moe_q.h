@@ -2666,7 +2666,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 &sh_gated_rows);
         /* Slice 141: a GGUF gate_up with the clamped SwiGLU folded into its epilogue (M 2..6),
          * one launch a layer less than gemm_nt_ggml + swiglu_clamped for the same bytes. */
-        if (!op_sh_gated && moeq_dec_fuse_env() && c.rows >= 2 && sh_gate_up.ggml &&
+        if (!op_sh_gated && moeq_dec_fuse_env() && rad_op_declared(b, "gemm_nt_ggml_gated") &&
+            c.rows >= 2 && sh_gate_up.ggml &&
             sh_limit > 0 && !c.situ && !c.shared_situ && c.swiglu_alpha == 0.0f &&
             !c.swiglu_step && gq_sh.clipped && gq_sh.bf16 && gq_sh.want_x && !gq_sh.op_quant &&
             gq_sh.op && sh_gate_up.N == 2 * c.n_ff_shared &&

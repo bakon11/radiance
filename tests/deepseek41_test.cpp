@@ -1910,10 +1910,10 @@ TEST(ds41_tp4_attention_zero_ranks_declare_fused_ar_pcn_a) {
         for (const auto& o : b.ops)
             if (o.op == "ar_mhc_post_collapse_rmsnorm") ++ar_pcn_count[rank];
     }
-    CHECK_EQ(ar_pcn_count[0], 2);
-    CHECK_EQ(ar_pcn_count[1], 2);
-    CHECK_EQ(ar_pcn_count[2], 2);
-    CHECK_EQ(ar_pcn_count[3], 2);
+    CHECK_EQ(ar_pcn_count[0], 5);
+    CHECK_EQ(ar_pcn_count[1], 5);
+    CHECK_EQ(ar_pcn_count[2], 5);
+    CHECK_EQ(ar_pcn_count[3], 5);
 }
 
 /* When DSpark and the vision tower are both present, the vision tower's layer movement groups
