@@ -25,6 +25,7 @@ extern "C" int r4d_rad_rmsnorm_quant_fp8_metal(const RadArgs*, RadStream);
 extern "C" int r4d_rad_gdp_update_bf16_metal(const RadArgs*, RadStream);
 extern "C" int r4d_rad_had_quant_act_i8g_metal(const RadArgs*, RadStream);
 extern "C" int r4d_rad_router_sigmoid_topk(const RadArgs*, RadStream);
+extern "C" int r4d_rad_mul_weight_bf16(const RadArgs*, RadStream);
 extern "C" int r4d_shape_mqa_attn_sparse(const RadParam*, int, int, RadOpdDesc*);
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -256,6 +257,10 @@ static const RadConstraint cMetalGdpChunk[] = {
 };
 static const RadConstraint cMetalRelu2Clamped[] = {
     C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
+};
+/* Slice 125: learned scalar / one-row gain multiply, bf16 in and out. */
+static const RadConstraint cMetalMulWeight[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("n", 1), C_LE("n", 16777216), C_IN("dtype", "bf16"),
 };
 /* Slice 125: sigmoid correction-bias routing on Metal (the scored router's sigmoid arm). */
 static const RadConstraint cRouterSigmoidMetal[] = {
@@ -753,6 +758,12 @@ static const RadKernelInfo kKernels[] = {
         "bf16 in and out, f32 arithmetic",
         R4D_PRIO_ONLY, cMetalRelu2Clamped, r4d_rad_relu2_clamped_bf16_metal, nullptr, nullptr, nullptr,
         r4d_shape_unary),
+    ROW_DEV_NOTUNE("mul_weight_bf16_metal", "mul_weight", "elem",
+        "activation times a learned scalar or one-row gain; one thread an element, fp32 multiply and one bf16 round",
+        "M <= 65535, n <= 2^24; weight one element or n elements (bf16 or f32, contiguous)",
+        "bf16 x and y, bf16 or f32 weight; offsets carried in the args",
+        R4D_PRIO_ONLY, cMetalMulWeight, r4d_rad_mul_weight_bf16, nullptr, nullptr, nullptr,
+        r4d_shape_mul_weight),
     ROW_DEV_NOTUNE("router_sigmoid_topk_f32", "router_sigmoid_topk", "moe",
         "sigmoid correction-bias routing: scores from the logits, bias selects, raw sigmoid scores weight; logit_bias 1 selects on the raw logit; one threadgroup a row",
         "M <= 65535, n_expert <= 512, top_k <= 32; f32 logits, bias and weights; i32 ids",

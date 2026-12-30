@@ -392,6 +392,23 @@ kernel void ds_cast_f32_bf16(device const float* x [[buffer(0)]],
     y[m * a->yp + i] = ds77_bf16(x[m * a->xp + i]);
 }
 
+/* mul_weight: y = x * w, w a scalar or one row (bf16), fp32 multiply, one bf16 round. */
+struct DsMulWA { long xp, yp, n, M, xoff, woff, yoff; int has_row; int wf32; };
+kernel void ds_mul_weight_bf16(device const ushort* x [[buffer(0)]],
+                               device const void* wb [[buffer(1)]],
+                               device ushort* y [[buffer(2)]],
+                               constant DsMulWA* a [[buffer(3)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+    x = (const device ushort*)((const device uchar*)x + a->xoff);
+    const device uchar* w = (const device uchar*)wb + a->woff;
+    y = (device ushort*)((device uchar*)y + a->yoff);
+    const long m = (long)gid.y, i = (long)gid.x;
+    if (m >= a->M || i >= a->n) return;
+    const long wi = a->has_row ? i : 0;
+    const float wv = a->wf32 ? ((const device float*)w)[wi] : ds77_bf(((const device ushort*)w)[wi]);
+    y[m * a->yp + i] = ds77_bf16(ds77_bf(x[m * a->xp + i]) * wv);
+}
+
 /* sample_argmax: greedy pick, ties to the lowest id, NaN skipped; one threadgroup per row. */
 kernel void ds_sample_argmax_f32(device const float* lg [[buffer(0)]],
                                  device int* tok [[buffer(1)]],
