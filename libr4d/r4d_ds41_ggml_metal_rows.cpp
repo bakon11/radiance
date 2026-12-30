@@ -3,6 +3,8 @@
  * declared against libr4d's row ABI.  Only the rows the Metal build serves are in kKernels; the
  * launchers live in r4d_ds41_ggml_metal.mm, r4d_ds41_attn_metal.mm and r4d_ds41_moe_metal.mm. */
 #include "r4d_plugin.h"
+#include "rad_planes.h"
+#include "rad_host_planes.h"
 #include "r4d_args.h"
 #include "rad_op_schemas.h"
 #include "rad_abi_layout.h"
@@ -129,6 +131,20 @@ static const RadConstraint cMetalAdd[] = {
 static const RadConstraint cMetalRmsnorm[] = {
     C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
 };
+/* Slice 120: Mistral 5 Nano's int8 trunk (gemm_nt_q i8a8h, group 128) and int8/bf16 logits head. */
+static const RadConstraint cMetalGemmI8A8H[] = {
+    C_GE("M", 1), C_GE("N", 16), C_GE("K", 128), C_DIV("K", 128),
+    C_EQ("group", 128), C_IN("dtype", "i8a8h"),
+};
+static const RadConstraint cMetalLogitsGemm[] = {
+    C_DIV("n_embd", 128), C_IN("dtype", "bf16"),
+};
+static int metal_layout_i8_logits(const RadParam*, int, int, const RadEncoding*, const int*,
+                                 const RadTensor*, int, RadLayout*);
+static int metal_relayout_i8_logits(const RadParam*, int, int, const RadEncoding*, const int*,
+                                    const RadTensor*, int, void*, int64_t);
+static int metal_unrelayout_i8_logits(const RadParam*, int, int, const RadEncoding*, const int*,
+                                      const void*, int64_t, const RadTensor*, int);
 static const RadConstraint cMetalSwiglu[] = { C_IN("dtype", "bf16") };
 /* Slice 122 decode glue: the two-linear projection wave and the window key's norm, rope, round
  * trip and cache scatter. The waves split by block size like gemm_nt_ggml's rows: the 256-value
@@ -520,6 +536,17 @@ static const RadKernelInfo kKernels[] = {
         "bf16 A / W / C, f32 accumulate",
         R4D_PRIO_ONLY, cMetalGemmNt, r4d_rad_gemm_nt_bf16, nullptr, nullptr, nullptr,
         r4d_shape_gemm_nt),
+    ROW_DEV_NOTUNE("gemm_i8a8h_metal", "gemm_nt_q", "gemm",
+        "int8 rotated-128 trunk GEMM: prefill M>=64 on 64x128x128 i8 tensor ops, small M one thread a column (8-row tiles), int32 sub per 128-group folded to f32",
+        "any M; K a multiple of 128; N a multiple of 16 (prefill path also wants N a multiple of 128); group 128; dtype i8a8h",
+        "i8 A with f32 scale per (row, 128 K), i8 W row-major with bf16 scale per (row, 128 K), bf16 C; fold ((sub * xs) * ws) in libref order (bit-exact)",
+        R4D_PRIO_ONLY, cMetalGemmI8A8H, r4d_rad_gemm_i8a8h_metal, nullptr, nullptr, nullptr, nullptr),
+    ROW_DEV_NOTUNE("logits_gemm_i8_metal", "logits_gemm", "vocab",
+        "one warp a vocabulary row (MT=1 prefill / MT=8 verify), int8 codes with a bf16/f16/f32 scale per (row, 128 K) or plain bf16 head",
+        "any M; n_embd a multiple of 128; int8 head unrotated joined codes+scale (group 128) or bf16 head",
+        "bf16 x, f32 logits; per-128 group dot folded with the weight scale, warp sum at the end",
+        R4D_PRIO_ONLY, cMetalLogitsGemm, r4d_rad_logits_i8_metal, nullptr,
+        metal_layout_i8_logits, metal_relayout_i8_logits, nullptr, metal_unrelayout_i8_logits),
     ROW_DEV_NOTUNE("gemm_bf16_nt_bias", "gemm_nt_bias", "gemm",
         "C = res + act(bf16(A @ W^T + bias)): four columns a warp over 8-row tiles",
         "any M, N, K; bf16 A / W / bias / C / res; res may be the output itself",
@@ -762,4 +789,34 @@ extern "C" int rad_kernel_concurrent(int i) {
     for (const char* p : kStateful)
         if (std::strncmp(k->name, p, std::strlen(p)) == 0) return 0;
     return 1;
+}
+
+/* Slice 120: the int8 lm_head layout the Metal logits row reads is the canonical joined-planes
+ * form ("rad.planes": header + codes i8 + scale bf16 planes): the same bytes ref_logit_rerank
+ * reads, so the weight is stored once for both. A plain bf16 head stays as it is (UNSUPPORTED). */
+static int metal_layout_i8_logits(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                                  const int* sel, const RadTensor* pl, int n, RadLayout* out) {
+    (void)p; (void)n_p;
+    if (!out || !pl) return RAD_E_INVAL;
+    if (operand != 1) return RAD_E_UNSUPPORTED;
+    if (!enc) return RAD_E_DTYPE;
+    if (rad_enc_is(enc, "plain")) {
+        const RadEncPlane* pc = rad_enc_plane(enc, "codes");
+        return (pc && pc->dtype == RAD_BF16 && n == 1) ? RAD_E_UNSUPPORTED : RAD_E_DTYPE;
+    }
+    if (!rad_host_planes::enc_scaled_rows(enc, sel, n)) return RAD_E_DTYPE;
+    if (enc->plane[sel[0]].dtype != RAD_I8 || enc->plane[sel[1]].dtype != RAD_BF16) return RAD_E_DTYPE;
+    return rad_planes_layout(enc, sel, pl, n, out);
+}
+static int metal_relayout_i8_logits(const RadParam*, int, int operand, const RadEncoding* enc,
+                                    const int* sel, const RadTensor* pl, int n, void* dst,
+                                    int64_t dst_bytes) {
+    if (operand != 1) return RAD_E_UNSUPPORTED;
+    return rad_planes_relayout(enc, sel, pl, n, dst, dst_bytes);
+}
+static int metal_unrelayout_i8_logits(const RadParam*, int, int operand, const RadEncoding* enc,
+                                      const int* sel, const void* src, int64_t src_bytes,
+                                      const RadTensor* pl, int n) {
+    if (operand != 1) return RAD_E_UNSUPPORTED;
+    return rad_planes_unrelayout(enc, sel, src, src_bytes, pl, n);
 }

@@ -24,9 +24,9 @@
 namespace {
 
 struct DsDenseGemmA { int64_t x_ld, w_ld, y_ld, M, N, K, ng; int64_t xoff, woff, yoff; int32_t yf32; int32_t wmode; };
-struct DsDenseNormA { int64_t x_ld, y_ld, n, M; int32_t wmode; float eps, wadd, mult; };
+struct DsDenseNormA { int64_t x_ld, y_ld, n, M; int32_t wmode; float eps, wadd, mult; int64_t xoff, woff, yoff; };
 struct DsMhcPostA { int64_t M, n, hc, xp, hp, pp, cp, op; };
-struct DsCastA { int64_t xp, yp, n, M; };
+struct DsCastA { int64_t xp, yp, n, M, yoff; };
 struct DsArgmaxA { int64_t ld, n, tp, M; };
 struct DsKvA { int64_t hd, kp, vp, sb, sh, so, sd, M; int32_t block; };
 struct DsFillA { int64_t yp, n, M; float val; };
@@ -261,10 +261,10 @@ int dense_gemm_m(const RadArgs* a, RadStream s, bool f32_op) {
                 int rc = mrun(P_NAX_F32, who, s, sbuf, soffs, 3, &ga, sizeof ga,
                               (uint32_t)nm, (uint32_t)nb, 128);
                 if (rc == RAD_OK) {
-                    DsCastA ca{N, y_ld, N, M};
-                    /* y's slice offset rode in args.yoff (the NAX scratch starts at 0) */
+                    DsCastA ca{N, y_ld, N, M, args.yoff};
+                    /* y's slice offset rides in args (cast binds at 0; a huge setBuffer offset cold-maps GBs) */
                     void* cbuf[3] = {sb, bufs[2], nullptr};
-                    int64_t coffs[3] = {0, args.yoff, 0};
+                    int64_t coffs[3] = {0, 0, 0};
                     rc = mrun(P_CAST_F32, who, s, cbuf, coffs, 2, &ca, sizeof ca,
                               (uint32_t)((N + 255) / 256), (uint32_t)M, 256);
                 }
@@ -351,6 +351,8 @@ int dense_rmsnorm_m(const RadArgs* a, RadStream s) {
     args.x_ld = x_ld; args.y_ld = y_ld; args.n = n; args.M = M;
     args.wmode = !w ? 2 : (w->dtype == RAD_F32 ? 1 : 0);
     args.eps = eps; args.wadd = wadd; args.mult = mult;
+    args.xoff = offs[0]; args.woff = offs[1]; args.yoff = offs[2];
+    offs[0] = offs[1] = offs[2] = 0;
     return mrun(P_NORM, "rmsnorm", s, bufs, offs, 3, &args, sizeof args,
                 (uint32_t)M, 1, 256);
 }
