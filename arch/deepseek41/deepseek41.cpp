@@ -1440,12 +1440,6 @@ static void rank_split(const Model& m, int64_t rows, int64_t live, int64_t* runs
 /* Whether the Engram projection is row-sharded over several ranks (Model::e_cols); a test clears it
  * for the replicated projection. */
 static bool engram_split = true;
-/* RADIANCE_INDEX_KEEP=0 restores the full-scan index_score form; gates declaration and issue. */
-static bool index_keep_on() {
-    const char* e = std::getenv("RADIANCE_INDEX_KEEP");
-    return !(e && e[0] == '0' && e[1] == 0);
-}
-
 /* RADIANCE_PLE_OVERLAP=0: issue each Engram layer's host gather at its own layer instead of all
  * at the first one, to A/B the hoist. */
 static bool ple_overlap_on() {
