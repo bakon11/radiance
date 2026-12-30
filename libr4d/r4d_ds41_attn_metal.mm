@@ -502,13 +502,6 @@ int index_score_m(const RadArgs* a, RadStream s) {
         kc->dtype != (kf8 ? RAD_F8E4M3 : RAD_BF16) || bt->dtype != RAD_I32 ||
         pos->dtype != RAD_I32 || cu->dtype != RAD_I32)
         return RAD_E_DTYPE;
-    if (block > 0) {
-        const long long words = ((sc->shape[1] + block - 1) / block + 31) / 32;
-        if (block != 8 || !keep || keep->dtype != RAD_I32 || keep->rank != 2 ||
-            keep->shape[0] != q->shape[0] || keep->shape[1] != words ||
-            keep->stride[1] != 1 || keep->stride[0] < words)
-            return RAD_E_SHAPE;
-    }
     if (Dm != 128 || ratio > 16 || (kf8 && !r4d_contig(kc))) return RAD_E_UNSUPPORTED;
     const long long ps = lin_stride_sparse(pos), cs = lin_stride_sparse(cu);
     if (ps < 0 || cs < 0 || q->stride[1] != 1 || (q->stride[0] & 1) ||
@@ -523,6 +516,17 @@ int index_score_m(const RadArgs* a, RadStream s) {
                ? (long long)q->shape[0] - row0 : (long long)sc->shape[0])
         : 0;
     const long long r0 = Mv > 0 ? row0 : 0;
+    /* A run's keep holds the run's own rows (the caller slices them), like HIP/ref: only
+     * the rows the step holds must be present; q/w/pos span the whole step. */
+    if (block > 0) {
+        const long long words = ((sc->shape[1] + block - 1) / block + 31) / 32;
+        if (block != 8 || !keep || keep->dtype != RAD_I32 || keep->rank != 2 ||
+            keep->shape[0] < Mv || keep->shape[1] != words ||
+            keep->stride[1] != 1 || keep->stride[0] < words)
+            return RAD_E_SHAPE;
+    } else if (keep) {
+        return RAD_E_SHAPE;
+    }
     void* bufs[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     int64_t offs[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     if (!mslice_adj(q, r0 * q->stride[0], &bufs[0], &offs[0], "index_score q") ||
@@ -534,7 +538,7 @@ int index_score_m(const RadArgs* a, RadStream s) {
         !mslice_t(sc, &bufs[6], &offs[6], "index_score sc"))
         return RAD_E_STRIDE;
     if (keep) {
-        if (!mslice_adj(keep, r0 * keep->stride[0], &bufs[7], &offs[7], "index_score keep"))
+        if (!mslice_t(keep, &bufs[7], &offs[7], "index_score keep"))
             return RAD_E_STRIDE;
     } else {
         bufs[7] = bufs[6];
