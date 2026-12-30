@@ -92,8 +92,7 @@ static id<MTLComputePipelineState> g_pipe_dense_i8_q128 = nil;
 /* slice 120: Mistral i8a8h GEMM + logits_gemm Metal rows. */
 static id<MTLComputePipelineState> g_pipe_i8a8h_nax = nil;
 static id<MTLComputePipelineState> g_pipe_i8a8h_row = nil;
-static id<MTLComputePipelineState> g_pipe_lg_i8[2] = {nil, nil};
-static id<MTLComputePipelineState> g_pipe_lg_bf16[2] = {nil, nil};
+static id<MTLComputePipelineState> g_pipe_lg_i8 = nil;
 static id<MTLComputePipelineState> g_pipe_dec[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_col[5] = {};  /* slice 112 dense column GEMV, M 2..6 */
 static id<MTLComputePipelineState> g_pipe_slot[2] = {nil, nil};
@@ -265,10 +264,7 @@ static void metal_init() {
             g_pipe_dense_i8_q128 = make_pipe_i8(dev, @"gg_nax_dense_i8_q128");
             g_pipe_i8a8h_nax = make_pipe_i8(dev, @"gg_nax_gemm_i8a8h");
             g_pipe_i8a8h_row = make_pipe_i8(dev, @"gg_i8a8h_row");
-            g_pipe_lg_i8[0] = make_pipe_i8(dev, @"gg_logits_i8_m1");
-            g_pipe_lg_i8[1] = make_pipe_i8(dev, @"gg_logits_i8_m8");
-            g_pipe_lg_bf16[0] = make_pipe_i8(dev, @"gg_logits_bf16_m1");
-            g_pipe_lg_bf16[1] = make_pipe_i8(dev, @"gg_logits_bf16_m8");
+            g_pipe_lg_i8 = make_pipe_i8(dev, @"gg_logits_i8");
             if (g_lib_dec) {
                 id<MTLFunction> fd0 = [g_lib_dec newFunctionWithName:@"gg_dec_moe_iq2_bf16"];
                 id<MTLFunction> fd1 = [g_lib_dec newFunctionWithName:@"gg_dec_moe_iq3_bf16"];
@@ -1623,23 +1619,14 @@ static int logits_i8_m(const RadArgs* a, RadStream s) {
         arg.smode = es->dtype == RAD_BF16 ? 0 : es->dtype == RAD_F16 ? 1 : es->dtype == RAD_F32 ? 2 : -1;
         if (arg.smode < 0) return RAD_E_DTYPE;
     } else {
-        if (w->dtype != RAD_BF16) return RAD_E_DTYPE;
-        long long Mw = 0;
-        const long long w_ld = r4d_rows_pitch(w, K, &Mw);
-        if (w_ld < 0 || Mw < N) return RAD_E_SHAPE;
-        if (metal_slice(w->data, (((N - 1) * w_ld + K) * 2), &bufs[1], &offs[1], "logits w") != RAD_OK)
-            return RAD_E_STRIDE;
-        bufs[2] = bufs[1]; offs[2] = offs[1];
-        arg.woff = offs[1]; arg.wsoff = offs[1];
-        arg.w_ld = w_ld * 2; arg.ws_ld = 0; arg.wmode = 0; arg.smode = 0;
+        return RAD_E_DTYPE;
     }
-    const int mt = (arg.wmode == 1 && M > 1) ? 8 : (M == 1 ? 1 : 8);
     if (!g_init_ok) metal_init();
-    const id<MTLComputePipelineState> p = arg.wmode == 1 ? g_pipe_lg_i8[mt == 8] : g_pipe_lg_bf16[mt == 8];
+    const id<MTLComputePipelineState> p = g_pipe_lg_i8;
     if (!g_init_ok || !p) return RAD_E_DEVICE;
     const int64_t z4[4] = {0, 0, 0, 0};
     return metal_launch("logits_gemm_i8", p, s, bufs, z4, 4, &arg, sizeof arg,
-                        (int)((N + 3) / 4), (int)((M + mt - 1) / mt), true, 128);
+                        (int)((N + 3) / 4), (int)((M + 31) / 32), true, 128);
 }
 
 }  // namespace
