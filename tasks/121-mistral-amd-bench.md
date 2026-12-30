@@ -51,3 +51,23 @@ Hard stop 120 min.
 - Models drive `/home/don/llms/models` 66 GiB free; put `.rad` in `~/llms/models/rad/mistral5/`.
 - Mac ssh key `~/.ssh/id_ed25519_mac` (hlabs1@192.168.1.165); Mac daily :8000 stays UP (120 is using the Mac too — do not stop it).
 - Harbor hook: no `git push ... main` literal / -f on same command line; fork=GitHub.
+
+## Result
+
+BENCHMARKED (AMD TP4 baseline; config-only, no engine change). The 55.15 GiB RAD2 `mistrallarge5`
+`.rad` (sha `256aa40b…62bdc`, 59 214 630 912 B) served on the AMD box with the daily freeze binary
+`ds41-1214-v2140-ced-chunk12k-pool-20261229` (radiance 2.14.0) + `deploy/amd/mistral5-nano-tp4.yaml`
+(`a6f88ccd`) at `:8011`: **ready ~8 s** (load 6.8 s), **TP4, no `--debug-accept-reference-kernels`**,
+`holding 26.99 GiB a card` (vram_weights 12.82 + vram_kv 12.68), 1996 declared ops / 16114 weights /
+177 buffers / 6 KV groups. Measured vs Mac 119 CPU-libref: prefill **11 413 tok/s @760** (4.46 →
+2 559×; TTFT 67.0 ms vs 170.45 s) and **15 330 tok/s @2 019** (3.80 → 4 034×); decode **190.9 tok/s**
+(16 gen @760, 0.76 → 251×) / **189.3** (@2019, 0.689 → 275×), fresh 48-token mean **265.5 tok/s**
+(273.8/247.8/275.1), 16-token 309.5; 4-conc 48-req probe **48/48, 627.7 agg tok/s, client TTFT p50
+58.3 / p99 89.7 ms** (server 44.2/76.4), decode p50 186.2; optional **32k 15 593 / 64k 15 481
+tok/s** (3 reps, flat). Quality (EXTRA_BODY `reasoning_effort: low`, greedy): **HE 151/164
+(0.9207)** at the 117-standard 1024 cap, **156/164 (0.9512)** at 2048 (5 tasks were only
+output-truncated at 1024), **GSM 196/200 (0.980)** at 512 = 1024. Window: Mac `:8000` 200
+throughout; AMD daily held 17:28:30, stopped; Mistral `:8011` booted 17:29:54.8 → 200 17:30:03;
+`:8011` stopped 18:01:07; hold removed; `serve-ds41.sh` READY 25 s (`:8010` 200, pid 3200853),
+Mac `:8000` 200. Report `docs/reports/121-mistral-amd-bench.md`; artifacts
+`/home/don/.hermes/cache/scratch/mistral-amd/`; branch `night/121-mistral-amd-bench`.
