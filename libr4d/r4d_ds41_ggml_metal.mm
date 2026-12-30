@@ -1547,7 +1547,7 @@ static int i8a8h_gemm_m(const RadArgs* a, RadStream s) {
     const long long ngg = r4d_geti_or(a, "group", 128);
     if (N < 1 || K < 1 || (K % 128) || ngg != 128) return RAD_E_SHAPE;
     const long long ns4 = K / 128;
-    long long M = 0, Mx = 0, My = 0, Mw = 0, Mxs = 0, Mws = 0;
+    long long M = 0, My = 0, Mw = 0, Mxs = 0, Mws = 0;
     const long long x_ld = r4d_rows_pitch(x, K, &M);
     const long long y_ld = r4d_rows_pitch(y, N, &My);
     const long long w_ld = r4d_rows_pitch(w, K, &Mw);
