@@ -31,6 +31,33 @@ extern "C" int r4d_shape_had_rotate(const RadParam* p, int n_p, int operand, Rad
     R4D_PICK(l);
 }
 
+/* mqa_attn_sparse: libref's shape fn refuses kv_dtype fp8_ds (the 528-byte U8 row), so this row's
+ * hook describes it (and bf16 by the libref rule). */
+extern "C" int r4d_shape_mqa_attn_sparse(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t DT = dt_act(p, n_p, "dtype");
+    const char* kv_s = rad_param_gets(p, n_p, "kv_dtype", nullptr);
+    const int64_t M = pi(p, n_p, "M"), h = pi(p, n_p, "heads"), D = pi(p, n_p, "head_dim"),
+                  bs = pi(p, n_p, "block_size");
+    if (M < 1 || h < 1 || D < 1 || bs < 1) return RAD_E_UNSUPPORTED;
+    uint32_t KV = DT;
+    int64_t row = 2 * D;
+    if (kv_s && !std::strcmp(kv_s, "fp8_ds")) {
+        if (D != 256) return RAD_E_UNSUPPORTED;
+        KV = (uint32_t)RAD_U8;
+        row = 2 * D + 8 * (D / 128);
+    } else if (kv_s && *kv_s) {
+        KV = dt_of(kv_s);
+        if (KV == (uint32_t)RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
+    }
+    if (KV == (uint32_t)RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
+    const int64_t max_sel = std::max<int64_t>(16, bs * 2);
+    const int64_t pages = std::max<int64_t>(2, (max_sel + bs - 1) / bs + 1);
+    const RadOpdDesc l[] = { opd(DT, M, h, D), opd(KV, pages, 1, bs, row),
+                             opd_idx(M, pages * bs, -1, 0, max_sel), opd_idx(M, 0, max_sel, 0),
+                             opd(DT, M, h, D), opd_none(), opd_none() };
+    R4D_PICK(l);
+}
+
 /* Decompressed MLA prefill ops (Ling-3.0, bailing_hybrid). */
 extern "C" int r4d_shape_mla_expand_paged(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), h = pi(p, n_p, "heads"), L = pi(p, n_p, "latent_dim"),

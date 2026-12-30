@@ -14,6 +14,13 @@
 #include <cstring>
 #include <thread>
 
+/* Slice 123: Metal launchers + the fp8_ds mqa shape hook (libref's shape fn refuses fp8_ds). */
+extern "C" int r4d_rad_mqa_attn_sparse_h256_metal(const RadArgs*, RadStream);
+extern "C" int r4d_rad_ple_conv_bf16_metal(const RadArgs*, RadStream);
+extern "C" int r4d_rad_gdp_chunk_bf16_metal(const RadArgs*, RadStream);
+extern "C" int r4d_rad_relu2_clamped_bf16_metal(const RadArgs*, RadStream);
+extern "C" int r4d_shape_mqa_attn_sparse(const RadParam*, int, int, RadOpdDesc*);
+
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -224,6 +231,25 @@ static const RadConstraint cMetalCastBf16[] = {
 };
 static const RadConstraint cMetalSampleArgmax[] = {
     C_GE("M", 1), C_LE("M", 65535), C_GE("n_vocab", 1),
+};
+/* Slice 123: Mistral/NemoChonk prefill rows ported from the HIP tables (Metal-only additions). */
+static const RadConstraint cMetalMqaSparseBf16[] = { C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1),
+                                                     C_LE("heads", 64), C_EQ("head_dim", 256),
+                                                     C_GE("block_size", 1), C_IN("dtype", "bf16"),
+                                                     C_IN("kv_dtype", "bf16") };
+static const RadConstraint cMetalMqaSparseFp8ds[] = { C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1),
+                                                      C_LE("heads", 64), C_EQ("head_dim", 256),
+                                                      C_GE("block_size", 1), C_IN("dtype", "bf16"),
+                                                      C_IN("kv_dtype", "fp8_ds") };
+static const RadConstraint cMetalPleConv[] = { C_IN("dtype", "bf16"), C_GE("width", 1), C_LE("width", 5),
+                                               C_GE("dilation", 1), C_LE("dilation", 4) };
+static const RadConstraint cMetalGdpChunk[] = {
+    C_EQ("head_k", 128), C_GE("head_v", 32), C_LE("head_v", 128), C_DIV("head_v", 32),
+    C_GE("householder", 2), C_LE("householder", 4), C_GE("heads", 1), C_LE("heads", 65535),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalRelu2Clamped[] = {
+    C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
 };
 /* Slice 91: the DS41 window cache store and the constant fill rows. */
 static const RadConstraint cMetalKvStoreBf16[] = {
@@ -742,6 +768,35 @@ static const RadKernelInfo kKernels[] = {
         "n a multiple of 256 and group 256",
         "bf16 in, int8 out row-major with an f32 scale of amax/127 per (row, 256 columns); factor of 128 left to the weight's scale",
         R4D_PRIO_ONLY, cMetalHadQuantActWide, metal_had_quant_act_i8g),
+    /* Slice 123: Mistral/NemoChonk prefill rows (mqa_attn_sparse h256, ple_conv, gdp_chunk, relu2_clamped). */
+    ROW_DEV_NOTUNE("mqa_attn_sparse_h256_bf16_metal", "mqa_attn_sparse", "attn",
+        "sparse MQA over per-row token slots, distinct K and V, no positions: one warp a (row, head), 8 dims a lane",
+        "head_dim=256, one K/V head [K | V], heads 1..64, block_size>=1, M<=65535; bf16 cache",
+        "bf16 q, cache & out, i32 slots & length; f32 online softmax, p rounded to bf16 before PV",
+        R4D_PRIO_ONLY, cMetalMqaSparseBf16, r4d_rad_mqa_attn_sparse_h256_metal, nullptr, nullptr, nullptr,
+        r4d_shape_mqa_attn_sparse),
+    ROW_DEV_NOTUNE("mqa_attn_sparse_h256_fp8ds_metal", "mqa_attn_sparse", "attn",
+        "the same over kv_store_fp8ds's 528-byte rows (K/V e4m3 + 4 f32 scales), dequantised exactly per 8-dim lane chunk",
+        "head_dim=256, kv_dtype=fp8_ds, heads 1..64, block_size>=1, M<=65535; u8 cache",
+        "bf16 q & out, u8 cache, i32 slots & length; f32 online softmax, p rounded to bf16 before PV",
+        R4D_PRIO_ONLY, cMetalMqaSparseFp8ds, r4d_rad_mqa_attn_sparse_h256_metal, nullptr, nullptr, nullptr,
+        r4d_shape_mqa_attn_sparse),
+    ROW_DEV_NOTUNE("ple_conv_bf16_metal", "ple_conv", "norm",
+        "PLE's dilated depthwise conv, silu and optional residual add; one thread a (seq, channel)",
+        "width 1..5 and dilation 1..4 ((width-1)*dilation <= 16), varlen cu; bf16 state",
+        "bf16 x/w/y/resid and conv state, i32 cu, slot index, has_init and num_accepted",
+        R4D_PRIO_ONLY, cMetalPleConv, r4d_rad_ple_conv_bf16_metal, nullptr, nullptr, nullptr, nullptr),
+    ROW_DEV_NOTUNE("gdp_chunk_k128_bf16_metal", "gdp_chunk", "gdn",
+        "gated DeltaProduct prefill: the sequential gated recurrence over a varlen sequence, one threadgroup a (seq, head), 8 lanes a head_v row with 16 state columns in registers",
+        "head_k 128, head_v a multiple of 32 up to 128, householder 2..4, any M and heads, varlen",
+        "bf16 q/k/v/a/b and out, f32 A_log/dt_bias, f32 state (3-step recurrence, f32 math)",
+        R4D_PRIO_ONLY, cMetalGdpChunk, r4d_rad_gdp_chunk_bf16_metal, nullptr, nullptr, nullptr, nullptr),
+    ROW_DEV_NOTUNE("relu2_clamped_bf16_metal", "relu2_clamped", "elem",
+        "Mistral's clamped_relu2: max(limit tanh(x / limit), 0)^2, `round` rounding the clamp to bf16 before the square",
+        "any M and n; each operand at its own row pitch",
+        "bf16 in and out, f32 arithmetic",
+        R4D_PRIO_ONLY, cMetalRelu2Clamped, r4d_rad_relu2_clamped_bf16_metal, nullptr, nullptr, nullptr,
+        r4d_shape_unary),
 };
 
 static const RadPluginInfo kInfo = {

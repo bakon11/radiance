@@ -5690,3 +5690,351 @@ inline void ds_attn_sparse_sink_nax_impl(device const ushort* q, device const us
 #undef DSNX_KARGS_W
 #undef DSNX_KARGS
 #endif
+
+/* ---- slice 123: Mistral/NemoChonk rows (mqa_attn_sparse h256, ple_conv, gdp_chunk, relu2_clamped) */
+static inline bool ds_finite_f(float x) { return (x - x == 0.0f) && (x == x); }
+
+/* mqa_attn_sparse head_dim 256: one warp a (row, head); lane L owns dims 8L..8L+7. */
+struct DsMqaA {
+    long q_r, q_h, o_r, o_h, oq_r, oq_h, os_r, os_h, kv_p, kv_t, sl_r, sl_c, ln_s;
+    int M, heads, bs, max_sel, max_slots, oq_g;
+    float scale;
+};
+
+template <bool FP8>
+static inline void ds_mqa_h256_body(device const ushort* q, device const uchar* kv,
+                                    device const int* slots, device const int* len,
+                                    device ushort* out, device char* oq, device float* os,
+                                    constant DsMqaA* a, uint2 wg, uint tid,
+                                    threadgroup float* e4) {
+    const int r = (int)wg.x, h = (int)wg.y;
+    if (r >= a->M || h >= a->heads) return;
+    const int lane = (int)tid;
+    const int d0 = lane * 8;
+    const long qb = (long)r * a->q_r + (long)h * a->q_h + d0;
+    float qv[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) qv[i] = ds_bf(q[qb + i]);
+
+    const long live = (long)len[(long)r * a->ln_s];
+    const long sl_r = a->sl_r, sl_c = a->sl_c;
+    const int max_sel = a->max_sel, max_slots = a->max_slots, bs = a->bs;
+    const long kv_p = a->kv_p, kv_t = a->kv_t;
+    const int kb_grp = d0 >> 7;
+
+    float m = -INFINITY, l = 0.0f;
+    float o[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) o[i] = 0.0f;
+    for (long k = 0; k < live && k < max_sel; ++k) {
+        const int sl = slots[(long)r * sl_r + k * sl_c];
+        if (sl < 0 || sl >= max_slots) continue;
+        const long kb = (long)(sl / bs) * kv_p + (long)(sl % bs) * kv_t;
+        const device uchar* kp = kv + kb;
+        float dot = 0.0f;
+        float sk = 1.0f;
+        if (FP8) {
+            sk = as_type<float>(*((const device uint*)(kp + 512 + 4 * kb_grp)));
+#pragma unroll
+            for (int i = 0; i < 8; ++i) dot = dot + qv[i] * (e4[kp[d0 + i]] * sk);
+        } else {
+            const device ushort* krow = (const device ushort*)kp;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) dot = dot + qv[i] * ds_bf(krow[d0 + i]);
+        }
+        float sd = simd_sum(dot) * a->scale;
+        if (sd > m) {
+            const float c = (m == -INFINITY || sd == -INFINITY) ? 0.0f : precise::exp(m - sd);
+            l *= c;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) o[i] *= c;
+            m = sd;
+        }
+        const float p = (m == -INFINITY) ? 0.0f : ((sd == m) ? 1.0f : precise::exp(sd - m));
+        const float pb = ds_round_bf16(p);
+        l += p;
+        if (FP8) {
+            const float sv = as_type<float>(*((const device uint*)(kp + 520 + 4 * kb_grp)));
+#pragma unroll
+            for (int i = 0; i < 8; ++i) o[i] = o[i] + pb * (e4[kp[256 + d0 + i]] * sv);
+        } else {
+            const device ushort* krow = (const device ushort*)kp;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) o[i] = o[i] + pb * ds_bf(krow[256 + d0 + i]);
+        }
+    }
+    float ob[8];
+    if (l == 0.0f) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) ob[i] = 0.0f;
+    } else {
+        const float inv = 1.0f / l;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) ob[i] = ds_round_bf16(o[i] * inv);
+    }
+    const long obase = (long)r * a->o_r + (long)h * a->o_h + d0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) out[obase + i] = ds_bf16(ob[i]);
+
+    if (a->oq_g != 0) {
+        /* 128-wide unnormalised FWHT: 8 within the lane, 4 lanes bits 1..8 (lanes 0-15 / 16-31). */
+#pragma unroll
+        for (int hh = 1; hh < 8; hh <<= 1)
+            for (int i = 0; i < 8; i += 2 * hh)
+                for (int j = i; j < i + hh; ++j) {
+                    const float aa = ob[j], bb = ob[j + hh];
+                    ob[j] = aa + bb;
+                    ob[j + hh] = aa - bb;
+                }
+#pragma unroll
+        for (int x = 1; x <= 8; x <<= 1) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float peer = simd_shuffle_xor(ob[i], (ushort)x);
+                ob[i] = ((lane & x) == 0) ? (ob[i] + peer) : (peer - ob[i]);
+            }
+        }
+        float am = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float av = fabs(ob[i]);
+            if (av > am) am = av;
+        }
+        const bool g128 = (a->oq_g == 128);
+        if (g128) {
+#pragma unroll
+            for (int x = 1; x <= 8; x <<= 1) {
+                const float peer = simd_shuffle_xor(am, (ushort)x);
+                if (peer > am) am = peer;
+            }
+        } else {
+#pragma unroll
+            for (int x = 1; x <= 16; x <<= 1) {
+                const float peer = simd_shuffle_xor(am, (ushort)x);
+                if (peer > am) am = peer;
+            }
+        }
+        float scl = (am > 0.0f) ? am * (1.0f / 127.0f) : 1.0f;
+        float invs = (scl > 0.0f && ds_finite_f(scl)) ? 1.0f / scl : 0.0f;
+        if (!ds_finite_f(invs)) { scl = 1.0f; invs = 0.0f; }
+        const long oqb = (long)r * a->oq_r + (long)h * a->oq_h + d0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float c = ob[i] * invs;
+            if (c > 127.0f) c = 127.0f;
+            if (c < -127.0f) c = -127.0f;
+            int cv = (c == c) ? (int)rint(c) : 0;
+            if (cv > 127) cv = 127;
+            if (cv < -127) cv = -127;
+            oq[oqb + i] = (char)cv;
+        }
+        const int gi = g128 ? (lane >> 4) : 0;
+        if ((lane & 15) == 0)
+            os[(long)r * a->os_r + (long)h * a->os_h + gi] = scl;
+    }
+}
+
+[[kernel]] void ds_mqa_sparse_h256_bf16(device const ushort* q [[buffer(0)]], device const ushort* kv [[buffer(1)]],
+                                        device const int* slots [[buffer(2)]], device const int* len [[buffer(3)]],
+                                        device ushort* out [[buffer(4)]], device char* oq [[buffer(5)]],
+                                        device float* os [[buffer(6)]], constant DsMqaA* a [[buffer(7)]],
+                                        uint2 wg [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float e4[1];
+    ds_mqa_h256_body<false>(q, (const device uchar*)kv, slots, len, out, oq, os, a, wg, tid, e4);
+}
+
+[[kernel]] void ds_mqa_sparse_h256_fp8ds(device const ushort* q [[buffer(0)]], device const uchar* kv [[buffer(1)]],
+                                         device const int* slots [[buffer(2)]], device const int* len [[buffer(3)]],
+                                         device ushort* out [[buffer(4)]], device char* oq [[buffer(5)]],
+                                         device float* os [[buffer(6)]], constant DsMqaA* a [[buffer(7)]],
+                                         uint2 wg [[threadgroup_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float e4[256];
+    for (int i = (int)tid; i < 256; i += 32) e4[i] = ds_e4m3((uint)i);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ds_mqa_h256_body<true>(q, kv, slots, len, out, oq, os, a, wg, tid, e4);
+}
+
+/* ple_conv: dilated depthwise causal conv + silu (+ optional resid), one thread a (seq, channel). */
+struct DsConvA {
+    long xld, yld, rld, wrow, wcol, cs_slot, cs_ch, cs_tok, cus, sidx_s, hini_s, nacc_s;
+    int n, wid, dil, hist, N, slen_state, has_res, has_sidx, has_hini, has_nacc, has_cs, pad;
+};
+
+[[kernel]] void ds_ple_conv_bf16(device const ushort* x [[buffer(0)]], device const ushort* w [[buffer(1)]],
+                                 device ushort* cs [[buffer(2)]], device const int* cu [[buffer(3)]],
+                                 device const ushort* resid [[buffer(4)]], device const int* sidx [[buffer(5)]],
+                                 device const int* hini [[buffer(6)]], device const int* nacc [[buffer(7)]],
+                                 device ushort* y [[buffer(8)]], constant DsConvA* a [[buffer(9)]],
+                                 uint gid [[thread_position_in_grid]]) {
+    const int s = (int)(gid / (uint)a->n);
+    const int c = (int)(gid - (uint)s * (uint)a->n);
+    if (s >= a->N) return;
+    const int bos = cu[(long)s * a->cus], eot = cu[(long)(s + 1) * a->cus];
+    const int slen = eot - bos;
+    if (slen <= 0) return;
+    const int slot = a->has_sidx ? sidx[(long)s * a->sidx_s] : s;
+    if (slot < 0) return;
+    const bool warm = !a->has_hini || hini[(long)s * a->hini_s] != 0;
+    const int off = a->has_nacc ? nacc[(long)s * a->nacc_s] - 1 : 0;
+    const int wid = a->wid, dil = a->dil, hist = a->hist;
+    const long base = (long)slot * a->cs_slot + (long)c * a->cs_ch;
+    float win[16];
+    for (int i = 0; i < hist; ++i)
+        win[i] = (warm && a->has_cs) ? ds_bf(cs[base + (long)(off + i) * a->cs_tok]) : 0.0f;
+    float tap[8];
+    for (int j = 0; j < wid; ++j) tap[j] = ds_bf(w[(long)c * a->wrow + (long)j * a->wcol]);
+    const long xld = a->xld, yld = a->yld, rld = a->rld;
+    for (int t = 0; t < slen; ++t) {
+        float acc = 0.0f;
+        for (int j = 0; j < wid; ++j) {
+            const int src = t - hist + j * dil;
+            const float v = (src >= 0) ? ds_bf(x[(long)(bos + src) * xld + c]) : win[src + hist];
+            acc = acc + v * tap[j];
+        }
+        const float act = acc * (1.0f / (1.0f + precise::exp(-acc)));
+        const float r = a->has_res ? ds_bf(resid[(long)(bos + t) * rld + c]) : 0.0f;
+        y[(long)(bos + t) * yld + c] = ds_bf16(r + act);
+    }
+    if (a->has_cs && hist > 0) {
+        if (a->has_nacc) {
+            for (int i = 0; i + 1 < hist; ++i)
+                cs[base + (long)i * a->cs_tok] = ds_bf16(win[i + 1]);
+            for (int t = 0; t < slen; ++t)
+                cs[base + (long)(hist - 1 + t) * a->cs_tok] =
+                    ds_bf16(ds_bf(x[(long)(bos + t) * xld + c]));
+        } else {
+            float keep[16];
+            for (int i = 0; i < hist; ++i) {
+                const int src = slen - hist + i;
+                keep[i] = src >= 0 ? ds_bf(x[(long)(bos + src) * xld + c]) : win[src + hist];
+            }
+            for (int i = 0; i < hist; ++i) cs[base + (long)i * a->cs_tok] = ds_bf16(keep[i]);
+        }
+    }
+}
+
+/* gdp_chunk: the gated DeltaProduct recurrence over a sequence, one threadgroup a (seq, head),
+ * 8 lanes a head_v row with 16 state columns in registers. */
+struct DsGdpA {
+    long qp, kp, vp, ap, bp, op, ss0, ss1, is0, is1;
+    int H, K, V, N, slots, hh, hi, pad;
+    float scale, eps, lower;
+};
+
+[[kernel]] void ds_gdp_chunk_bf16(device const ushort* q [[buffer(0)]], device const ushort* k [[buffer(1)]],
+                                  device const ushort* v [[buffer(2)]], device const ushort* ga [[buffer(3)]],
+                                  device const ushort* gb [[buffer(4)]], device const float* alog [[buffer(5)]],
+                                  device const float* dtb [[buffer(6)]], device float* st [[buffer(7)]],
+                                  device const int* idx [[buffer(8)]], device const int* cu [[buffer(9)]],
+                                  device const int* hini [[buffer(10)]], device ushort* o [[buffer(11)]],
+                                  constant DsGdpA* a [[buffer(12)]],
+                                  uint2 wg [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]]) {
+    const int h = (int)wg.x, s = (int)wg.y;
+    if (h >= a->H || s >= a->N) return;
+    const int V = a->V, K = a->K, hh = a->hh;
+    const int row = (int)tid >> 3, sub = (int)tid & 7, d0 = sub * 16;
+    const int bos = cu[s], eot = cu[s + 1];
+    threadgroup float sh[128];
+    float S[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) S[i] = 0.0f;
+    const long sl = (long)s * a->is0;
+    const int slot = idx[sl];
+    if (bos < eot && slot >= 0 && slot < a->slots) {
+        const bool warm = a->hi == 0 || hini[s] != 0;
+        const long sb = (long)slot * a->ss0 + (long)h * a->ss1 + (long)row * K + d0;
+        if (warm) {
+#pragma unroll
+            for (int i = 0; i < 16; ++i) S[i] = st[sb + i];
+        }
+        for (int t = bos; t < eot; ++t) {
+            const float av = ds_bf(ga[(long)t * a->ap + (long)h]);
+            const float x = av + dtb[h];
+            float sp;
+            if (x > 20.0f) sp = x;
+            else if (x > 0.0f) sp = x + precise::log(1.0f + precise::exp(-x));
+            else sp = precise::log(1.0f + precise::exp(x));
+            float dec = -precise::exp(alog[h]) * sp;
+            if (dec < a->lower) dec = a->lower;
+            const float alpha = precise::exp(dec);
+#pragma unroll
+            for (int i = 0; i < 16; ++i) S[i] *= alpha;
+            for (int j = 0; j < hh; ++j) {
+                if (tid < 128u)
+                    sh[tid] = ds_bf(k[(long)t * a->kp + (long)(h * hh + j) * K + (long)tid]);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float kv[16];
+                float ss = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 16; ++i) { kv[i] = sh[d0 + i]; ss = ss + kv[i] * kv[i]; }
+                ss = ss + simd_shuffle_xor(ss, (ushort)4);
+                ss = ss + simd_shuffle_xor(ss, (ushort)2);
+                ss = ss + simd_shuffle_xor(ss, (ushort)1);
+                const float rk = 1.0f / precise::sqrt(ss + a->eps);
+#pragma unroll
+                for (int i = 0; i < 16; ++i) kv[i] *= rk;
+                float dot = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 16; ++i) dot = dot + S[i] * kv[i];
+                dot = dot + simd_shuffle_xor(dot, (ushort)4);
+                dot = dot + simd_shuffle_xor(dot, (ushort)2);
+                dot = dot + simd_shuffle_xor(dot, (ushort)1);
+                const float bv = ds_bf(gb[(long)t * a->bp + (long)(h * hh + j)]);
+                const float bt = 1.0f / (1.0f + precise::exp(-bv));
+                const float ve = ds_bf(v[(long)t * a->vp + (long)(h * hh + j) * V + row]);
+                const float u = bt * (ve - dot);
+#pragma unroll
+                for (int i = 0; i < 16; ++i) S[i] = S[i] + u * kv[i];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (tid < 128u) sh[tid] = ds_bf(q[(long)t * a->qp + (long)h * K + (long)tid]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float qn[16];
+            float ss = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) { qn[i] = sh[d0 + i]; ss = ss + qn[i] * qn[i]; }
+            ss = ss + simd_shuffle_xor(ss, (ushort)4);
+            ss = ss + simd_shuffle_xor(ss, (ushort)2);
+            ss = ss + simd_shuffle_xor(ss, (ushort)1);
+            const float rq = a->scale / precise::sqrt(ss + a->eps);
+#pragma unroll
+            for (int i = 0; i < 16; ++i) qn[i] *= rq;
+            float acc = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) acc = acc + S[i] * qn[i];
+            acc = acc + simd_shuffle_xor(acc, (ushort)4);
+            acc = acc + simd_shuffle_xor(acc, (ushort)2);
+            acc = acc + simd_shuffle_xor(acc, (ushort)1);
+            if (sub == 0) o[(long)t * a->op + (long)h * V + row] = ds_bf16(acc);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+#pragma unroll
+        for (int i = 0; i < 16; ++i) st[sb + i] = S[i];
+    } else if (bos < eot) {
+        if (sub == 0)
+            for (int t = bos; t < eot; ++t) o[(long)t * a->op + (long)h * V + row] = ds_bf16(0.0f);
+    }
+}
+
+/* relu2_clamped: max(limit tanh(x / limit), 0)^2, optional bf16 round before the square. */
+struct DsReluA { long xp, yp, total; int n, round, pad; float limit; };
+
+[[kernel]] void ds_relu2_clamped_bf16(device const ushort* x [[buffer(0)]], device ushort* y [[buffer(1)]],
+                                     constant DsReluA* a [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    const long i = (long)gid;
+    if (i >= a->total) return;
+    const long r = i / a->n, c = i - r * a->n;
+    const float v = ds_bf(x[r * a->xp + c]);
+    const float vp = (v <= 0.0f) ? 0.0f : v;
+    float th;
+    if (!(vp == vp)) th = vp;
+    else if (vp > 20.0f * a->limit) th = 1.0f;
+    else th = precise::tanh(vp / a->limit);
+    float t = a->limit * th;
+    if (a->round != 0) t = ds_round_bf16(t);
+    if (!(t >= 0.0f) && t == t) t = 0.0f;
+    y[r * a->yp + c] = ds_bf16(t * t);
+}
