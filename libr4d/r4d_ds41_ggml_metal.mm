@@ -1573,7 +1573,7 @@ static int i8a8h_gemm_m(const RadArgs* a, RadStream s) {
         const long long nm = (M + 63) / 64, nb = N / 128;
         if (nm <= INT32_MAX && nb <= INT32_MAX)
             return metal_launch("gemm_nt_q_i8a8h", g_pipe_i8a8h_nax, s, bufs, z5, 5,
-                                &arg, sizeof arg, (int)nm, (int)nb, true, 128);
+                                &arg, sizeof arg, (int)nm, (int)nb, true, 256);
     }
     if (g_init_ok && g_pipe_i8a8h_row)
         return metal_launch("gemm_nt_q_i8a8h", g_pipe_i8a8h_row, s, bufs, z5, 5,
