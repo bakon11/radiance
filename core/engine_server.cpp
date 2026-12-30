@@ -446,6 +446,15 @@ int Engine::run_server() {
         }
         return rc;
     };
+    /* `POST /prefix-cache/probe`: the read-only hit a request to this node would get, from the
+     * same probe_hit() the handoff range uses, with host-tier entries counted (restore would
+     * bring them back before lookup). No LRU, clock, stat or snapshot moves. */
+    d.prefix_probe = [this](const std::vector<int32_t>& tokens,
+                            server::PrefixProbe* out) -> int {
+        if (ranks_.empty()) return RAD_E_UNSUPPORTED;
+        const auto lk = sched_.hold();
+        return server::fill_prefix_probe(ranks_[0]->prefix, tokens, /*include_host=*/true, out);
+    };
     /* The control vector, when one was found. The admin endpoint flips the
      * default through this; nothing rebuilds a graph, so a toggle takes effect on the next request
      * and leaves the running ones alone. */

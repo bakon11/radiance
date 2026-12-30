@@ -292,6 +292,18 @@ public:
                        const HitCap* cap = nullptr,
                        bool include_host = false) const;
 
+    /* Hex hashes of the first `n_blocks` blocks of the token-id prefix chain; read-only (the
+     * chain insert/lookup hashes, never raw text). */
+    std::vector<std::string> block_hashes(const std::vector<int32_t>& tokens,
+                                          int64_t n_blocks) const {
+        std::vector<std::string> out;
+        if (block_size_ <= 0 || n_blocks <= 0) return out;
+        const std::vector<BlockHash> hs = chain_all(tokens, {}, n_blocks);
+        out.reserve(hs.size());
+        for (const BlockHash& h : hs) out.push_back(h.str());
+        return out;
+    }
+
     /* Publish the whole entries a sequence just filled. `blocks[i]` is the block table of
      * cached_groups()[i]. Takes a KV reference on every newly indexed block. */
     int insert(uint64_t session,

@@ -16,6 +16,10 @@
 #include "server/oai_priv.h"
 #include "server/request_scope.h"
 #include "text/chat.h"
+#include "engine.h"
+#include "mem/kv.h"
+#include "mem/kvtier.h"
+#include "mem/pools.h"
 
 #include <condition_variable>
 #include <cstring>
@@ -9139,6 +9143,378 @@ TEST(stop_mid_multitoken_drain_truncates_tokens_and_preserves_sink_error) {
         sched.join_all();
         CHECK_EQ(r.status, 500);
     }
+}
+
+/* ================================================================== prefix-KV layer 1 (132) */
+
+TEST(prefix_kv_layer1_fingerprint_shape_and_named_snapshot_reject) {
+    RadModelMeta meta{};
+    meta.name = "deepseek-v41-flash";
+    meta.arch_id = "ds41";
+    meta.quant = "q4_k";
+    Config cfg;
+    cfg.model = "/secret/models/ds41.rad";
+    cfg.tp = 4;
+    cfg.kv_cache_dtype = "i4r";
+    cfg.state_cache_dtype = "f32";
+    cfg.checkpoint_dtype = "bf16";
+    cfg.rope_scaling = "yarn";
+    cfg.prefix_exact = true;
+    ChunkGeometry geo{};
+    geo.attn_block = 16;
+    geo.checkpoint_interval = 2048;
+    geo.grid = 4096;
+    geo.grid_origin = 2048;
+
+    std::vector<KVGroupPlan> plans(3);
+    plans[0].name = "";   /* the handle-0 sentinel is skipped */
+    plans[1].name = "kv_attn";
+    plans[1].kind = RAD_KV_FULL;
+    plans[1].n_layers = 2;
+    plans[1].dtype = rad_dtype_parse("bf16");
+    plans[1].ck_dtype = 0;
+    plans[1].block_size = 16;
+    plans[1].bytes_per_block = 65536;
+    plans[1].bytes_per_state = 0;
+    plans[1].n_blocks = 128;
+    plans[2].name = "kv_linear";
+    plans[2].kind = RAD_KV_LINEAR;
+    plans[2].n_layers = 1;
+    plans[2].dtype = rad_dtype_parse("f32");
+    plans[2].ck_dtype = rad_dtype_parse("bf16");
+    plans[2].block_size = 16;
+    plans[2].bytes_per_block = 0;
+    plans[2].bytes_per_state = 4096;
+    plans[2].n_blocks = 0;
+
+    const json tp4 = json::parse(prefix_layout_json(meta, cfg, geo, plans, 16, 26558720, 36));
+    const json tp1 = json::parse(prefix_layout_json(meta, cfg, geo, plans, 16, 6639680, 36));
+    CHECK_EQ(tp4["schema"].get<int64_t>(), 1);
+    CHECK_EQ(tp4["arch"].get<std::string>(), std::string("ds41"));
+    CHECK_EQ(tp4["quant"].get<std::string>(), std::string("q4_k"));
+    CHECK_EQ(tp4["model"].get<std::string>(), std::string("deepseek-v41-flash"));
+    CHECK_EQ(tp4["tensor_parallel"].get<int64_t>(), 4);
+    CHECK_EQ(tp4["kv_dtype"].get<std::string>(), std::string("i4r"));
+    CHECK_EQ(tp4["state_dtype"].get<std::string>(), std::string("f32"));
+    CHECK_EQ(tp4["checkpoint_dtype"].get<std::string>(), std::string("bf16"));
+    CHECK_EQ(tp4["rope_scaling"].get<std::string>(), std::string("yarn"));
+    CHECK_EQ(tp4["block_size"].get<int64_t>(), 16);
+    CHECK_EQ(tp4["checkpoint_interval"].get<int64_t>(), 2048);
+    CHECK_EQ(tp4["grid"].get<int64_t>(), 4096);
+    CHECK_EQ(tp4["grid_origin"].get<int64_t>(), 2048);
+    CHECK_EQ(tp4["resume"].get<std::string>(), std::string("exact"));
+    REQUIRE(tp4["kv_groups"].is_array());
+    REQUIRE_EQ(tp4["kv_groups"].size(), (size_t)2);
+    const json g0 = tp4["kv_groups"][0];
+    CHECK_EQ(g0["name"].get<std::string>(), std::string("kv_attn"));
+    CHECK_EQ(g0["kind"].get<std::string>(), std::string(kv_kind_name(RAD_KV_FULL)));
+    CHECK_EQ(g0["dtype"].get<std::string>(), std::string("bf16"));
+    CHECK_EQ(g0["ck_dtype"].get<std::string>(), std::string(""));
+    CHECK_EQ(g0["block_size"].get<int64_t>(), 16);
+    CHECK_EQ(g0["bytes"].get<int64_t>(), 65536);
+    CHECK_EQ(g0["state_bytes"].get<int64_t>(), 0);
+    CHECK_EQ(g0["layers"].get<int64_t>(), 2);
+    CHECK_EQ(g0["blocks"].get<int64_t>(), 128);
+    const json g1 = tp4["kv_groups"][1];
+    CHECK_EQ(g1["name"].get<std::string>(), std::string("kv_linear"));
+    CHECK_EQ(g1["ck_dtype"].get<std::string>(), std::string("bf16"));
+    CHECK_EQ(g1["state_bytes"].get<int64_t>(), 4096);
+    CHECK_EQ(g1["blocks"].get<int64_t>(), 0);
+
+    REQUIRE(tp4["snapshot_store"].is_object());
+    CHECK_EQ(tp4["snapshot_store"].value("bytes_each", (int64_t)-1), 26558720);
+    CHECK_EQ(tp4["snapshot_store"].value("checkpoint_slots", (int64_t)-1), 36);
+    CHECK_EQ(tp1["snapshot_store"].value("bytes_each", (int64_t)-1), 6639680);
+    CHECK_EQ(4 * tp1["snapshot_store"].value("bytes_each", (int64_t)0),
+             tp4["snapshot_store"].value("bytes_each", (int64_t)0));
+    CHECK_EQ(prefix_layout_reject(tp4, tp1), std::string("snapshot_store.bytes_each"));
+    CHECK_EQ(prefix_layout_reject(tp4, tp4), std::string(""));
+    json more_slots = tp1;
+    more_slots["snapshot_store"]["checkpoint_slots"] = 72;
+    CHECK_EQ(prefix_layout_reject(tp1, more_slots), std::string("snapshot_store.checkpoint_slots"));
+    json bad_schema = tp4;
+    bad_schema["schema"] = 2;
+    CHECK_EQ(prefix_layout_reject(tp4, bad_schema), std::string("schema"));
+    json bad_block = tp4;
+    bad_block["block_size"] = 32;
+    CHECK_EQ(prefix_layout_reject(tp4, bad_block), std::string("block_size"));
+
+    /* No container path/size/mtime or build version in the fingerprint. */
+    const std::string txt = tp4.dump();
+    CHECK(txt.find("/secret/models/ds41.rad") == std::string::npos);
+    CHECK(txt.find("mtime") == std::string::npos);
+    CHECK(txt.find("changed") == std::string::npos);
+    CHECK(txt.find("RAD_VERSION") == std::string::npos);
+    CHECK(txt.find("radiance") == std::string::npos);
+
+    /* /server_info splices engine_info verbatim: engine.prefix_layout is reachable. */
+    FakeScheduler sched;
+    FakeTokenizer tok;
+    Deps d;
+    d.sched = &sched;
+    d.tok = &tok;
+    ServerOptions o;
+    o.model_id = "test-model";
+    json ei;
+    ei["arch"] = "ds41";
+    ei["prefix_layout"] = tp4;
+    o.engine_info = ei.dump();
+    Server srv(d, o);
+    const HttpResponse r = srv.router().call("GET", "/server_info");
+    REQUIRE_EQ(r.status, 200);
+    const json info = json::parse(r.body);
+    REQUIRE(info["engine"].contains("prefix_layout"));
+    CHECK_EQ(info["engine"]["prefix_layout"]["snapshot_store"].value("bytes_each", (int64_t)-1),
+             26558720);
+    CHECK_EQ(info["engine"]["prefix_layout"]["kv_groups"][0]["name"].get<std::string>(),
+             std::string("kv_attn"));
+    CHECK(info["engine"]["prefix_layout"].contains("tensor_parallel"));
+    CHECK_EQ(info["engine"]["prefix_layout"].value("tensor_parallel", (int64_t)-1), 4);
+    sched.join_all();
+
+    /* Engine::engine_info() itself adds prefix_layout (an uninitialised host Engine proves the
+     * real wiring and empty-rank shape; live rank fields use the same builder). */
+    Engine e(Config{});
+    const json live = json::parse(e.engine_info());
+    REQUIRE(live.contains("prefix_layout"));
+    CHECK_EQ(live["prefix_layout"]["schema"].get<int64_t>(), 1);
+    CHECK_EQ(live["prefix_layout"]["block_size"].get<int64_t>(), 0);
+    REQUIRE(live["prefix_layout"]["kv_groups"].is_array());
+    REQUIRE(live["prefix_layout"]["snapshot_store"].is_object());
+    CHECK_EQ(live["prefix_layout"]["snapshot_store"].value("bytes_each", (int64_t)-1), 0);
+    CHECK_EQ(live["prefix_layout"]["snapshot_store"].value("checkpoint_slots", (int64_t)-1), 0);
+    CHECK(live["prefix_layout"].contains("tensor_parallel"));
+    CHECK(live["prefix_layout"].contains("checkpoint_interval"));
+    CHECK(live["prefix_layout"].contains("grid"));
+}
+
+TEST(prefix_kv_layer1_sessions_blocks_inventory_and_plain_unchanged) {
+    /* Real IdleTiers session chain -> SchedulerBridge -> GET /sessions?blocks=1. */
+    IdleTiers tiers;
+    IdleTiers::Config tc;
+    tc.entry_bytes = 65536;
+    tc.block_tokens = 16;
+    REQUIRE_EQ(tiers.configure(tc), RAD_OK);
+    tiers.set_model("test-model");
+    const BlockHash h0{0x0123456789abcdefULL, 0xfedcba9876543210ULL};
+    const BlockHash h1{0x1111111122222222ULL, 0x3333333344444444ULL};
+    tiers.note_session(7, { h0, h1 }, 64, rad_mono_ns(), "chat-7");
+    Scheduler sch;
+    SchedulerBridge bridge(&sch, nullptr, &tiers);
+    Deps d;
+    d.sched = &bridge;
+    ServerOptions o;
+    o.model_id = "test-model";
+    Server srv(d, o);
+    const std::vector<std::string> want_blocks = { h0.str(), h1.str() };
+
+    auto get_sessions = [&](const char* blocks) {
+        HttpRequest q;
+        q.method = "GET";
+        q.path = "/sessions";
+        if (blocks) q.query["blocks"] = blocks;
+        q.raw_peer = "192.0.2.10:50000";     /* keyless LAN gateway, not loopback */
+        q.peer = q.raw_peer;
+        q.headers["Host"] = "10.0.0.5:8000";
+        return srv.router().dispatch(q);
+    };
+
+    const HttpResponse plain = get_sessions(nullptr);
+    REQUIRE_EQ(plain.status, 200);
+    const json pj = json::parse(plain.body);
+    REQUIRE_EQ(pj["sessions"].size(), 1u);
+    CHECK(!pj["sessions"][0].contains("blocks"));
+    CHECK(!pj["sessions"][0].contains("label"));   /* privileged gating kept on plain /sessions */
+    CHECK(!plain.body.empty() && plain.body.find("\"blocks\"") == std::string::npos);
+
+    const HttpResponse zero = get_sessions("0");
+    REQUIRE_EQ(zero.status, 200);
+    const json zj = json::parse(zero.body);
+    REQUIRE_EQ(zj["sessions"].size(), 1u);
+    CHECK(!zj["sessions"][0].contains("blocks"));
+    CHECK(!zj["sessions"][0].contains("label"));
+    CHECK_EQ(zj["sessions"][0]["bytes"].get<int64_t>(),
+             pj["sessions"][0]["bytes"].get<int64_t>());
+    CHECK_EQ(zj["sessions"][0]["tokens"].get<int64_t>(),
+             pj["sessions"][0]["tokens"].get<int64_t>());
+    CHECK_EQ(zj["bytes_sum_overlapping"].get<int64_t>(),
+             pj["bytes_sum_overlapping"].get<int64_t>());
+    CHECK(zero.body.find("\"blocks\"") == std::string::npos);
+
+    const HttpResponse blocks = get_sessions("1");
+    REQUIRE_EQ(blocks.status, 200);
+    const json bj = json::parse(blocks.body);
+    REQUIRE_EQ(bj["sessions"].size(), 1u);
+    const json& row = bj["sessions"][0];
+    CHECK_EQ(row["label"].get<std::string>(), std::string("chat-7"));  /* ungated on ?blocks=1 */
+    REQUIRE(row.contains("blocks"));
+    REQUIRE(row["blocks"].is_array());
+    REQUIRE_EQ(row["blocks"].size(), 2u);
+    CHECK_EQ(row["blocks"][0].get<std::string>(), want_blocks[0]);
+    CHECK_EQ(row["blocks"][1].get<std::string>(), want_blocks[1]);
+    for (const std::string& h : want_blocks) CHECK_EQ(h.size(), 32u);
+    CHECK_EQ(row["on_device"].get<int64_t>(), 2);
+    CHECK_EQ(row["on_host"].get<int64_t>(), 0);
+    CHECK_EQ(row["tokens"].get<int64_t>(), 64);
+    CHECK_EQ(row["bytes"].get<int64_t>(), 131072);
+    CHECK(row.contains("idle_s"));
+    CHECK(row.contains("age_s"));
+    CHECK_EQ(row["id"].get<std::string>(), std::string("session-1"));  /* unprivileged view */
+    CHECK_EQ(pj["sessions"][0]["bytes"].get<int64_t>(), 131072);
+    CHECK_EQ(pj["bytes_sum_overlapping"].get<int64_t>(), 131072);
+    CHECK_EQ(bj["bytes_sum_overlapping"].get<int64_t>(), 131072);
+    CHECK(blocks.body.find("\"blocks_sum_overlapping\"") != std::string::npos);
+    CHECK_EQ(bj["snapshot_store"].value("slots", (int64_t)-1), (int64_t)0);
+}
+
+TEST(prefix_kv_layer1_probe_prompt_token_ids_hit_miss_and_errors) {
+    const std::vector<int32_t> cached = { 65, 66, 67, 68, 69, 70, 71, 72 };  /* "ABCDEFGH" */
+    const std::string h0 = "0123456789abcdef0123456789abcdef";
+    const std::string h1 = "fedcba9876543210fedcba9876543210";
+    std::vector<std::vector<int32_t>> got;
+    int probes = 0;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
+        o.model_id = "test-model";
+        o.max_ctx = 8;
+        d.prefix_probe = [&, cached, h0, h1](const std::vector<int32_t>& toks,
+                                             PrefixProbe* out) -> int {
+            got.push_back(toks);
+            ++probes;
+            size_t common = 0;
+            while (common < toks.size() && common < cached.size() &&
+                   toks[common] == cached[common]) ++common;
+            const int64_t matched = (int64_t)(common / 4) * 4;
+            out->block_size = 4;
+            out->matched_tokens = matched;
+            out->matched_blocks = matched / 4;
+            out->resume_tokens = matched;
+            out->blocks.clear();
+            if (out->matched_blocks > 0) out->blocks.push_back(h0);
+            if (out->matched_blocks > 1) out->blocks.push_back(h1);
+            return RAD_OK;
+        };
+    } });
+    const std::string hit_prompt = R"({"model":"test-model","prompt":"ABCDWXYZ"})";
+    const std::string hit_ids = R"({"model":"test-model","token_ids":[65,66,67,68,87,88,89,90]})";
+
+    const HttpResponse rp = f.post("/prefix-cache/probe", hit_prompt);
+    REQUIRE_EQ(rp.status, 200);
+    const json pj = json::parse(rp.body);
+    CHECK_EQ(pj["model"].get<std::string>(), std::string("test-model"));
+    CHECK_EQ(pj["prompt_tokens"].get<int64_t>(), 8);
+    CHECK_EQ(pj["block_size"].get<int64_t>(), 4);
+    CHECK_EQ(pj["matched_tokens"].get<int64_t>(), 4);
+    CHECK_EQ(pj["matched_blocks"].get<int64_t>(), 1);
+    CHECK_EQ(pj["resume_tokens"].get<int64_t>(), 4);
+    REQUIRE(pj["blocks"].is_array());
+    REQUIRE_EQ(pj["blocks"].size(), 1u);
+    CHECK_EQ(pj["blocks"][0].get<std::string>(), h0);
+
+    const HttpResponse ri = f.post("/prefix-cache/probe", hit_ids);
+    REQUIRE_EQ(ri.status, 200);
+    const json ij = json::parse(ri.body);
+    CHECK_EQ(ij["model"].get<std::string>(), std::string("test-model"));
+    CHECK_EQ(ij["prompt_tokens"].get<int64_t>(), 8);
+    CHECK_EQ(ij["matched_tokens"].get<int64_t>(), 4);
+    CHECK_EQ(ij["matched_blocks"].get<int64_t>(), 1);
+    CHECK_EQ(ij["blocks"].size(), pj["blocks"].size());
+    CHECK_EQ(ij["blocks"][0].get<std::string>(), h0);
+    REQUIRE_EQ(got.size(), (size_t)2);
+    CHECK(got[0] == got[1]);                       /* token_ids skips tokenising, same ids */
+
+    const HttpResponse rm = f.post("/prefix-cache/probe",
+                                   R"({"model":"test-model","prompt":"QWERTYZZ"})");
+    REQUIRE_EQ(rm.status, 200);
+    const json mj = json::parse(rm.body);
+    CHECK_EQ(mj["matched_tokens"].get<int64_t>(), 0);
+    CHECK_EQ(mj["matched_blocks"].get<int64_t>(), 0);
+    REQUIRE(mj["blocks"].is_array());
+    CHECK_EQ(mj["blocks"].size(), 0u);
+    CHECK_EQ(mj["resume_tokens"].get<int64_t>(), 0);
+
+    auto err_param = [&](const char* body, const char* want) {
+        const HttpResponse r = f.post("/prefix-cache/probe", body);
+        CHECK_EQ(r.status, 400);
+        const json e = json::parse(r.body);
+        CHECK_EQ(e["error"]["type"].get<std::string>(), std::string("invalid_request_error"));
+        CHECK_EQ(e["error"]["param"].get<std::string>(), std::string(want));
+    };
+    err_param(R"({"model":"wrong-model","prompt":"ABCDWXYZ"})", "model");       /* unknown model */
+    err_param(R"({"model":"test-model","prompt":"ABCDWXYZ","token_ids":[65]})", "prompt");
+    err_param(R"({"model":"test-model"})", "prompt");
+    err_param(R"({"model":"test-model","prompt":5})", "prompt");
+    err_param(R"({"model":"test-model","token_ids":"ABCD"})", "token_ids");
+    err_param(R"({"model":"test-model","token_ids":[-1]})", "token_ids");
+    err_param(R"({"model":"test-model","token_ids":[65,66,67,68,87,88,89,90,91]})", "token_ids");
+    err_param(R"({"model":"test-model","prompt":"ABCDEFGHI"})", "prompt");
+    CHECK_EQ(probes, 3);                           /* errors never reach the probe */
+    f.sched.join_all();
+}
+
+TEST(prefix_kv_layer1_real_prefix_cache_probe_and_chain_all) {
+    Config cfg;
+    cfg.vram_weights_mib = 1;
+    cfg.vram_kv_mib = 1;
+    cfg.gpu_headroom_mib = 1;
+    cfg.max_seqs = 16;
+    cfg.checkpoint_interval = 32;
+    cfg.checkpoint_slots = 0;
+    cfg.prefix_cache = true;
+
+    std::vector<KVGroupInfo> groups;
+    groups.push_back(KVGroupInfo{});
+    {
+        KVGroupInfo full;
+        full.name = "full";
+        full.decl.kind = RAD_KV_FULL;
+        full.decl.dtype = RAD_BF16;
+        full.decl.n_head_kv = 2;
+        full.decl.head_dim = 8;
+        full.block_size = 16;
+        full.layers = { 0, 1 };
+        groups.push_back(full);
+    }
+    Pools pools;
+    KVManager kv;
+    PrefixCache pc;
+    REQUIRE_EQ(pools.configure(cfg, 0, &rad_malloc_allocator(), &rad_malloc_allocator()), RAD_OK);
+    REQUIRE_EQ(kv.configure(groups, cfg, pools.kv()), RAD_OK);
+    REQUIRE_EQ(pc.configure(cfg, &kv, cfg.checkpoint_interval), RAD_OK);
+    const int64_t bs = pc.block_size();
+    REQUIRE_EQ(bs, (int64_t)16);
+
+    std::vector<int32_t> cached;
+    for (int32_t i = 0; i < 48; ++i) cached.push_back(i + 1);
+    std::vector<int32_t> tail = cached;
+    for (int32_t i = 0; i < 8; ++i) tail.push_back(1000 + i);
+
+    REQUIRE_EQ(kv.add_sequence(1), RAD_OK);
+    REQUIRE_EQ(kv.ensure(1, (int64_t)cached.size()), RAD_OK);
+    const std::vector<std::vector<int32_t>> blks = { kv.block_table(1, 1) };
+    REQUIRE_EQ(pc.insert(1, cached, {}, blks, (int64_t)cached.size()), RAD_OK);
+    kv.free_sequence(1);
+
+    PrefixProbe hit;
+    REQUIRE_EQ(fill_prefix_probe(pc, tail, true, &hit), RAD_OK);
+    CHECK_EQ(hit.block_size, bs);
+    CHECK_EQ(hit.matched_tokens, (int64_t)48);
+    CHECK_EQ(hit.matched_blocks, (int64_t)3);
+    CHECK_EQ(hit.resume_tokens, hit.matched_tokens);
+    REQUIRE_EQ(hit.blocks.size(), (size_t)3);
+    for (int b = 0; b < 3; ++b)
+        CHECK_EQ(hit.blocks[(size_t)b], pc.prefix_key(cached, {}, (b + 1) * bs).str());
+
+    PrefixProbe miss;
+    const std::vector<int32_t> other(8, 777);
+    REQUIRE_EQ(fill_prefix_probe(pc, other, true, &miss), RAD_OK);
+    CHECK_EQ(miss.matched_tokens, (int64_t)0);
+    CHECK_EQ(miss.matched_blocks, (int64_t)0);
+    CHECK_EQ(miss.blocks.size(), (size_t)0);
+    CHECK_EQ(miss.resume_tokens, (int64_t)0);
+
+    static const PrefixCache off;
+    PrefixProbe none;
+    CHECK_EQ(fill_prefix_probe(off, tail, true, &none), RAD_E_UNSUPPORTED);
 }
 
 RAD_TEST_MAIN()

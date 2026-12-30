@@ -14,7 +14,7 @@ refs for `ed60c377`, then land layer 1 on the same main line. Layers 2/3 ride on
 ## What (one slice, cap 2026-12-30 23:59 CST)
 
 1. **Fingerprint on `GET /server_info`** -> `engine.prefix_layout` object. Reuse
-   `Engine::prefix_file_identity()` (`core/engine.cpp:4302`) minus the container path, size/change
+   `Engine::prefix_file_identity()` (`core/engine.cpp:4344`) minus the container path, size/change
    time and `RAD_VERSION`; include `tensor_parallel`, the per-group KV plan (`kv_groups`: name,
    kind, dtypes, block size, bytes, layers, blocks), checkpoint interval and grid, and the snapshot
    layout (`snapshot_store.bytes_each` / `checkpoint_slots`). Snapshot layout mismatch is a
@@ -59,7 +59,7 @@ refs for `ed60c377`, then land layer 1 on the same main line. Layers 2/3 ride on
 
 ## Harness / rules
 
-- Base main `715e169d`; branch `night/132-prefix-kv-layer1` worktree
+- Base main `ed60c377`; branch `night/132-prefix-kv-layer1` worktree
   `.worktrees/night/132-prefix-kv-layer1`; harbor ARMED `radiance-1214-hip`; AMD `:8010` stays 200
   (gate is build only, no card opened). No literal `git push ... main` / `-f`; fork=GitHub; push
   branch name; ls-remote == HEAD. Hard cap 23:59 CST 2026-12-30.

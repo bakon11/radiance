@@ -4295,6 +4295,48 @@ bool Engine::flush_copies() {
 }
 
 /* ------------------------------------------------------------------ --prefix-cache-save */
+/* The layout fingerprint on GET /server_info: the fields of prefix_file_identity() that decide
+ * whether two nodes share cached blocks, without container path/size/mtime/RAD_VERSION. */
+std::string prefix_layout_json(const RadModelMeta& meta, const Config& cfg,
+                               const ChunkGeometry& geo, const std::vector<KVGroupPlan>& plans,
+                               int64_t prefix_block_size, int64_t snapshot_bytes_each,
+                               int64_t checkpoint_slots) {
+    Json o;
+    o["schema"]              = 1;
+    o["model"]               = meta.name ? meta.name : "";
+    o["arch"]                = meta.arch_id ? meta.arch_id : "";
+    o["quant"]               = meta.quant ? meta.quant : "";
+    o["tensor_parallel"]     = cfg.tp;
+    o["kv_dtype"]            = cfg.kv_cache_dtype;
+    o["state_dtype"]         = cfg.state_cache_dtype;
+    o["checkpoint_dtype"]    = cfg.checkpoint_dtype;
+    o["rope_scaling"]        = cfg.rope_scaling;
+    o["block_size"]          = prefix_block_size;
+    o["checkpoint_interval"] = geo.checkpoint_interval;
+    o["resume"]              = cfg.prefix_exact ? "exact" : "nearest";
+    o["grid"]                = geo.grid;
+    o["grid_origin"]         = geo.grid_origin;
+    Json gs = Json::array();
+    for (const KVGroupPlan& p : plans) {
+        if (p.name.empty() || p.n_layers <= 0) continue;   /* the handle-0 sentinel */
+        Json g;
+        g["name"]        = p.name;
+        g["kind"]        = kv_kind_name(p.kind);
+        g["dtype"]       = rad_dtype_name((uint32_t)p.dtype);
+        g["ck_dtype"]    = p.ck_dtype ? rad_dtype_name((uint32_t)p.ck_dtype) : "";
+        g["block_size"]  = p.block_size;
+        g["bytes"]       = p.bytes_per_block;
+        g["state_bytes"] = p.bytes_per_state;
+        g["layers"]      = p.n_layers;
+        g["blocks"]      = p.paged() ? p.n_blocks : 0;
+        gs.push_back(std::move(g));
+    }
+    o["kv_groups"] = std::move(gs);
+    o["snapshot_store"] = { { "bytes_each", snapshot_bytes_each },
+                           { "checkpoint_slots", checkpoint_slots } };
+    return o.dump();
+}
+
 /* Everything that decides whether saved bytes still mean what they meant: the container (path,
  * size and change time, as table_share keys a file), the build, and the KV layout the slots were
  * cut from. Any release starts cold: a kernel change can round the KV differently. Empty when
@@ -5174,32 +5216,43 @@ std::string Engine::engine_info() const {
     e["devices"] = std::move(devs);
 
     /* Rank 0's; every rank declares the same graph (see the miss report in
-     * engine_bringup.cpp). */
-    const Program& p0 = ranks_[0]->program;
-    e["ops"]     = (int64_t)p0.ops.size() - 1;
-    e["weights"] = (int64_t)p0.weights.size() - 1;
-
+     * engine_bringup.cpp). An uninitialised Engine (tests) has no rank. */
     Json kvs = Json::array();
-    const KVManager& kv = ranks_[0]->kv;
-    for (int32_t g = 0; g < kv.n_groups(); ++g) {
-        const KVGroupPlan* pl = kv.plan(g);
-        /* Skip group 0, the sentinel that makes handle 0 mean "none". */
-        if (!pl || pl->name.empty() || pl->n_layers <= 0) continue;
-        Json k;
-        k["name"]     = pl->name;
-        k["kind"]     = kv_kind_name(pl->kind);
-        k["n_layers"] = pl->n_layers;
-        k["bytes"]    = pl->pool_bytes;
-        if (pl->paged()) {
-            k["block_size"] = pl->block_size;
-            k["blocks"]     = pl->n_blocks;
-            k["tokens"]     = pl->n_blocks * pl->block_size;
-        } else {
-            k["states"] = pl->n_seq_states();
+    if (!ranks_.empty()) {
+        const Program& p0 = ranks_[0]->program;
+        e["ops"]     = (int64_t)p0.ops.size() - 1;
+        e["weights"] = (int64_t)p0.weights.size() - 1;
+
+        const KVManager& kv = ranks_[0]->kv;
+        for (int32_t g = 0; g < kv.n_groups(); ++g) {
+            const KVGroupPlan* pl = kv.plan(g);
+            /* Skip group 0, the sentinel that makes handle 0 mean "none". */
+            if (!pl || pl->name.empty() || pl->n_layers <= 0) continue;
+            Json k;
+            k["name"]     = pl->name;
+            k["kind"]     = kv_kind_name(pl->kind);
+            k["n_layers"] = pl->n_layers;
+            k["bytes"]    = pl->pool_bytes;
+            if (pl->paged()) {
+                k["block_size"] = pl->block_size;
+                k["blocks"]     = pl->n_blocks;
+                k["tokens"]     = pl->n_blocks * pl->block_size;
+            } else {
+                k["states"] = pl->n_seq_states();
+            }
+            kvs.push_back(std::move(k));
         }
-        kvs.push_back(std::move(k));
     }
     e["kv_groups"] = std::move(kvs);
+    {
+        static const std::vector<KVGroupPlan> none;
+        const std::vector<KVGroupPlan>& plans = ranks_.empty() ? none : ranks_[0]->kv.plans();
+        const int64_t snap_bytes = ck_store_.enabled() ? ck_store_.slot_bytes() : 0;
+        const int64_t snap_slots = ck_store_.enabled() ? ck_store_.capacity() : 0;
+        const int64_t pblock = ranks_.empty() ? 0 : ranks_[0]->prefix.block_size();
+        e["prefix_layout"] = Json::parse(prefix_layout_json(meta_, cfg_, geo_, plans, pblock,
+                                                            snap_bytes, snap_slots));
+    }
 
     Json sp;
     if (drafter_.kind == RAD_DRAFT_NONE) {

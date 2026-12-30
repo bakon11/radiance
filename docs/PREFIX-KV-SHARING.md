@@ -60,7 +60,7 @@ should ride on it.
 
 **Fingerprint first, on `GET /server_info`** (the engine's `prefix_layout` field). It already returns `engine.kv_groups` and
 `tensor_parallel`; `/stats` is polled every second and `/v1/models` has the wrong shape. Reuse
-`Engine::prefix_file_identity()` (`engine.cpp:4302`) but drop path/mtime/`RAD_VERSION`; keep
+`Engine::prefix_file_identity()` (`engine.cpp:4344`) but drop path/mtime/`RAD_VERSION`; keep
 arch/quant, KV dtypes, block size, checkpoint interval and per-group plan. On the live pair
 `kv_groups` are identical (same 8 groups, kinds, layers, bytes, blocks) despite TP4 vs TP1, so the
 fingerprint must prove compatibility rather than infer it from the model name. Include snapshot
@@ -138,6 +138,6 @@ stays the owner of tokenization, cache layout and KV correctness.
 - `docs/KV-STREAMING.md` §1 — idle tiers: host-authoritative KV, blocks copied between identical
   layouts on publish and admission
 - source: `core/server/oai.cpp:937-939` (`session_id` label), `core/server/dashboard.cpp:333-424`
-  (`/sessions` rows/fields), `core/engine.cpp:4302` (`prefix_file_identity`),
+  (`/sessions` rows/fields), `core/engine.cpp:4344` (`prefix_file_identity`),
   `core/config.cpp:1891` (removed prefix-cache-dir flags)
 - `/stats` / `/metrics` prefix-cache counters

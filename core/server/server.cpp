@@ -255,6 +255,8 @@ void Server::register_routes() {
     router_.post_guarded("/reset_prefix_cache",      [this](const HttpRequest& q) { return handle_reset_prefix_cache(q); });
     router_.post_guarded("/admin/max-in-flight",     [this](const HttpRequest& q) { return handle_max_in_flight(q); });
     router_.post_guarded("/admin/prefix-cache/save", [this](const HttpRequest& q) { return handle_prefix_cache_save(q); });
+    /* Read-only prefix-affinity probe, keyless for a LAN gateway (like /tokenize). */
+    router_.post("/prefix-cache/probe",  [this](const HttpRequest& q) { return handle_prefix_cache_probe(q); });
 
     /* The dashboard, also at `/`, since that is what a person with the host and port types. */
     router_.get ("/",                    [this](const HttpRequest& q) { return handle_dashboard(q); });

@@ -46,6 +46,21 @@
 namespace rad {
 namespace server {
 
+/* The read-only `POST /prefix-cache/probe` result from a live cache; shared by engine_server and
+ * tests so the block identity chain is PrefixCache::chain_all, never a re-implemented hash. */
+inline int fill_prefix_probe(const PrefixCache& pc, const std::vector<int32_t>& tokens,
+                             bool include_host, PrefixProbe* out) {
+    if (!pc.enabled()) return RAD_E_UNSUPPORTED;
+    static const std::vector<MMContentKey> kNoMedia;
+    const CacheHit hit = pc.probe_hit(tokens, kNoMedia, nullptr, include_host);
+    out->block_size     = pc.block_size();
+    out->matched_tokens = hit.n_attn_tokens;
+    out->matched_blocks = out->block_size > 0 ? hit.n_attn_tokens / out->block_size : 0;
+    out->resume_tokens  = hit.n_linear_tokens;
+    out->blocks         = pc.block_hashes(tokens, out->matched_blocks);
+    return RAD_OK;
+}
+
 /* ================================================================== scheduler */
 
 /* The scheduler's snapshot in the server's terms (SchedulerBridge::metrics). */
@@ -261,6 +276,19 @@ public:
             out->push_back(std::move(o));
         }
         return (int)out->size();
+    }
+
+    /* sessions() and then the chain of each row (IdleTiers::SessionChain::chain) as hex. */
+    int sessions_with_blocks(std::vector<SessionStat>* out, SessionOccupancy* occ) const override {
+        const int n = sessions(out, occ);
+        for (SessionStat& s : *out) {
+            std::vector<BlockHash> chain;
+            if (tiers_ && tiers_->session_chain(s.id, &chain)) {
+                s.blocks.reserve(chain.size());
+                for (const BlockHash& h : chain) s.blocks.push_back(h.str());
+            }
+        }
+        return n;
     }
 
     /* The state name is derived: ReqState has no `Prefill`, since to the scheduler prefill is a

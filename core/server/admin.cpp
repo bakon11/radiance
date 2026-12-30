@@ -806,6 +806,78 @@ HttpResponse Server::handle_prefix_cache_save(const HttpRequest& req) {
     return HttpResponse::json_body(200, json_dump(o));
 }
 
+/* ================================================================== /prefix-cache/probe */
+/* Read-only prefix-affinity probe: how much of a prompt's prefix the cache holds, and where a
+ * request would resume. `prompt` is tokenised as /v1/completions does (the engine tokenizer, BOS
+ * and special tokens included), `token_ids` skips it; this text form carries no image/document
+ * content keys (the tokenizer owns those). `deps_.prefix_probe` runs `PrefixCache::probe_hit`,
+ * which moves no LRU, clock or stat. */
+HttpResponse Server::handle_prefix_cache_probe(const HttpRequest& req) {
+    json b;
+    ApiError err;
+    if (!parse_object(req.body, lim_, &b, &err)) return error_response(err, req.peer);
+    if (!names_loaded_model(b, opt_.model_id, &err)) return error_response(err, req.peer);
+
+    const auto pr = b.find("prompt");
+    const auto ti = b.find("token_ids");
+    if ((pr != b.end()) + (ti != b.end()) != 1)
+        return error_response(err_bad("prompt", "send exactly one of `prompt` or `token_ids`"),
+                              req.peer);
+
+    std::vector<int32_t> toks;
+    if (pr != b.end()) {
+        if (!pr->is_string())
+            return error_response(err_bad("prompt", "expected a string"), req.peer);
+        if (!deps_.tok)
+            return error_response(err_not_implemented("the server has no tokenizer attached"),
+                                  req.peer);
+        toks = deps_.tok->encode(pr->get<std::string>(), /*add_special=*/true,
+                                 /*parse_special=*/true);
+    } else {
+        if (!ti->is_array())
+            return error_response(err_bad("token_ids", "expected an array of token ids"),
+                                  req.peer);
+        toks.reserve(ti->size());
+        for (const json& v : *ti) {
+            int32_t id = 0;
+            if (!token_id(v, &id))
+                return error_response(err_bad("token_ids",
+                    "each token id must be a non-negative 32-bit integer"), req.peer);
+            toks.push_back(id);
+        }
+    }
+
+    if (lim_.max_ctx > 0 && (int64_t)toks.size() > lim_.max_ctx)
+        return error_response(err_bad(pr != b.end() ? "prompt" : "token_ids",
+            "prompt has " + std::to_string(toks.size()) + " tokens, more than max_model_len " +
+            std::to_string(lim_.max_ctx)), req.peer);
+
+    if (!deps_.prefix_probe)
+        return error_response(err_not_implemented(
+            "the server has no prefix cache attached (started with --no-prefix-cache, or the "
+            "model declares no cacheable KV group)"), req.peer);
+
+    PrefixProbe r;
+    const int rc = deps_.prefix_probe(toks, &r);
+    if (rc < 0)
+        return error_response(err_not_implemented(
+            "this engine has no prefix cache (started with --no-prefix-cache, or the model "
+            "declares no cacheable KV group)"), req.peer);
+
+    json o;
+    o["model"]          = opt_.model_id;
+    o["prompt_tokens"]  = (int64_t)toks.size();
+    o["block_size"]     = r.block_size;
+    o["matched_tokens"] = r.matched_tokens;
+    o["matched_blocks"] = r.matched_blocks;
+    o["resume_tokens"]  = r.resume_tokens;
+    json blocks = json::array();
+    for (const std::string& h : r.blocks) blocks.push_back(h);
+    o["blocks"] = std::move(blocks);
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(o));
+}
+
 /* ================================================================== /health, /ping */
 /* Not counted in the HTTP status metrics (nor is /metrics): a load balancer probing every second
  * would dominate the 2xx/5xx ratio. */

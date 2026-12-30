@@ -332,11 +332,19 @@ HttpResponse Server::handle_control_vectors(const HttpRequest& req) {
  * reads this is usually off screen. */
 HttpResponse Server::handle_sessions(const HttpRequest& req) {
     const bool privileged = !opt_.api_key.empty() || local_operator(req);
+    /* `?blocks=1` is the gateway's block-inclusive inventory: chain hashes per row, label
+     * ungated (a keyless gateway over LAN reads it), and nothing cached for this shape in
+     * Front (front.cpp). Plain /sessions keeps its size and label gating. */
+    const bool blocks = req.param("blocks", "0") == "1";
     json o;
     std::vector<SessionStat> v;
     SessionOccupancy occ;
-    if (deps_.sched) deps_.sched->sessions(&v, &occ);
+    if (deps_.sched) {
+        if (blocks) deps_.sched->sessions_with_blocks(&v, &occ);
+        else        deps_.sched->sessions(&v, &occ);
+    }
 
+    const bool named = privileged || blocks;
     int64_t dev = 0, host = 0, bytes = 0;
     int64_t snaps = 0;
     json a = json::array();
@@ -346,7 +354,7 @@ HttpResponse Server::handle_sessions(const HttpRequest& req) {
         if (privileged) e["id"] = s.id;
         else            e["id"] = "session-" + std::to_string(++idx);
         e["model"]     = s.model;
-        if (privileged && !s.label.empty()) e["label"] = s.label;
+        if (named && !s.label.empty()) e["label"] = s.label;
         if (!s.lora.empty()) e["lora"] = s.lora;
         e["tokens"]    = s.n_tokens;
         e["bytes"]     = s.bytes;
@@ -360,6 +368,11 @@ HttpResponse Server::handle_sessions(const HttpRequest& req) {
         e["snapshots"]   = s.snapshots;
         e["snap_bytes"]  = s.snap_bytes;
         e["resume_tokens"] = s.resume_tokens;
+        if (blocks) {
+            json chain = json::array();
+            for (const std::string& h : s.blocks) chain.push_back(h);
+            e["blocks"] = std::move(chain);
+        }
         a.push_back(std::move(e));
         dev += s.on_device; host += s.on_host;
         snaps += s.snapshots;

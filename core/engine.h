@@ -64,6 +64,14 @@ namespace ds41vision { class Cache; }
 void sweep_buffers_keep(bool on);
 void sweep_buffers_trim();
 
+/* The layout fingerprint on GET /server_info (engine.prefix_layout): the layout-critical fields
+ * of prefix_file_identity() without container path/size/mtime/RAD_VERSION, plus the snapshot
+ * store layout, as JSON text. `plans` holds the rank-0 KV plans; the sentinel is skipped. */
+std::string prefix_layout_json(const RadModelMeta& meta, const Config& cfg,
+                               const ChunkGeometry& geo, const std::vector<KVGroupPlan>& plans,
+                               int64_t prefix_block_size, int64_t snapshot_bytes_each,
+                               int64_t checkpoint_slots);
+
 class Kld;
 class StallWatch;
 namespace gen { class Driver; class AudioDriver; class VideoDriver; class ShapeDriver; class FilterDriver;
@@ -560,6 +568,8 @@ public:
     void test_advance_lora_epoch(uint64_t n = lora::kSlotCoolRounds) {
         lora_epoch_.fetch_add(n, std::memory_order_acq_rel);
     }
+    /* The engine half of /server_info, as a JSON object (engine.cpp); read-only. */
+    std::string engine_info() const;
 private:
     /* A generator keeps explicitly loaded files and snapshots discovered files on a cache miss. */
     int gen_lora_start();
@@ -1424,8 +1434,6 @@ private:
     std::unique_ptr<Kld> calib_;
     /* --kld-record beside --calib-dir: the KL corpus's tokens, which the plugins record over. */
     long long calib_tokens_ = 0;
-    /* The engine half of /server_info, as a JSON object. See the definition in engine.cpp. */
-    std::string engine_info() const;
     /* The sampler a request that sends no settings runs with: the container's generation defaults
      * with the operator's flags over them (resolve_sampling_defaults, engine.cpp). A mode that
      * builds requests with no client -- --diagnose -- samples with what the server would. */

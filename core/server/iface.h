@@ -108,7 +108,50 @@ struct SessionStat {
     /* The runtime LoRA the conversation's last turn ran under; "" for the base. A session's
      * turns may name different adapters -- this is the newest one, not a constraint. */
     std::string lora;
+    /* Chain block hashes, oldest first, hex (`BlockHash::str()`); empty unless asked for
+     * (`GET /sessions?blocks=1`, SchedulerBridge from IdleTiers::SessionChain). Token-exact
+     * block identity over the token ids, never raw text. */
+    std::vector<std::string> blocks;
 };
+
+/* Engine-side read-only prefix lookup (`POST /prefix-cache/probe`): how much of a prompt's
+ * prefix the cache holds, and where a request would resume. `blocks` are the matched chain's
+ * block hashes, oldest first, in the same hex `GET /sessions?blocks=1` shows. */
+struct PrefixProbe {
+    int64_t  block_size     = 0;
+    int64_t  matched_tokens = 0;   /* tokens whose KV blocks are cached (a whole-block count) */
+    int64_t  matched_blocks = 0;
+    int64_t  resume_tokens  = 0;   /* deepest snapshot position; == matched_tokens without one */
+    std::vector<std::string> blocks;
+};
+
+/* The first part of two engine `prefix_layout` objects (GET /server_info) on which nodes
+ * cannot share cached prefixes, or "" when they can; the gateway records the name rather than
+ * falling back silently (docs/PREFIX-KV-SHARING.md). `tensor_parallel` is provenance only:
+ * the live TP4 vs TP1 pair has identical `kv_groups`, while their snapshot stores differ
+ * (TP4 bytes_each 26,558,720 vs TP1 6,639,680 -> "snapshot_store.bytes_each"). */
+inline std::string prefix_layout_reject(const Json& a, const Json& b) {
+    static const char* const parts[] = { "schema", "arch", "model", "quant",
+        "kv_dtype", "state_dtype", "checkpoint_dtype", "rope_scaling",
+        "block_size", "checkpoint_interval", "grid", "grid_origin", "resume", "kv_groups" };
+    const auto at = [](const Json& x, const char* k) -> Json {
+        const auto it = x.find(k);
+        return it == x.end() ? Json(nullptr) : *it;
+    };
+    for (const char* k : parts)
+        if (at(a, k) != at(b, k)) return k;
+    if (at(a, "snapshot_store") != at(b, "snapshot_store")) {
+        const Json sa = at(a, "snapshot_store");
+        const Json sb = at(b, "snapshot_store");
+        if (sa.is_object() && sb.is_object()) {
+            if (at(sa, "bytes_each") != at(sb, "bytes_each")) return "snapshot_store.bytes_each";
+            if (at(sa, "checkpoint_slots") != at(sb, "checkpoint_slots"))
+                return "snapshot_store.checkpoint_slots";
+        }
+        return "snapshot_store";
+    }
+    return "";
+}
 
 /* What stored conversations occupy off the card, blocks and snapshots each counted once (the
  * per-session rows cannot be summed into this). Caps are 0 for a tier that is off. */
@@ -216,6 +259,13 @@ public:
      * table (everything the cache holds is in VRAM). */
     virtual int sessions(std::vector<SessionStat>* /*out*/, SessionOccupancy* /*occ*/) const {
         return 0;
+    }
+
+    /* sessions() with each row's `blocks` filled (the chain's block hashes, oldest first):
+     * `GET /sessions?blocks=1`, for a gateway's prefix-affinity inventory. Default: the rows
+     * from sessions(), without blocks. */
+    virtual int sessions_with_blocks(std::vector<SessionStat>* out, SessionOccupancy* occ) const {
+        return sessions(out, occ);
     }
 
     /* What the idle tiers have done. Without it the session table looks the same whether the

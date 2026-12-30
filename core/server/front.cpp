@@ -1524,10 +1524,13 @@ HttpResponse Front::forward(HttpRequest q) {
         }
         if (hold) {
             const bool sessions = canonical == "/sessions";
+            /* `?blocks=1` is a different payload (chain hashes, label ungated): neither read the
+             * plain cache nor store into it, so each shape keeps its own gating. */
+            const bool sessions_blocks = sessions && q.query.find("blocks") != q.query.end();
             const std::string name = r->name;
             const bool priv = q.authenticated || (r->server && r->server->local_operator(q));
             const uint64_t now = rad_mono_ns();
-            if (sessions) {
+            if (sessions && !sessions_blocks) {
                 std::lock_guard<std::mutex> lk(sessions_mu_);
                 const auto it = sessions_read_.find({ name, priv });
                 if (it != sessions_read_.end() && now - it->second.first < kSessionsKeepNs) {
@@ -1544,7 +1547,7 @@ HttpResponse Front::forward(HttpRequest q) {
              * that came through a virtual id arrives as the member. */
             if (!validation || via_virtual) serve_as(&q, model, r->name, via_virtual);
             HttpResponse resp = r->server->router().dispatch(std::move(q));
-            if (sessions && resp.status == 200) {
+            if (sessions && !sessions_blocks && resp.status == 200) {
                 std::lock_guard<std::mutex> lk(sessions_mu_);
                 sessions_read_[{ name, priv }] = { now, resp.body };
             }

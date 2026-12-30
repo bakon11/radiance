@@ -105,6 +105,10 @@ struct Deps {
     std::function<int(const std::string& path, PrefixCacheSaveResult* out, std::string* why)>
         save_prefix_cache;
 
+    /* Engine-side read-only prefix probe (`POST /prefix-cache/probe`): fills `out` from the
+     * prompt's token ids without moving LRU/clock/stats. Absent: 501. */
+    std::function<int(const std::vector<int32_t>& tokens, PrefixProbe* out)> prefix_probe;
+
     /* The control vector (core/cvec.h), as the server sees it: whether the engine found one for
      * this container, the runtime default for requests that name no choice, and the switch the
      * admin endpoint flips. Absent (the function members null) means the feature does not exist on
@@ -584,6 +588,7 @@ private:
     HttpResponse handle_reset_prefix_cache(const HttpRequest& req);
     HttpResponse handle_max_in_flight(const HttpRequest& req);
     HttpResponse handle_prefix_cache_save(const HttpRequest& req);
+    HttpResponse handle_prefix_cache_probe(const HttpRequest& req);
 
     /* ------------------------------------------------------------------ dashboard.cpp */
     HttpResponse handle_dashboard(const HttpRequest& req);
