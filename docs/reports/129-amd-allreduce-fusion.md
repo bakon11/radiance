@@ -4,7 +4,7 @@ Base: `night/128-deepseek-metal-indexer 13c8cb1a`; branch `night/129-amd-allredu
 AMD R9700 ×4, TP4, 130k prompt (130,013 tok), decoder prompt `arm-e2e.yaml` (spec 5) for HE/GSM/decode;
 `arm-P1-e2e.yaml` (spec OFF) for 130k.
 
-## Profile call sites (confirmed fresh at :8011 on freeze-like branch? see note)
+## Profile call sites (fresh at :8011, arm-P1-prof, 4 ranks)
 
 - 6,380 `all_reduce` calls / 81 geometry instances on 4 ranks (4-rank sum 13,743 ms, matching 112's 13,751 ms).
 - Every row-parallel linear output is followed by `mhc_post_collapse_rmsnorm` (`pcn_f`):
