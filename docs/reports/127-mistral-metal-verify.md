@@ -2,7 +2,7 @@
 
 **Status:** done — 126's p2138 −8 % reproduced and is fixed by disabling the
 `embed_lookup_bf16_metal` row; final warm p821 **847.0 tok/s**, p2138 **869.1 tok/s**
-(+2.9 % / +2.5 % vs the 125 tree re-measured today); quality 4/4; Harbor gate
+(+2.7 % / +2.5 % vs the 125 tree re-measured today); quality 4/4; Harbor gate
 `radiance-1214-hip` **PASS** digest `5d7d5c59b5664937` (final tree); kbench rows clean except the
 disabled embed row; 4-conc is still far from the AMD 627.7 target.
 
@@ -129,8 +129,9 @@ parentheses (they change with adaptive state, so decode differs 45 vs 61 on p821
 
 So vs the recorded 125 fresh numbers, 127 p821 = 1.56× (warm 847.0 vs 542.90) but the
 like-for-like first request is 555.9 vs 542.90 (+2.4 %); vs the same-day 125 re-run, 127 is
-+2.5–2.8 % on both prompts, and decode is flat at the same draft pairs (p821 first 24.0 vs
-23.8, p2138 29.7 vs 30.1) while the 125 warm p821 61.1 used 13/10. Against AMD 121 targets Mac
++2.7 %/+2.5 % on the two prompts. Decode is flat against 125's recorded first reps (p821
+first 24.0 vs 23.8, p2138 29.7 vs 30.1); the re-run's 51.3 first and 61.0 warm used draft
+17/12 and 13/10 while 126/127 use 19/10. Against AMD 121 targets Mac
 is at 7.4 %/5.7 % of prefill, 23.6 %/15.6 % of decode, 2.4 % of 4-conc.
 
 ## Result
@@ -143,7 +144,7 @@ host-pool embedding table through Metal at M=2046 (~260 ms); removing that row r
 to **869.1 tok/s** (125 tree re-run 846–849) while keeping the `hc_enter`/`kv_store_fp8ds`
 wins and the fused op (kbench 10/10 tol-pass). Final Mac: warm prefill **847.0 / 869.1 tok/s**,
 decode **45.0 / 29.7 tok/s**, quality 4/4, gate PASS; 4-conc still poor (11.7–15.1 tok/s wall
-aggregate vs AMD 627.7). Against the same-day 125 re-run (826 / 848) the final is +2.5 %/+2.5 %;
+aggregate vs AMD 627.7). Against the same-day 125 re-run (826 / 848) the final is +2.7 %/+2.5 %;
 against 125's recorded fresh 542.90 / 847.47 +2.4 % / +2.6 % like-for-like first.
 
 Not landed: `gemm_nt_q` w2a8 small-M tune (not attempted); 4-conc scheduler/batching work;
