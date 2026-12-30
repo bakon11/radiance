@@ -49,7 +49,7 @@ client TTFT p50 58.3 ms / p99 89.7 ms; optional **32k 15 593 / 64k 15 481 tok/s*
   0,1,2,3 in 6.8 s, holding 26.99 GiB a card (paging owner 1)`; `server: listening on
   http://0.0.0.0:8011 (32 threads, up to 128)`.
 - Per-card placement: `vram_weights 12.82 GiB` (static 1.27 GiB + experts 11.55 GiB, whole expert
-  plane resident), `vram_kv 12.68 GiB`, `unclaimable 4.01 GiB`; `claimable 29.52 GiB`;
+  plane resident), `vram_kv 12.68 GiB`, `unusable 4.01 GiB`; `claimable 29.52 GiB`;
   `weights by tier: VRAM 12.72 GiB, host pool 3.58 GiB, disk 0 B (rank 0)`; token embedding
   384 MiB a rank in the pinned host pool (ram), encoder towers 3.11 GiB a rank pinned in host
   memory (ram), drafter's experts in host pool; host pool 4.99 GiB on rank 0 and 1.88 GiB on ranks
