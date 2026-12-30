@@ -22,6 +22,12 @@ extern "C" int r4d_rad_relu2_clamped_bf16_metal(const RadArgs*, RadStream);
 extern "C" int r4d_rad_wres_read_bf16_metal(const RadArgs*, RadStream);
 extern "C" int r4d_rad_wres_write_bf16_metal(const RadArgs*, RadStream);
 extern "C" int r4d_rad_rmsnorm_quant_fp8_metal(const RadArgs*, RadStream);
+extern "C" int r4d_rad_wres_read_quant_fp8_metal(const RadArgs*, RadStream);
+extern "C" int r4d_rad_embed_lookup_bf16_metal(const RadArgs*, RadStream);
+extern "C" int r4d_rad_hc_enter_bf16_metal(const RadArgs*, RadStream);
+extern "C" int r4d_rad_kv_store_fp8ds_metal(const RadArgs*, RadStream);
+extern "C" int r4d_shape_wres_read_rmsnorm_quant_fp8(const RadParam*, int, int, RadOpdDesc*);
+extern "C" int64_t r4d_rad_moe_mxfp4_scratch(const RadArgs*);
 extern "C" int r4d_rad_gdp_update_bf16_metal(const RadArgs*, RadStream);
 extern "C" int r4d_rad_had_quant_act_i8g_metal(const RadArgs*, RadStream);
 extern "C" int r4d_rad_router_sigmoid_topk(const RadArgs*, RadStream);
@@ -271,6 +277,21 @@ static const RadConstraint cRouterSigmoidMetal[] = {
 static const RadConstraint cMetalWres[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("streams", 1), C_LE("streams", 8), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cMetalWresQ[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("streams", 1), C_LE("streams", 8), C_EQ("group", 128),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalEmbedBf16[] = {
+    C_GE("M", 1), C_GE("n_embd", 1), C_LE("n_embd", 65536), C_GE("n_vocab", 1),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalHcPlain[] = {
+    C_GE("n", 1), C_LE("n", 65536), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMetalKvStoreFp8ds[] = {
+    C_GE("M", 1), C_GE("head_dim", 128), C_LE("head_dim", 4096), C_DIV("head_dim", 128),
+    C_GE("block_size", 1),
+};
 static const RadConstraint cMetalGdpUpdate[] = {
     C_EQ("head_k", 128), C_GE("head_v", 32), C_LE("head_v", 128), C_DIV("head_v", 32),
     C_GE("householder", 1), C_LE("householder", 4), C_GE("heads", 1), C_LE("heads", 65535),
@@ -509,7 +530,7 @@ static const RadKernelInfo kKernels[] = {
         "canonical MXFP4 experts decoded into exact fused f32 products, scales folded per 32 values",
         "K multiple 128, parity tables, token and sorted order, parts and narrower odd experts, a_group 128 or 32",
         "E2M1 and E8M0 weights, E4M3 activations and f32 scales, bf16 output",
-        R4D_PRIO_ONLY, cMetalMoeMx, r4d_rad_moe_mxfp4, nullptr, r4d_ds41_moe_layout_mxfp4, nullptr,
+        R4D_PRIO_ONLY, cMetalMoeMx, r4d_rad_moe_mxfp4, r4d_rad_moe_mxfp4_scratch, r4d_ds41_moe_layout_mxfp4, nullptr,
         r4d_shape_moe_mxfp4),
     ROW_DEV_NOTUNE("quant_act_fp8", "quant_act_fp8", "quant",
         "per-(row, 128-column) symmetric E4M3 quantisation of a bf16 activation",
@@ -792,6 +813,31 @@ static const RadKernelInfo kKernels[] = {
         "head_k 128, head_v 64, householder 1..4, heads>=1, bf16, varlen verify rows; state_form anchor",
         "bf16 q/k/v/out and conv/ab weights, f32 A_log/dt_bias/state, f32 math",
         R4D_PRIO_ONLY, cMetalGdpUpdate, r4d_rad_gdp_update_bf16_metal, nullptr, nullptr, nullptr, nullptr),
+    /* Slice 126: the wres_read+rmsnorm_quant_fp8 fusion and the last host rows on Metal. */
+    ROW_DEV_NOTUNE("wres_read_quant_fp8_bf16_metal", "wres_read_rmsnorm_quant_fp8", "quant",
+        "wide-residual read port and RMSNorm + E4M3 quantiser in one pass over the streams; byte-identical to wres_read then rmsnorm_quant_fp8",
+        "n a multiple of 128, group 128, streams 1..8; optional bf16 norm out",
+        "bf16 streams, f32 or bf16 logit and gain, E4M3 out + f32 scale per (row, 128 columns)",
+        R4D_PRIO_ONLY, cMetalWresQ, r4d_rad_wres_read_quant_fp8_metal, nullptr, nullptr, nullptr,
+        r4d_shape_wres_read_rmsnorm_quant_fp8),
+    ROW_DEV_NOTUNE("embed_lookup_bf16_metal", "embed_lookup", "vocab",
+        "plain bf16 table gather with optional mult; one thread an element",
+        "M >= 1, n_embd <= 65536, n_vocab >= 1, contiguous i32/i64 token ids",
+        "bf16 wte and x, i32/i64 token ids, f32 mult; out-of-range ids zeroed",
+        R4D_PRIO_ONLY, cMetalEmbedBf16, r4d_rad_embed_lookup_bf16_metal, nullptr, nullptr, nullptr,
+        r4d_shape_embed_lookup),
+    ROW_DEV_NOTUNE("hc_enter_bf16_metal", "hc_enter", "norm",
+        "hc identical copies of x into the wide residual stream; one thread an element",
+        "any M and n, hc 2..8; pitched rows honoured",
+        "bf16 x and h",
+        R4D_PRIO_ONLY, cMetalHcPlain, r4d_rad_hc_enter_bf16_metal, nullptr, nullptr, nullptr,
+        r4d_shape_hc_enter),
+    ROW_DEV_NOTUNE("kv_store_fp8ds_metal", "kv_store_fp8ds", "attn",
+        "one K/V head into the FP8 row at a power-of-two scale per 128-wide group: a threadgroup a token, a wave a group",
+        "head_dim a multiple of 128 up to 4096; cache [pages, 1, block_size, >= 2 head_dim + 8 head_dim / 128]; a negative or out-of-range slot stores nothing",
+        "bf16/f16/f32 k & v, i32/i64 slot mapping, u8 cache; libref's bytes",
+        R4D_PRIO_ONLY, cMetalKvStoreFp8ds, r4d_rad_kv_store_fp8ds_metal, nullptr, nullptr, nullptr,
+        nullptr),
 };
 
 static const RadPluginInfo kInfo = {

@@ -784,6 +784,19 @@ extern "C" int r4d_shape_wres_read_had_quant_i8g_dual(const RadParam* p, int n_p
     R4D_PICK(l);
 }
 
+extern "C" int r4d_shape_wres_read_rmsnorm_quant_fp8(const RadParam* p, int n_p, int operand,
+                                                    RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), s = pi(p, n_p, "streams"),
+                  g = pi(p, n_p, "group", 128);
+    if (M <= 0 || n <= 0 || s <= 0 || g != 128 || (n % g) != 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const int64_t ng = n / g;
+    const RadOpdDesc l[] = { opd(D, M, s * n), opd((uint32_t)RAD_F32, s), opd((uint32_t)RAD_F32, n),
+                             opd((uint32_t)RAD_F8E4M3, M, n), opd((uint32_t)RAD_F32, M, ng),
+                             opd(D, M, n) };
+    R4D_PICK(l);
+}
+
 extern "C" int r4d_shape_gdp_gate_norm_had_quant_i8g(const RadParam* p, int n_p, int operand,
                                                      RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), g = pi(p, n_p, "group", 128);

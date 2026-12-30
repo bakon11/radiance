@@ -319,6 +319,7 @@ struct DsMxMoeA {
     long T, N, K, ag, ar, asr, yr, arows;
     long wstep[2], wrow[2], sstep[2], srow[2];
     int ne, top, parts, sorted_a, nn0, nn1, kk0, kk1;
+    int has_map, map_pad;
 };
 /* r is in the expert-sorted row order: the first q with r < off[q+1] (binary search of the
  * monotone offsets; the same e the linear scan picks, including q = 0 for r below off[0]). */
@@ -330,24 +331,46 @@ static inline long ds_mx_expert(const device int* off, long r, int ne) {
     }
     return (long)lo;
 }
+/* Slice 126: one pass maps each expert-sorted row to its expert and activation row; the GEMM
+ * kernels read the (expert, activation row) pair instead of repeating the binary search. */
+[[kernel]] void ds_moe_mxfp4_map(device const int* sorted [[buffer(0)]], device const int* off [[buffer(1)]],
+                                 device int* map [[buffer(2)]], constant DsMxMoeA* a [[buffer(3)]],
+                                 uint gid [[thread_position_in_grid]]) {
+    const long r = (long)gid;
+    if (r >= a->T) return;
+    const int flat = sorted[r];
+    long e = -1, ar = -1;
+    if (flat >= 0) {
+        e = (long)off[a->ne] <= r ? -1 : ds_mx_expert(off, r, a->ne);
+        if (e >= 0) {
+            ar = a->sorted_a ? r : (long)flat / a->top;
+            if (ar < 0 || ar >= a->arows) { e = -1; ar = -1; }
+        }
+    }
+    map[2 * r] = (int)e;
+    map[2 * r + 1] = (int)ar;
+}
 [[kernel]] void ds_moe_gemm_mxfp4(device const uchar* aq [[buffer(0)]], device const float* as [[buffer(1)]],
                                   device const uchar* w0 [[buffer(2)]], device const uchar* s0 [[buffer(3)]],
                                   device const uchar* w1 [[buffer(4)]], device const uchar* s1 [[buffer(5)]],
-                                  device const int* sorted [[buffer(6)]], device const int* off [[buffer(7)]],
+                                  device const int* rin [[buffer(6)]], device const int* off [[buffer(7)]],
                                   device ushort* y [[buffer(8)]], constant DsMxMoeA* a [[buffer(9)]],
                                   uint gid [[thread_position_in_grid]]) {
     const long T = a->T, N = a->N;
     const long r = (long)gid / N, n0 = (long)gid % N;
     if (r >= T) return;
-    const long flat = sorted[r];
-    long e = -1;
-    if (flat >= 0) {
-        e = (long)off[a->ne] <= r ? -1 : ds_mx_expert(off, r, a->ne);
+    long e = -1, ar = -1;
+    if (a->has_map) {
+        e = (long)rin[2 * r]; ar = (long)rin[2 * r + 1];
+    } else {
+        const long flat = rin[r];
+        if (flat >= 0) {
+            e = (long)off[a->ne] <= r ? -1 : ds_mx_expert(off, r, a->ne);
+            if (e >= 0) ar = a->sorted_a ? r : flat / a->top;
+        }
     }
-    if (e < 0) { y[r * a->yr + n0] = 0; return; }
+    if (e < 0 || ar < 0 || ar >= a->arows) { y[r * a->yr + n0] = 0; return; }
     const int cls = (int)(e & 1);
-    const long ar = a->sorted_a ? r : flat / a->top;
-    if (ar < 0 || ar >= a->arows) { y[r * a->yr + n0] = 0; return; }
     const long pw = N / a->parts;
     const long nclass = cls ? a->nn1 : a->nn0;
     const long cw = nclass / a->parts;
@@ -410,7 +433,7 @@ static inline long ds_mx_expert(const device int* off, long r, int ne) {
 [[kernel]] void ds_moe_gemm_mxfp4_v(device const uchar* aq [[buffer(0)]], device const float* as [[buffer(1)]],
                                     device const uchar* w0 [[buffer(2)]], device const uchar* s0 [[buffer(3)]],
                                     device const uchar* w1 [[buffer(4)]], device const uchar* s1 [[buffer(5)]],
-                                    device const int* sorted [[buffer(6)]], device const int* off [[buffer(7)]],
+                                    device const int* rin [[buffer(6)]], device const int* off [[buffer(7)]],
                                     device ushort* y [[buffer(8)]], constant DsMxMoeA* a [[buffer(9)]],
                                     uint gid [[thread_position_in_grid]],
                                     uint tid [[thread_index_in_threadgroup]]) {
@@ -421,15 +444,18 @@ static inline long ds_mx_expert(const device int* off, long r, int ne) {
     const long r = (long)gid / NH, nc = (long)gid % NH;
     const long n0 = nc * 2, n1 = n0 + 1;
     if (r >= T) return;
-    const long flat = sorted[r];
-    long e = -1;
-    if (flat >= 0) {
-        e = (long)off[a->ne] <= r ? -1 : ds_mx_expert(off, r, a->ne);
+    long e = -1, ar = -1;
+    if (a->has_map) {
+        e = (long)rin[2 * r]; ar = (long)rin[2 * r + 1];
+    } else {
+        const long flat = rin[r];
+        if (flat >= 0) {
+            e = (long)off[a->ne] <= r ? -1 : ds_mx_expert(off, r, a->ne);
+            if (e >= 0) ar = a->sorted_a ? r : flat / a->top;
+        }
     }
-    if (e < 0) { y[r * a->yr + n0] = 0; y[r * a->yr + n1] = 0; return; }
+    if (e < 0 || ar < 0 || ar >= a->arows) { y[r * a->yr + n0] = 0; y[r * a->yr + n1] = 0; return; }
     const int cls = (int)(e & 1);
-    const long ar = a->sorted_a ? r : flat / a->top;
-    if (ar < 0 || ar >= a->arows) { y[r * a->yr + n0] = 0; y[r * a->yr + n1] = 0; return; }
     const long pw = N / a->parts;
     const long nclass = cls ? a->nn1 : a->nn0;
     const long cw = nclass / a->parts;

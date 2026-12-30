@@ -37,6 +37,7 @@
 #include <arch/rad_linear.h>
 
 #include <cmath>
+#include <cstdlib>
 
 namespace rad {
 namespace arch {
@@ -131,6 +132,19 @@ struct WideRead {
                                                    RAD_STR("dtype", "bf16")),
                                         RAD_WEIGHTS(logit, gain)),
                           { S }, { out_act.cq(), out_act.cs(), out_act.x });
+            if (op_fused) return RAD_OK;
+        }
+        if (!(out_act.q8_fed && out_act.q8_rot) && out_act.q && out_act.s &&
+            out_act.cg() == 128 && (g.n_embd % 128) == 0 &&
+            rad_op_declared(b, "wres_read_rmsnorm_quant_fp8")) {
+            op_fused = rw(b, RAD_OP_OPT(b, "wres_read_rmsnorm_quant_fp8",
+                                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                                   RAD_INT("streams", cfg.streams),
+                                                   RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd),
+                                                   RAD_INT("group", 128),
+                                                   RAD_STR("dtype", "bf16")),
+                                        RAD_WEIGHTS(logit, gain)),
+                          { S }, { out_act.q, out_act.s, out_act.x });
             if (op_fused) return RAD_OK;
         }
         op_read = rw(b, RAD_OP(b, "wres_read",

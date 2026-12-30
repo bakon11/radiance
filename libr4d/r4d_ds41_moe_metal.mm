@@ -28,18 +28,19 @@ struct DsMxMoeA {
     int64_t T, N, K, ag, ar, asr, yr, arows;
     int64_t wstep[2], wrow[2], sstep[2], srow[2];
     int32_t ne, top, parts, sorted_a, nn0, nn1, kk0, kk1;
+    int32_t has_map, map_pad;
 };
 struct DsQActA { int64_t M, K, xld, qld, sld; int32_t grp, ue8m0, nkb; };
 struct DsHadA { int64_t M, xp, qp, sp; int32_t ngrp, grp, n128, pad; };
 struct DsTopkA { int64_t ld; int32_t M, N, R, off, has_pairs; };
 
 enum { P_SCAT, P_GCLR, P_GSCAT, P_GATH, P_MX, P_MX_TG, P_QACT, P_TOPK,
-       P_SCAT_CNT, P_SCAT_PRE, P_SCAT_PLACE, P_HADQ, P_TOPK_BF, P_COUNT };
+       P_SCAT_CNT, P_SCAT_PRE, P_SCAT_PLACE, P_HADQ, P_TOPK_BF, P_MXMAP, P_COUNT };
 static const char* const kPipeNames[P_COUNT] = {
     "ds_moe_scatter", "ds_gather_inv_clear", "ds_gather_inv_scatter", "ds_moe_gather",
     "ds_moe_gemm_mxfp4", "ds_moe_gemm_mxfp4_v", "ds_quant_act_fp8", "ds_rowtopk_f32",
     "ds_moe_scatter_count", "ds_moe_scatter_prefix", "ds_moe_scatter_place",
-    "ds_had_quant_act_i8g", "ds_rowtopk_bf16",
+    "ds_had_quant_act_i8g", "ds_rowtopk_bf16", "ds_moe_mxfp4_map",
 };
 
 static id<MTLLibrary> g_lib = nil;
@@ -325,6 +326,11 @@ extern "C" int64_t r4d_rad_moe_gather_scratch(const RadArgs* a) {
     if (M <= 0 || top <= 0) return 0;
     return M * top * (int64_t)sizeof(int32_t);
 }
+extern "C" int64_t r4d_rad_moe_mxfp4_scratch(const RadArgs* a) {
+    const int64_t M = r4d_geti_or(a, "M", 0), top = r4d_geti_or(a, "top_k", 0);
+    if (M <= 0 || top <= 0) return 0;
+    return M * top * 8;
+}
 
 /* ---- moe_gemm_mxfp4a8 ---- */
 namespace {
@@ -416,11 +422,27 @@ extern "C" int r4d_rad_moe_mxfp4(const RadArgs* a, RadStream s) {
         !mslice_t(sorted, &bufs[6], &offs[6], "moe_mxfp4 sorted") ||
         !mslice_t(off, &bufs[7], &offs[7], "moe_mxfp4 off") ||
         !mslice_t(y, &bufs[8], &offs[8], "moe_mxfp4 y")) return RAD_E_STRIDE;
+    static const bool map_off = [] {
+        const char* v = std::getenv("RADIANCE_MOE_MAP");
+        return v && v[0] == '0' && !v[1];
+    }();
+    void* mb = nullptr;
+    int64_t mo = 0;
+    int has_map = 0;
+    if (!map_off && a->scratch && a->scratch_bytes >= T * 8 &&
+        mspan(a->scratch, T * 8, &mb, &mo, "moe_mxfp4 map")) {
+        void* mapb[3] = {bufs[6], bufs[7], mb};
+        int64_t mapo[3] = {offs[6], offs[7], mo};
+        args.has_map = 1;
+        int rc = mrun(P_MXMAP, "moe_gemm_mxfp4a8 map", s, mapb, mapo, 3, &args, sizeof args,
+                      (uint32_t)T, 1, 256);
+        if (rc != RAD_OK) return rc;
+        bufs[6] = mb; offs[6] = mo;
+        has_map = 1;
+    }
+    (void)has_map;
     const int64_t total = T * N;
     if (total < 1 || total > UINT32_MAX) return RAD_E_SHAPE;
-    /* Two-column threadgroup form (two adjacent output columns a thread share the activation
-     * lookup; the 16 E2M1 levels ride a 64-byte threadgroup table; bit-identical). Gated to
-     * N % 128 == 0; RADIANCE_DRAFTER_MOEQ=0 restores the scalar form. */
     static const bool moeq_off = [] {
         const char* v = std::getenv("RADIANCE_DRAFTER_MOEQ");
         return v && v[0] == '0' && !v[1];

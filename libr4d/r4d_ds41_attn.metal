@@ -6171,6 +6171,160 @@ struct DsRmQnA {
     }
 }
 
+/* Slice 126: fused wres_read + rmsnorm_quant_fp8 (E4M3) in one pass over the three streams. */
+struct DsWresQnA {
+    long M, n, ns, sld, lst, qp, sp, yp, nkb;
+    int lbf16, wf32, has_y, pad;
+    float eps, wadd;
+};
+
+[[kernel]] void ds_wres_read_quant_fp8_bf16(device const ushort* ss [[buffer(0)]],
+                                           device const uchar* logit [[buffer(1)]],
+                                           device const uchar* w [[buffer(2)]],
+                                           device uchar* q [[buffer(3)]], device float* sc [[buffer(4)]],
+                                           device ushort* y [[buffer(5)]], constant DsWresQnA* a [[buffer(6)]],
+                                           uint2 wg [[threadgroup_position_in_grid]],
+                                           uint tt [[thread_index_in_threadgroup]]) {
+    const long row = (long)wg.x;
+    if (row >= a->M) return;
+    const int t = (int)tt, ns = (int)a->ns;
+    float f[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+        f[k] = k < ns ? ds_rnd(ds_sigm(ds_coef(logit, a->lbf16, a->lst, k))) : 0.0f;
+    device const ushort* srow = ss + row * a->sld;
+    float ssum = 0.0f;
+    for (long i = t; i < a->n; i += 256) {
+        float acc = 0.0f;
+        for (int k = 0; k < ns; ++k) acc = acc + f[k] * ds_bf(srow[(long)k * a->n + i]);
+        const float xv = ds_rnd(acc);
+        ssum += xv * xv;
+    }
+    threadgroup float sh[8];
+    const float ws = simd_sum(ssum);
+    if ((t & 31) == 0) sh[t >> 5] = ws;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+#pragma unroll
+    for (int wv = 0; wv < 8; ++wv) tot += sh[wv];
+    const float rs = 1.0f / sqrt(tot / (float)a->n + a->eps);
+    const uint lane = (uint)t & 31u, wave = (uint)t >> 5;
+    for (long kb = wave; kb < a->nkb; kb += 8) {
+        const long c0 = kb * 128 + (long)lane * 4;
+        float v[4];
+        float m = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const long cj = c0 + j;
+            if (cj < a->n) {
+                float acc = 0.0f;
+                for (int k = 0; k < ns; ++k) acc = acc + f[k] * ds_bf(srow[(long)k * a->n + cj]);
+                const float xv = ds_rnd(acc);
+                const float g = a->wf32 ? ((device const float*)w)[cj] : ds_bf(((device const u16*)w)[cj]);
+                const u16 h = ds_rne16(xv * rs * (g + a->wadd));
+                v[j] = ds_bf(h);
+                if (a->has_y) y[row * a->yp + cj] = h;
+            } else {
+                v[j] = 0.0f;
+            }
+            m = max(m, fabs(v[j]));
+        }
+        m = simd_max(m);
+        const float scl = m > 0.0f ? m * (1.0f / 448.0f) : 1.0f;
+        if (lane == 0) sc[row * a->sp + kb] = scl;
+        const float inv = 1.0f / scl;
+        if (c0 < a->n) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const long cj = c0 + j;
+                if (cj < a->n) q[row * a->qp + cj] = (uchar)ds_to_e4m3(ds_clamp(v[j] * inv, -448.0f, 448.0f));
+            }
+        }
+    }
+}
+
+/* Slice 126: the last Mistral host rows (embed_lookup, hc_enter, kv_store_fp8ds) on Metal. */
+struct DsEmbLookupA { long M, E, wr, xr, lst; int V, voff, t64, pad; float mult; };
+[[kernel]] void ds_embed_lookup_bf16(device const uchar* tok [[buffer(0)]],
+                                     device const ushort* wte [[buffer(1)]], device ushort* x [[buffer(2)]],
+                                     constant DsEmbLookupA* a [[buffer(3)]], uint r [[threadgroup_position_in_grid]],
+                                     uint lane [[thread_index_in_threadgroup]]) {
+    if ((long)r >= a->M) return;
+    const long raw = a->t64 ? ((device const long*)tok)[r] : (long)((device const int*)tok)[r];
+    const long id = raw - a->voff;
+    const long E = a->E;
+    if (id < 0 || id >= a->V) {
+        for (long c = lane; c < E; c += 256) x[r * a->xr + c] = 0;
+        return;
+    }
+    const device const ushort* src = wte + id * a->wr;
+    device ushort* dst = x + r * a->xr;
+    for (long c = lane; c < E; c += 256) dst[c] = ds_rne16(ds_bf(src[c]) * a->mult);
+}
+
+struct DsHcEnterA { long M, n, xp, hp; int hc, pad; };
+[[kernel]] void ds_hc_enter_bf16(device const ushort* x [[buffer(0)]], device ushort* h [[buffer(1)]],
+                                 constant DsHcEnterA* a [[buffer(2)]], uint r [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_threadgroup]]) {
+    if ((long)r >= a->M) return;
+    const long n = a->n;
+    for (long c = lane; c < n; c += 256) {
+        const ushort v = x[r * a->xp + c];
+        for (int k = 0; k < a->hc; ++k) h[r * a->hp + (long)k * n + c] = v;
+    }
+}
+
+static inline bool ds_fin(float f) { return (as_type<u32>(f) & 0x7f800000u) != 0x7f800000u; }
+static inline float ds_ceil_pow2_bits(float x) {
+    if (!(x > 0.0f) || !ds_fin(x)) return x;
+    const u32 u = (as_type<u32>(x) + 0x7fffffu) & 0x7f800000u;
+    return as_type<float>(u);
+}
+
+struct DsKvFp8dsA {
+    long M, D, bs, slots, kvp, kvt;
+    long kper, kpit, vper, vpit;
+    int groups, sm64, kdt, pad;
+};
+[[kernel]] void ds_kv_store_fp8ds(device const uchar* k [[buffer(0)]], device const uchar* v [[buffer(1)]],
+                                  device const uchar* sm [[buffer(2)]], device uchar* kv [[buffer(3)]],
+                                  constant DsKvFp8dsA* a [[buffer(4)]],
+                                  uint tx [[threadgroup_position_in_grid]],
+                                  uint tt [[thread_index_in_threadgroup]]) {
+    const long t = (long)tx;
+    if (t >= a->M) return;
+    const long sl = a->sm64 ? ((device const long*)sm)[t] : (long)((device const int*)sm)[t];
+    if (sl < 0 || sl >= a->slots) return;
+    const long blk = sl / a->bs, off = sl % a->bs;
+    device uchar* dst = kv + blk * a->kvp + off * a->kvt;
+    const int lane = (int)tt & 31, wave = (int)tt >> 5;
+    const long nh = a->groups / 2;
+    for (int g = wave; g < a->groups; g += 4) {
+        const bool is_v = g >= nh;
+        const device uchar* sp = is_v ? v : k;
+        const long per = is_v ? a->vper : a->kper, pit = is_v ? a->vpit : a->kpit;
+        const long base = (t / per) * pit + (t % per) * a->D + (long)(g - (is_v ? nh : 0)) * 128 + lane * 4;
+        float x[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            x[j] = a->kdt == 0 ? ds_bf(((device const ushort*)sp)[base + j])
+                 : a->kdt == 1 ? ds_f16(((device const ushort*)sp)[base + j])
+                 : ((device const float*)sp)[base + j];
+        const float amax = simd_max(max(max(fabs(x[0]), fabs(x[1])), max(fabs(x[2]), fabs(x[3]))));
+        const float scl = ds_ceil_pow2_bits(amax / 448.0f);
+        const float inv = (scl > 0.0f && ds_fin(scl)) ? (1.0f / scl) : 0.0f;
+        const float iv = ds_fin(inv) ? inv : 0.0f;
+        device uchar* cp = dst + g * 128 + lane * 4;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) cp[j] = (uchar)ds_to_e4m3(ds_clamp(x[j] * iv, -448.0f, 448.0f));
+        if (lane == 0) {
+            const u32 sb = as_type<u32>(scl);
+            device uchar* z = dst + 2 * a->D + 4 * g;
+            z[0] = (uchar)sb; z[1] = (uchar)(sb >> 8); z[2] = (uchar)(sb >> 16); z[3] = (uchar)(sb >> 24);
+        }
+    }
+}
+
 /* gdp_update for V=64 (anchor verify path of Mistral/NemoChonk): fused 4-tap conv+SiLU,
  * fused [a|b] projection, anchor replay + record writes, Householder update. */
 struct DsGdpUA {
