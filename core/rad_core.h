@@ -1462,6 +1462,10 @@ struct Config {
      * from (then unlinked) at the next start, so a restart keeps the cache. Empty is off. Nothing
      * touches it while the server runs (PrefixCache::save). */
     std::string prefix_cache_save;
+    /* --prefix-cache-share: expose GET /sessions/<label>/export and POST /sessions/import so a
+     * stored conversation's prefix KV moves across nodes (PrefixCache::export_share /
+     * import_share). Off by default; needs --prefix-cache-mib > 0 and a demotable cache. */
+    bool    prefix_cache_share = false;
 
     /* Disaggregated prefill (docs/DISAGG.md): two engines of one model on disjoint cards, one
      * computing prompts and one generating, the computed prefix crossing in pinned host memory.

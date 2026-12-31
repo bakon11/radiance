@@ -878,6 +878,126 @@ HttpResponse Server::handle_prefix_cache_probe(const HttpRequest& req) {
     return HttpResponse::json_body(200, json_dump(o));
 }
 
+/* ================================================================== layer 2: prefix KV export/import */
+/* Opt-in cross-node prefix KV sharing. Same LAN-keyless boundary as /prefix-cache/probe, but
+ * gated by --prefix-cache-share and the host prefix tier (--prefix-cache-mib > 0). */
+HttpResponse Server::handle_prefix_kv_export(const HttpRequest& req) {
+    if (!opt_.prefix_cache_share) {
+        ApiError e = err_not_implemented(
+            "--prefix-cache-share is off; start the server with --prefix-cache-share to export "
+            "stored conversations");
+        e.code = "prefix_cache_share_off";
+        return error_response(e, req.peer);
+    }
+    if (opt_.prefix_cache_mib <= 0) {
+        ApiError e = err_not_implemented(
+            "--prefix-cache-mib is 0: the host prefix tier is off, so there is no stored conversation "
+            "to export");
+        e.code = "prefix_cache_host_tier_off";
+        return error_response(e, req.peer);
+    }
+    const std::string label = req.param("label");
+    if (label.empty())
+        return error_response(
+            err_bad("label", "name the session: GET /sessions/<label>/export"), req.peer);
+    if (utf8_valid_prefix(label) != label.size())
+        return error_response(err_bad("label", "expected valid UTF-8"), req.peer);
+    if (!deps_.export_prefix_kv)
+        return error_response(err_not_implemented(
+            "this server does not support exporting prefix KV"), req.peer);
+
+    Deps::PrefixKVExportResult res;
+    std::string why, code;
+    const int rc = deps_.export_prefix_kv(label, &res, &why, &code);
+    if (rc == RAD_E_NOTFOUND)
+        return error_response(
+            err_not_found("label", "no stored session '" + label + "'; GET /sessions lists them"),
+            req.peer);
+    if (rc == RAD_E_UNSUPPORTED) {
+        ApiError e = err_not_implemented(
+            why.empty() ? "the prefix cache has no host tier or its groups stream" : why);
+        e.code = code.empty() ? "prefix_cache_host_tier_off" : code;
+        return error_response(e, req.peer);
+    }
+    if (rc == RAD_E_STATE) {
+        ApiError e;
+        e.status = 409;
+        e.type = "conflict_error";
+        e.code = code.empty() ? "layout_mismatch" : code;
+        e.message = why.empty() ? "prefix KV export rejected" : why;
+        return error_response(e, req.peer);
+    }
+    if (rc == RAD_E_INVAL)
+        return error_response(err_bad("label", why.empty() ? rad_strerror(rc) : why), req.peer);
+    if (rc < 0)
+        return error_response(
+            err_internal(why.empty() ? "exporting prefix KV failed" : why), req.peer);
+
+    HttpResponse r;
+    r.status = 200;
+    r.content_type = "application/vnd.radiance.prefix-kv.v1";
+    r.body = res.payload;
+    metrics_.observe_http(200);
+    return r;
+}
+
+HttpResponse Server::handle_prefix_kv_import(const HttpRequest& req) {
+    if (!opt_.prefix_cache_share) {
+        ApiError e = err_not_implemented(
+            "--prefix-cache-share is off; start the server with --prefix-cache-share to import "
+            "a stored conversation");
+        e.code = "prefix_cache_share_off";
+        return error_response(e, req.peer);
+    }
+    if (opt_.prefix_cache_mib <= 0) {
+        ApiError e = err_not_implemented(
+            "--prefix-cache-mib is 0: the host prefix tier is off, so there is nowhere to store " 
+            "an imported conversation");
+        e.code = "prefix_cache_host_tier_off";
+        return error_response(e, req.peer);
+    }
+    if (!deps_.import_prefix_kv)
+        return error_response(err_not_implemented(
+            "this server does not support importing prefix KV"), req.peer);
+    if (req.body.empty())
+        return error_response(err_bad("body", "expected an RPKV prefix-KV payload"), req.peer);
+
+    Deps::PrefixKVImportResult res;
+    std::string why, code;
+    const int rc = deps_.import_prefix_kv(req.body, &res, &why, &code);
+    if (rc == RAD_E_FORMAT || rc == RAD_E_INVAL)
+        return error_response(err_bad("body", why.empty() ? "malformed prefix-KV payload" : why),
+                              req.peer);
+    if (rc == RAD_E_STATE) {
+        ApiError e;
+        e.status = 409;
+        e.type = "conflict_error";
+        e.code = code.empty() ? "layout_mismatch" : code;
+        e.message = why.empty() ? "prefix KV layout mismatch" : why;
+        return error_response(e, req.peer);
+    }
+    if (rc == RAD_E_UNSUPPORTED) {
+        ApiError e = err_not_implemented(
+            why.empty() ? "the prefix cache has no host tier or its groups stream" : why);
+        e.code = code.empty() ? "prefix_cache_host_tier_off" : code;
+        return error_response(e, req.peer);
+    }
+    if (rc < 0)
+        return error_response(
+            err_internal(why.empty() ? "importing prefix KV failed" : why), req.peer);
+
+    json o;
+    o["label"]         = res.label;
+    o["entries"]       = res.entries;
+    o["tokens"]        = res.tokens;
+    o["snapshots"]     = res.snapshots;
+    o["sessions"]      = res.sessions;
+    o["bytes"]         = res.bytes;
+    o["resume_tokens"] = res.resume_tokens;
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(o));
+}
+
 /* ================================================================== /health, /ping */
 /* Not counted in the HTTP status metrics (nor is /metrics): a load balancer probing every second
  * would dominate the 2xx/5xx ratio. */

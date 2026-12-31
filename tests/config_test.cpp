@@ -390,6 +390,15 @@ TEST(prefix_cache_ttl_stop_needs_a_save_file_and_a_ttl) {
     CHECK(!off.prefix_cache_ttl_stop);
 }
 
+TEST(prefix_cache_share_is_opt_in_config) {
+    Config off;
+    CHECK_EQ(parse({}, &off), RAD_OK);
+    CHECK(!off.prefix_cache_share);
+    Config on;
+    CHECK_EQ(parse({ "--prefix-cache-share" }, &on), RAD_OK);
+    CHECK(on.prefix_cache_share);
+}
+
 TEST(the_sizes_and_counts_reach_the_fields_they_name) {
     Config c;
     CHECK_EQ(parse({ "--tp", "2",

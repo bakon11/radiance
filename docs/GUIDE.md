@@ -158,6 +158,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `prefix-cache-ttl` | `3600` | Seconds a cached conversation no request uses is kept, in VRAM or host memory (`0` keeps it until the memory is wanted) |
 | `prefix-cache-save` | off | File the host tier and checkpoints are written to on a graceful stop and loaded from (then deleted) at the next start; raise the stop timeout to cover the write |
 | `prefix-cache-ttl-stop` | off | With `prefix-cache-save`: unload an idle model gracefully at `prefix-cache-ttl` (drain, then save the cache) instead of expiring its cached conversations; the next request loads it again. A one-model process exits after the unload; a pinned or held model is not unloaded |
+| `prefix-cache-share` | off | Expose cross-node prefix KV sharing over HTTP (`GET /sessions/<label>/export`, `POST /sessions/import`); needs `prefix-cache-mib > 0` and a demotable cache. Off answers `501` named `prefix_cache_share_off` |
 | `checkpoint-interval` | `2048` | Token interval between linear-attention state checkpoints |
 | `checkpoint-dir` / `checkpoint-io` | off / `direct` | Back linear-attention checkpoints on a sparse file in `checkpoint-dir` (`direct` or `buffered` I/O) instead of pinned host RAM |
 | `checkpoint-staging-slots` | `2` | Pinned staging ring depth (`2..32`) for `checkpoint-dir`; raise to prevent dropped checkpoints under fast prefill or concurrent requests |

@@ -9231,7 +9231,7 @@ TEST(prefix_kv_layer1_fingerprint_shape_and_named_snapshot_reject) {
     CHECK_EQ(prefix_layout_reject(tp4, tp4), std::string(""));
     json more_slots = tp1;
     more_slots["snapshot_store"]["checkpoint_slots"] = 72;
-    CHECK_EQ(prefix_layout_reject(tp1, more_slots), std::string("snapshot_store.checkpoint_slots"));
+    CHECK_EQ(prefix_layout_reject(tp1, more_slots), std::string(""));
     json bad_schema = tp4;
     bad_schema["schema"] = 2;
     CHECK_EQ(prefix_layout_reject(tp4, bad_schema), std::string("schema"));

@@ -916,6 +916,12 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    layout match, then delete it. Nothing is written while\n"
                 "                                    serving. Needs --prefix-cache-mib",
                 &Config::prefix_cache_save, "off"),
+        opt_flag("--prefix-cache-share",
+                "share stored prefix conversations across nodes over HTTP:\n"
+                "                                    GET /sessions/<label>/export and POST /sessions/import\n"
+                "                                    (RPKV v1, layout-normalized). Off by default; needs\n"
+                "                                    --prefix-cache-mib and a demotable cache",
+                &Config::prefix_cache_share),
         opt_str("--prefill-model", "NAME",
                 "disaggregated prefill: prompts of this model are computed by\n"
                 "                                    the model NAME (the same container on other cards) and\n"

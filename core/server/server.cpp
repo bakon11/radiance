@@ -257,6 +257,11 @@ void Server::register_routes() {
     router_.post_guarded("/admin/prefix-cache/save", [this](const HttpRequest& q) { return handle_prefix_cache_save(q); });
     /* Read-only prefix-affinity probe, keyless for a LAN gateway (like /tokenize). */
     router_.post("/prefix-cache/probe",  [this](const HttpRequest& q) { return handle_prefix_cache_probe(q); });
+    /* Cross-node prefix KV export/import: same LAN-keyless boundary as the probe, gated on
+     * --prefix-cache-share and the host tier. `/sessions/export` reaches the empty-label 400. */
+    router_.get ("/sessions/:label/export", [this](const HttpRequest& q) { return handle_prefix_kv_export(q); });
+    router_.get ("/sessions/export",        [this](const HttpRequest& q) { return handle_prefix_kv_export(q); });
+    router_.post("/sessions/import",        [this](const HttpRequest& q) { return handle_prefix_kv_import(q); });
 
     /* The dashboard, also at `/`, since that is what a person with the host and port types. */
     router_.get ("/",                    [this](const HttpRequest& q) { return handle_dashboard(q); });

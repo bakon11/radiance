@@ -17,11 +17,13 @@
 #include "mem/prefix.h"
 
 #include "rad_internal.h"
+#include "util/json.h"
 
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 #include <unordered_set>
 
 #include <fcntl.h>
@@ -101,6 +103,78 @@ uint64_t remap_saved_sid(std::unordered_map<uint64_t, uint64_t>* sid_map, uint64
     if (inserted) ++(*next_sid);
     return it->second;
 }
+
+/* Little-endian wire helpers for the RPKV v1 payload. Unlike the save file (native byte order,
+ * bound to one build's identity), a wire payload crosses machines, so every field is written in
+ * an explicit byte order. */
+inline void put_u8(std::string* s, uint8_t v) { s->push_back((char)v); }
+inline void put_u32(std::string* s, uint32_t v) {
+    for (int i = 0; i < 4; ++i) s->push_back((char)((v >> (8 * i)) & 0xffu));
+}
+inline void put_u64(std::string* s, uint64_t v) {
+    for (int i = 0; i < 8; ++i) s->push_back((char)((v >> (8 * i)) & 0xffu));
+}
+inline void put_i32(std::string* s, int32_t v) { put_u32(s, (uint32_t)v); }
+inline void put_i64(std::string* s, int64_t v) { put_u64(s, (uint64_t)v); }
+inline void put_hash(std::string* s, const BlockHash& h) { put_u64(s, h.hi); put_u64(s, h.lo); }
+
+inline uint32_t le32_at(const char* p) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; ++i) v |= (uint32_t)(unsigned char)p[i] << (8 * i);
+    return v;
+}
+inline uint64_t le64_at(const char* p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= (uint64_t)(unsigned char)p[i] << (8 * i);
+    return v;
+}
+
+struct WireR {
+    const std::string& s;
+    size_t pos, lim;
+    bool ok = true;
+    bool span(size_t n, const void** ptr) {
+        if (!ok || pos > lim || n > lim - pos) { ok = false; return false; }
+        if (ptr) *ptr = s.data() + pos;
+        pos += n;
+        return true;
+    }
+    bool str(size_t n, std::string* out) {
+        if (!ok || pos > lim || n > lim - pos) { ok = false; return false; }
+        out->assign(s.data() + pos, n);
+        pos += n;
+        return true;
+    }
+    bool u8(uint8_t* v) {
+        if (!ok || pos >= lim) { ok = false; return false; }
+        *v = (uint8_t)(unsigned char)s[pos++];
+        return true;
+    }
+    bool u32(uint32_t* v) {
+        if (!ok || pos > lim || lim - pos < 4) { ok = false; return false; }
+        *v = le32_at(s.data() + pos);
+        pos += 4;
+        return true;
+    }
+    bool u64(uint64_t* v) {
+        if (!ok || pos > lim || lim - pos < 8) { ok = false; return false; }
+        *v = le64_at(s.data() + pos);
+        pos += 8;
+        return true;
+    }
+    bool i32(int32_t* v) {
+        uint32_t u = 0;
+        if (!u32(&u)) return false;
+        *v = (int32_t)u;
+        return true;
+    }
+    bool i64(int64_t* v) {
+        uint64_t u = 0;
+        if (!u64(&u)) return false;
+        *v = (int64_t)u;
+        return true;
+    }
+};
 
 }  /* namespace */
 
@@ -529,6 +603,449 @@ int PrefixCache::load(const std::string& path, const std::string& identity, Host
     out->bytes = (int64_t)std::ftell(in.f);
     /* Rows whose chain lost a block that was not saved (no host copy) are cut at the next step. */
     dead_pending_ = true;
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ layer 2: RPKV v1 */
+
+int PrefixCache::encode_share(const ShareHeader& hdr, const SaveSnapshot& snap, std::string* out,
+                              std::string* why) {
+    if (why) why->clear();
+    if (!out) return RAD_E_INVAL;
+    out->clear();
+    const auto bad = [&](const char* w) {
+        if (why) *why = w;
+        return RAD_E_INVAL;
+    };
+    if (hdr.block_size <= 0 || hdr.slot_bytes <= 0 || hdr.ck_bytes < 0 || hdr.n_tokens < 0)
+        return bad("invalid header sizes");
+    if (snap.block_size != hdr.block_size || snap.slot_bytes != hdr.slot_bytes ||
+        snap.ck_bytes != hdr.ck_bytes)
+        return bad("header and records disagree");
+    for (const SaveSnapshot::Ent& x : snap.ents)
+        if (!x.data || x.tokens.size() != (size_t)hdr.block_size)
+            return bad("entry tokens/slot mismatch");
+    for (const SaveSnapshot::Ck& c : snap.cks)
+        if (!c.data || hdr.ck_bytes <= 0) return bad("snapshot data without ck bytes");
+
+    Json layout;
+    try {
+        layout = Json::parse(hdr.layout_json);
+    } catch (const std::exception&) {
+        return bad("bad prefix_layout JSON");
+    }
+    if (!layout.is_object()) return bad("prefix_layout not an object");
+    Json hj;
+    hj["prefix_layout"] = layout;
+    hj["block_size"] = hdr.block_size;
+    hj["slot_bytes"] = hdr.slot_bytes;
+    hj["ck_bytes"] = hdr.ck_bytes;
+    hj["label"] = hdr.label;
+    hj["n_tokens"] = hdr.n_tokens;
+    const std::string hjs = hj.dump();
+
+    out->append("RPKV", 4);
+    put_u32(out, 1);
+    put_u64(out, (uint64_t)hjs.size());
+    out->append(hjs);
+    put_u64(out, (uint64_t)snap.ents.size());
+    put_u64(out, (uint64_t)snap.cks.size());
+    put_u64(out, (uint64_t)snap.rows.size());
+    for (const SaveSnapshot::Ent& x : snap.ents) {
+        put_hash(out, x.key);
+        put_u64(out, x.age_ns);
+        put_i64(out, x.depth);
+        put_u8(out, x.n_children);
+        for (int64_t i = 0; i < hdr.block_size; ++i) put_i32(out, x.tokens[(size_t)i]);
+        out->append((const char*)x.data, (size_t)hdr.slot_bytes);
+    }
+    for (const SaveSnapshot::Ck& c : snap.cks) {
+        put_hash(out, c.prefix);
+        put_u64(out, c.session);
+        put_i64(out, c.pos);
+        put_u64(out, c.age_ns);
+        out->append((const char*)c.data, (size_t)hdr.ck_bytes);
+    }
+    for (const SaveSnapshot::Row& r : snap.rows) {
+        if (r.label.size() > (size_t)(1u << 20)) return bad("label too long");
+        put_u64(out, r.id);
+        put_i64(out, r.n_tokens);
+        put_u64(out, r.first_age_ns);
+        put_u64(out, r.last_age_ns);
+        put_u32(out, (uint32_t)r.label.size());
+        out->append(r.label);
+        put_u64(out, (uint64_t)r.chain.size());
+        for (const BlockHash& h : r.chain) put_hash(out, h);
+    }
+    const uint64_t sum = sum64(0xcbf29ce484222325ull, out->data() + 4, out->size() - 4);
+    put_u64(out, sum);
+    return RAD_OK;
+}
+
+int PrefixCache::decode_share(const std::string& payload, ShareHeader* hdr, SaveSnapshot* snap,
+                              std::string* why) {
+    if (why) why->clear();
+    if (!hdr || !snap) return RAD_E_INVAL;
+    *hdr = ShareHeader{};
+    *snap = SaveSnapshot{};
+    const auto bad = [&](const char* w) {
+        if (why) *why = w;
+        return RAD_E_FORMAT;
+    };
+    if (payload.size() < 48u) return bad("short payload");
+    if (payload.compare(0, 4, "RPKV") != 0) return bad("bad magic");
+    if (le32_at(payload.data() + 4) != 1u) return bad("unsupported version");
+    const size_t limit = payload.size() - 8u;            /* trailing checksum excluded */
+    const uint64_t hlen = le64_at(payload.data() + 8);
+    const uint64_t got_sum = le64_at(payload.data() + payload.size() - 8u);
+    if (sum64(0xcbf29ce484222325ull, payload.data() + 4, limit - 4) != got_sum)
+        return bad("bad checksum");
+    if (hlen == 0 || 16u + hlen > limit) return bad("short payload");
+
+    std::string_view hv(payload.data() + 16u, (size_t)hlen);
+    Json hj;
+    try {
+        hj = Json::parse(hv);
+    } catch (const std::exception&) {
+        return bad("bad header JSON");
+    }
+    if (!hj.is_object()) return bad("bad header JSON");
+    bool hdr_ok = true;
+    std::string hmsg = "bad header";
+    try {
+        const auto il = hj.find("prefix_layout");
+        if (il == hj.end() || !il->is_object()) { hdr_ok = false; hmsg = "prefix_layout missing"; }
+        else hdr->layout_json = il->dump();
+        const auto take_i64 = [&](const char* k, int64_t* o, int64_t minv, int64_t maxv) {
+            const auto it = hj.find(k);
+            if (it == hj.end() || !it->is_number_integer()) return false;
+            const int64_t v = it->get<int64_t>();
+            if (v < minv || v > maxv) return false;
+            *o = v;
+            return true;
+        };
+        if (hdr_ok && !take_i64("block_size", &hdr->block_size, 1, (int64_t)1 << 24))
+            { hdr_ok = false; hmsg = "block_size"; }
+        if (hdr_ok && !take_i64("slot_bytes", &hdr->slot_bytes, 1, (int64_t)(1ull << 40)))
+            { hdr_ok = false; hmsg = "slot_bytes"; }
+        if (hdr_ok && !take_i64("ck_bytes", &hdr->ck_bytes, 0, (int64_t)(1ull << 40)))
+            { hdr_ok = false; hmsg = "ck_bytes"; }
+        if (hdr_ok && !take_i64("n_tokens", &hdr->n_tokens, 0, (int64_t)(1ull << 40)))
+            { hdr_ok = false; hmsg = "n_tokens"; }
+        if (hdr_ok) {
+            const auto ilab = hj.find("label");
+            if (ilab == hj.end() || !ilab->is_string()) { hdr_ok = false; hmsg = "label"; }
+            else hdr->label = ilab->get<std::string>();
+        }
+    } catch (const std::exception&) {
+        hdr_ok = false;
+        hmsg = "bad header fields";
+    }
+    if (!hdr_ok) return bad(hmsg.c_str());
+
+    WireR r{payload, 16u + (size_t)hlen, limit};
+    uint64_t n_ent = 0, n_ck = 0, n_rows = 0;
+    if (!r.u64(&n_ent) || !r.u64(&n_ck) || !r.u64(&n_rows)) return bad("short payload");
+    const uint64_t avail = limit - r.pos;
+    const uint64_t ent_min = 16ull + 8ull + 8ull + 1ull +
+                             (uint64_t)hdr->block_size * 4ull + (uint64_t)hdr->slot_bytes;
+    if (n_ent > avail / ent_min) return bad("short payload");
+    uint64_t rem = avail - n_ent * ent_min;
+    if (n_ck > 0) {
+        if (hdr->ck_bytes <= 0) return bad("snapshots without ck_bytes");
+        const uint64_t ck_min = 16ull + 8ull + 8ull + 8ull + (uint64_t)hdr->ck_bytes;
+        if (n_ck > rem / ck_min) return bad("short payload");
+        rem -= n_ck * ck_min;
+    }
+    const uint64_t row_min = 8ull + 8ull + 8ull + 8ull + 4ull + 8ull;
+    if (n_rows > rem / row_min) return bad("short payload");
+
+    snap->block_size = hdr->block_size;
+    snap->slot_bytes = hdr->slot_bytes;
+    snap->ck_bytes = hdr->ck_bytes;
+    snap->ents.reserve((size_t)std::min<uint64_t>(n_ent, 1ull << 20));
+    for (uint64_t i = 0; i < n_ent; ++i) {
+        SaveSnapshot::Ent e;
+        if (!r.u64(&e.key.hi) || !r.u64(&e.key.lo) || !r.u64(&e.age_ns) ||
+            !r.i64(&e.depth) || !r.u8(&e.n_children))
+            return bad("short payload");
+        e.tokens.resize((size_t)hdr->block_size);
+        for (int64_t j = 0; j < hdr->block_size; ++j)
+            if (!r.i32(&e.tokens[(size_t)j])) return bad("short payload");
+        const void* dp = nullptr;
+        if (!r.span((size_t)hdr->slot_bytes, &dp)) return bad("short payload");
+        e.data = dp;
+        snap->ents.push_back(std::move(e));
+    }
+    snap->cks.reserve((size_t)std::min<uint64_t>(n_ck, 1ull << 20));
+    for (uint64_t i = 0; i < n_ck; ++i) {
+        SaveSnapshot::Ck c;
+        if (!r.u64(&c.prefix.hi) || !r.u64(&c.prefix.lo) || !r.u64(&c.session) ||
+            !r.i64(&c.pos) || !r.u64(&c.age_ns))
+            return bad("short payload");
+        const void* dp = nullptr;
+        if (!r.span((size_t)hdr->ck_bytes, &dp)) return bad("short payload");
+        c.data = dp;
+        snap->cks.push_back(std::move(c));
+    }
+    snap->rows.reserve((size_t)std::min<uint64_t>(n_rows, 1ull << 20));
+    for (uint64_t i = 0; i < n_rows; ++i) {
+        SaveSnapshot::Row row;
+        uint32_t llen = 0;
+        if (!r.u64(&row.id) || !r.i64(&row.n_tokens) || row.n_tokens < 0 ||
+            !r.u64(&row.first_age_ns) || !r.u64(&row.last_age_ns) || !r.u32(&llen))
+            return bad("short payload");
+        if (llen > (1u << 20) || (size_t)llen > limit - r.pos) return bad("short payload");
+        if (!r.str((size_t)llen, &row.label)) return bad("short payload");
+        uint64_t clen = 0;
+        if (!r.u64(&clen)) return bad("short payload");
+        if (clen == 0 || clen > (1ull << 24) || (size_t)clen > (limit - r.pos) / 16)
+            return bad("short payload");
+        row.chain.resize((size_t)clen);
+        for (uint64_t j = 0; j < clen; ++j) {
+            BlockHash h;
+            if (!r.u64(&h.hi) || !r.u64(&h.lo)) return bad("short payload");
+            row.chain[(size_t)j] = h;
+        }
+        snap->rows.push_back(std::move(row));
+    }
+    if (r.pos != limit) return bad("trailing bytes");
+    return RAD_OK;
+}
+
+int PrefixCache::export_share(const std::string& label, const std::string& layout_json,
+                              const HostArena* ck_store, std::string* payload, ShareStats* out,
+                              std::string* code) const {
+    if (code) code->clear();
+    if (out) *out = ShareStats{};
+    if (payload) payload->clear();
+    if (!payload) return RAD_E_INVAL;
+    if (label.empty()) return RAD_E_INVAL;
+    if (!enabled_ || !tiers_ || !tiers_->host_on() || !demotable_) return RAD_E_UNSUPPORTED;
+    IdleTiers& T = *tiers_;
+    const uint64_t now = rad_mono_ns();
+    std::lock_guard lk(T.mu_);
+
+    const IdleTiers::Session* best = nullptr;
+    uint64_t best_id = 0;
+    for (const auto& [id, s] : T.sessions_) {
+        if (s.last_lora_slot >= 0 || s.chain.empty() || s.label != label) continue;
+        if (!best || s.last_used_ns > best->last_used_ns ||
+            (s.last_used_ns == best->last_used_ns && s.chain.size() > best->chain.size()) ||
+            (s.last_used_ns == best->last_used_ns && s.chain.size() == best->chain.size() &&
+             id < best_id)) {
+            best = &s;
+            best_id = id;
+        }
+    }
+    if (!best) return RAD_E_NOTFOUND;
+
+    std::unordered_set<BlockHash, BlockHashHash> want;
+    want.insert(best->chain.begin(), best->chain.end());
+    struct EntRef { const BlockHash* key; const Entry* e; const IdleTiers::Rec* r; };
+    std::vector<EntRef> ents;
+    for (const BlockHash& h : want) {
+        auto e = map_.find(h);
+        auto r = T.recs_.find(h);
+        if (e == map_.end() || r == T.recs_.end()) continue;
+        const IdleTiers::Rec& rec = r->second;
+        if (rec.host_slot < 0 || rec.pending || rec.doomed) continue;
+        ents.push_back({ &e->first, &e->second, &rec });
+    }
+    std::sort(ents.begin(), ents.end(), [](const EntRef& a, const EntRef& b) {
+        return a.e->used_ns != b.e->used_ns ? a.e->used_ns > b.e->used_ns : a.r->depth < b.r->depth;
+    });
+
+    SaveSnapshot snap;
+    snap.block_size = block_size_;
+    snap.slot_bytes = T.arena_.slot_bytes();
+    snap.ck_bytes = slot_bytes_of(ck_store);
+    snap.ents.reserve(ents.size());
+    for (const EntRef& x : ents) {
+        const void* ptr = T.arena_.at(x.r->host_slot);
+        if (!ptr) continue;
+        SaveSnapshot::Ent e;
+        e.key = *x.key;
+        e.age_ns = age_of(now, x.e->used_ns);
+        e.depth = x.r->depth;
+        e.n_children = x.e->n_children;
+        e.tokens = x.e->tokens;
+        e.host_slot = x.r->host_slot;
+        e.data = ptr;
+        snap.ents.push_back(std::move(e));
+    }
+    std::unordered_map<uint64_t, uint64_t> sid_map;
+    uint64_t next_sid = 1;
+    SaveSnapshot::Row row;
+    row.id = remap_saved_sid(&sid_map, &next_sid, best_id);
+    row.n_tokens = best->n_tokens;
+    row.first_age_ns = age_of(now, best->first_seen_ns);
+    row.last_age_ns = age_of(now, best->last_used_ns);
+    row.label = best->label;
+    row.chain = best->chain;
+    snap.rows.push_back(std::move(row));
+    if (snap.ck_bytes > 0 && ck_store)
+        collect_save_ckpts(now, ck_store, want, /*skip_reserved=*/false, nullptr, &sid_map,
+                           &next_sid, &snap.cks);
+    if (snap.ck_bytes > 0 && snap.cks.empty()) {
+        if (code) *code = "snapshot_missing";
+        return RAD_E_STATE;
+    }
+
+    ShareHeader hdr;
+    hdr.layout_json = layout_json;
+    hdr.block_size = block_size_;
+    hdr.slot_bytes = snap.slot_bytes;
+    hdr.ck_bytes = snap.ck_bytes;
+    hdr.label = best->label;
+    hdr.n_tokens = best->n_tokens;
+    const int rc = encode_share(hdr, snap, payload);
+    if (rc < 0) return rc;
+    if (out) {
+        out->label = best->label;
+        out->entries = (int64_t)snap.ents.size();
+        out->tokens = out->entries * block_size_;
+        out->snapshots = (int64_t)snap.cks.size();
+        out->sessions = 1;
+        out->bytes = (int64_t)payload->size();
+        for (const SaveSnapshot::Ck& c : snap.cks)
+            if (c.pos > out->resume_tokens) out->resume_tokens = c.pos;
+    }
+    return RAD_OK;
+}
+
+int PrefixCache::import_share(const SaveSnapshot& snap, const ShareHeader& hdr, HostArena* ck_store,
+                              ShareStats* out, std::string* code) {
+    if (code) code->clear();
+    if (!out) return RAD_E_INVAL;
+    *out = ShareStats{};
+    if (!enabled_ || !tiers_ || !tiers_->host_on() || !demotable_) return RAD_E_UNSUPPORTED;
+    IdleTiers& T = *tiers_;
+    const int64_t slot_bytes = T.arena_.slot_bytes();
+    const int64_t ck_bytes = slot_bytes_of(ck_store);
+    const auto mismatch = [&](const char* f) {
+        if (code) *code = f;
+        return RAD_E_STATE;
+    };
+    if (snap.block_size != block_size_) return mismatch("block_size");
+    if (snap.slot_bytes != slot_bytes) return mismatch("slot_bytes");
+    if (snap.ck_bytes != ck_bytes) return mismatch("ck_bytes");
+    if (!snap.cks.empty() && (ck_bytes <= 0 || !ck_store)) return mismatch("ck_bytes");
+
+    uint64_t max_low = 0;
+    for (const auto& [id, s] : T.sessions_)
+        if (id & kRestoredId) max_low = std::max(max_low, id & ~kRestoredId);
+    for (const auto& [id, keys] : ck_by_session_)
+        if (id & kRestoredId) max_low = std::max(max_low, id & ~kRestoredId);
+    for (const auto& [h, c] : ck_by_prefix_)
+        if (c.session & kRestoredId) max_low = std::max(max_low, c.session & ~kRestoredId);
+    uint64_t next_sid = max_low + 1;
+    std::unordered_map<uint64_t, uint64_t> sid_map;
+    const auto map_sid = [&](uint64_t id) -> uint64_t {
+        auto [it, inserted] = sid_map.emplace(id, 0);
+        if (inserted) {
+            uint64_t low = next_sid;
+            while (T.sessions_.count(kRestoredId | low) ||
+                   ck_by_session_.count(kRestoredId | low))
+                ++low;
+            next_sid = low + 1;
+            it->second = kRestoredId | low;
+        }
+        return it->second;
+    };
+
+    const uint64_t now = rad_mono_ns();
+    int64_t loaded_entries = 0;
+    {
+        std::lock_guard lk(T.mu_);
+        for (const SaveSnapshot::Ent& x : snap.ents) {
+            if (!x.data || x.tokens.size() != (size_t)block_size_ || map_.count(x.key)) continue;
+            const int32_t slot = T.arena_.alloc();
+            if (slot < 0) continue;
+            void* dst = T.arena_.at(slot);
+            if (!dst) { T.arena_.free(slot); continue; }
+            std::memcpy(dst, x.data, (size_t)slot_bytes);
+            const uint64_t used = stamp_of(now, x.age_ns);
+            Entry e;
+            e.tokens = x.tokens;
+            e.n_children = x.n_children;
+            e.used_ns = used;
+            map_.emplace(x.key, std::move(e));
+            IdleTiers::Rec& r = T.recs_[x.key];
+            r.tier = KVTier::Host;
+            r.host_slot = slot;
+            r.used_ns = used;
+            r.depth = x.depth;
+            T.relist(x.key, r);
+            ++loaded_entries;
+        }
+    }
+
+    int64_t loaded_snapshots = 0, resume_tokens = 0;
+    for (const SaveSnapshot::Ck& ck : snap.cks) {
+        bool fits = ck_bytes > 0 && ck_store && kv_ && ck.pos > 0 &&
+                    ck.pos % block_size_ == 0 && !ck_by_prefix_.count(ck.prefix);
+        int32_t slot = -1;
+        if (fits && kv_->alloc_checkpoint(&slot) < 0) slot = -1;
+        if (slot >= 0) {
+            void* dst = ck_store->at(slot);
+            if (!dst) {
+                kv_->free_checkpoint(slot);
+                slot = -1;
+            } else {
+                std::memcpy(dst, ck.data, (size_t)ck_bytes);
+                Ckpt c;
+                c.prefix = ck.prefix;
+                c.session = map_sid(ck.session);
+                c.pos = ck.pos;
+                c.slot = slot;
+                c.valid = true;
+                c.used = c.made = ++clock_;
+                c.used_ns = stamp_of(now, ck.age_ns);
+                ck_by_prefix_.emplace(c.prefix, c);
+                ++ck_positions_[c.pos];
+                ck_by_session_[c.session].push_back(c.prefix);
+                T.note_snapshot(c.prefix, slot, c.pos);
+                ++loaded_snapshots;
+                if (c.pos > resume_tokens) resume_tokens = c.pos;
+            }
+        }
+    }
+
+    int64_t loaded_rows = 0;
+    {
+        std::lock_guard lk(T.mu_);
+        for (const SaveSnapshot::Row& row : snap.rows) {
+            const uint64_t sid = map_sid(row.id);
+            if (row.chain.empty() || T.sessions_.count(sid)) continue;
+            size_t loaded = 0;
+            while (loaded < row.chain.size() && map_.count(row.chain[loaded])) ++loaded;
+            if (loaded == 0) continue;
+            IdleTiers::Session s;
+            s.n_tokens = row.n_tokens;
+            s.first_seen_ns = stamp_of(now, row.first_age_ns);
+            s.last_used_ns = stamp_of(now, row.last_age_ns);
+            s.chain = row.chain;
+            if (loaded < s.chain.size()) {
+                s.chain.resize(loaded);
+                s.n_tokens = std::min<int64_t>(s.n_tokens, (int64_t)loaded * block_size_);
+            }
+            s.label = row.label.empty() ? hdr.label : row.label;
+            s.last_lora_slot = -1;
+            T.roots_[s.chain[0]].push_back(sid);
+            T.sessions_.emplace(sid, std::move(s));
+            ++loaded_rows;
+        }
+    }
+    dead_pending_ = true;
+
+    out->label = hdr.label;
+    out->entries = loaded_entries;
+    out->tokens = loaded_entries * block_size_;
+    out->snapshots = loaded_snapshots;
+    out->sessions = loaded_rows;
+    out->bytes = loaded_entries * slot_bytes + loaded_snapshots * ck_bytes;
+    out->resume_tokens = resume_tokens;
     return RAD_OK;
 }
 

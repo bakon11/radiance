@@ -455,6 +455,134 @@ int Engine::run_server() {
         const auto lk = sched_.hold();
         return server::fill_prefix_probe(ranks_[0]->prefix, tokens, /*include_host=*/true, out);
     };
+    /* Layer 2: cross-node prefix KV export/import (opt-in --prefix-cache-share). Both run under
+     * the scheduler hold, validate the header's prefix_layout with the normalized comparator and
+     * exact geometry, and import off-device like PrefixCache::load into a fresh host-tier cache. */
+    d.export_prefix_kv = [this](const std::string& label,
+                                server::Deps::PrefixKVExportResult* out,
+                                std::string* why, std::string* code) -> int {
+        if (why) why->clear();
+        if (code) code->clear();
+        if (ranks_.empty()) return RAD_E_UNSUPPORTED;
+        const auto lk = sched_.hold();
+        PrefixCache& pc = ranks_[0]->prefix;
+        if (!pc.enabled() || !pc.demotable()) {
+            if (why) *why = "the prefix cache has no host tier or its groups stream";
+            if (code) *code = "prefix_cache_host_tier_off";
+            return RAD_E_UNSUPPORTED;
+        }
+        const int64_t snap_bytes = ck_store_.enabled() ? ck_store_.slot_bytes() : 0;
+        const int64_t snap_slots = ck_store_.enabled() ? ck_store_.capacity() : 0;
+        const std::string layout = prefix_layout_json(meta_, cfg_, geo_, ranks_[0]->kv.plans(),
+                                                      pc.block_size(), snap_bytes, snap_slots);
+        PrefixCache::ShareStats st;
+        std::string payload, c, w;
+        const int rc = pc.export_share(label, layout, ck_store_.mem_arena(), &payload, &st, &c);
+        if (rc < 0) {
+            if (why) {
+                if (rc == RAD_E_NOTFOUND) *why = "no stored session labeled '" + label + "'";
+                else if (rc == RAD_E_STATE && c == "snapshot_missing")
+                    *why = "hybrid model: no valid snapshot on the chain; blocks-only is not a "
+                           "resume point";
+                else if (rc == RAD_E_UNSUPPORTED)
+                    *why = "the prefix cache has no host tier or its groups stream";
+                else *why = w;
+            }
+            if (code && rc == RAD_E_UNSUPPORTED && c.empty())
+                *code = "prefix_cache_host_tier_off";
+            else if (code && !c.empty())
+                *code = c;
+            return rc;
+        }
+        if (out) {
+            out->label     = st.label;
+            out->payload   = std::move(payload);
+            out->entries   = st.entries;
+            out->tokens    = st.tokens;
+            out->snapshots = st.snapshots;
+            out->sessions  = st.sessions;
+            out->bytes     = st.bytes;
+        }
+        return RAD_OK;
+    };
+    d.import_prefix_kv = [this](const std::string& payload,
+                                server::Deps::PrefixKVImportResult* out,
+                                std::string* why, std::string* code) -> int {
+        if (why) why->clear();
+        if (code) code->clear();
+        if (ranks_.empty()) return RAD_E_UNSUPPORTED;
+        const auto lk = sched_.hold();
+        PrefixCache& pc = ranks_[0]->prefix;
+        if (!pc.enabled() || !pc.demotable()) {
+            if (why) *why = "the prefix cache has no host tier or its groups stream";
+            if (code) *code = "prefix_cache_host_tier_off";
+            return RAD_E_UNSUPPORTED;
+        }
+        PrefixCache::ShareHeader hdr;
+        PrefixCache::SaveSnapshot snap;
+        std::string dwhy;
+        const int drc = PrefixCache::decode_share(payload, &hdr, &snap, &dwhy);
+        if (drc < 0) {
+            if (why) *why = dwhy;
+            return drc;
+        }
+        const int64_t snap_bytes = ck_store_.enabled() ? ck_store_.slot_bytes() : 0;
+        const int64_t snap_slots = ck_store_.enabled() ? ck_store_.capacity() : 0;
+        const std::string layout = prefix_layout_json(meta_, cfg_, geo_, ranks_[0]->kv.plans(),
+                                                      pc.block_size(), snap_bytes, snap_slots);
+        Json hdr_layout, cur_layout;
+        try {
+            hdr_layout = Json::parse(hdr.layout_json);
+            cur_layout = Json::parse(layout);
+        } catch (const std::exception&) {
+            if (why) *why = "bad prefix_layout JSON";
+            return RAD_E_FORMAT;
+        }
+        if (!hdr_layout.is_object() || !cur_layout.is_object()) {
+            if (why) *why = "bad prefix_layout JSON";
+            return RAD_E_FORMAT;
+        }
+        const std::string rej = server::prefix_layout_reject(hdr_layout, cur_layout);
+        if (!rej.empty()) {
+            if (why) *why = "prefix KV layout mismatch: " + rej;
+            if (code) *code = rej;
+            return RAD_E_STATE;
+        }
+        const int64_t slot_bytes = ranks_[0]->tiers.arena().slot_bytes();
+        const auto geom = [&](int64_t got, int64_t want, const char* f) -> bool {
+            if (got == want) return true;
+            if (why) *why = std::string("prefix KV geometry mismatch: ") + f;
+            if (code) *code = f;
+            return false;
+        };
+        if (!geom(hdr.block_size, pc.block_size(), "block_size") ||
+            !geom(hdr.slot_bytes, slot_bytes, "slot_bytes") ||
+            !geom(hdr.ck_bytes, snap_bytes, "ck_bytes"))
+            return RAD_E_STATE;
+        PrefixCache::ShareStats st;
+        std::string c, w;
+        const int rc = pc.import_share(snap, hdr, ck_store_.mem_arena(), &st, &c);
+        if (rc < 0) {
+            if (why && rc == RAD_E_UNSUPPORTED)
+                *why = "the prefix cache has no host tier or its groups stream";
+            else if (why && !w.empty()) *why = w;
+            if (code && rc == RAD_E_UNSUPPORTED && c.empty())
+                *code = "prefix_cache_host_tier_off";
+            else if (code && !c.empty())
+                *code = c;
+            return rc;
+        }
+        if (out) {
+            out->label         = st.label;
+            out->entries       = st.entries;
+            out->tokens        = st.tokens;
+            out->snapshots     = st.snapshots;
+            out->sessions      = st.sessions;
+            out->bytes         = st.bytes;
+            out->resume_tokens = st.resume_tokens;
+        }
+        return RAD_OK;
+    };
     /* The control vector, when one was found. The admin endpoint flips the
      * default through this; nothing rebuilds a graph, so a toggle takes effect on the next request
      * and leaves the running ones alone. */
@@ -688,6 +816,7 @@ int Engine::run_server() {
             if (kg.block_size > 0) { o.kv_block_size = kg.block_size; break; }
         o.prefix_cache = cfg_.prefix_cache;
         o.prefix_cache_mib = cfg_.prefix_cache_mib;
+        o.prefix_cache_share = cfg_.prefix_cache_share;
     }
     o.model_path = cfg_.model;
     /* An embedding model samples nothing, so it has no logprobs to give. */

@@ -109,6 +109,27 @@ struct Deps {
      * prompt's token ids without moving LRU/clock/stats. Absent: 501. */
     std::function<int(const std::vector<int32_t>& tokens, PrefixProbe* out)> prefix_probe;
 
+    /* Cross-node prefix KV sharing (`GET /sessions/<label>/export`, `POST /sessions/import`),
+     * opt-in with --prefix-cache-share and gated on the host prefix tier. The engine runs both
+     * under its scheduler hold and validates the payload's prefix_layout and exact geometry;
+     * a named layout/geometry mismatch rejects RAD_E_STATE with `code` set to the reject field
+     * (e.g. checkpoint_interval, snapshot_store.bytes_each, block_size, slot_bytes, ck_bytes),
+     * and `snapshot_missing` on a hybrid model with no valid snapshot on the chain. */
+    struct PrefixKVExportResult {
+        std::string label;
+        std::string payload;
+        int64_t     entries = 0, tokens = 0, snapshots = 0, sessions = 0, bytes = 0;
+    };
+    std::function<int(const std::string& label, PrefixKVExportResult* out, std::string* why,
+                      std::string* code)> export_prefix_kv;
+    struct PrefixKVImportResult {
+        std::string label;
+        int64_t     entries = 0, tokens = 0, snapshots = 0, sessions = 0, bytes = 0,
+                    resume_tokens = 0;
+    };
+    std::function<int(const std::string& payload, PrefixKVImportResult* out, std::string* why,
+                      std::string* code)> import_prefix_kv;
+
     /* The control vector (core/cvec.h), as the server sees it: whether the engine found one for
      * this container, the runtime default for requests that name no choice, and the switch the
      * admin endpoint flips. Absent (the function members null) means the feature does not exist on
@@ -235,6 +256,10 @@ struct ServerOptions {
     int64_t     kv_block_size = 0;
     bool        prefix_cache = false;
     int64_t     prefix_cache_mib = 0;
+    /* --prefix-cache-share: expose GET /sessions/<label>/export and POST /sessions/import.
+     * Off answers both endpoints 501 named prefix_cache_share_off; on with prefix_cache_mib 0
+     * answers 501 named prefix_cache_host_tier_off. */
+    bool        prefix_cache_share = false;
     int64_t     default_max_tokens = 0;     /* 0: what the context leaves (OaiLimits) */
     int64_t     max_tokens_cap = 0;         /* 0: none */
     int         max_n = 8;
@@ -589,6 +614,9 @@ private:
     HttpResponse handle_max_in_flight(const HttpRequest& req);
     HttpResponse handle_prefix_cache_save(const HttpRequest& req);
     HttpResponse handle_prefix_cache_probe(const HttpRequest& req);
+    /* Layer 2: cross-node prefix KV export/import (admin.cpp). */
+    HttpResponse handle_prefix_kv_export(const HttpRequest& req);
+    HttpResponse handle_prefix_kv_import(const HttpRequest& req);
 
     /* ------------------------------------------------------------------ dashboard.cpp */
     HttpResponse handle_dashboard(const HttpRequest& req);

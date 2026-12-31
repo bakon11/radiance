@@ -579,6 +579,49 @@ public:
     int load(const std::string& path, const std::string& identity, HostArena* ck_store,
              FileStats* out);
 
+    /* ---------------- layer 2: HTTP prefix-KV sharing (RPKV v1) ----------------
+     *
+     * A wire payload for moving one stored conversation between nodes. Unlike the save file it
+     * carries no machine-bound identity: magic "RPKV", u32 version=1, u64 header_len, header JSON
+     * `{"prefix_layout": <engine.prefix_layout object>, "block_size": i64, "slot_bytes": i64,
+     * "ck_bytes": i64, "label": string, "n_tokens": i64}`, then exactly the save file's record
+     * block without the identity string (three u64 counts, entries, snapshots, sessions), and a
+     * u64 checksum over every byte after the magic, all little-endian. The receiver validates the
+     * layout with prefix_layout_reject (normalized) plus exact block_size/slot_bytes/ck_bytes.
+     *
+     * `decode_share` leaves SaveSnapshot data pointers into `payload`; the caller keeps it alive
+     * until import_share() returns. */
+    struct ShareHeader {
+        std::string layout_json;    /* JSON text of the engine prefix_layout object */
+        int64_t     block_size = 0;
+        int64_t     slot_bytes = 0;
+        int64_t     ck_bytes   = 0;
+        std::string label;
+        int64_t     n_tokens   = 0;
+    };
+    struct ShareStats {
+        std::string label;
+        int64_t entries = 0, tokens = 0, snapshots = 0, sessions = 0, bytes = 0,
+                resume_tokens = 0;
+    };
+    static int encode_share(const ShareHeader& hdr, const SaveSnapshot& snap, std::string* out,
+                            std::string* why = nullptr);
+    static int decode_share(const std::string& payload, ShareHeader* hdr, SaveSnapshot* snap,
+                            std::string* why = nullptr);
+    /* Export the stored session row carrying `label` (most recently used; tie longest chain) as
+     * an RPKV v1 payload. On a hybrid model (ck_bytes > 0) all valid snapshots on the chain are
+     * included; none rejects RAD_E_STATE with code "snapshot_missing". RAD_E_NOTFOUND when no
+     * row carries the label. */
+    int export_share(const std::string& label, const std::string& layout_json,
+                     const HostArena* ck_store, std::string* payload, ShareStats* out,
+                     std::string* code = nullptr) const;
+    /* Import decoded records into this cache's host tier and snapshot store, off-device as load()
+     * does: fresh host slots, fresh checkpoint slots, fresh restored session ids; what fits is
+     * loaded (most valuable first, chains trimmed at the first missing block). Geometry mismatch
+     * rejects RAD_E_STATE with code block_size/slot_bytes/ck_bytes. */
+    int import_share(const SaveSnapshot& snap, const ShareHeader& hdr, HostArena* ck_store,
+                     ShareStats* out, std::string* code = nullptr);
+
     /* ---------------- linear checkpoints ---------------- */
     /* The next position strictly after `pos` at which the scheduler must split a chunk so that a
      * checkpoint lands on a boundary (spec §7.1, §7.3). */

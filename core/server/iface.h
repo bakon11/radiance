@@ -127,28 +127,53 @@ struct PrefixProbe {
 
 /* The first part of two engine `prefix_layout` objects (GET /server_info) on which nodes
  * cannot share cached prefixes, or "" when they can; the gateway records the name rather than
- * falling back silently (docs/PREFIX-KV-SHARING.md). `tensor_parallel` is provenance only:
- * the live TP4 vs TP1 pair has identical `kv_groups`, while their snapshot stores differ
- * (TP4 bytes_each 26,558,720 vs TP1 6,639,680 -> "snapshot_store.bytes_each"). */
+ * falling back silently (docs/PREFIX-KV-SHARING.md). `tensor_parallel` is provenance only (the
+ * gateway keeps its own TP reject): the live TP4 vs TP1 pair has identical `kv_groups`, while
+ * their snapshot stores differ (TP4 bytes_each 26,558,720 vs TP1 6,639,680 ->
+ * "snapshot_store.bytes_each").
+ *
+ * Two fields are local node capacities, not layout identity: a group's `blocks` (a per-node pool
+ * capacity) and `snapshot_store.checkpoint_slots` (a local slot capacity). They may differ
+ * between nodes that can share a payload; every other field stays strict, and a differing group
+ * field is named `kv_groups`. */
 inline std::string prefix_layout_reject(const Json& a, const Json& b) {
     static const char* const parts[] = { "schema", "arch", "model", "quant",
         "kv_dtype", "state_dtype", "checkpoint_dtype", "rope_scaling",
-        "block_size", "checkpoint_interval", "grid", "grid_origin", "resume", "kv_groups" };
+        "block_size", "checkpoint_interval", "grid", "grid_origin", "resume" };
     const auto at = [](const Json& x, const char* k) -> Json {
         const auto it = x.find(k);
         return it == x.end() ? Json(nullptr) : *it;
     };
     for (const char* k : parts)
         if (at(a, k) != at(b, k)) return k;
-    if (at(a, "snapshot_store") != at(b, "snapshot_store")) {
+    {
+        const Json ga = at(a, "kv_groups");
+        const Json gb = at(b, "kv_groups");
+        if (ga != gb) {
+            if (!ga.is_array() || !gb.is_array() || ga.size() != gb.size()) return "kv_groups";
+            for (size_t i = 0; i < ga.size(); ++i) {
+                Json ea = ga[i];
+                Json eb = gb[i];
+                if (ea.is_object() && eb.is_object()) {
+                    ea.erase("blocks");
+                    eb.erase("blocks");
+                }
+                if (ea != eb) return "kv_groups";
+            }
+        }
+    }
+    {
         const Json sa = at(a, "snapshot_store");
         const Json sb = at(b, "snapshot_store");
-        if (sa.is_object() && sb.is_object()) {
+        if (sa != sb) {
+            if (!sa.is_object() || !sb.is_object()) return "snapshot_store";
             if (at(sa, "bytes_each") != at(sb, "bytes_each")) return "snapshot_store.bytes_each";
-            if (at(sa, "checkpoint_slots") != at(sb, "checkpoint_slots"))
-                return "snapshot_store.checkpoint_slots";
+            Json ra = sa;
+            Json rb = sb;
+            ra.erase("checkpoint_slots");
+            rb.erase("checkpoint_slots");
+            if (ra != rb) return "snapshot_store";
         }
-        return "snapshot_store";
     }
     return "";
 }
