@@ -700,7 +700,7 @@ int PrefixCache::decode_share(const std::string& payload, ShareHeader* hdr, Save
     const uint64_t got_sum = le64_at(payload.data() + payload.size() - 8u);
     if (sum64(0xcbf29ce484222325ull, payload.data() + 4, limit - 4) != got_sum)
         return bad("bad checksum");
-    if (hlen == 0 || 16u + hlen > limit) return bad("short payload");
+    if (hlen == 0 || hlen > limit - 16u) return bad("short payload");
 
     std::string_view hv(payload.data() + 16u, (size_t)hlen);
     Json hj;
@@ -852,8 +852,14 @@ int PrefixCache::export_share(const std::string& label, const std::string& layou
         if (rec.host_slot < 0 || rec.pending || rec.doomed) continue;
         ents.push_back({ &e->first, &e->second, &rec });
     }
+    /* Root first: import fills the host arena in payload order, so a smaller receiver keeps a
+     * contiguous chain prefix rather than a tip with a missing root. Ties broken by LRU age and
+     * hash for a deterministic wire payload. */
     std::sort(ents.begin(), ents.end(), [](const EntRef& a, const EntRef& b) {
-        return a.e->used_ns != b.e->used_ns ? a.e->used_ns > b.e->used_ns : a.r->depth < b.r->depth;
+        if (a.r->depth != b.r->depth) return a.r->depth < b.r->depth;
+        if (a.e->used_ns != b.e->used_ns) return a.e->used_ns > b.e->used_ns;
+        if (a.key->hi != b.key->hi) return a.key->hi < b.key->hi;
+        return a.key->lo < b.key->lo;
     });
 
     SaveSnapshot snap;

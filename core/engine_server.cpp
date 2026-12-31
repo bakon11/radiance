@@ -563,9 +563,12 @@ int Engine::run_server() {
         std::string c, w;
         const int rc = pc.import_share(snap, hdr, ck_store_.mem_arena(), &st, &c);
         if (rc < 0) {
-            if (why && rc == RAD_E_UNSUPPORTED)
-                *why = "the prefix cache has no host tier or its groups stream";
-            else if (why && !w.empty()) *why = w;
+            if (why) {
+                if (rc == RAD_E_UNSUPPORTED)
+                    *why = "the prefix cache has no host tier or its groups stream";
+                else if (!c.empty()) *why = "prefix KV import rejected: " + c;
+                else if (!w.empty()) *why = w;
+            }
             if (code && rc == RAD_E_UNSUPPORTED && c.empty())
                 *code = "prefix_cache_host_tier_off";
             else if (code && !c.empty())
