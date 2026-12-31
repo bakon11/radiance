@@ -638,6 +638,35 @@ bool parse_dry_breakers(const char*, const char* v, Config* c, ParseCtx*) {
     return true;
 }
 
+/* --prefix-cache-peers: JSON [{url, api-key}] (api-key optional); stored as compact JSON. */
+bool parse_prefix_peers(const char*, const char* v, Config* c, ParseCtx*) {
+    bool over = false, deep = false;
+    const Json j = Json::parse_container(v, &over, &deep);
+    if (!j.is_array()) {
+        RAD_ERR("--prefix-cache-peers takes a JSON array of {\"url\": \"http://host:port\", "
+                "\"api-key\": \"...\"} objects, not '%s'", v);
+        return false;
+    }
+    for (const auto& e : j) {
+        if (!e.is_object()) {
+            RAD_ERR("--prefix-cache-peers entries must be objects with a \"url\"");
+            return false;
+        }
+        const auto iu = e.find("url");
+        if (iu == e.end() || !iu->is_string() || iu->get<std::string>().empty()) {
+            RAD_ERR("--prefix-cache-peers entry needs a non-empty \"url\" string");
+            return false;
+        }
+        const auto ik = e.find("api-key");
+        if (ik != e.end() && !ik->is_string()) {
+            RAD_ERR("--prefix-cache-peers entry's \"api-key\" must be a string");
+            return false;
+        }
+    }
+    c->prefix_cache_peers = j.empty() ? std::string() : j.dump();
+    return true;
+}
+
 /* Built once on first use so the dynamic help string for --draft-window is always initialised. */
 const std::vector<ConfigOpt>& config_opts() {
     static const std::string kDraftWindowHelp =
@@ -922,6 +951,29 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    (RPKV v1, layout-normalized). Off by default; needs\n"
                 "                                    --prefix-cache-mib and a demotable cache",
                 &Config::prefix_cache_share),
+        opt_str("--prefix-cache-dir", "DIR",
+                "shared prefix-KV disk store: write finished conversations as\n"
+                "                                    content-addressed RPKV v2 files under DIR, read back on\n"
+                "                                    admission before peer/re-prefill. Off by default",
+                &Config::prefix_cache_dir, "off"),
+        opt_int_z("--prefix-cache-disk-mib", "N",
+                "cap the shared prefix-KV disk store at N MiB (0 unlimited);\n"
+                "                                    needs --prefix-cache-dir",
+                &Config::prefix_cache_disk_mib, 0, INT32_MAX, "0 (unlimited)"),
+        opt_custom("--prefix-cache-peers", "JSON",
+                "peer engines asked on a prefix miss: JSON array of {url, api-key};\n"
+                "                                    the engine hashes the prompt chain and calls\n"
+                "                                    POST /prefix-cache/fetch (engine-side only; off by\n"
+                "                                    default)",
+                parse_prefix_peers,
+                [](const Config& c) {
+                    if (c.prefix_cache_peers.empty()) return std::string("off");
+                    size_t n = 0;
+                    bool over = false, deep = false;
+                    const Json j = Json::parse_container(c.prefix_cache_peers.c_str(), &over, &deep);
+                    if (j.is_array()) n = j.size();
+                    return fmt("%zu peer(s), api-key hidden", n);
+                }),
         opt_str("--prefill-model", "NAME",
                 "disaggregated prefill: prompts of this model are computed by\n"
                 "                                    the model NAME (the same container on other cards) and\n"
@@ -1895,9 +1947,7 @@ bool diagnose_removed_flag(const std::string& a) {
         return true;
     }
     if (a == "--prefix-cache-dir" || a == "--prefix-cache-disk-mib") {
-        RAD_ERR("%s was removed: the prefix cache is kept in VRAM and host memory only "
-                "(--prefix-cache-mib), and --prefix-cache-ttl says how long", a.c_str());
-        return true;
+        return false;  /* layer 3: live flags again */
     }
     if (a == "--mixed-step-target-ms" || a == "--long-prefill-token-threshold" ||
         a == "--prefill-room-gate" || a == "--sched-policy") {

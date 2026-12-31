@@ -118,14 +118,21 @@ int Engine::configure_kv() {
      * holds every rank's shard at its own offset; rank 0's manager hands out ids. Opened only when
      * there is state to snapshot and a prefix cache. */
     {
-        /* Shards can differ in size (heads need not divide evenly), so a slot is the sum of the
-         * ranks' shards, each starting where the previous ends. */
+        /* Canonical replicated slot: replicated stateful/window sections once, sharded sections
+         * in global head order, so the slot is TP-independent. The per-rank shard offsets stay
+         * the legacy view for raw/parcel/disagg consumers; rank checkpoint_canonical walks the
+         * global header. */
+        std::vector<const KVManager*> rank_kv;
+        for (auto& r : ranks_) rank_kv.push_back(&r->kv);
+        auto canon_layout = canonical_snapshot_layout(rank_kv);
+        if (canon_layout && canon_layout->slot_bytes <= 0) canon_layout.reset();
         std::vector<int64_t> shard_off(ranks_.size(), 0);
         int64_t slot = 0;
         for (size_t i = 0; i < ranks_.size(); ++i) {
             shard_off[i] = slot;
             slot += ranks_[i]->kv.checkpoint_bytes();
         }
+        slot = canon_layout ? canon_layout->slot_bytes : slot;
         /* A slot holds linear state, a trunk's window (KVGroupPlan::win_snap), or both; a block
          * drafter's window rides beside a trunk's window where the engine snapshots it. */
         bool linear = false;
@@ -212,8 +219,12 @@ int Engine::configure_kv() {
             RAD_INFO("checkpoint slots: --checkpoint-slots 0 keeps no %s snapshot, so every "
                      "prefix hit on this model prefills from the start", what);
         }
-        for (auto& r : ranks_)
-            r->kv.set_checkpoint_store(&ck_store_, shard_off[(size_t)(&r - &ranks_[0])]);
+        for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+            auto& r = ranks_[ri];
+            r->kv.set_checkpoint_store(&ck_store_, shard_off[ri]);
+            if (canon_layout)
+                r->kv.set_canonical_snapshot_layout(canon_layout, (int32_t)ri);
+        }
     }
     for (auto& r : ranks_) {
         LogRank lr(r->index);

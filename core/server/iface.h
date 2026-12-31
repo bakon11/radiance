@@ -137,9 +137,12 @@ struct PrefixProbe {
  * between nodes that can share a payload; every other field stays strict, and a differing group
  * field is named `kv_groups`. */
 inline std::string prefix_layout_reject(const Json& a, const Json& b) {
+    /* checkpoint_interval is local node policy (a checkpoint cadence, like a group's blocks and
+     * snapshot_store.checkpoint_slots): differing intervals do not reject a share. Canonical
+     * snapshot_store.bytes_each and layout stay strict. */
     static const char* const parts[] = { "schema", "arch", "model", "quant",
         "kv_dtype", "state_dtype", "checkpoint_dtype", "rope_scaling",
-        "block_size", "checkpoint_interval", "grid", "grid_origin", "resume" };
+        "block_size", "grid", "grid_origin", "resume" };
     const auto at = [](const Json& x, const char* k) -> Json {
         const auto it = x.find(k);
         return it == x.end() ? Json(nullptr) : *it;
@@ -167,7 +170,10 @@ inline std::string prefix_layout_reject(const Json& a, const Json& b) {
         const Json sb = at(b, "snapshot_store");
         if (sa != sb) {
             if (!sa.is_object() || !sb.is_object()) return "snapshot_store";
-            if (at(sa, "bytes_each") != at(sb, "bytes_each")) return "snapshot_store.bytes_each";
+            if (at(sa, "bytes_each") != at(sb, "bytes_each"))
+                return "snapshot_store.bytes_each";
+            if (at(sa, "layout") != at(sb, "layout"))
+                return "snapshot_store.layout";
             Json ra = sa;
             Json rb = sb;
             ra.erase("checkpoint_slots");
@@ -177,6 +183,13 @@ inline std::string prefix_layout_reject(const Json& a, const Json& b) {
     }
     return "";
 }
+
+/* Layer 3 peer fetch: POST /prefix-cache/fetch to every configured peer in turn. Returns
+ * RAD_OK with the RPKV v2 payload of the longest matching chain, RAD_E_NOTFOUND when no peer
+ * matches, RAD_E_STATE with `code` on a named layout reject. */
+int prefix_fetch_peer(const std::string& peers_json, const std::string& layout_json,
+                      const std::vector<std::string>& block_hashes, std::string* payload,
+                      std::string* why = nullptr, std::string* code = nullptr);
 
 /* What stored conversations occupy off the card, blocks and snapshots each counted once (the
  * per-session rows cannot be summed into this). Caps are 0 for a tier that is off. */

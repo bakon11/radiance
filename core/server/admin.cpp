@@ -998,6 +998,98 @@ HttpResponse Server::handle_prefix_kv_import(const HttpRequest& req) {
     return HttpResponse::json_body(200, json_dump(o));
 }
 
+/* ================================================================== layer 3: POST /prefix-cache/fetch */
+/* Engine-side peer fetch: the caller names its prefix_layout and prompt block hashes; the engine
+ * exports the longest stored chain that matches the prefix as an RPKV v2 payload. Same keyless
+ * LAN boundary as the probe and gated by --prefix-cache-share plus the host tier. */
+HttpResponse Server::handle_prefix_kv_fetch(const HttpRequest& req) {
+    if (!opt_.prefix_cache_share) {
+        ApiError e = err_not_implemented(
+            "--prefix-cache-share is off; start the server with --prefix-cache-share to fetch "
+            "prefix KV from peers");
+        e.code = "prefix_cache_share_off";
+        return error_response(e, req.peer);
+    }
+    if (opt_.prefix_cache_mib <= 0) {
+        ApiError e = err_not_implemented(
+            "--prefix-cache-mib is 0: the host prefix tier is off, so there is no stored chain "
+            "to fetch");
+        e.code = "prefix_cache_host_tier_off";
+        return error_response(e, req.peer);
+    }
+    if (!deps_.fetch_prefix_kv)
+        return error_response(err_not_implemented(
+            "this server does not support fetching prefix KV"), req.peer);
+
+    bool over = false, deep = false;
+    const json body = parse_json_bounded(req.body, 0, &over, &deep);
+    if (over || deep || body.is_discarded() || !body.is_object() ||
+        !body.contains("prefix_layout") || !body["prefix_layout"].is_object() ||
+        !body.contains("block_hashes") || !body["block_hashes"].is_array() ||
+        body["block_hashes"].empty()) {
+        return error_response(
+            err_bad("body", "expected a JSON object with object `prefix_layout` and non-empty "
+                            "array `block_hashes`"), req.peer);
+    }
+    Deps::PrefixKVFetchRequest fr;
+    fr.prefix_layout_json = body["prefix_layout"].dump();
+    const json& hs = body["block_hashes"];
+    if (hs.size() > (size_t)(1u << 22))
+        return error_response(err_bad("block_hashes", "too many block hashes"), req.peer);
+    fr.block_hashes.reserve(hs.size());
+    for (const auto& e : hs) {
+        if (!e.is_string()) return error_response(
+            err_bad("block_hashes", "every block hash must be a 32-hex string"), req.peer);
+        const std::string h = e.get<std::string>();
+        if (h.size() != 32) return error_response(
+            err_bad("block_hashes", "every block hash must be a 32-hex string"), req.peer);
+        for (char ch : h)
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') ||
+                  (ch >= 'A' && ch <= 'F')))
+                return error_response(
+                    err_bad("block_hashes", "every block hash must be a 32-hex string"), req.peer);
+        fr.block_hashes.push_back(h);
+    }
+
+    Deps::PrefixKVFetchResult res;
+    std::string why, code;
+    const int rc = deps_.fetch_prefix_kv(fr, &res, &why, &code);
+    if (rc == RAD_E_NOTFOUND)
+        return error_response(
+            err_not_found("block_hashes", "no stored chain matches the requested prefix"),
+            req.peer);
+    if (rc == RAD_E_STATE) {
+        ApiError e;
+        e.status = 409;
+        e.type = "conflict_error";
+        e.code = code.empty() ? "layout_mismatch" : code;
+        e.message = why.empty() ? "prefix KV layout mismatch" : why;
+        return error_response(e, req.peer);
+    }
+    if (rc == RAD_E_UNSUPPORTED) {
+        ApiError e = err_not_implemented(
+            why.empty() ? "the prefix cache has no host tier or its groups stream" : why);
+        e.code = code.empty() ? "prefix_cache_host_tier_off" : code;
+        return error_response(e, req.peer);
+    }
+    if (rc == RAD_E_INVAL) {
+        ApiError e = err_bad("block_hashes", why.empty() ? "invalid block hashes" : why);
+        return error_response(e, req.peer);
+    }
+    if (rc == RAD_E_FORMAT || rc == RAD_E_NOTFOUND)
+        return error_response(err_bad("body", why.empty() ? "invalid payload" : why), req.peer);
+    if (rc < 0)
+        return error_response(
+            err_internal(why.empty() ? "fetching prefix KV failed" : why), req.peer);
+
+    HttpResponse r;
+    r.status = 200;
+    r.content_type = "application/vnd.radiance.prefix-kv.v1";
+    r.body = res.payload;
+    metrics_.observe_http(200);
+    return r;
+}
+
 /* ================================================================== /health, /ping */
 /* Not counted in the HTTP status metrics (nor is /metrics): a load balancer probing every second
  * would dominate the 2xx/5xx ratio. */

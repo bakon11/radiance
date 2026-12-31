@@ -1467,6 +1467,15 @@ struct Config {
      * import_share). Off by default; needs --prefix-cache-mib > 0 and a demotable cache. */
     bool    prefix_cache_share = false;
 
+    /* Layer 3 shared disk store: --prefix-cache-dir DIR writes finished sessions' prefix KV as
+     * content-addressed RPKV v2 files there, up to --prefix-cache-disk-mib MiB (0 unlimited).
+     * Empty dir is off. The strict canonical layout must match on read. */
+    std::string prefix_cache_dir;
+    int64_t     prefix_cache_disk_mib = 0;
+    /* --prefix-cache-peers JSON [{url, api-key}] asked on a prefix miss before re-prefill. Engine-
+     * side only; empty or "[]" is off. The api-key stays out of the report. */
+    std::string prefix_cache_peers;
+
     /* Disaggregated prefill (docs/DISAGG.md): two engines of one model on disjoint cards, one
      * computing prompts and one generating, the computed prefix crossing in pinned host memory.
      *

@@ -262,6 +262,7 @@ void Server::register_routes() {
     router_.get ("/sessions/:label/export", [this](const HttpRequest& q) { return handle_prefix_kv_export(q); });
     router_.get ("/sessions/export",        [this](const HttpRequest& q) { return handle_prefix_kv_export(q); });
     router_.post("/sessions/import",        [this](const HttpRequest& q) { return handle_prefix_kv_import(q); });
+    router_.post("/prefix-cache/fetch",     [this](const HttpRequest& q) { return handle_prefix_kv_fetch(q); });
 
     /* The dashboard, also at `/`, since that is what a person with the host and port types. */
     router_.get ("/",                    [this](const HttpRequest& q) { return handle_dashboard(q); });

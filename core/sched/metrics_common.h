@@ -109,6 +109,10 @@ struct SchedMetricsCommon {
     int64_t preempted_tokens = 0;
     /* Entries PrefixCache::sweep_dead gave up: cached KV nothing could hit. */
     int64_t prefix_ckpt_dead = 0;
+    /* Prefix-KV layer 3: shared disk store and peer fetch (counters and restored totals). */
+    int64_t prefix_disk_hits = 0, prefix_disk_writes = 0;
+    int64_t prefix_disk_bytes = 0, prefix_disk_tokens = 0;
+    int64_t prefix_peer_hits = 0, prefix_peer_bytes = 0, prefix_peer_tokens = 0;
     int64_t checkpoints_written = 0;
 
     /* Exact cumulative token counts. */

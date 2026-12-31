@@ -23,6 +23,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string_view>
 #include <unordered_set>
 
@@ -90,6 +91,21 @@ uint64_t age_of(uint64_t now, uint64_t t) { return now > t ? now - t : 0; }
 uint64_t stamp_of(uint64_t now, uint64_t age) { return now - std::min(age, now - 1); }
 
 int64_t slot_bytes_of(const HostArena* a) { return a && a->enabled() ? a->slot_bytes() : 0; }
+
+/* snapshot_store.layout from a prefix_layout JSON; empty if absent/unreadable. */
+std::string layout_id_of(const std::string& layout_json) {
+    try {
+        const Json l = Json::parse(layout_json);
+        if (!l.is_object()) return {};
+        const auto ss = l.find("snapshot_store");
+        if (ss == l.end() || !ss->is_object()) return {};
+        const auto li = ss->find("layout");
+        if (li == ss->end() || !li->is_string()) return {};
+        return li->get<std::string>();
+    } catch (const std::exception&) {
+        return {};
+    }
+}
 
 /* The caller's identity plus what this file's records are cut to. */
 std::string file_id(const std::string& identity, int64_t slot, int64_t ck, int64_t block) {
@@ -642,10 +658,20 @@ int PrefixCache::encode_share(const ShareHeader& hdr, const SaveSnapshot& snap, 
     hj["ck_bytes"] = hdr.ck_bytes;
     hj["label"] = hdr.label;
     hj["n_tokens"] = hdr.n_tokens;
+    std::string lid = hdr.layout_id;
+    if (lid.empty()) {
+        const auto ss = layout.find("snapshot_store");
+        if (ss != layout.end() && ss->is_object()) {
+            const auto li = ss->find("layout");
+            if (li != ss->end() && li->is_string()) lid = li->get<std::string>();
+        }
+    }
+    if (lid.empty()) return bad("RPKV v2 needs snapshot_store.layout");
+    hj["layout_id"] = lid;
     const std::string hjs = hj.dump();
 
     out->append("RPKV", 4);
-    put_u32(out, 1);
+    put_u32(out, 2);
     put_u64(out, (uint64_t)hjs.size());
     out->append(hjs);
     put_u64(out, (uint64_t)snap.ents.size());
@@ -694,7 +720,9 @@ int PrefixCache::decode_share(const std::string& payload, ShareHeader* hdr, Save
     };
     if (payload.size() < 48u) return bad("short payload");
     if (payload.compare(0, 4, "RPKV") != 0) return bad("bad magic");
-    if (le32_at(payload.data() + 4) != 1u) return bad("unsupported version");
+    const uint32_t ver = le32_at(payload.data() + 4);
+    if (ver != 1u && ver != 2u) return bad("unsupported version");
+    hdr->version = (int32_t)ver;
     const size_t limit = payload.size() - 8u;            /* trailing checksum excluded */
     const uint64_t hlen = le64_at(payload.data() + 8);
     const uint64_t got_sum = le64_at(payload.data() + payload.size() - 8u);
@@ -736,6 +764,11 @@ int PrefixCache::decode_share(const std::string& payload, ShareHeader* hdr, Save
             const auto ilab = hj.find("label");
             if (ilab == hj.end() || !ilab->is_string()) { hdr_ok = false; hmsg = "label"; }
             else hdr->label = ilab->get<std::string>();
+        }
+        if (hdr_ok && ver == 2u) {
+            const auto iid = hj.find("layout_id");
+            if (iid == hj.end() || !iid->is_string()) { hdr_ok = false; hmsg = "layout_id"; }
+            else hdr->layout_id = iid->get<std::string>();
         }
     } catch (const std::exception&) {
         hdr_ok = false;
@@ -813,44 +846,40 @@ int PrefixCache::decode_share(const std::string& payload, ShareHeader* hdr, Save
     return RAD_OK;
 }
 
-int PrefixCache::export_share(const std::string& label, const std::string& layout_json,
-                              const HostArena* ck_store, std::string* payload, ShareStats* out,
-                              std::string* code) const {
+int PrefixCache::export_records(uint64_t sid, int64_t n_tokens, uint64_t first_seen_ns,
+                                uint64_t last_used_ns, const std::string& label,
+                                const std::vector<BlockHash>& chain, int64_t keep_blocks,
+                                const std::string& layout_json, const HostArena* ck_store,
+                                std::string* payload, ShareStats* out, std::string* code) const {
     if (code) code->clear();
     if (out) *out = ShareStats{};
     if (payload) payload->clear();
     if (!payload) return RAD_E_INVAL;
-    if (label.empty()) return RAD_E_INVAL;
     if (!enabled_ || !tiers_ || !tiers_->host_on() || !demotable_) return RAD_E_UNSUPPORTED;
     IdleTiers& T = *tiers_;
     const uint64_t now = rad_mono_ns();
-    std::lock_guard lk(T.mu_);
-
-    const IdleTiers::Session* best = nullptr;
-    uint64_t best_id = 0;
-    for (const auto& [id, s] : T.sessions_) {
-        if (s.last_lora_slot >= 0 || s.chain.empty() || s.label != label) continue;
-        if (!best || s.last_used_ns > best->last_used_ns ||
-            (s.last_used_ns == best->last_used_ns && s.chain.size() > best->chain.size()) ||
-            (s.last_used_ns == best->last_used_ns && s.chain.size() == best->chain.size() &&
-             id < best_id)) {
-            best = &s;
-            best_id = id;
-        }
+    const int64_t keep = std::min<int64_t>(keep_blocks, (int64_t)chain.size());
+    if (keep <= 0) return RAD_E_NOTFOUND;
+    const std::string lid = layout_id_of(layout_json);
+    if (lid.empty()) {
+        if (code) *code = "snapshot_store.layout";
+        return RAD_E_STATE;
     }
-    if (!best) return RAD_E_NOTFOUND;
 
     std::unordered_set<BlockHash, BlockHashHash> want;
-    want.insert(best->chain.begin(), best->chain.end());
+    want.insert(chain.begin(), chain.begin() + keep);
     struct EntRef { const BlockHash* key; const Entry* e; const IdleTiers::Rec* r; };
     std::vector<EntRef> ents;
-    for (const BlockHash& h : want) {
-        auto e = map_.find(h);
-        auto r = T.recs_.find(h);
-        if (e == map_.end() || r == T.recs_.end()) continue;
-        const IdleTiers::Rec& rec = r->second;
-        if (rec.host_slot < 0 || rec.pending || rec.doomed) continue;
-        ents.push_back({ &e->first, &e->second, &rec });
+    {
+        std::lock_guard lk(T.mu_);
+        for (const BlockHash& h : want) {
+            auto e = map_.find(h);
+            auto r = T.recs_.find(h);
+            if (e == map_.end() || r == T.recs_.end()) continue;
+            const IdleTiers::Rec& rec = r->second;
+            if (rec.host_slot < 0 || rec.pending || rec.doomed) continue;
+            ents.push_back({ &e->first, &e->second, &rec });
+        }
     }
     /* Root first: import fills the host arena in payload order, so a smaller receiver keeps a
      * contiguous chain prefix rather than a tip with a missing root. Ties broken by LRU age and
@@ -883,12 +912,12 @@ int PrefixCache::export_share(const std::string& label, const std::string& layou
     std::unordered_map<uint64_t, uint64_t> sid_map;
     uint64_t next_sid = 1;
     SaveSnapshot::Row row;
-    row.id = remap_saved_sid(&sid_map, &next_sid, best_id);
-    row.n_tokens = best->n_tokens;
-    row.first_age_ns = age_of(now, best->first_seen_ns);
-    row.last_age_ns = age_of(now, best->last_used_ns);
-    row.label = best->label;
-    row.chain = best->chain;
+    row.id = remap_saved_sid(&sid_map, &next_sid, sid);
+    row.n_tokens = std::min<int64_t>(n_tokens, keep * block_size_);
+    row.first_age_ns = age_of(now, first_seen_ns);
+    row.last_age_ns = age_of(now, last_used_ns);
+    row.label = label;
+    row.chain.assign(chain.begin(), chain.begin() + keep);
     snap.rows.push_back(std::move(row));
     if (snap.ck_bytes > 0 && ck_store)
         collect_save_ckpts(now, ck_store, want, /*skip_reserved=*/false, nullptr, &sid_map,
@@ -899,16 +928,24 @@ int PrefixCache::export_share(const std::string& label, const std::string& layou
     }
 
     ShareHeader hdr;
+    hdr.version = 2;
     hdr.layout_json = layout_json;
+    hdr.layout_id = lid;
     hdr.block_size = block_size_;
     hdr.slot_bytes = snap.slot_bytes;
     hdr.ck_bytes = snap.ck_bytes;
-    hdr.label = best->label;
-    hdr.n_tokens = best->n_tokens;
+    hdr.label = label;
+    hdr.n_tokens = row.n_tokens;
     const int rc = encode_share(hdr, snap, payload);
-    if (rc < 0) return rc;
+    if (rc < 0) {
+        if (rc == RAD_E_INVAL) {
+            if (code) *code = "snapshot_store.layout";
+            return RAD_E_STATE;
+        }
+        return rc;
+    }
     if (out) {
-        out->label = best->label;
+        out->label = label;
         out->entries = (int64_t)snap.ents.size();
         out->tokens = out->entries * block_size_;
         out->snapshots = (int64_t)snap.cks.size();
@@ -918,6 +955,78 @@ int PrefixCache::export_share(const std::string& label, const std::string& layou
             if (c.pos > out->resume_tokens) out->resume_tokens = c.pos;
     }
     return RAD_OK;
+}
+
+int PrefixCache::export_share(const std::string& label, const std::string& layout_json,
+                              const HostArena* ck_store, std::string* payload, ShareStats* out,
+                              std::string* code) const {
+    if (code) code->clear();
+    if (out) *out = ShareStats{};
+    if (payload) payload->clear();
+    if (!payload) return RAD_E_INVAL;
+    if (label.empty()) return RAD_E_INVAL;
+    if (!enabled_ || !tiers_ || !tiers_->host_on() || !demotable_) return RAD_E_UNSUPPORTED;
+    IdleTiers& T = *tiers_;
+    const IdleTiers::Session* best = nullptr;
+    uint64_t best_id = 0;
+    {
+        std::lock_guard lk(T.mu_);
+        for (const auto& [id, s] : T.sessions_) {
+            if (s.last_lora_slot >= 0 || s.chain.empty() || s.label != label) continue;
+            if (!best || s.last_used_ns > best->last_used_ns ||
+                (s.last_used_ns == best->last_used_ns && s.chain.size() > best->chain.size()) ||
+                (s.last_used_ns == best->last_used_ns && s.chain.size() == best->chain.size() &&
+                 id < best_id)) {
+                best = &s;
+                best_id = id;
+            }
+        }
+    }
+    if (!best) return RAD_E_NOTFOUND;
+    const IdleTiers::Session chosen = *best;
+    return export_records(best_id, chosen.n_tokens, chosen.first_seen_ns,
+                          chosen.last_used_ns, chosen.label, chosen.chain,
+                          (int64_t)chosen.chain.size(), layout_json, ck_store, payload, out, code);
+}
+
+int PrefixCache::export_chain_share(const std::vector<BlockHash>& hashes,
+                                    const std::string& layout_json, const HostArena* ck_store,
+                                    std::string* payload, ShareStats* out, std::string* code) const {
+    if (code) code->clear();
+    if (out) *out = ShareStats{};
+    if (payload) payload->clear();
+    if (!payload) return RAD_E_INVAL;
+    if (!enabled_ || !tiers_ || !tiers_->host_on() || !demotable_) return RAD_E_UNSUPPORTED;
+    IdleTiers& T = *tiers_;
+    IdleTiers::Session best;
+    uint64_t best_id = 0;
+    int64_t best_match = 0;
+    bool have = false;
+    {
+        std::lock_guard lk(T.mu_);
+        for (const auto& [id, s] : T.sessions_) {
+            if (s.last_lora_slot >= 0 || s.chain.empty() || hashes.empty()) continue;
+            size_t m = 0;
+            while (m < s.chain.size() && m < hashes.size() && s.chain[m] == hashes[m]) ++m;
+            if (m == 0) continue;
+            const int64_t mm = (int64_t)m;
+            if (!have || mm > best_match ||
+                (mm == best_match && s.last_used_ns > best.last_used_ns) ||
+                (mm == best_match && s.last_used_ns == best.last_used_ns &&
+                 s.chain.size() > best.chain.size()) ||
+                (mm == best_match && s.last_used_ns == best.last_used_ns &&
+                 s.chain.size() == best.chain.size() && id < best_id)) {
+                best = s;
+                best_id = id;
+                best_match = mm;
+                have = true;
+            }
+        }
+    }
+    if (!have) return RAD_E_NOTFOUND;
+    return export_records(best_id, best.n_tokens, best.first_seen_ns, best.last_used_ns,
+                          best.label, best.chain, best_match, layout_json, ck_store, payload, out,
+                          code);
 }
 
 int PrefixCache::import_share(const SaveSnapshot& snap, const ShareHeader& hdr, HostArena* ck_store,
@@ -1054,5 +1163,196 @@ int PrefixCache::import_share(const SaveSnapshot& snap, const ShareHeader& hdr, 
     out->resume_tokens = resume_tokens;
     return RAD_OK;
 }
+
+
+/* ------------------------------------------------------------------ layer 3: shared disk store */
+
+void PrefixCache::configure_disk(const std::string& dir, int64_t cap_bytes,
+                                 const std::string& layout_json) {
+    disk_on_ = false;
+    disk_dir_.clear();
+    disk_cap_ = 0;
+    disk_layout_id_.clear();
+    disk_layout_json_.clear();
+    if (dir.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) return;
+    disk_dir_ = dir;
+    disk_cap_ = cap_bytes > 0 ? cap_bytes : 0;
+    disk_layout_json_ = layout_json;
+    disk_layout_id_ = layout_id_of(layout_json);
+    disk_on_ = true;
+}
+
+namespace {
+struct DiskItem { std::string path; uint64_t size = 0; long long mtime = 0; };
+std::vector<DiskItem> disk_items(const std::string& dir) {
+    std::vector<DiskItem> out;
+    std::error_code ec;
+    for (auto it = std::filesystem::directory_iterator(dir, ec); !ec && it != std::filesystem::end(it); it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name.size() < 6 || name.compare(name.size() - 5, 5, ".rpkv") != 0) continue;
+        struct stat st;
+        if (stat(it->path().c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        out.push_back({ it->path().string(), (uint64_t)st.st_size, (long long)st.st_mtime });
+    }
+    return out;
+}
+uint64_t disk_key_hash(const std::string& layout_id, const std::vector<BlockHash>& chain) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    h = sum64(h, layout_id.data(), layout_id.size());
+    for (const BlockHash& b : chain) h = sum64(h, &b, sizeof b);
+    return h;
+}
+std::string disk_path(const std::string& dir, const std::string& layout_id,
+                      const std::vector<BlockHash>& chain) {
+    return dir + "/" + fmt("%016llx", (unsigned long long)disk_key_hash(layout_id, chain)) + ".rpkv";
+}
+bool read_all(const std::string& path, std::string* out) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    if (std::fseek(f, 0, SEEK_END) != 0) { std::fclose(f); return false; }
+    const long n = std::ftell(f);
+    if (n < 0) { std::fclose(f); return false; }
+    std::rewind(f);
+    out->resize((size_t)n);
+    const bool ok = n == 0 || std::fread(&(*out)[0], 1, (size_t)n, f) == (size_t)n;
+    std::fclose(f);
+    if (ok) out->resize((size_t)n);
+    return ok;
+}
+void prune_disk(const std::string& dir, int64_t cap) {
+    if (cap <= 0) return;
+    std::vector<DiskItem> items = disk_items(dir);
+    uint64_t total = 0;
+    for (const DiskItem& x : items) total += x.size;
+    if (total <= (uint64_t)cap) return;
+    std::sort(items.begin(), items.end(), [](const DiskItem& a, const DiskItem& b) {
+        if (a.mtime != b.mtime) return a.mtime < b.mtime;
+        return a.path < b.path;
+    });
+    for (size_t i = 0; i < items.size() && total > (uint64_t)cap && items.size() > 1; ++i) {
+        if (::unlink(items[i].path.c_str()) == 0) total -= items[i].size;
+    }
+}
+}  /* namespace */
+
+int PrefixCache::disk_sync(HostArena* ck_store) {
+    if (!disk_on_ || !enabled_ || !tiers_ || !tiers_->host_on() || !demotable_) return RAD_OK;
+    IdleTiers& T = *tiers_;
+    std::vector<std::pair<uint64_t, IdleTiers::Session>> rows;
+    {
+        std::lock_guard lk(T.mu_);
+        for (const auto& [id, s] : T.sessions_)
+            if (s.last_lora_slot < 0 && !s.chain.empty()) rows.emplace_back(id, s);
+    }
+    for (const auto& [id, s] : rows) {
+        std::string payload, code;
+        ShareStats st;
+        if (export_records(id, s.n_tokens, s.first_seen_ns, s.last_used_ns, s.label, s.chain,
+                           (int64_t)s.chain.size(), disk_layout_json_, ck_store, &payload, &st,
+                           &code) != RAD_OK)
+            continue;
+        const std::string path = disk_path(disk_dir_, disk_layout_id_, s.chain);
+        if (::access(path.c_str(), F_OK) == 0) continue;
+        const std::string tmp = path + ".tmp." + std::to_string((long long)getpid()) + "." +
+                                std::to_string((unsigned long long)rad_mono_ns());
+        FILE* f = std::fopen(tmp.c_str(), "wb");
+        if (!f) continue;
+        bool ok = std::fwrite(payload.data(), 1, payload.size(), f) == payload.size() &&
+                  std::fflush(f) == 0;
+        if (ok) ok = fsync(fileno(f)) == 0;
+        const int crc = std::fclose(f);
+        if (!ok || crc != 0) { ::unlink(tmp.c_str()); continue; }
+        if (std::rename(tmp.c_str(), path.c_str()) != 0) { ::unlink(tmp.c_str()); continue; }
+        ++disk_writes_;
+        disk_bytes_ += (int64_t)payload.size();
+        disk_tokens_ += st.tokens;
+    }
+    prune_disk(disk_dir_, disk_cap_);
+    return RAD_OK;
+}
+
+int PrefixCache::disk_admit(const std::vector<int32_t>& tokens, HostArena* ck_store,
+                            int64_t* tokens_out, int64_t* bytes_out, std::string* code) {
+    if (code) code->clear();
+    if (tokens_out) *tokens_out = 0;
+    if (bytes_out) *bytes_out = 0;
+    if (!disk_on_ || block_size_ <= 0) return RAD_E_NOTFOUND;
+    const int64_t n_blocks = (int64_t)tokens.size() / block_size_;
+    if (n_blocks <= 0) return RAD_E_NOTFOUND;
+    const std::vector<BlockHash> hs = chain_all(tokens, {}, n_blocks);
+    if (hs.empty()) return RAD_E_NOTFOUND;
+
+    std::string best_path;
+    int64_t best_match = 0;
+    for (const DiskItem& it : disk_items(disk_dir_)) {
+        std::string payload;
+        if (!read_all(it.path, &payload)) continue;
+        ShareHeader hdr;
+        SaveSnapshot snap;
+        std::string why;
+        if (decode_share(payload, &hdr, &snap, &why) != RAD_OK) continue;
+        if (hdr.version == 2) {
+            if (hdr.layout_id != disk_layout_id_) {
+                if (code) *code = "snapshot_store.layout";
+                return RAD_E_STATE;
+            }
+            /* The strict canonical layout fields are re-checked; local checkpoint cadence is not. */
+            Json la, lb;
+            try {
+                la = Json::parse(hdr.layout_json);
+                lb = Json::parse(disk_layout_json_);
+            } catch (const std::exception&) {
+                if (code) *code = "snapshot_store.layout";
+                return RAD_E_STATE;
+            }
+            const auto sa = la.is_object() ? la.find("snapshot_store") : la.end();
+            const auto sb = lb.is_object() ? lb.find("snapshot_store") : lb.end();
+            auto same_ss = [&](const char* k) -> bool {
+                if (sa == la.end() || sb == lb.end() || !sa->is_object() || !sb->is_object())
+                    return false;
+                const auto ia = sa->find(k), ib = sb->find(k);
+                if (ia == sa->end() || ib == sb->end()) return false;
+                return *ia == *ib;
+            };
+            if (!same_ss("bytes_each") || !same_ss("layout")) {
+                if (code) *code = "snapshot_store.layout";
+                return RAD_E_STATE;
+            }
+        }
+        int64_t match = 0;
+        for (const SaveSnapshot::Row& row : snap.rows) {
+            size_t m = 0;
+            while (m < row.chain.size() && m < hs.size() && row.chain[m] == hs[m]) ++m;
+            if ((int64_t)m > match) match = (int64_t)m;
+        }
+        if (match > best_match) {
+            best_match = match;
+            best_path = it.path;
+        }
+    }
+    if (best_path.empty()) return RAD_E_NOTFOUND;
+
+    std::string payload;
+    if (!read_all(best_path, &payload)) return RAD_E_NOTFOUND;
+    ShareHeader hdr;
+    SaveSnapshot snap;
+    std::string why;
+    if (decode_share(payload, &hdr, &snap, &why) != RAD_OK) return RAD_E_NOTFOUND;
+    ShareStats st;
+    std::string ic;
+    const int rc = import_share(snap, hdr, ck_store, &st, &ic);
+    if (rc != RAD_OK) {
+        if (code && !ic.empty()) *code = ic;
+        return rc;
+    }
+    ++disk_hits_;
+    if (tokens_out) *tokens_out = st.tokens;
+    if (bytes_out) *bytes_out = st.bytes;
+    return RAD_OK;
+}
+
 
 }  /* namespace rad */

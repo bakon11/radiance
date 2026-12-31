@@ -45,6 +45,7 @@
 #include "rad_core.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <list>
 #include <map>
@@ -593,6 +594,8 @@ public:
      * until import_share() returns. */
     struct ShareHeader {
         std::string layout_json;    /* JSON text of the engine prefix_layout object */
+        int32_t     version    = 2; /* RPKV version: 2 canonical replicated slot, 1 legacy read */
+        std::string layout_id;      /* canonical layout id carried by v2 */
         int64_t     block_size = 0;
         int64_t     slot_bytes = 0;
         int64_t     ck_bytes   = 0;
@@ -609,18 +612,56 @@ public:
     static int decode_share(const std::string& payload, ShareHeader* hdr, SaveSnapshot* snap,
                             std::string* why = nullptr);
     /* Export the stored session row carrying `label` (most recently used; tie longest chain) as
-     * an RPKV v1 payload. On a hybrid model (ck_bytes > 0) all valid snapshots on the chain are
+     * an RPKV v2 payload. On a hybrid model (ck_bytes > 0) all valid snapshots on the chain are
      * included; none rejects RAD_E_STATE with code "snapshot_missing". RAD_E_NOTFOUND when no
      * row carries the label. */
     int export_share(const std::string& label, const std::string& layout_json,
                      const HostArena* ck_store, std::string* payload, ShareStats* out,
                      std::string* code = nullptr) const;
+    /* Export the longest stored session chain matching the prefix of `hashes` (hex block hashes)
+     * as an RPKV v2 payload trimmed to the matched block count. No match is RAD_E_NOTFOUND. */
+    int export_chain_share(const std::vector<BlockHash>& hashes, const std::string& layout_json,
+                           const HostArena* ck_store, std::string* payload, ShareStats* out,
+                           std::string* code = nullptr) const;
     /* Import decoded records into this cache's host tier and snapshot store, off-device as load()
      * does: fresh host slots, fresh checkpoint slots, fresh restored session ids; what fits is
      * loaded (most valuable first, chains trimmed at the first missing block). Geometry mismatch
      * rejects RAD_E_STATE with code block_size/slot_bytes/ck_bytes. */
     int import_share(const SaveSnapshot& snap, const ShareHeader& hdr, HostArena* ck_store,
                      ShareStats* out, std::string* code = nullptr);
+
+    /* ---------------- layer 3: shared disk store ---------------- */
+    struct DiskStats {
+        int64_t hits = 0, writes = 0, bytes = 0, tokens = 0;
+    };
+    /* Configure the opt-in shared disk store. Writes are content-addressed (canonical layout id
+     * digest + chain hash), atomic temp+rename, checksummed RPKV v2 files under dir, pruned to
+     * cap_bytes (0 unlimited). Empty dir disables it. */
+    void configure_disk(const std::string& dir, int64_t cap_bytes, const std::string& layout_json);
+    bool disk_enabled() const { return disk_on_; }
+    DiskStats disk_stats() const {
+        return DiskStats{ disk_hits_, disk_writes_, disk_bytes_, disk_tokens_ };
+    }
+    /* Layer 3 peer-fetch hits, recorded when the engine imported a peer chain into the host tier. */
+    void note_peer_hit(int64_t tokens, int64_t bytes) {
+        peer_hits_.fetch_add(1, std::memory_order_relaxed);
+        peer_tokens_.fetch_add(tokens, std::memory_order_relaxed);
+        peer_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    }
+    int64_t peer_hits() const { return peer_hits_.load(std::memory_order_relaxed); }
+    int64_t peer_tokens() const { return peer_tokens_.load(std::memory_order_relaxed); }
+    int64_t peer_bytes() const { return peer_bytes_.load(std::memory_order_relaxed); }
+    int64_t disk_hits() const { return disk_stats().hits; }
+    int64_t disk_writes() const { return disk_stats().writes; }
+    int64_t disk_bytes() const { return disk_stats().bytes; }
+    int64_t disk_tokens() const { return disk_stats().tokens; }
+    int disk_sync(HostArena* ck_store);   /* write finished sessions; RAD_OK maybe 0 writes */
+    /* Try to restore a prompt prefix from the disk store into this cache (host tier + checkpoint
+     * store). Returns RAD_OK on a hit and fills tokens/bytes, RAD_E_STATE with code
+     * "snapshot_store.layout" on a layout mismatch, RAD_E_NOTFOUND otherwise. */
+    int disk_admit(const std::vector<int32_t>& tokens, HostArena* ck_store,
+                   int64_t* tokens_out = nullptr, int64_t* bytes_out = nullptr,
+                   std::string* code = nullptr);
 
     /* ---------------- linear checkpoints ---------------- */
     /* The next position strictly after `pos` at which the scheduler must split a chunk so that a
@@ -782,6 +823,12 @@ private:
                             std::unordered_map<uint64_t, uint64_t>* sid_map,
                             uint64_t* next_sid,
                             std::vector<SaveSnapshot::Ck>* out) const;
+    /* Layer 3: shared payload for the longest `keep_blocks` of a stored session's chain. */
+    int export_records(uint64_t sid, int64_t n_tokens, uint64_t first_seen_ns,
+                       uint64_t last_used_ns, const std::string& label,
+                       const std::vector<BlockHash>& chain, int64_t keep_blocks,
+                       const std::string& layout_json, const HostArena* ck_store,
+                       std::string* payload, ShareStats* out, std::string* code) const;
 
     KVManager*  kv_ = nullptr;
     IdleTiers*  tiers_ = nullptr;
@@ -881,6 +928,16 @@ private:
     int64_t drafter_floor_ = 0;
     mutable Stats stats_;
     std::string report_;
+    bool disk_on_ = false;
+    std::string disk_dir_;
+    int64_t disk_cap_ = 0;
+    std::string disk_layout_id_;
+    std::string disk_layout_json_;
+    mutable int64_t disk_hits_ = 0;
+    mutable int64_t disk_writes_ = 0;
+    mutable int64_t disk_bytes_ = 0;
+    mutable int64_t disk_tokens_ = 0;
+    std::atomic<int64_t> peer_hits_{0}, peer_bytes_{0}, peer_tokens_{0};
 };
 
 }  /* namespace rad */

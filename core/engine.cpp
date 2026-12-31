@@ -4241,16 +4241,23 @@ void Engine::tier_tick() {
 }
 
 void Engine::expire_tick(uint64_t now_ns) {
-    if (cfg_.prefix_cache_ttl <= 0 || now_ns - expire_last_ns_ < 1000000000ull) return;
+    if (now_ns - expire_last_ns_ < 1000000000ull) return;
     expire_last_ns_ = now_ns;
-    /* --prefix-cache-ttl-stop: normal expiry still discards older entries; only the last cached
-     * entry is kept, and the fleet stops the idle model gracefully so --prefix-cache-save keeps
-     * it. Without that switch the last entry expires like every other one. */
     PrefixCache& pc = ranks_[0]->prefix;
     if (!pc.enabled()) {
         prefix_ttl_stop_pending_.store(false, std::memory_order_release);
         return;
     }
+    /* Layer 3: finished sessions are written to the shared disk store on the same one-second
+     * tick that expires idle conversations. */
+    if (pc.disk_enabled()) {
+        const auto lk = sched_.hold();
+        (void)pc.disk_sync(ck_store_.mem_arena());
+    }
+    if (cfg_.prefix_cache_ttl <= 0) return;
+    /* --prefix-cache-ttl-stop: normal expiry still discards older entries; only the last cached
+     * entry is kept, and the fleet stops the idle model gracefully so --prefix-cache-save keeps
+     * it. Without that switch the last entry expires like every other one. */
     const auto lk = sched_.hold();
     bool stopped = false;
     (void)pc.expire(now_ns, (uint64_t)cfg_.prefix_cache_ttl * 1000000000ull,
@@ -4333,7 +4340,8 @@ std::string prefix_layout_json(const RadModelMeta& meta, const Config& cfg,
     }
     o["kv_groups"] = std::move(gs);
     o["snapshot_store"] = { { "bytes_each", snapshot_bytes_each },
-                           { "checkpoint_slots", checkpoint_slots } };
+                           { "checkpoint_slots", checkpoint_slots },
+                           { "layout", "canonical_replicated_v1" } };
     return o.dump();
 }
 
@@ -4687,6 +4695,89 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
             if (req.parcel_in) handoff_import(req);
             const uint64_t t0 = rad_mono_ns();
             PrefixCache& pc = ranks_[0]->prefix;
+            /* Layer 3: on a prefix miss, try the shared disk store and then configured peers
+             * before re-prefilling. Both import into the host tier/snapshot store, so the
+             * restore_plan below sees the chain like any locally stored one. */
+            if (pc.enabled() && pc.demotable()) {
+                bool admit_done = false;
+                if (pc.disk_enabled()) {
+                    int64_t dtok = 0, dbytes = 0;
+                    std::string dcode;
+                    const int drc = pc.disk_admit(req.prompt, ck_store_.mem_arena(), &dtok, &dbytes,
+                                                  &dcode);
+                    if (drc == RAD_OK) {
+                        admit_done = true;
+                        RAD_INFO("prefix disk: restored %lld tokens (%s) from the shared disk store",
+                                 (long long)dtok, humanb(dbytes).c_str());
+                    } else if (drc == RAD_E_STATE && dcode == "snapshot_store.layout") {
+                        RAD_WARN("prefix disk: named reject snapshot_store.layout (canonical layout "
+                                 "mismatch); re-prefilling");
+                    }
+                }
+                if (!admit_done && !cfg_.prefix_cache_peers.empty() && !req.prompt.empty()) {
+                    const int64_t nb = (int64_t)req.prompt.size() / pc.block_size();
+                    std::vector<std::string> hashes = pc.block_hashes(req.prompt, nb);
+                    if (!hashes.empty()) {
+                        const int64_t snap_bytes = ck_store_.enabled() ? ck_store_.slot_bytes() : 0;
+                        const int64_t snap_slots = ck_store_.enabled() ? ck_store_.capacity() : 0;
+                        const std::string layout = prefix_layout_json(
+                            meta_, cfg_, geo_, ranks_[0]->kv.plans(), pc.block_size(), snap_bytes,
+                            snap_slots);
+                        std::string payload, why, code;
+                        const int frc = server::prefix_fetch_peer(cfg_.prefix_cache_peers, layout,
+                                                                  hashes, &payload, &why, &code);
+                        if (frc == RAD_OK) {
+                            PrefixCache::ShareHeader hdr;
+                            PrefixCache::SaveSnapshot snap;
+                            std::string dwhy;
+                            const int drc = PrefixCache::decode_share(payload, &hdr, &snap, &dwhy);
+                            if (drc == RAD_OK) {
+                                Json hl, cl;
+                                try {
+                                    hl = Json::parse(hdr.layout_json);
+                                    cl = Json::parse(layout);
+                                } catch (const std::exception&) {
+                                    hl = Json(); cl = Json();
+                                }
+                                const std::string rej = hl.is_object() && cl.is_object()
+                                    ? server::prefix_layout_reject(hl, cl) : "prefix_layout";
+                                const int64_t slot_bytes =
+                                    ranks_[0]->tiers.arena().slot_bytes();
+                                if (!rej.empty()) {
+                                    RAD_WARN("prefix peer: named reject %s; re-prefilling",
+                                             rej.c_str());
+                                } else if (hdr.block_size != pc.block_size() ||
+                                           hdr.slot_bytes != slot_bytes ||
+                                           hdr.ck_bytes != snap_bytes) {
+                                    RAD_WARN("prefix peer: geometry reject (block_size %lld, "
+                                             "slot_bytes %lld, ck_bytes %lld); re-prefilling",
+                                             (long long)hdr.block_size, (long long)hdr.slot_bytes,
+                                             (long long)hdr.ck_bytes);
+                                } else {
+                                    PrefixCache::ShareStats st;
+                                    std::string ic;
+                                    const int irc = pc.import_share(snap, hdr,
+                                                                    ck_store_.mem_arena(), &st,
+                                                                    &ic);
+                                    if (irc == RAD_OK) {
+                                        admit_done = true;
+                                        pc.note_peer_hit(st.tokens, st.bytes);
+                                        RAD_INFO("prefix peer: restored %lld tokens (%s) from a "
+                                                 "peer chain", (long long)st.tokens,
+                                                 humanb(st.bytes).c_str());
+                                    } else {
+                                        RAD_WARN("prefix peer: import rejected (%s)",
+                                                 ic.empty() ? "state" : ic.c_str());
+                                    }
+                                }
+                            }
+                        } else if (frc == RAD_E_STATE) {
+                            RAD_WARN("prefix peer: %s; re-prefilling",
+                                     why.empty() ? "layout conflict" : why.c_str());
+                        }
+                    }
+                }
+            }
             /* Room is made before anything is planned (PCBinding::restore_plan): a chain the free
              * list cannot hold would otherwise come back only as far as it reaches. One block
              * table serves every rank, so what rank 0's cache gives up is room on every rank. */

@@ -101,21 +101,53 @@ reuse `prefix_file.cpp`'s versioned, checksummed format):
   option such as `--prefix-cache-save <scratch>` or `--handoff-pool-mib`); flag
   off or host tier off answers 501 named `prefix_cache_share_off` /
   `prefix_cache_host_tier_off`; keyless LAN boundary like `/prefix-cache/probe`.
-  `GET /sessions/<label>/export` → `200 application/vnd.radiance.prefix-kv.v1` body `RPKV` v1
-  little-endian: JSON header `{prefix_layout, block_size, slot_bytes, ck_bytes, label, n_tokens}`,
-  then the `prefix_file` entry/snapshot/session records without machine identity, then checksum.
-  Unknown label 404; hybrid with no snapshot 409 `snapshot_missing` (blocks only; no arbitrary
-  `from/to` sub-range in this slice). `POST /sessions/import` body is the export payload → `200`
-  JSON `{label, entries, tokens, snapshots, sessions, bytes, resume_tokens}`; malformed/checksum
-  400; layout mismatch 409 with `error.code` = named reject; import fills host tier + snapshot
-  store (off-device) and trims at the first missing block on a smaller receiver. Layout compare
-  normalizes capacities: `kv_groups[*].blocks` and `snapshot_store.checkpoint_slots` may differ;
-  `snapshot_store.bytes_each`, `checkpoint_interval`, all other group fields stay strict;
-  `tensor_parallel` is provenance-only in the engine comparator (gateway keeps its TP reject).
-- **Shared disk store**: `prefix-cache-dir: /path` — opt-in content-addressed store written when a
-  conversation finishes or is evicted from VRAM/host tier, read on admission. Nodes that mount the
-  same directory share prefixes with no network protocol. (Reusing the removed flag name is fine,
-  but its migration message and config test must move.)
+  `GET /sessions/<label>/export` → `200 application/vnd.radiance.prefix-kv.v2` body `RPKV` v2
+  little-endian: signature, version `2`, `layout_id` (the layout id string), JSON header
+  `{prefix_layout, block_size, slot_bytes, ck_bytes, label, n_tokens}`, the `prefix_file`
+  entry/snapshot/session records without machine identity, then checksum. v1 without a layout id
+  stays readable. Unknown label 404; hybrid with no snapshot 409 `snapshot_missing` (blocks only;
+  no arbitrary `from/to` sub-range in this slice). `POST /sessions/import` body is the export
+  payload → `200` JSON `{label, entries, tokens, snapshots, sessions, bytes, resume_tokens}`;
+  malformed/checksum 400; layout mismatch 409 with `error.code` = named reject; import fills host
+  tier + snapshot store (off-device) and trims at the first missing block on a smaller receiver.
+  Layout compare normalizes capacities: `kv_groups[*].blocks`, `snapshot_store.checkpoint_slots`
+  and `checkpoint_interval` may differ; strict fields are `kv_groups[*].name/kind/dtype/ck_dtype/
+  bytes/state_bytes/layers`, `snapshot_store.bytes_each` and `snapshot_store.layout`; `tensor_parallel`
+  is provenance-only in the engine comparator (the gateway's own TP reject is dropped once this
+  layout is deployed).
+- **Slice 136 contract (branch `night/136-prefix-kv-layer3`, `snapshot_store.layout =
+  "canonical_replicated_v1"`)**: the snapshot slot holds each replicated stateful/window section
+  once and each sharded stateful section in global head order (`head_off`/`n_head` across ranks),
+  not once per rank, so `snapshot_store.bytes_each` is canonical and TP-independent (live
+  DeepSeek-41 geometry = 6,639,680 at TP1 and TP4). A canonical layout header (schema, per-region
+  group/layer/dtype/bytes) lets each rank's save/restore walk its own slice; `checkpoint_interval`
+  is local policy. RPKV v2 carries the layout id in its header; the receiver allocates canonical
+  slots the same size at any TP and fills host tier + snapshot store from the canonical payload.
+- **Shared disk store**: `--prefix-cache-dir DIR` (config `prefix_cache_dir`, default off) with
+  `--prefix-cache-disk-mib N` cap; content-addressed checksummed RPKV v2 files keyed by canonical
+  layout id + chain hash under `DIR/w/<layout_digest>/<chain_hash>.rpkv`, atomic temp+rename,
+  written on session finish/evict (one-second tick / `disk_sync`) and read on admission before
+  peer/re-prefill. Layout mismatch returns a named reject (`snapshot_store.layout`); `/stats`
+  reports `prefix_disk_hits_total`, `prefix_disk_writes_total`, `prefix_disk_bytes_total`,
+  `prefix_disk_tokens_total`. No endpoint change. Reusing the removed flag name is fine; its
+  migration message and config test moved with it.
+
+### 3. Peer fetch (ergonomics, optional)
+
+- Engine-side `prefix-cache-peers: [{ url, api-key? }]` (engine-only; gateway never calls the peer
+  route): on a prefix miss and before re-prefill, hash the prompt block chain, call peers in
+  configured order at `POST /prefix-cache/fetch` with body `{prefix_layout, block_hashes}`
+  (block hashes as 32-hex strings), longest matching chain as an RPKV v2 payload (`200`),
+  `404` no match, `409` named layout reject. The engine checks layout + snapshot compatibility
+  and imports the chain into host tier/snapshot store. `/stats` counters `prefix_peer_hits_total`,
+  `prefix_peer_bytes_total`, `prefix_peer_tokens_total`.
+- With this, a gateway only needs to keep routing affinity and pass the session id; failover
+  across nodes becomes cache-preserving even when the warm node is unreachable from the gateway.
+- Slice 136 acceptance: canonical layout at world 1 vs world 4 (synthetic plans) gives equal
+  `bytes_each`, replicated sections stored once; cross-TP export/import roundtrip preserves
+  entries/snapshots/label/resume; `prefix_layout_reject` accepts differing interval/slots/blocks/TP
+  and still rejects differing canonical bytes/layout; disk write→admission read in a fresh cache;
+  `POST /prefix-cache/fetch` hit/404/409; default off equals layer 2 behaviour.
 
 ### 3. Peer fetch (ergonomics, optional)
 
@@ -141,8 +173,9 @@ prefix cache on. Node A has a stored conversation (label `chat-7`, e.g. 32k-toke
 prompt + history). A request carrying the same `session_id` is routed to node B while A is
 unreachable (or with peers configured): B restores the prefix from A/shared store without
 re-prefilling it; `/stats` shows the peer/import hit; response is identical. With the feature off
-(default), behaviour is exactly as today. Layout mismatch (including a snapshot-layout mismatch
-such as TP4 vs TP1) falls back to re-prefill and records a named reject reason.
+(default), behaviour is exactly as today. Layout mismatch (for example a differing canonical `bytes_each` or
+`snapshot_store.layout`) falls back to re-prefill and records a named reject reason; with the
+canonical replicated layout TP4 and TP1 match once `layout = "canonical_replicated_v1"`.
 
 ## Non-goals
 

@@ -269,6 +269,7 @@ int KVManager::plan_groups(const std::vector<KVGroupInfo>& groups, const Config&
         p.replicated = g.replicated && p.paged() && !g.zero;
         p.head_off = g.head_off;
         p.n_head_all = g.n_head_all;
+        p.n_head_kv = g.decl.n_head_kv;
         plans_.push_back(std::move(p));
     }
     bundling_ = compare_bundling(bundles);
@@ -1843,7 +1844,235 @@ int KVManager::make_room(uint64_t id, int64_t n_tokens,
     return fits() ? RAD_OK : RAD_E_FULL;
 }
 
+/* ------------------------------------------------------------------ canonical snapshot layout */
+
+namespace {
+
+std::string canonical_dtype_name(uint32_t d) {
+    const char* n = rad_dtype_name(d);
+    return n ? n : "";
+}
+
+std::string esc_json(const std::string& s) {
+    std::string o;
+    o.reserve(s.size() + 2);
+    o.push_back('"');
+    for (char c : s) {
+        if (c == '"' || c == '\\') o.push_back('\\'), o.push_back(c);
+        else if (c == '\n') o += "\\n";
+        else o.push_back(c);
+    }
+    o.push_back('"');
+    return o;
+}
+
+}  /* namespace */
+
+std::string CanonicalSnapshotLayout::header_json() const {
+    std::string o = "{\"schema\":" + esc_json(schema) + ",\"layout\":" + esc_json(layout_id) +
+                    ",\"slot_bytes\":" + std::to_string((long long)slot_bytes) + ",\"regions\":[";
+    bool first = true;
+    for (const CanonicalRegion& r : regions) {
+        if (!first) o += ",";
+        first = false;
+        o += "{\"group\":" + std::to_string(r.group) +
+             ",\"layer\":" + std::to_string((long long)r.layer) +
+             ",\"page\":" + std::to_string(r.page) +
+             ",\"dtype\":" + esc_json(canonical_dtype_name(r.dtype)) +
+             ",\"bytes\":" + std::to_string((long long)r.bytes) +
+             ",\"offset\":" + std::to_string((long long)r.off) +
+             ",\"replicated\":" + (r.replicated ? "true" : "false") + "}";
+    }
+    o += "]}";
+    return o;
+}
+
+std::shared_ptr<CanonicalSnapshotLayout> canonical_snapshot_layout_from_plans(
+    const std::vector<std::vector<KVGroupPlan>>& rank_plans) {
+    auto layout = std::make_shared<CanonicalSnapshotLayout>();
+    if (rank_plans.empty()) return layout;
+    const size_t W = rank_plans.size();
+    const size_t G = rank_plans[0].size();
+    layout->groups.resize(G);
+    int64_t slot = 0;
+
+    /* Build one group in the order a snapshot walks it: stateful groups first in plans order,
+     * then win_snap window groups in plans order. */
+    for (int pass = 0; pass < 2; ++pass) {
+        for (size_t g = 0; g < G; ++g) {
+            const KVGroupPlan& p0 = rank_plans[0][g];
+            const bool is_state = pass == 0 ? p0.stateful() : p0.win_snap;
+            if (!is_state) continue;
+            if (p0.n_layers <= 0 || (p0.name.empty() && p0.stateful() == false && !p0.win_snap))
+                continue;
+            if (pass == 0 && !p0.stateful()) continue;
+
+            /* Every rank's plan must agree on the group's shape; a mismatched set is handled by
+             * the fallback concat path below (still TP-independent only when bytes agree). */
+            bool all_same = true;
+            bool has_span = false;
+            for (size_t r = 0; r < W; ++r) {
+                const KVGroupPlan& p = rank_plans[r][g];
+                all_same = all_same && p.n_layers == p0.n_layers && p.kind == p0.kind &&
+                           p.dtype == p0.dtype && p.ck_dtype == p0.ck_dtype &&
+                           p.window_blocks == p0.window_blocks;
+                if (p.head_off >= 0) has_span = true;
+            }
+
+            std::vector<int64_t> lb(W, 0);
+            for (size_t r = 0; r < W; ++r) {
+                const KVGroupPlan& p = rank_plans[r][g];
+                lb[r] = pass == 0 ? p.ck_layer_bytes_per_state() : p.layer_bytes_per_block();
+                if (p.zero) lb[r] = 0;
+            }
+
+            bool span_whole = true;
+            bool any_rep = false;
+            bool all_nh1 = true;
+            for (size_t r = 0; r < W; ++r) {
+                const KVGroupPlan& p = rank_plans[r][g];
+                any_rep = any_rep || p.replicated;
+                all_nh1 = all_nh1 && p.n_head_kv == 1;
+                span_whole = span_whole && p.head_off == 0 && p.n_head_all > 0 &&
+                             p.n_head_kv == p.n_head_all;
+            }
+            bool rep = false;
+            if (all_same) {
+                /* A full replicated span (head_off 0, all global heads) or a group declared with
+                 * one head per rank and no head spans is identical on every rank. Window groups
+                 * also carry rad_kv_group_replicated where the arch marks them; a TP1 window group
+                 * is not marked but its one rank is trivially replicated. */
+                if (has_span) rep = span_whole;
+                else if (pass == 0) rep = all_nh1;
+                else rep = any_rep || all_nh1;
+                if (rep) {
+                    for (size_t r = 0; r < W; ++r)
+                        if (lb[r] != lb[0]) { rep = false; break; }
+                    if (lb[0] <= 0) rep = false;
+                }
+            }
+
+            CanonicalGroupSpan sp;
+            sp.group = (int32_t)g;
+            sp.kind = p0.kind;
+            sp.n_layers = p0.n_layers;
+            sp.window_blocks = pass == 1 ? (int32_t)p0.window_blocks : 0;
+            sp.dtype = p0.ck_dtype ? p0.ck_dtype : p0.dtype;
+            sp.replicated = rep;
+            sp.stateful = pass == 0;
+            sp.window = pass == 1;
+            sp.writer_rank = 0;
+            sp.rank_off.assign(W, 0);
+            sp.rank_bytes.assign(W, 0);
+            sp.base = slot;
+
+            int64_t layer_total = 0;
+            if (rep) {
+                layer_total = lb[0];
+                for (size_t r = 0; r < W; ++r) {
+                    sp.rank_off[r] = 0;
+                    sp.rank_bytes[r] = lb[0];
+                }
+            } else if (has_span) {
+                /* Global head order: rank slice starts at head_off * per-head-byte. */
+                const KVGroupPlan& p = rank_plans[0][g];
+                int64_t per_h = 0;
+                if (p.n_head_kv > 0 && p.n_head_all > 0 && lb[0] % p.n_head_kv == 0)
+                    per_h = lb[0] / p.n_head_kv;
+                bool ok = per_h > 0;
+                for (size_t r = 0; r < W; ++r) {
+                    const KVGroupPlan& q = rank_plans[r][g];
+                    if (q.head_off < 0 || q.head_off + q.n_head_kv > q.n_head_all ||
+                        lb[r] != per_h * q.n_head_kv || q.n_head_all != p.n_head_all) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    layer_total = per_h * p.n_head_all;
+                    for (size_t r = 0; r < W; ++r) {
+                        const KVGroupPlan& q = rank_plans[r][g];
+                        sp.rank_off[r] = q.head_off * per_h;
+                        sp.rank_bytes[r] = lb[r];
+                    }
+                } else {
+                    /* Uneven or unsupported span geometry: concatenate in rank order. */
+                    int64_t at = 0;
+                    for (size_t r = 0; r < W; ++r) {
+                        sp.rank_off[r] = at;
+                        sp.rank_bytes[r] = lb[r];
+                        at += lb[r];
+                    }
+                    layer_total = at;
+                }
+            } else {
+                int64_t at = 0;
+                for (size_t r = 0; r < W; ++r) {
+                    sp.rank_off[r] = at;
+                    sp.rank_bytes[r] = lb[r];
+                    at += lb[r];
+                }
+                layer_total = at;
+            }
+            sp.layer_total_bytes = layer_total;
+            if (layer_total <= 0) {
+                layout->groups[g] = sp;
+                continue;
+            }
+            if (pass == 0) {
+                sp.page_stride = 0;
+                for (int64_t l = 0; l < p0.n_layers; ++l) {
+                    CanonicalRegion reg;
+                    reg.group = (int32_t)g;
+                    reg.layer = l;
+                    reg.page = -1;
+                    reg.dtype = sp.dtype;
+                    reg.bytes = layer_total;
+                    reg.off = slot + l * layer_total;
+                    reg.replicated = rep;
+                    layout->regions.push_back(reg);
+                }
+                slot += p0.n_layers * layer_total;
+            } else {
+                sp.page_stride = p0.n_layers * layer_total;
+                for (int64_t j = 0; j < p0.window_blocks; ++j) {
+                    for (int64_t l = 0; l < p0.n_layers; ++l) {
+                        CanonicalRegion reg;
+                        reg.group = (int32_t)g;
+                        reg.layer = l;
+                        reg.page = (int32_t)j;
+                        reg.dtype = sp.dtype;
+                        reg.bytes = layer_total;
+                        reg.off = slot + j * sp.page_stride + l * layer_total;
+                        reg.replicated = rep;
+                        layout->regions.push_back(reg);
+                    }
+                }
+                slot += p0.window_blocks * sp.page_stride;
+            }
+            layout->groups[g] = sp;
+        }
+    }
+    layout->slot_bytes = slot;
+    return layout;
+}
+
+std::shared_ptr<CanonicalSnapshotLayout> canonical_snapshot_layout(
+    const std::vector<const KVManager*>& ranks) {
+    std::vector<std::vector<KVGroupPlan>> rp;
+    rp.reserve(ranks.size());
+    for (const KVManager* k : ranks)
+        if (k) rp.push_back(k->plans());
+    return canonical_snapshot_layout_from_plans(rp);
+}
+
 /* ------------------------------------------------------------------ checkpoints */
+
+void KVManager::set_canonical_snapshot_layout(std::shared_ptr<CanonicalSnapshotLayout> layout,
+                                              int32_t rank_index) {
+    canon_layout_ = std::move(layout);
+    canon_rank_ = rank_index;
+}
 
 /* A disabled store counts as none. A full store makes alloc_checkpoint return RAD_E_FULL, which
  * the caller handles by running its retention policy and retrying. */
@@ -1875,7 +2104,10 @@ bool KVManager::checkpoint_pinned(int32_t slot) const {
 void* KVManager::checkpoint_ptr(int32_t slot) const {
     if (!ck_store_) return nullptr;
     char* p = (char*)ck_store_->at(slot);
-    return p ? p + ck_rank_off_ : nullptr;
+    /* With a canonical layout the slot base is the global layout and checkpoint_copy_canonical
+     * walks offsets from its header. The legacy per-rank offset remains for no-layout callers
+     * (raw/parcel/tests). */
+    return p ? (canon_layout_ ? p : p + ck_rank_off_) : nullptr;
 }
 
 /* Save and restore share one traversal because the blob has no header: its layout is defined
@@ -1900,7 +2132,159 @@ int KVManager::checkpoint_copy(const int32_t* state_slots, int n_slots, int32_t 
         RAD_ERR("checkpoint %s slot %d: the store has no address for it", dir, (int)ck_slot);
         return RAD_E_INVAL;
     }
+    if (canon_layout_)
+        return checkpoint_copy_canonical(ck, state_slots, n_slots, ck_slot, save, s, win);
     return checkpoint_copy_at(ck, state_slots, n_slots, ck_slot, save, s, win);
+}
+
+/* Canonical slot walk: replicated regions only rank 0 writes (all ranks read); sharded regions
+ * store each rank's slice in global head order (rank_off/rank_bytes in the layout spans). */
+int KVManager::checkpoint_copy_canonical(char* base, const int32_t* state_slots, int n_slots,
+                                         int32_t ck_slot, bool save, RadStream s,
+                                         const std::vector<int32_t>* win) {
+    const char* dir = save ? "save into" : "restore from";
+    if (!state_slots || n_slots < (int)plans_.size() || !canon_layout_ || canon_rank_ < 0) {
+        RAD_ERR("checkpoint %s slot %d: bad canonical layout or state slots", dir, (int)ck_slot);
+        return RAD_E_INVAL;
+    }
+    const CanonicalSnapshotLayout& L = *canon_layout_;
+    const size_t rank = (size_t)canon_rank_;
+    const int64_t slot_bytes = L.slot_bytes;
+    auto group_span = [&](size_t g) -> const CanonicalGroupSpan* {
+        if (g >= L.groups.size()) return nullptr;
+        const CanonicalGroupSpan& sp = L.groups[g];
+        if ((size_t)rank >= sp.rank_off.size() || (size_t)rank >= sp.rank_bytes.size())
+            return nullptr;
+        return &sp;
+    };
+    if (!base) return RAD_E_INVAL;
+    ck_segs_.clear();
+
+    for (size_t g = 0; g < plans_.size(); ++g) {
+        const KVGroupPlan& p = plans_[g];
+        if (!p.stateful()) continue;
+        const int32_t slot = state_slots[g];
+        if (slot < 0) {
+            RAD_ERR("checkpoint %s slot %d: the sequence holds no state slot in group %d", dir,
+                    (int)ck_slot, (int)g);
+            return RAD_E_STATE;
+        }
+        const CanonicalGroupSpan* sp = group_span(g);
+        if (!sp || !sp->stateful || sp->n_layers != p.n_layers) {
+            RAD_ERR("checkpoint %s slot %d: group %d has no canonical span", dir,
+                    (int)ck_slot, (int)g);
+            return RAD_E_STATE;
+        }
+        const int64_t nbytes = p.layer_bytes_per_state();
+        const int64_t cbytes = p.ck_layer_bytes_per_state();
+        const int64_t stride = p.layer_stride();
+        void* stp = state_ptr((int32_t)g, 0, slot);
+        if (!stp || p.n_layers <= 0) {
+            RAD_ERR("checkpoint %s slot %d: group %d has no address for state slot %d", dir,
+                    (int)ck_slot, (int)g, (int)slot);
+            return RAD_E_STATE;
+        }
+        const int64_t roff = sp->rank_off[rank];
+        const int64_t rbytes = sp->rank_bytes[rank];
+        if (rbytes <= 0) continue;
+        const int64_t first = sp->base + roff;
+        if (first < 0 || first + (p.n_layers - 1) * sp->layer_total_bytes + rbytes > slot_bytes) {
+            RAD_ERR("checkpoint %s slot %d: group %d slice exceeds canonical slot (%lld)", dir,
+                    (int)ck_slot, (int)g, (long long)slot_bytes);
+            return RAD_E_STATE;
+        }
+        if (sp->replicated && save && rank != (size_t)sp->writer_rank) continue;
+        if (p.ck_dtype == p.dtype) {
+            for (int64_t l = 0; l < p.n_layers; ++l) {
+                char* dev = (char*)stp + l * stride;
+                char* host = base + first + l * sp->layer_total_bytes;
+                ck_segs_.push_back(save ? RadCopySeg{ dev, host, rbytes }
+                                        : RadCopySeg{ host, dev, rbytes });
+            }
+        } else {
+            const int64_t n = nbytes / rad_dtype_bytes(p.dtype, 1);
+            const int cs = save ? rad_memcpy_2d_cvt_async(base + first, sp->layer_total_bytes,
+                                                          (int)p.ck_dtype, stp, stride,
+                                                          (int)p.dtype, n, p.n_layers, s)
+                                : rad_memcpy_2d_cvt_async(stp, stride, (int)p.dtype,
+                                                          base + first, sp->layer_total_bytes,
+                                                          (int)p.ck_dtype, n, p.n_layers, s);
+            if (cs < 0) {
+                RAD_ERR("checkpoint %s slot %d: canonical copy of group %d failed: %s", dir,
+                        (int)ck_slot, (int)g, rad_strerror(cs));
+                return cs;
+            }
+        }
+    }
+
+    if (window_ck_bytes_ > 0) {
+        if (!win) {
+            RAD_ERR("checkpoint %s slot %d: this model snapshots its window and no window rows "
+                    "were named", dir, (int)ck_slot);
+            return RAD_E_INVAL;
+        }
+        size_t wi = 0;
+        for (size_t g = 0; g < plans_.size(); ++g) {
+            const KVGroupPlan& p = plans_[g];
+            if (!p.win_snap) continue;
+            const size_t row0 = wi;
+            wi += (size_t)p.window_blocks;
+            const CanonicalGroupSpan* sp = group_span(g);
+            if (!sp || !sp->window) {
+                RAD_ERR("checkpoint %s slot %d: window group %d has no canonical span", dir,
+                        (int)ck_slot, (int)g);
+                return RAD_E_STATE;
+            }
+            if (p.zero || p.n_layers <= 0) continue;
+            if (wi > win->size() || !p.base) {
+                RAD_ERR("checkpoint %s slot %d: window group %d has %zu row(s) named for %lld", dir,
+                        (int)ck_slot, (int)g, win->size(), (long long)wi);
+                return RAD_E_STATE;
+            }
+            const int64_t roff = sp->rank_off[rank];
+            const int64_t rbytes = sp->rank_bytes[rank];
+            if (rbytes <= 0) continue;
+            if (sp->replicated && save && rank != (size_t)sp->writer_rank) continue;
+            const int64_t lb = p.layer_bytes_per_block();
+            const int64_t lstride = p.layer_stride();
+            const int64_t page = sp->page_stride;
+            if (lb != rbytes) {
+                RAD_ERR("checkpoint %s slot %d: window group %d rank slice %lld != live %lld", dir,
+                        (int)ck_slot, (int)g, (long long)rbytes, (long long)lb);
+                return RAD_E_STATE;
+            }
+            for (int64_t j = 0; j < p.window_blocks; ++j) {
+                const int32_t b = (*win)[row0 + (size_t)j];
+                if (b < 0) continue;
+                if (b >= p.n_blocks) {
+                    RAD_ERR("checkpoint %s slot %d: window group %d names block %d of %lld", dir,
+                            (int)ck_slot, (int)g, (int)b, (long long)p.n_blocks);
+                    return RAD_E_STATE;
+                }
+                char* dev = (char*)p.base + (int64_t)b * lb;
+                const int64_t end = sp->base + j * page + roff +
+                                    (p.n_layers - 1) * sp->layer_total_bytes + rbytes;
+                if (sp->base < 0 || j * page < 0 || end > slot_bytes)
+                    return RAD_E_STATE;
+                char* host = base + sp->base + j * page + roff;
+                for (int64_t l = 0; l < p.n_layers; ++l) {
+                    char* dl = dev + l * lstride;
+                    char* hl = host + l * sp->layer_total_bytes;
+                    ck_segs_.push_back(save ? RadCopySeg{ dl, hl, rbytes }
+                                             : RadCopySeg{ hl, dl, rbytes });
+                }
+            }
+        }
+    }
+    if (!ck_segs_.empty()) {
+        const int cs = rad_memcpy_list_async(ck_segs_.data(), (int)ck_segs_.size(), 0, s);
+        if (cs < 0) {
+            RAD_ERR("checkpoint %s slot %d: canonical copy list refused (%zu seg(s)): %s", dir,
+                    (int)ck_slot, ck_segs_.size(), rad_strerror(cs));
+            return cs;
+        }
+    }
+    return RAD_OK;
 }
 
 int KVManager::checkpoint_save_to(const int32_t* state_slots, int n_slots, void* slot_base,
@@ -2233,6 +2617,48 @@ int KVManager::checkpoint_stage_out(int32_t ck, RadStream s) {
     }
     char* dst = (char*)checkpoint_ptr(ck);
     if (!dst) return RAD_E_INVAL;
+    if (canon_layout_) {
+        const CanonicalSnapshotLayout& L = *canon_layout_;
+        if (canon_rank_ < 0) return RAD_E_STATE;
+        const size_t rank = (size_t)canon_rank_;
+        int64_t from = 0;
+        for (size_t g = 0; g < plans_.size(); ++g) {
+            const KVGroupPlan& p = plans_[g];
+            if (!p.stateful()) continue;
+            const int64_t live_row = p.layer_bytes_per_state();
+            const int64_t live = live_row * p.n_layers;
+            if (from + live > stage_bytes_) return RAD_E_STATE;
+            if (g >= L.groups.size()) return RAD_E_STATE;
+            const CanonicalGroupSpan& sp = L.groups[g];
+            if (!sp.stateful || sp.n_layers != p.n_layers ||
+                rank >= sp.rank_off.size() || rank >= sp.rank_bytes.size())
+                return RAD_E_STATE;
+            const int64_t rbytes = sp.rank_bytes[rank];
+            if (rbytes <= 0 || (sp.replicated && rank != (size_t)sp.writer_rank)) {
+                from += live;
+                continue;
+            }
+            const int64_t first = sp.base + sp.rank_off[rank];
+            if (first < 0 || first + (p.n_layers - 1) * sp.layer_total_bytes + rbytes >
+                                L.slot_bytes)
+                return RAD_E_STATE;
+            if (p.ck_dtype == p.dtype) {
+                if (live_row != rbytes) return RAD_E_STATE;
+                RAD_TRY(rad_memcpy_2d_async(dst + first, sp.layer_total_bytes,
+                                            (const char*)stage_ + from, live_row, live_row,
+                                            p.n_layers, s));
+            } else {
+                const int64_t eb = rad_dtype_bytes(p.dtype, 1);
+                if (eb <= 0 || live_row % eb != 0) return RAD_E_STATE;
+                const int64_t n = live_row / eb;
+                RAD_TRY(rad_memcpy_2d_cvt_async(dst + first, sp.layer_total_bytes,
+                                                (int)p.ck_dtype, (const char*)stage_ + from,
+                                                live_row, (int)p.dtype, n, p.n_layers, s));
+            }
+            from += live;
+        }
+        return RAD_OK;
+    }
     if (!ck_narrow_) return rad_memcpy_async(dst, stage_, stage_bytes_, s);
     /* Narrowed groups convert on the way out: the stage holds each group's layers packed at the
      * declared dtype, the slot at the stored one, so a group is one row either way. */

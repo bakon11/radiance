@@ -129,6 +129,20 @@ struct Deps {
     };
     std::function<int(const std::string& payload, PrefixKVImportResult* out, std::string* why,
                       std::string* code)> import_prefix_kv;
+    /* Layer 3: engine-side peer fetch (`POST /prefix-cache/fetch`). The body names the caller's
+     * prefix_layout and the prompt's block hashes; the engine exports the longest stored chain
+     * matching that prefix as an RPKV v2 payload, or 404 no match / 409 named layout reject. */
+    struct PrefixKVFetchRequest {
+        std::string prefix_layout_json;
+        std::vector<std::string> block_hashes;
+    };
+    struct PrefixKVFetchResult {
+        std::string label;
+        std::string payload;
+        int64_t     entries = 0, tokens = 0, snapshots = 0, sessions = 0, bytes = 0;
+    };
+    std::function<int(const PrefixKVFetchRequest& req, PrefixKVFetchResult* out, std::string* why,
+                      std::string* code)> fetch_prefix_kv;
 
     /* The control vector (core/cvec.h), as the server sees it: whether the engine found one for
      * this container, the runtime default for requests that name no choice, and the switch the
@@ -617,6 +631,7 @@ private:
     /* Layer 2: cross-node prefix KV export/import (admin.cpp). */
     HttpResponse handle_prefix_kv_export(const HttpRequest& req);
     HttpResponse handle_prefix_kv_import(const HttpRequest& req);
+    HttpResponse handle_prefix_kv_fetch(const HttpRequest& req);
 
     /* ------------------------------------------------------------------ dashboard.cpp */
     HttpResponse handle_dashboard(const HttpRequest& req);

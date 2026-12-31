@@ -157,6 +157,7 @@ struct KVGroupPlan {
     bool        replicated = false;
     int64_t     head_off = -1;         /* rad_kv_group_head_span; -1 when unset */
     int64_t     n_head_all = -1;       /* global head count across all ranks; -1 when unset */
+    int64_t     n_head_kv = -1;        /* the group's declared heads on this rank */
     int64_t     n_states = 0;          /* LINEAR/CONV: n_seq_states * state_copies */
     /* Physical slots per logical state: 1, or 2 under speculation. A verify runs 1 + n_spec
      * tokens through the recurrence before acceptance is known; libr4d keeps the committed state
@@ -205,6 +206,58 @@ struct KVGroupPlan {
                        : n_states * layer_bytes_per_state();
     }
 };
+
+/* ------------------------------------------------------------------ canonical replicated snapshot layout
+ *
+ * The snapshot slot is a TP-independent global layout: a replicated section is stored once and
+ * every rank reads the same bytes for its (identical) local state; a sharded section is stored
+ * in global head order (head_off slices, or the all-rank concatenation when head spans are not
+ * declared), with each rank owning a slice. A canonical slot therefore has the same bytes_each
+ * at TP1 and TP4; the rank-local checkpoint_bytes() stays the size of one rank's shard for
+ * older per-rank consumers (parcel/raw/disagg). */
+struct CanonicalRegion {
+    int32_t  group = -1;
+    int64_t  layer = 0;
+    int32_t  page = -1;          /* -1 for stateful groups, >= 0 for window pages */
+    uint32_t dtype = 0;
+    int64_t  bytes = 0;          /* canonical bytes for this region (all ranks together) */
+    int64_t  off = 0;            /* byte offset in the canonical slot */
+    bool     replicated = false;
+};
+
+struct CanonicalGroupSpan {
+    int32_t  group = -1;
+    int      kind = RAD_KV_FULL;
+    int64_t  n_layers = 0;
+    int64_t  layer_total_bytes = 0;   /* canonical row bytes for one layer */
+    int64_t  base = 0;                /* byte offset of page 0/layer 0 */
+    int64_t  page_stride = 0;         /* window: bytes per page; state: 0 */
+    int32_t  window_blocks = 0;
+    uint32_t dtype = 0;               /* stored dtype (ck_dtype) */
+    bool     replicated = false;
+    bool     stateful = false;
+    bool     window = false;
+    int32_t  writer_rank = 0;         /* replicated: only this rank writes */
+    std::vector<int64_t> rank_off;    /* per-rank offset inside a canonical layer row */
+    std::vector<int64_t> rank_bytes;  /* per-rank slice bytes per layer */
+};
+
+struct CanonicalSnapshotLayout {
+    std::string schema = "canonical_replicated_v1";
+    std::string layout_id = "canonical_replicated_v1";
+    int64_t slot_bytes = 0;
+    std::vector<CanonicalGroupSpan> groups;   /* indexed by group handle */
+    std::vector<CanonicalRegion> regions;     /* per group, layer (and window page) */
+    std::string header_json() const;
+};
+
+class KVManager;
+
+/* Build the canonical layout from rank plans; the same shape at any TP. */
+std::shared_ptr<CanonicalSnapshotLayout> canonical_snapshot_layout_from_plans(
+    const std::vector<std::vector<KVGroupPlan>>& rank_plans);
+std::shared_ptr<CanonicalSnapshotLayout> canonical_snapshot_layout(
+    const std::vector<const KVManager*>& ranks);
 
 /* A copy the caller must execute on its copy stream before the destination block is read. The
  * manager has no stream and issues no device copies, since a memcpy on the step path would
@@ -641,6 +694,18 @@ public:
     void    set_checkpoint_store(CheckpointStore* store, int64_t rank_off);
     int64_t checkpoint_bytes() const { return checkpoint_bytes_; }
     int64_t checkpoint_rank_off() const { return ck_rank_off_; }
+    /* Install the shared canonical snapshot layout and this rank's index; once set, checkpoint
+     * save/restore and checkpoint_ptr address the global TP-independent slot while
+     * checkpoint_bytes()/checkpoint_rank_off() retain the local shard view for old consumers. */
+    void    set_canonical_snapshot_layout(std::shared_ptr<CanonicalSnapshotLayout> layout,
+                                          int32_t rank_index);
+    bool    has_canonical_snapshot_layout() const { return canon_layout_ != nullptr; }
+    const CanonicalSnapshotLayout* canonical_snapshot_layout() const {
+        return canon_layout_.get();
+    }
+    int64_t canonical_snapshot_bytes() const {
+        return canon_layout_ ? canon_layout_->slot_bytes : checkpoint_bytes_;
+    }
     /* The dtype --checkpoint-dtype narrows this rank's f32 state groups to in a snapshot (RAD_BF16
      * or RAD_F16), or 0 where no group is narrowed (f32, the default, or no f32 state). The
      * conversion is the copy's (rad_memcpy_2d_cvt_async): narrowed on the way out, widened on the
@@ -776,6 +841,9 @@ private:
      * shard of the slot; `ck_slot` only names it in messages (-1 for memory outside the store). */
     int checkpoint_copy(const int32_t* state_slots, int n_slots, int32_t ck_slot, bool save,
                         RadStream s, const std::vector<int32_t>* win);
+    int checkpoint_copy_canonical(char* base, const int32_t* state_slots, int n_slots,
+                                  int32_t ck_slot, bool save, RadStream s,
+                                  const std::vector<int32_t>* win);
     int checkpoint_copy_at(char* ck, const int32_t* state_slots, int n_slots, int32_t ck_slot,
                            bool save, RadStream s, const std::vector<int32_t>* win);
 
@@ -820,6 +888,8 @@ private:
 
     CheckpointStore* ck_store_ = nullptr;             /* set_checkpoint_store */
     int64_t   ck_rank_off_ = 0;
+    std::shared_ptr<CanonicalSnapshotLayout> canon_layout_;
+    int32_t   canon_rank_ = -1;
     int64_t   checkpoint_bytes_ = 0;
     int64_t   checkpoint_live_bytes_ = 0;   /* checkpoint_live_bytes */
     uint32_t  ck_narrow_ = 0;               /* checkpoint_dtype */

@@ -5895,7 +5895,14 @@ SchedMetrics Scheduler::metrics_locked() const {
                    for (int w = 0; w < kDropWhys; ++w)
                        m.kv_dropped[f][w] = pc_->dropped(f, w) * pc_->entry_tokens();
                m.prefix_ckpt_dead = pc_->ckpt_dead();
-               m.prefix_held_tokens = pc_->held_tokens(); }
+               m.prefix_held_tokens = pc_->held_tokens();
+               m.prefix_disk_hits = pc_->disk_hits();
+               m.prefix_disk_writes = pc_->disk_writes();
+               m.prefix_disk_bytes = pc_->disk_bytes();
+               m.prefix_disk_tokens = pc_->disk_tokens();
+               m.prefix_peer_hits = pc_->peer_hits();
+               m.prefix_peer_bytes = pc_->peer_bytes();
+               m.prefix_peer_tokens = pc_->peer_tokens(); }
     m.attn_hit_rate = m.prompt_tokens
         ? (float)((double)m.attn_cached_tokens / (double)m.prompt_tokens) : 0.0f;
     m.linear_hit_rate = m.prompt_tokens

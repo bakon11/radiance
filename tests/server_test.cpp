@@ -22,10 +22,12 @@
 #include "mem/pools.h"
 
 #include <condition_variable>
+#include <filesystem>
 #include <cstring>
 #include <limits>
 #include <random>
 #include <thread>
+#include <unistd.h>
 
 /* ================================================================== request helpers */
 
@@ -9187,8 +9189,12 @@ TEST(prefix_kv_layer1_fingerprint_shape_and_named_snapshot_reject) {
     plans[2].bytes_per_state = 4096;
     plans[2].n_blocks = 0;
 
-    const json tp4 = json::parse(prefix_layout_json(meta, cfg, geo, plans, 16, 26558720, 36));
-    const json tp1 = json::parse(prefix_layout_json(meta, cfg, geo, plans, 16, 6639680, 36));
+    Config cfg1 = cfg;
+    cfg1.tp = 1;
+    /* Layer 3 canonical replicated slot: the live TP4 and TP1 geometry both report the TP-independent
+     * canonical snapshot bytes (6,639,680), not the old 4x per-rank sum. */
+    const json tp4 = json::parse(prefix_layout_json(meta, cfg, geo, plans, 16, 6639680, 36));
+    const json tp1 = json::parse(prefix_layout_json(meta, cfg1, geo, plans, 16, 6639680, 36));
     CHECK_EQ(tp4["schema"].get<int64_t>(), 1);
     CHECK_EQ(tp4["arch"].get<std::string>(), std::string("ds41"));
     CHECK_EQ(tp4["quant"].get<std::string>(), std::string("q4_k"));
@@ -9222,13 +9228,25 @@ TEST(prefix_kv_layer1_fingerprint_shape_and_named_snapshot_reject) {
     CHECK_EQ(g1["blocks"].get<int64_t>(), 0);
 
     REQUIRE(tp4["snapshot_store"].is_object());
-    CHECK_EQ(tp4["snapshot_store"].value("bytes_each", (int64_t)-1), 26558720);
+    CHECK_EQ(tp4["snapshot_store"].value("bytes_each", (int64_t)-1), 6639680);
     CHECK_EQ(tp4["snapshot_store"].value("checkpoint_slots", (int64_t)-1), 36);
+    CHECK_EQ(tp4["snapshot_store"].value("layout", std::string("")),
+             std::string("canonical_replicated_v1"));
     CHECK_EQ(tp1["snapshot_store"].value("bytes_each", (int64_t)-1), 6639680);
-    CHECK_EQ(4 * tp1["snapshot_store"].value("bytes_each", (int64_t)0),
-             tp4["snapshot_store"].value("bytes_each", (int64_t)0));
-    CHECK_EQ(prefix_layout_reject(tp4, tp1), std::string("snapshot_store.bytes_each"));
+    CHECK_EQ(tp1["snapshot_store"].value("layout", std::string("")),
+             std::string("canonical_replicated_v1"));
+    CHECK_EQ(tp1["tensor_parallel"].get<int64_t>(), 1);
+    CHECK_EQ(prefix_layout_reject(tp4, tp1), std::string(""));      /* TP is provenance only */
     CHECK_EQ(prefix_layout_reject(tp4, tp4), std::string(""));
+    json diff_bytes = tp1;
+    diff_bytes["snapshot_store"]["bytes_each"] = 13279360;
+    CHECK_EQ(prefix_layout_reject(tp4, diff_bytes), std::string("snapshot_store.bytes_each"));
+    json diff_layout = tp1;
+    diff_layout["snapshot_store"]["layout"] = "canonical_replicated_v0";
+    CHECK_EQ(prefix_layout_reject(tp4, diff_layout), std::string("snapshot_store.layout"));
+    json diff_interval = tp1;
+    diff_interval["checkpoint_interval"] = 12288;
+    CHECK_EQ(prefix_layout_reject(tp4, diff_interval), std::string(""));  /* local policy */
     json more_slots = tp1;
     more_slots["snapshot_store"]["checkpoint_slots"] = 72;
     CHECK_EQ(prefix_layout_reject(tp1, more_slots), std::string(""));
@@ -9265,7 +9283,7 @@ TEST(prefix_kv_layer1_fingerprint_shape_and_named_snapshot_reject) {
     const json info = json::parse(r.body);
     REQUIRE(info["engine"].contains("prefix_layout"));
     CHECK_EQ(info["engine"]["prefix_layout"]["snapshot_store"].value("bytes_each", (int64_t)-1),
-             26558720);
+             6639680);
     CHECK_EQ(info["engine"]["prefix_layout"]["kv_groups"][0]["name"].get<std::string>(),
              std::string("kv_attn"));
     CHECK(info["engine"]["prefix_layout"].contains("tensor_parallel"));
@@ -9673,7 +9691,7 @@ TEST(prefix_kv_layer2_normalize_capacity_fields) {
     plans[2].bytes_per_state = 4096;
     plans[2].n_blocks = 0;
 
-    const json base = json::parse(prefix_layout_json(meta, cfg, geo, plans, 16, 26558720, 36));
+    const json base = json::parse(prefix_layout_json(meta, cfg, geo, plans, 16, 6639680, 36));
     CHECK_EQ(prefix_layout_reject(base, base), std::string(""));
 
     json blocks = base;
@@ -9686,12 +9704,16 @@ TEST(prefix_kv_layer2_normalize_capacity_fields) {
     CHECK_EQ(prefix_layout_reject(base, slots), std::string(""));
 
     json bytes = base;
-    bytes["snapshot_store"]["bytes_each"] = 6639680;
+    bytes["snapshot_store"]["bytes_each"] = 13279360;
     CHECK_EQ(prefix_layout_reject(base, bytes), std::string("snapshot_store.bytes_each"));
 
     json interval = base;
     interval["checkpoint_interval"] = 6144;
-    CHECK_EQ(prefix_layout_reject(base, interval), std::string("checkpoint_interval"));
+    CHECK_EQ(prefix_layout_reject(base, interval), std::string(""));
+
+    json bad_layout = base;
+    bad_layout["snapshot_store"]["layout"] = "canonical_replicated_v0";
+    CHECK_EQ(prefix_layout_reject(base, bad_layout), std::string("snapshot_store.layout"));
 
     json dtype = base;
     dtype["kv_groups"][0]["dtype"] = "f32";
@@ -9718,7 +9740,7 @@ TEST(prefix_kv_layer2_real_host_roundtrip) {
 
     PrefixCache::ShareStats es;
     std::string payload, code;
-    REQUIRE_EQ(a.pc.export_share("chat-7", R"({"schema":1})", nullptr, &payload, &es, &code),
+    REQUIRE_EQ(a.pc.export_share("chat-7", R"({"schema":1,"snapshot_store":{"bytes_each":0,"layout":"canonical_replicated_v1"}})", nullptr, &payload, &es, &code),
                RAD_OK);
     CHECK_EQ(es.label, std::string("chat-7"));
     CHECK_EQ(es.entries, 4ll);
@@ -9804,7 +9826,7 @@ TEST(prefix_kv_layer2_real_host_roundtrip) {
     PrefixCache::ShareStats ns;
     std::string nc;
     std::string np;
-    CHECK_EQ(b.pc.export_share("nope", R"({"schema":1})", nullptr, &np, &ns, &nc),
+    CHECK_EQ(b.pc.export_share("nope", R"({"schema":1,"snapshot_store":{"bytes_each":0,"layout":"canonical_replicated_v1"}})", nullptr, &np, &ns, &nc),
              RAD_E_NOTFOUND);
 
     /* A smaller receiver keeps the chain's root prefix: 2 blocks, not a tip without its root. */
@@ -9834,7 +9856,7 @@ TEST(prefix_kv_layer2_hybrid_snapshot_missing_and_roundtrip) {
         share_copy_host(ta);
         PrefixCache::ShareStats es;
         std::string payload, code;
-        CHECK_EQ(a.pc.export_share("chat-hybrid", R"({"schema":1})", a.ck.mem_arena(), &payload,
+        CHECK_EQ(a.pc.export_share("chat-hybrid", R"({"schema":1,"snapshot_store":{"bytes_each":0,"layout":"canonical_replicated_v1"}})", a.ck.mem_arena(), &payload,
                                    &es, &code), RAD_E_STATE);
         CHECK_EQ(code, std::string("snapshot_missing"));
         CHECK(payload.empty());
@@ -9853,7 +9875,7 @@ TEST(prefix_kv_layer2_hybrid_snapshot_missing_and_roundtrip) {
 
     PrefixCache::ShareStats es;
     std::string payload, code;
-    REQUIRE_EQ(a.pc.export_share("chat-hybrid", R"({"schema":1})", a.ck.mem_arena(), &payload,
+    REQUIRE_EQ(a.pc.export_share("chat-hybrid", R"({"schema":1,"snapshot_store":{"bytes_each":0,"layout":"canonical_replicated_v1"}})", a.ck.mem_arena(), &payload,
                                  &es, &code), RAD_OK);
     CHECK_EQ(es.label, std::string("chat-hybrid"));
     CHECK_EQ(es.entries, 4ll);
@@ -10018,6 +10040,237 @@ TEST(prefix_kv_layer2_handlers_flag_tier_errors_and_success) {
     CHECK_EQ(good.status, 200);
     CHECK_EQ(good.content_type, std::string("application/vnd.radiance.prefix-kv.v1"));
     CHECK_EQ(good.body, std::string("RPKV-payload"));
+}
+
+
+TEST(prefix_kv_layer3_disk_store_roundtrip) {
+    const std::vector<int32_t> prompt = share_prompt(3000);
+    const std::string canon =
+        R"({"schema":1,"snapshot_store":{"bytes_each":0,"layout":"canonical_replicated_v1"}})";
+    const std::string wrong =
+        R"({"schema":1,"snapshot_store":{"bytes_each":0,"layout":"canonical_replicated_v0"}})";
+    const std::string dir = "/tmp/rad-p136-disk-" + std::to_string((long long)getpid());
+    std::filesystem::remove_all(dir);
+
+    {
+        PrefixShareRig a;
+        REQUIRE_EQ(a.init(false, 0), RAD_OK);
+        IdleTiers ta;
+        REQUIRE_EQ(a.attach(ta, 64), RAD_OK);
+        a.publish(1, prompt, "disk-1", 64);
+        a.kv.free_sequence(1);
+        share_copy_host(ta);
+        a.pc.configure_disk(dir, 0, canon);
+        CHECK(a.pc.disk_enabled());
+        REQUIRE_EQ(a.pc.disk_sync(nullptr), RAD_OK);
+        const auto st = a.pc.disk_stats();
+        CHECK_EQ(st.writes, 1ll);
+        CHECK(st.bytes > 0);
+        CHECK_EQ(st.tokens, 64ll);
+        REQUIRE_EQ(a.pc.disk_sync(nullptr), RAD_OK);
+        CHECK_EQ(a.pc.disk_stats().writes, 1ll);  /* content-addressed file already there */
+    }
+
+    {
+        PrefixShareRig b;
+        REQUIRE_EQ(b.init(false, 0), RAD_OK);
+        IdleTiers tb;
+        REQUIRE_EQ(b.attach(tb, 64), RAD_OK);
+        b.pc.configure_disk(dir, 0, wrong);
+        int64_t tok = 0, bytes = 0;
+        std::string code;
+        const int rc = b.pc.disk_admit(prompt, b.ck.mem_arena(), &tok, &bytes, &code);
+        CHECK_EQ(rc, RAD_E_STATE);
+        CHECK_EQ(code, std::string("snapshot_store.layout"));
+        CHECK_EQ(b.pc.disk_stats().hits, 0ll);
+    }
+
+    {
+        PrefixShareRig c;
+        REQUIRE_EQ(c.init(false, 0), RAD_OK);
+        IdleTiers tc;
+        REQUIRE_EQ(c.attach(tc, 64), RAD_OK);
+        c.pc.configure_disk(dir, 0, canon);
+        int64_t tok = 0, bytes = 0;
+        std::string code;
+        REQUIRE_EQ(c.pc.disk_admit(prompt, c.ck.mem_arena(), &tok, &bytes, &code), RAD_OK);
+        CHECK_EQ(tok, 64ll);
+        CHECK(bytes > 0);
+        CHECK_EQ(code, std::string(""));
+        CHECK_EQ(c.pc.disk_stats().hits, 1ll);
+        std::vector<int32_t> probe = prompt;
+        probe.push_back(77);
+        const CacheHit hit = c.pc.probe_hit(probe, {}, nullptr, true);
+        CHECK_EQ(hit.n_attn_tokens, 64);
+
+        int64_t miss_tok = 0, miss_bytes = 0;
+        std::string miss_code;
+        const std::vector<int32_t> other = share_prompt(9000);
+        CHECK_EQ(c.pc.disk_admit(other, c.ck.mem_arena(), &miss_tok, &miss_bytes, &miss_code),
+                 RAD_E_NOTFOUND);
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST(prefix_kv_layer3_fetch_handlers_and_named_reject) {
+    auto err_body = [](const HttpResponse& r) { return json::parse(r.body)["error"]; };
+    const std::string good_body =
+        R"({"prefix_layout":{"schema":1,"snapshot_store":{"bytes_each":0,"layout":"canonical_replicated_v1"}},"block_hashes":["00000000000000000000000000000001","00000000000000000000000000000002"]})";
+
+    {
+        Fixture f(Fixture::Tweak{ [](ServerOptions&, Deps&) {} });
+        const HttpResponse r = f.post("/prefix-cache/fetch", good_body);
+        CHECK_EQ(r.status, 501);
+        CHECK_EQ(err_body(r)["code"].get<std::string>(), std::string("prefix_cache_share_off"));
+    }
+    {
+        Fixture f(Fixture::Tweak{ [](ServerOptions& o, Deps&) {
+            o.prefix_cache_share = true;
+            o.prefix_cache_mib = 0;
+        } });
+        const HttpResponse r = f.post("/prefix-cache/fetch", good_body);
+        CHECK_EQ(r.status, 501);
+        CHECK_EQ(err_body(r)["code"].get<std::string>(),
+                 std::string("prefix_cache_host_tier_off"));
+    }
+
+    std::string got_layout;
+    std::vector<std::string> got_hashes;
+    int calls = 0;
+    int next_rc = RAD_OK;
+    std::string next_code;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
+        o.prefix_cache_share = true;
+        o.prefix_cache_mib = 512;
+        d.fetch_prefix_kv = [&](const Deps::PrefixKVFetchRequest& req,
+                                Deps::PrefixKVFetchResult* out, std::string* why,
+                                std::string* code) -> int {
+            got_layout = req.prefix_layout_json;
+            got_hashes = req.block_hashes;
+            ++calls;
+            if (why) why->clear();
+            if (code) code->clear();
+            if (next_rc < 0) {
+                if (why) *why = "injected";
+                if (code) *code = next_code;
+                return next_rc;
+            }
+            if (out) {
+                out->label = "chat-fetch";
+                out->payload = "RPKV2-payload";
+                out->entries = 4;
+                out->tokens = 64;
+                out->snapshots = 1;
+                out->sessions = 1;
+                out->bytes = 14;
+            }
+            return RAD_OK;
+        };
+    } });
+
+    const HttpResponse bad = f.post("/prefix-cache/fetch", R"({"prefix_layout":{}})");
+    CHECK_EQ(bad.status, 400);
+    CHECK_EQ(calls, 0);
+    const HttpResponse badhash = f.post("/prefix-cache/fetch",
+        R"({"prefix_layout":{},"block_hashes":["xyz"]})");
+    CHECK_EQ(badhash.status, 400);
+    CHECK_EQ(calls, 0);
+
+    next_rc = RAD_E_NOTFOUND;
+    next_code.clear();
+    const HttpResponse missing = f.post("/prefix-cache/fetch", good_body);
+    CHECK_EQ(missing.status, 404);
+    CHECK_EQ(calls, 1);
+    CHECK_EQ(got_hashes.size(), 2u);
+    CHECK_EQ(got_hashes[0], std::string("00000000000000000000000000000001"));
+    CHECK(got_layout.find("schema") != std::string::npos);
+
+    next_rc = RAD_E_STATE;
+    next_code = "snapshot_store.layout";
+    const HttpResponse mismatch = f.post("/prefix-cache/fetch", good_body);
+    CHECK_EQ(mismatch.status, 409);
+    CHECK_EQ(err_body(mismatch)["code"].get<std::string>(),
+             std::string("snapshot_store.layout"));
+
+    next_rc = RAD_OK;
+    next_code.clear();
+    const HttpResponse ok = f.post("/prefix-cache/fetch", good_body);
+    CHECK_EQ(ok.status, 200);
+    CHECK_EQ(ok.body, std::string("RPKV2-payload"));
+    CHECK_EQ(calls, 3);
+}
+
+
+TEST(prefix_kv_layer3_canonical_replicated_layout_is_tp_independent) {
+    auto plans_for = [](int W) {
+        std::vector<std::vector<KVGroupPlan>> rp((size_t)W, std::vector<KVGroupPlan>(2));
+        for (int r = 0; r < W; ++r) {
+            KVGroupPlan& rep = rp[(size_t)r][0];
+            rep.index = 0;
+            rep.name = "lin_rep";
+            rep.kind = RAD_KV_LINEAR;
+            rep.n_layers = 1;
+            rep.dtype = rad_dtype_parse("f32");
+            rep.ck_dtype = rad_dtype_parse("f32");
+            rep.block_size = 16;
+            rep.bytes_per_state = 256;      /* one head: identical on every rank */
+            rep.replicated = true;
+            rep.head_off = 0;
+            rep.n_head_kv = 1;
+            rep.n_head_all = 1;
+            KVGroupPlan& sh = rp[(size_t)r][1];
+            sh.index = 1;
+            sh.name = "lin_sh";
+            sh.kind = RAD_KV_LINEAR;
+            sh.n_layers = 1;
+            sh.dtype = rad_dtype_parse("f32");
+            sh.ck_dtype = rad_dtype_parse("f32");
+            sh.block_size = 16;
+            sh.bytes_per_state = W == 1 ? 512 : 128;  /* 8 global heads, 64 bytes each */
+            sh.head_off = W == 1 ? 0 : r * 2;
+            sh.n_head_kv = W == 1 ? 8 : 2;
+            sh.n_head_all = 8;
+        }
+        return rp;
+    };
+    const auto w1 = plans_for(1);
+    const auto w4 = plans_for(4);
+    const auto l1 = canonical_snapshot_layout_from_plans(w1);
+    const auto l4 = canonical_snapshot_layout_from_plans(w4);
+    REQUIRE(l1 && l4);
+    /* One replicated state section (256) + one global sharded row (8 x 64 = 512) = 768, equal
+     * at TP1 and TP4; legacy per-rank summing would have counted the replicated section 4x. */
+    CHECK_EQ(l1->slot_bytes, 768ll);
+    CHECK_EQ(l4->slot_bytes, 768ll);
+    REQUIRE(l4->groups.size() >= 2u);
+    CHECK(l4->groups[0].replicated);
+    CHECK_EQ(l4->groups[0].layer_total_bytes, 256ll);
+    CHECK_EQ(l4->groups[0].rank_bytes[0], 256ll);
+    CHECK_EQ(l4->groups[0].rank_bytes[3], 256ll);
+    CHECK(!l4->groups[1].replicated);
+    CHECK_EQ(l4->groups[1].layer_total_bytes, 512ll);
+    CHECK_EQ(l4->groups[1].rank_off[2], 4 * 64);
+    CHECK_EQ(l4->groups[1].rank_bytes[2], 128ll);
+    CHECK(l4->header_json().find("canonical_replicated_v1") != std::string::npos);
+    CHECK_EQ(l1->slot_bytes, l4->slot_bytes);
+
+    /* The canonical bytes_each equals the slot_bytes in prefix_layout_json (same at any TP). */
+    RadModelMeta meta{};
+    meta.name = "deepseek-v41-flash";
+    meta.arch_id = "ds41";
+    meta.quant = "q4_k";
+    Config cfg;
+    cfg.model = "/secret/models/ds41.rad";
+    cfg.tp = 4;
+    ChunkGeometry geo{};
+    geo.attn_block = 16;
+    geo.grid = 4096;
+    const std::vector<KVGroupPlan> one_rank_plans = w1[0];
+    const json lp = json::parse(prefix_layout_json(meta, cfg, geo, one_rank_plans, 16,
+                                                   l1->slot_bytes, 36));
+    CHECK_EQ(lp["snapshot_store"]["bytes_each"].get<int64_t>(), 768);
+    CHECK_EQ(lp["snapshot_store"]["layout"].get<std::string>(),
+             std::string("canonical_replicated_v1"));
 }
 
 RAD_TEST_MAIN()

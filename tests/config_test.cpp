@@ -353,17 +353,19 @@ TEST(the_pool_size_flags_are_gone_and_say_what_replaced_them) {
     CHECK_EQ(parse({ "--vram-kv-mib", "6144" }, &k), RAD_E_INVAL);
 }
 
-TEST(the_prefix_cache_disk_flags_are_gone_and_the_host_size_was_renamed) {
-    /* The prefix cache has no disk tier. A launch line naming the disk tier, or the host tier's
-     * old flag name, is refused. */
-    for (const char* f : { "--prefix-cache-host-mib", "--prefix-cache-disk-mib", "--prefix-cache-dir" }) {
-        Config c;
-        CHECK_EQ(parse({ f, "4096" }, &c), RAD_E_INVAL);
+TEST(prefix_cache_disk_store_and_peer_flags_are_opt_in_config) {
+    /* Layer 3: the disk store flags are live again; the host tier's old flag name stays refused. */
+    {
+        Config h;
+        CHECK_EQ(parse({ "--prefix-cache-host-mib", "4096" }, &h), RAD_E_INVAL);
     }
     Config d;
     CHECK_EQ(parse({}, &d), RAD_OK);
     CHECK_EQ(d.prefix_cache_mib, 0ll);
     CHECK_EQ(d.prefix_cache_ttl, 3600ll);              /* an hour */
+    CHECK_EQ(d.prefix_cache_dir, std::string(""));
+    CHECK_EQ(d.prefix_cache_disk_mib, 0ll);
+    CHECK_EQ(d.prefix_cache_peers, std::string(""));
     Config z;
     CHECK_EQ(parse({ "--prefix-cache-ttl", "0" }, &z), RAD_OK);
     CHECK_EQ(z.prefix_cache_ttl, 0ll);                 /* never */
@@ -371,6 +373,18 @@ TEST(the_prefix_cache_disk_flags_are_gone_and_the_host_size_was_renamed) {
     CHECK_EQ(parse({ "--prefix-cache-ttl", "-1" }, &n), RAD_E_INVAL);
     Config h;
     CHECK_EQ(parse({ "--prefix-cache-ttl", "1h" }, &h), RAD_E_INVAL);
+    Config disk;
+    CHECK_EQ(parse({ "--prefix-cache-dir", "/tmp/pc1", "--prefix-cache-disk-mib", "512" }, &disk),
+             RAD_OK);
+    CHECK_EQ(disk.prefix_cache_dir, std::string("/tmp/pc1"));
+    CHECK_EQ(disk.prefix_cache_disk_mib, 512ll);
+    Config peers;
+    CHECK_EQ(parse({ "--prefix-cache-peers",
+                     R"([{"url":"http://192.168.1.208:8000","api-key":"k-1"}])" }, &peers), RAD_OK);
+    CHECK(peers.prefix_cache_peers.find("192.168.1.208") != std::string::npos);
+    Config bad_peers;
+    CHECK_EQ(parse({ "--prefix-cache-peers", "not-json" }, &bad_peers), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--prefix-cache-peers", R"([{"api-key":"k"}])" }, &bad_peers), RAD_E_INVAL);
 }
 
 TEST(prefix_cache_ttl_stop_needs_a_save_file_and_a_ttl) {

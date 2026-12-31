@@ -589,6 +589,14 @@ HttpResponse Server::handle_stats(const HttpRequest& req) {
         /* Leading indicator beside the lagging hit rate: past ~75% kv utilisation the cache
          * starts dropping prefixes the next turn wants. */
         o["prefix_evictions"] = (double)m.prefix_evictions;
+        /* Layer 3 shared disk store / peer fetch: named totals beside the hit rate. */
+        o["prefix_disk_hits_total"] = (double)m.prefix_disk_hits;
+        o["prefix_disk_writes_total"] = (double)m.prefix_disk_writes;
+        o["prefix_disk_bytes_total"] = (double)m.prefix_disk_bytes;
+        o["prefix_disk_tokens_total"] = (double)m.prefix_disk_tokens;
+        o["prefix_peer_hits_total"] = (double)m.prefix_peer_hits;
+        o["prefix_peer_bytes_total"] = (double)m.prefix_peer_bytes;
+        o["prefix_peer_tokens_total"] = (double)m.prefix_peer_tokens;
         /* Linear-state caching, separate from the attention hit rate: a hybrid prompt can be
          * fully attention-cached and still re-run every recurrent layer over its prefix, since
          * the two hit at different granularities. Zero on a model with no recurrent state. */

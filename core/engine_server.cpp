@@ -22,6 +22,7 @@
 #include "text/tokenizer.h"
 #include "util/stallwatch.h"
 
+#include "cpp-httplib/httplib.h"
 #include "rad_align.h"
 
 #include <algorithm>
@@ -446,6 +447,21 @@ int Engine::run_server() {
         }
         return rc;
     };
+    /* Layer 3 shared disk store: configured once with the strict canonical layout; reads on a
+     * later admission check that layout id and snapshot_store fields before importing. */
+    if (!ranks_.empty() && ranks_[0]->prefix.enabled() && !cfg_.prefix_cache_dir.empty()) {
+        const int64_t snap_bytes = ck_store_.enabled() ? ck_store_.slot_bytes() : 0;
+        const int64_t snap_slots = ck_store_.enabled() ? ck_store_.capacity() : 0;
+        const std::string layout = prefix_layout_json(meta_, cfg_, geo_, ranks_[0]->kv.plans(),
+                                                      ranks_[0]->prefix.block_size(), snap_bytes,
+                                                      snap_slots);
+        const int64_t cap = cfg_.prefix_cache_disk_mib > 0
+                                ? cfg_.prefix_cache_disk_mib * (int64_t)(1u << 20) : 0;
+        ranks_[0]->prefix.configure_disk(cfg_.prefix_cache_dir, cap, layout);
+        RAD_INFO("prefix cache: shared disk store at %s (%s cap)", cfg_.prefix_cache_dir.c_str(),
+                 cap > 0 ? humanb(cap).c_str() : "unlimited");
+    }
+
     /* `POST /prefix-cache/probe`: the read-only hit a request to this node would get, from the
      * same probe_hit() the handoff range uses, with host-tier entries counted (restore would
      * bring them back before lookup). No LRU, clock, stat or snapshot moves. */
@@ -583,6 +599,91 @@ int Engine::run_server() {
             out->sessions      = st.sessions;
             out->bytes         = st.bytes;
             out->resume_tokens = st.resume_tokens;
+        }
+        return RAD_OK;
+    };
+    /* Layer 3: peer fetch route. The caller supplies its prefix_layout and the prompt's block
+     * hashes; the longest stored chain matching that prefix is exported as RPKV v2, while a
+     * strict canonical layout mismatch is a named 409. */
+    d.fetch_prefix_kv = [this](const server::Deps::PrefixKVFetchRequest& fr,
+                               server::Deps::PrefixKVFetchResult* out,
+                               std::string* why, std::string* code) -> int {
+        if (why) why->clear();
+        if (code) code->clear();
+        if (ranks_.empty()) return RAD_E_UNSUPPORTED;
+        const auto lk = sched_.hold();
+        PrefixCache& pc = ranks_[0]->prefix;
+        if (!pc.enabled() || !pc.demotable()) {
+            if (why) *why = "the prefix cache has no host tier or its groups stream";
+            if (code) *code = "prefix_cache_host_tier_off";
+            return RAD_E_UNSUPPORTED;
+        }
+        const int64_t snap_bytes = ck_store_.enabled() ? ck_store_.slot_bytes() : 0;
+        const int64_t snap_slots = ck_store_.enabled() ? ck_store_.capacity() : 0;
+        const std::string layout = prefix_layout_json(meta_, cfg_, geo_, ranks_[0]->kv.plans(),
+                                                      pc.block_size(), snap_bytes, snap_slots);
+        Json want_layout, cur_layout;
+        try {
+            want_layout = Json::parse(fr.prefix_layout_json);
+            cur_layout = Json::parse(layout);
+        } catch (const std::exception&) {
+            if (why) *why = "bad prefix_layout JSON";
+            return RAD_E_INVAL;
+        }
+        if (!want_layout.is_object() || !cur_layout.is_object()) {
+            if (why) *why = "bad prefix_layout JSON";
+            return RAD_E_INVAL;
+        }
+        const std::string rej = server::prefix_layout_reject(want_layout, cur_layout);
+        if (!rej.empty()) {
+            if (why) *why = "prefix KV layout mismatch: " + rej;
+            if (code) *code = rej;
+            return RAD_E_STATE;
+        }
+        std::vector<BlockHash> hashes;
+        hashes.reserve(fr.block_hashes.size());
+        for (const std::string& h : fr.block_hashes) {
+            if (h.size() != 32) {
+                if (why) *why = "block hash must be 32 hex characters";
+                return RAD_E_INVAL;
+            }
+            try {
+                const std::string hi = h.substr(0, 16), lo = h.substr(16, 16);
+                BlockHash b;
+                b.hi = (uint64_t)std::stoull(hi, nullptr, 16);
+                b.lo = (uint64_t)std::stoull(lo, nullptr, 16);
+                hashes.push_back(b);
+            } catch (const std::exception&) {
+                if (why) *why = "block hash must be 32 hex characters";
+                return RAD_E_INVAL;
+            }
+        }
+        PrefixCache::ShareStats st;
+        std::string payload, c, w;
+        const int rc = pc.export_chain_share(hashes, layout, ck_store_.mem_arena(), &payload, &st,
+                                             &c);
+        if (rc < 0) {
+            if (why) {
+                if (rc == RAD_E_NOTFOUND) *why = "no stored chain matches the requested prefix";
+                else if (rc == RAD_E_UNSUPPORTED)
+                    *why = "the prefix cache has no host tier or its groups stream";
+                else if (!c.empty()) *why = "prefix KV fetch rejected: " + c;
+                else *why = w;
+            }
+            if (code && rc == RAD_E_UNSUPPORTED && c.empty())
+                *code = "prefix_cache_host_tier_off";
+            else if (code && !c.empty())
+                *code = c;
+            return rc;
+        }
+        if (out) {
+            out->label     = st.label;
+            out->payload   = std::move(payload);
+            out->entries   = st.entries;
+            out->tokens    = st.tokens;
+            out->snapshots = st.snapshots;
+            out->sessions  = st.sessions;
+            out->bytes     = st.bytes;
         }
         return RAD_OK;
     };
@@ -1806,5 +1907,96 @@ int Engine::run_server() {
     return st < 0 ? st : RAD_OK;
 }
 
+
+
+namespace server {
+int prefix_fetch_peer(const std::string& peers_json, const std::string& layout_json,
+                      const std::vector<std::string>& block_hashes, std::string* payload,
+                      std::string* why, std::string* code) {
+    if (payload) payload->clear();
+    if (why) why->clear();
+    if (code) code->clear();
+    Json peers;
+    try {
+        peers = Json::parse(peers_json);
+    } catch (const std::exception&) {
+        if (why) *why = "bad prefix-cache-peers JSON";
+        return RAD_E_INVAL;
+    }
+    if (!peers.is_array()) {
+        if (why) *why = "prefix-cache-peers is not an array";
+        return RAD_E_INVAL;
+    }
+    if (peers.empty()) return RAD_E_NOTFOUND;
+    const Json layout = Json::parse(layout_json);
+    Json hs = Json::array();
+    for (const std::string& h : block_hashes) hs.push_back(h);
+    Json req;
+    req["prefix_layout"] = layout;
+    req["block_hashes"] = hs;
+    const std::string body = req.dump();
+    bool had_conflict = false;
+    for (const auto& peer : peers) {
+        if (!peer.is_object()) continue;
+        const auto iu = peer.find("url");
+        if (iu == peer.end() || !iu->is_string()) continue;
+        std::string url = iu->get<std::string>();
+        std::string api_key;
+        const auto ik = peer.find("api-key");
+        if (ik != peer.end() && ik->is_string()) api_key = ik->get<std::string>();
+        const std::string scheme = "http://";
+        if (url.compare(0, scheme.size(), scheme) != 0) continue;
+        url.erase(0, scheme.size());
+        std::string base;
+        const size_t slash = url.find('/');
+        if (slash != std::string::npos) {
+            base = url.substr(slash);
+            url.erase(slash);
+            while (!base.empty() && base.back() == '/') base.pop_back();
+        }
+        std::string host = url;
+        int port = 80;
+        const size_t colon = url.rfind(':');
+        if (colon != std::string::npos && url.find(']') == std::string::npos) {
+            host = url.substr(0, colon);
+            try { port = std::stoi(url.substr(colon + 1)); } catch (const std::exception&) { continue; }
+        }
+        if (host.empty()) continue;
+        httplib::Client cli(host, port);
+        cli.set_connection_timeout(2);
+        cli.set_read_timeout(10);
+        httplib::Headers headers;
+        headers.emplace("X-Requested-With", "radiance-prefix-fetch");
+        if (!api_key.empty()) headers.emplace("Authorization", "Bearer " + api_key);
+        const std::string path = base + "/prefix-cache/fetch";
+        auto res = cli.Post(path.c_str(), headers, body, "application/json");
+        if (!res) continue;
+        if (res->status == 200) {
+            if (payload) *payload = res->body;
+            return RAD_OK;
+        }
+        if (res->status == 409) {
+            had_conflict = true;
+            try {
+                const Json ej = Json::parse(res->body);
+                const auto ic = ej.find("code");
+                if (code && ic != ej.end() && ic->is_string()) *code = ic->get<std::string>();
+                if (why && code && !code->empty()) *why = "peer rejected layout: " + *code;
+            } catch (const std::exception&) {
+                if (code) *code = "layout_mismatch";
+            }
+            if (why && !code) *why = "peer rejected layout";
+            continue;
+        }
+        /* 404 means this peer has no matching chain; other statuses are skipped and the next
+         * peer is tried. */
+    }
+    if (had_conflict) {
+        if (code && code->empty()) *code = "layout_mismatch";
+        return RAD_E_STATE;
+    }
+    return RAD_E_NOTFOUND;
+}
+}  /* namespace server */
 
 }  /* namespace rad */

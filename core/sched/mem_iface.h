@@ -311,6 +311,14 @@ struct IPrefixCache {
     virtual int64_t entry_tokens() const { return 0; }
     /* Snapshots PrefixCache::sweep_dead retired: past a block the cache lost, nothing reaches them. */
     virtual int64_t ckpt_dead() const { return 0; }
+    /* Layer 3 shared disk store and peer fetch counters (0 on caches without them). */
+    virtual int64_t disk_hits() const { return 0; }
+    virtual int64_t disk_writes() const { return 0; }
+    virtual int64_t disk_bytes() const { return 0; }
+    virtual int64_t disk_tokens() const { return 0; }
+    virtual int64_t peer_hits() const { return 0; }
+    virtual int64_t peer_tokens() const { return 0; }
+    virtual int64_t peer_bytes() const { return 0; }
 
     /* Forget one stored conversation now, by the client's label or the engine's session id
      * (PrefixCache::release_session). RAD_E_UNSUPPORTED from a cache without a session table. */
