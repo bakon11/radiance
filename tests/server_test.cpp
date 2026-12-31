@@ -9517,4 +9517,507 @@ TEST(prefix_kv_layer1_real_prefix_cache_probe_and_chain_all) {
     CHECK_EQ(fill_prefix_probe(off, tail, true, &none), RAD_E_UNSUPPORTED);
 }
 
+namespace {
+
+constexpr int32_t kShareFull = 1;
+
+/* Host-tier prefix-cache rig with no card: full attention plus optional GDN linear state. */
+struct PrefixShareRig {
+    Pools pools;
+    CheckpointStore ck;
+    KVManager kv;
+    PrefixCache pc;
+    Config cfg;
+
+    int init(bool with_linear, int64_t ckpt_slots = 8) {
+        cfg = Config{};
+        cfg.vram_weights_mib = 1;
+        cfg.vram_kv_mib = 1;
+        cfg.gpu_headroom_mib = 1;
+        cfg.host_pool_mib = 0;
+        cfg.max_seqs = 16;
+        cfg.checkpoint_interval = 64;
+        cfg.checkpoint_slots = with_linear ? ckpt_slots : 0;
+        cfg.prefix_cache = true;
+
+        std::vector<KVGroupInfo> groups;
+        groups.push_back(KVGroupInfo{});
+        {
+            KVGroupInfo full;
+            full.name = "full";
+            full.decl.kind = RAD_KV_FULL;
+            full.decl.dtype = RAD_BF16;
+            full.decl.n_head_kv = 2;
+            full.decl.head_dim = 8;
+            full.block_size = 16;
+            full.layers = { 0, 1 };
+            groups.push_back(full);
+        }
+        if (with_linear) {
+            KVGroupInfo gdn;
+            gdn.name = "gdn";
+            gdn.decl.kind = RAD_KV_LINEAR;
+            gdn.decl.dtype = RAD_F32;
+            gdn.decl.n_head_kv = 4;
+            gdn.decl.state_dim[0] = 16;
+            gdn.decl.state_dim[1] = 16;
+            gdn.layers = { 2, 3, 4, 5 };
+            groups.push_back(gdn);
+        }
+
+        int rc = pools.configure(cfg, 0, &rad_malloc_allocator(), &rad_malloc_allocator());
+        if (rc < 0) return rc;
+        rc = kv.configure(groups, cfg, pools.kv());
+        if (rc < 0) return rc;
+        if (kv.checkpoint_bytes() > 0 && cfg.checkpoint_slots > 0) {
+            rc = ck.open(kv.checkpoint_bytes(), kv.checkpoint_bytes() * cfg.checkpoint_slots);
+            if (rc < 0) return rc;
+            kv.set_checkpoint_store(&ck, 0);
+        }
+        return pc.configure(cfg, &kv, cfg.checkpoint_interval);
+    }
+
+    int attach(IdleTiers& tiers, int64_t cap_blocks = 64) {
+        IdleTiers::Config ic;
+        ic.entry_bytes = kv.plan(kShareFull)->bytes_per_block;
+        ic.host_cap_bytes = ic.entry_bytes * cap_blocks;
+        ic.ckpt_bytes = kv.checkpoint_bytes();
+        ic.ckpt_slots = cfg.checkpoint_slots;
+        ic.block_tokens = pc.block_size();
+        const int rc = tiers.configure(ic);
+        if (rc < 0) return rc;
+        pc.set_tiers(&tiers);
+        return RAD_OK;
+    }
+
+    void publish(uint64_t sid, const std::vector<int32_t>& tokens, const std::string& label,
+                 int64_t n_tokens) {
+        REQUIRE_EQ(kv.add_sequence(sid), RAD_OK);
+        REQUIRE_EQ(kv.ensure(sid, (int64_t)tokens.size()), RAD_OK);
+        std::vector<std::vector<int32_t>> bt;
+        for (int32_t g : pc.cached_groups()) bt.push_back(kv.block_table(sid, g));
+        REQUIRE_EQ(pc.insert(sid, tokens, {}, bt, n_tokens, label), RAD_OK);
+    }
+
+    int32_t snapshot(uint64_t sid, const std::vector<int32_t>& tokens, int64_t pos) {
+        pc.begin_step();
+        const BlockHash key = pc.prefix_key(tokens, {}, pos);
+        int32_t slot = -1;
+        CHECK_EQ(pc.reserve_checkpoint(sid, pos, key, &slot), RAD_OK);
+        CHECK(slot >= 0);
+        if (slot < 0) return slot;
+        void* p = kv.checkpoint_ptr(slot);
+        CHECK(p != nullptr);
+        if (!p) return -1;
+        std::memset(p, 0x6b, (size_t)kv.checkpoint_bytes());
+        pc.commit_checkpoint(key);
+        pc.begin_step();
+        return slot;
+    }
+};
+
+static void share_copy_host(IdleTiers& t) {
+    for (int k = 0; k < 64; ++k) {
+        std::vector<TierJob> jobs;
+        t.plan_writeback(1 << 20, &jobs);
+        if (jobs.empty()) break;
+        for (TierJob& j : jobs) t.report(j, true);
+    }
+}
+
+static std::vector<int32_t> share_prompt(int32_t base) {
+    std::vector<int32_t> p(64);
+    for (int i = 0; i < 64; ++i) p[(size_t)i] = base + i;
+    return p;
+}
+
+}  // namespace
+
+TEST(prefix_kv_layer2_normalize_capacity_fields) {
+    RadModelMeta meta{};
+    meta.name = "deepseek-v41-flash";
+    meta.arch_id = "ds41";
+    meta.quant = "q4_k";
+    Config cfg;
+    cfg.model = "/secret/models/ds41.rad";
+    cfg.tp = 4;
+    cfg.kv_cache_dtype = "i4r";
+    cfg.state_cache_dtype = "f32";
+    cfg.checkpoint_dtype = "bf16";
+    cfg.rope_scaling = "yarn";
+    cfg.prefix_exact = true;
+    ChunkGeometry geo{};
+    geo.attn_block = 16;
+    geo.checkpoint_interval = 2048;
+    geo.grid = 4096;
+    geo.grid_origin = 2048;
+
+    std::vector<KVGroupPlan> plans(3);
+    plans[0].name = "";
+    plans[1].name = "kv_attn";
+    plans[1].kind = RAD_KV_FULL;
+    plans[1].n_layers = 2;
+    plans[1].dtype = rad_dtype_parse("bf16");
+    plans[1].ck_dtype = 0;
+    plans[1].block_size = 16;
+    plans[1].bytes_per_block = 65536;
+    plans[1].bytes_per_state = 0;
+    plans[1].n_blocks = 128;
+    plans[2].name = "kv_linear";
+    plans[2].kind = RAD_KV_LINEAR;
+    plans[2].n_layers = 1;
+    plans[2].dtype = rad_dtype_parse("f32");
+    plans[2].ck_dtype = rad_dtype_parse("bf16");
+    plans[2].block_size = 16;
+    plans[2].bytes_per_block = 0;
+    plans[2].bytes_per_state = 4096;
+    plans[2].n_blocks = 0;
+
+    const json base = json::parse(prefix_layout_json(meta, cfg, geo, plans, 16, 26558720, 36));
+    CHECK_EQ(prefix_layout_reject(base, base), std::string(""));
+
+    json blocks = base;
+    blocks["kv_groups"][0]["blocks"] = 2048;
+    blocks["kv_groups"][1]["blocks"] = 2048;
+    CHECK_EQ(prefix_layout_reject(base, blocks), std::string(""));
+
+    json slots = base;
+    slots["snapshot_store"]["checkpoint_slots"] = 80;
+    CHECK_EQ(prefix_layout_reject(base, slots), std::string(""));
+
+    json bytes = base;
+    bytes["snapshot_store"]["bytes_each"] = 6639680;
+    CHECK_EQ(prefix_layout_reject(base, bytes), std::string("snapshot_store.bytes_each"));
+
+    json interval = base;
+    interval["checkpoint_interval"] = 6144;
+    CHECK_EQ(prefix_layout_reject(base, interval), std::string("checkpoint_interval"));
+
+    json dtype = base;
+    dtype["kv_groups"][0]["dtype"] = "f32";
+    CHECK_EQ(prefix_layout_reject(base, dtype), std::string("kv_groups"));
+
+    json tp = base;
+    tp["tensor_parallel"] = 1;
+    CHECK_EQ(prefix_layout_reject(base, tp), std::string(""));
+
+    json extra = base;
+    extra["snapshot_store"]["extra"] = true;
+    CHECK_EQ(prefix_layout_reject(base, extra), std::string("snapshot_store"));
+}
+
+TEST(prefix_kv_layer2_real_host_roundtrip) {
+    PrefixShareRig a;
+    REQUIRE_EQ(a.init(false, 0), RAD_OK);
+    IdleTiers ta;
+    REQUIRE_EQ(a.attach(ta, 64), RAD_OK);
+    const std::vector<int32_t> prompt = share_prompt(1000);
+    a.publish(1, prompt, "chat-7", 64);
+    a.kv.free_sequence(1);
+    share_copy_host(ta);
+
+    PrefixCache::ShareStats es;
+    std::string payload, code;
+    REQUIRE_EQ(a.pc.export_share("chat-7", R"({"schema":1})", nullptr, &payload, &es, &code),
+               RAD_OK);
+    CHECK_EQ(es.label, std::string("chat-7"));
+    CHECK_EQ(es.entries, 4ll);
+    CHECK_EQ(es.tokens, 64ll);
+    CHECK_EQ(es.snapshots, 0ll);
+    CHECK_EQ(es.sessions, 1ll);
+    CHECK_EQ(es.bytes, (int64_t)payload.size());
+    CHECK_EQ(code, std::string(""));
+    REQUIRE(payload.size() > 16u);
+    CHECK_EQ(payload.compare(0, 4, "RPKV"), 0);
+    CHECK(payload.find("chat-7") != std::string::npos);
+    CHECK(payload.find("mtime") == std::string::npos);
+    CHECK(payload.find("RAD_VERSION") == std::string::npos);
+
+    PrefixCache::ShareHeader hdr;
+    PrefixCache::SaveSnapshot snap;
+    std::string why;
+    REQUIRE_EQ(PrefixCache::decode_share(payload, &hdr, &snap, &why), RAD_OK);
+    CHECK_EQ(hdr.block_size, 16);
+    CHECK_EQ(hdr.slot_bytes, es.entries > 0 ? snap.slot_bytes : 0);
+    CHECK_EQ(hdr.ck_bytes, 0);
+    CHECK_EQ(hdr.label, std::string("chat-7"));
+    CHECK_EQ(hdr.n_tokens, 64);
+    REQUIRE_EQ(snap.ents.size(), 4u);
+    CHECK_EQ(snap.rows.size(), 1u);
+    CHECK_EQ(snap.cks.size(), 0u);
+
+    /* A flipped byte and a short payload are both refused by the checksum/length checks. */
+    {
+        std::string bad = payload;
+        bad[bad.size() - 20] ^= 1;
+        PrefixCache::ShareHeader bh;
+        PrefixCache::SaveSnapshot bs;
+        std::string bw;
+        CHECK_EQ(PrefixCache::decode_share(bad, &bh, &bs, &bw), RAD_E_FORMAT);
+        std::string cut = payload.substr(0, payload.size() - 8);
+        CHECK_EQ(PrefixCache::decode_share(cut, &bh, &bs, &bw), RAD_E_FORMAT);
+        std::string magic = payload;
+        magic[0] = 'X';
+        CHECK_EQ(PrefixCache::decode_share(magic, &bh, &bs, &bw), RAD_E_FORMAT);
+    }
+
+    PrefixShareRig b;
+    REQUIRE_EQ(b.init(false, 0), RAD_OK);
+    IdleTiers tb;
+    REQUIRE_EQ(b.attach(tb, 64), RAD_OK);
+    PrefixCache::ShareStats is;
+    std::string ic;
+    REQUIRE_EQ(b.pc.import_share(snap, hdr, nullptr, &is, &ic), RAD_OK);
+    CHECK_EQ(ic, std::string(""));
+    CHECK_EQ(is.label, std::string("chat-7"));
+    CHECK_EQ(is.entries, 4ll);
+    CHECK_EQ(is.tokens, 64ll);
+    CHECK_EQ(is.snapshots, 0ll);
+    CHECK_EQ(is.sessions, 1ll);
+    CHECK(is.bytes > 0);
+    CHECK_EQ(is.resume_tokens, 0ll);
+    CHECK_EQ(b.pc.size(), 4ll);
+    CHECK_EQ(b.pc.resident(), 0ll);
+    CHECK_EQ(tb.arena().used_slots(), 4ll);
+
+    std::vector<int32_t> probe = prompt;
+    probe.push_back(77);
+    CHECK_EQ(b.pc.restorable_from(probe, {}).size(), 4u);
+    const CacheHit hit = b.pc.probe_hit(probe, {}, nullptr, true);
+    CHECK_EQ(hit.n_attn_tokens, 64);
+    CHECK_EQ(hit.n_linear_tokens, 64);
+
+    PrefixCache::ShareHeader wrong = hdr;
+    PrefixCache::SaveSnapshot wrong_snap = snap;
+    wrong.block_size = 32;
+    wrong_snap.block_size = 32;
+    PrefixCache::ShareStats ws;
+    std::string wc;
+    CHECK_EQ(b.pc.import_share(wrong_snap, wrong, nullptr, &ws, &wc), RAD_E_STATE);
+    CHECK_EQ(wc, std::string("block_size"));
+    wrong = hdr;
+    wrong_snap = snap;
+    wrong.slot_bytes += 1;
+    wrong_snap.slot_bytes += 1;
+    CHECK_EQ(b.pc.import_share(wrong_snap, wrong, nullptr, &ws, &wc), RAD_E_STATE);
+    CHECK_EQ(wc, std::string("slot_bytes"));
+    PrefixCache::ShareStats ns;
+    std::string nc;
+    std::string np;
+    CHECK_EQ(b.pc.export_share("nope", R"({"schema":1})", nullptr, &np, &ns, &nc),
+             RAD_E_NOTFOUND);
+
+    /* A smaller receiver keeps the chain's root prefix: 2 blocks, not a tip without its root. */
+    PrefixShareRig c;
+    REQUIRE_EQ(c.init(false, 0), RAD_OK);
+    IdleTiers tc;
+    REQUIRE_EQ(c.attach(tc, 2), RAD_OK);
+    PrefixCache::ShareStats cs;
+    std::string cc;
+    REQUIRE_EQ(c.pc.import_share(snap, hdr, nullptr, &cs, &cc), RAD_OK);
+    CHECK_EQ(cs.entries, 2ll);
+    CHECK_EQ(cs.sessions, 1ll);
+    CHECK_EQ(c.pc.size(), 2ll);
+    CHECK_EQ(c.pc.restorable_from(probe, {}).size(), 2u);
+}
+
+TEST(prefix_kv_layer2_hybrid_snapshot_missing_and_roundtrip) {
+    const std::vector<int32_t> prompt = share_prompt(2000);
+
+    {
+        PrefixShareRig a;
+        REQUIRE_EQ(a.init(true, 8), RAD_OK);
+        IdleTiers ta;
+        REQUIRE_EQ(a.attach(ta, 64), RAD_OK);
+        a.publish(1, prompt, "chat-hybrid", 64);
+        a.kv.free_sequence(1);
+        share_copy_host(ta);
+        PrefixCache::ShareStats es;
+        std::string payload, code;
+        CHECK_EQ(a.pc.export_share("chat-hybrid", R"({"schema":1})", a.ck.mem_arena(), &payload,
+                                   &es, &code), RAD_E_STATE);
+        CHECK_EQ(code, std::string("snapshot_missing"));
+        CHECK(payload.empty());
+    }
+
+    PrefixShareRig a;
+    REQUIRE_EQ(a.init(true, 8), RAD_OK);
+    IdleTiers ta;
+    REQUIRE_EQ(a.attach(ta, 64), RAD_OK);
+    a.publish(1, prompt, "chat-hybrid", 64);
+    const int32_t ck_slot = a.snapshot(1, prompt, 64);
+    const std::string ck_bytes = std::string((const char*)a.kv.checkpoint_ptr(ck_slot),
+                                             (size_t)a.kv.checkpoint_bytes());
+    a.kv.free_sequence(1);
+    share_copy_host(ta);
+
+    PrefixCache::ShareStats es;
+    std::string payload, code;
+    REQUIRE_EQ(a.pc.export_share("chat-hybrid", R"({"schema":1})", a.ck.mem_arena(), &payload,
+                                 &es, &code), RAD_OK);
+    CHECK_EQ(es.label, std::string("chat-hybrid"));
+    CHECK_EQ(es.entries, 4ll);
+    CHECK_EQ(es.snapshots, 1ll);
+    CHECK_EQ(es.sessions, 1ll);
+    CHECK_EQ(es.resume_tokens, 64ll);
+    CHECK_EQ(code, std::string(""));
+
+    PrefixCache::ShareHeader hdr;
+    PrefixCache::SaveSnapshot snap;
+    std::string why;
+    REQUIRE_EQ(PrefixCache::decode_share(payload, &hdr, &snap, &why), RAD_OK);
+    CHECK_EQ(hdr.ck_bytes, (int64_t)a.kv.checkpoint_bytes());
+    REQUIRE_EQ(snap.cks.size(), 1u);
+    CHECK_EQ(snap.cks[0].pos, 64ll);
+
+    PrefixShareRig b;
+    REQUIRE_EQ(b.init(true, 8), RAD_OK);
+    IdleTiers tb;
+    REQUIRE_EQ(b.attach(tb, 64), RAD_OK);
+    PrefixCache::ShareStats is;
+    std::string ic;
+    REQUIRE_EQ(b.pc.import_share(snap, hdr, b.ck.mem_arena(), &is, &ic), RAD_OK);
+    CHECK_EQ(ic, std::string(""));
+    CHECK_EQ(is.snapshots, 1ll);
+    CHECK_EQ(is.resume_tokens, 64ll);
+    CHECK_EQ(b.pc.size(), 4ll);
+    CHECK_EQ(b.ck.used_slots(), 1ll);
+    bool found = false;
+    for (int32_t s = 0; s < b.ck.capacity(); ++s)
+        if (b.ck.in_use(s) && std::memcmp(b.ck.at(s), ck_bytes.data(), (size_t)ck_bytes.size()) == 0)
+            found = true;
+    CHECK(found);
+
+    std::vector<int32_t> probe = prompt;
+    probe.push_back(77);
+    const CacheHit hit = b.pc.probe_hit(probe, {}, nullptr, true);
+    CHECK_EQ(hit.n_attn_tokens, 64);
+    CHECK_EQ(hit.n_linear_tokens, 64);
+    CHECK(hit.checkpoint_slot >= 0);
+    CHECK_EQ(b.pc.restorable_from(probe, {}).size(), 4u);
+}
+
+TEST(prefix_kv_layer2_handlers_flag_tier_errors_and_success) {
+    auto err_body = [](const HttpResponse& r) { return json::parse(r.body)["error"]; };
+
+    {
+        Fixture f(Fixture::Tweak{ [](ServerOptions&, Deps&) {} });
+        const HttpResponse ex = f.get("/sessions/chat-1/export");
+        CHECK_EQ(ex.status, 501);
+        CHECK_EQ(err_body(ex)["code"].get<std::string>(), std::string("prefix_cache_share_off"));
+        const HttpResponse im = f.post("/sessions/import", "RPKV");
+        CHECK_EQ(im.status, 501);
+        CHECK_EQ(err_body(im)["code"].get<std::string>(), std::string("prefix_cache_share_off"));
+    }
+    {
+        Fixture f(Fixture::Tweak{ [](ServerOptions& o, Deps&) {
+            o.prefix_cache_share = true;
+            o.prefix_cache_mib = 0;
+        } });
+        const HttpResponse ex = f.get("/sessions/chat-1/export");
+        CHECK_EQ(ex.status, 501);
+        CHECK_EQ(err_body(ex)["code"].get<std::string>(),
+                 std::string("prefix_cache_host_tier_off"));
+        const HttpResponse im = f.post("/sessions/import", "RPKV");
+        CHECK_EQ(im.status, 501);
+        CHECK_EQ(err_body(im)["code"].get<std::string>(),
+                 std::string("prefix_cache_host_tier_off"));
+    }
+
+    std::string got_label, got_body;
+    int calls = 0;
+    int next_rc = RAD_OK;
+    std::string next_code;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
+        o.prefix_cache_share = true;
+        o.prefix_cache_mib = 512;
+        d.export_prefix_kv = [&](const std::string& label, Deps::PrefixKVExportResult* out,
+                                 std::string* why, std::string* code) -> int {
+            got_label = label;
+            ++calls;
+            if (why) why->clear();
+            if (code) code->clear();
+            if (next_rc < 0) {
+                if (why) *why = "injected";
+                if (code) *code = next_code;
+                return next_rc;
+            }
+            if (out) {
+                out->label = label;
+                out->payload = "RPKV-payload";
+                out->entries = 4;
+                out->tokens = 64;
+                out->snapshots = 1;
+                out->sessions = 1;
+                out->bytes = 14;
+            }
+            return RAD_OK;
+        };
+        d.import_prefix_kv = [&](const std::string& payload, Deps::PrefixKVImportResult* out,
+                                 std::string* why, std::string* code) -> int {
+            got_body = payload;
+            ++calls;
+            if (why) why->clear();
+            if (code) code->clear();
+            if (next_rc < 0) {
+                if (why) *why = "injected";
+                if (code) *code = next_code;
+                return next_rc;
+            }
+            if (out) {
+                out->label = "chat-9";
+                out->entries = 4;
+                out->tokens = 64;
+                out->snapshots = 1;
+                out->sessions = 1;
+                out->bytes = 8192;
+                out->resume_tokens = 64;
+            }
+            return RAD_OK;
+        };
+    } });
+
+    const HttpResponse empty = f.get("/sessions/export");
+    CHECK_EQ(empty.status, 400);
+    CHECK_EQ(err_body(empty)["param"].get<std::string>(), std::string("label"));
+    CHECK_EQ(calls, 0);
+
+    next_rc = RAD_E_NOTFOUND;
+    next_code.clear();
+    const HttpResponse missing = f.get("/sessions/nope/export");
+    CHECK_EQ(missing.status, 404);
+    CHECK_EQ(got_label, std::string("nope"));
+    CHECK_EQ(calls, 1);
+
+    next_rc = RAD_E_STATE;
+    next_code = "checkpoint_interval";
+    const HttpResponse mismatch = f.get("/sessions/chat-1/export");
+    CHECK_EQ(mismatch.status, 409);
+    CHECK_EQ(err_body(mismatch)["code"].get<std::string>(), std::string("checkpoint_interval"));
+
+    next_rc = RAD_E_FORMAT;
+    next_code.clear();
+    const HttpResponse bad = f.post("/sessions/import", "BROKEN");
+    CHECK_EQ(bad.status, 400);
+    CHECK_EQ(got_body, std::string("BROKEN"));
+
+    next_rc = RAD_OK;
+    next_code.clear();
+    const HttpResponse ok = f.post("/sessions/import", "RPKV-payload");
+    CHECK_EQ(ok.status, 200);
+    const json oj = json::parse(ok.body);
+    CHECK_EQ(oj["label"].get<std::string>(), std::string("chat-9"));
+    CHECK_EQ(oj["entries"].get<int64_t>(), 4);
+    CHECK_EQ(oj["tokens"].get<int64_t>(), 64);
+    CHECK_EQ(oj["snapshots"].get<int64_t>(), 1);
+    CHECK_EQ(oj["sessions"].get<int64_t>(), 1);
+    CHECK_EQ(oj["bytes"].get<int64_t>(), 8192);
+    CHECK_EQ(oj["resume_tokens"].get<int64_t>(), 64);
+
+    const HttpResponse good = f.get("/sessions/chat-7/export");
+    CHECK_EQ(good.status, 200);
+    CHECK_EQ(good.content_type, std::string("application/vnd.radiance.prefix-kv.v1"));
+    CHECK_EQ(good.body, std::string("RPKV-payload"));
+}
+
 RAD_TEST_MAIN()
