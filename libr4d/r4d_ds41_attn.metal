@@ -5788,6 +5788,244 @@ inline void nax_stage_keys(threadgroup bfloat* kt, threadgroup uchar* kv,
     }
 }
 
+/* Slice 183: wide BF16 NAX candidate-block gather index_score (block 8 + keep, long-reach band).
+ * One threadgroup a row (256 threads = 8 simdgroups): the TG scans its row's keep mask once into
+ * a kept-block list, fills the row -inf, then each simdgroup dots 4-block tiles (32 keys) of the
+ * list through the 16x32x32 matmul2d tensor path; kf8 keys decode e4m3*ue8m0 on the gathered
+ * keys only. Every unkept/unseen/invalid column stays -inf; kept positions match the 145 q4
+ * contract (1e-3 relative, top-512 sets equal). RADIANCE_INDEX_SCORE_NAX_GATHER=0 rolls back. */
+[[kernel, max_total_threads_per_threadgroup(256)]] void ds_index_score_nax_gather_wide(
+    device const ushort* q [[buffer(0)]], device const ushort* w [[buffer(1)]],
+    device const ushort* kc [[buffer(2)]], device const int* bt [[buffer(3)]],
+    device const int* pos [[buffer(4)]], device const int* cu [[buffer(5)]],
+    device float* sc [[buffer(6)]], device const int* keep [[buffer(7)]],
+    constant DsScoreA* a [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    using namespace ds_nax;
+    using namespace mpp::tensor_ops;
+    using B8 = metal::vec<bfloat, 8>;
+    /* ds_round_bf16 without its NaN branch: identical for every finite/inf input, cheaper in
+     * the 8-values-a-lane fold (far more calls than 182's staged-key kernel). */
+    auto RB = [](float f) -> float {
+        const u32 u = as_type<u32>(f);
+        return as_type<float>((u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u);
+    };
+    (void)cu;
+    const int l = (int)tg.x;
+    if (l >= a->M) return;
+    const int C = a->C;
+    const long posl = l < a->Mv ? (long)pos[(long)l * a->ps] : -1L;
+    const long reach = posl >= 0 ? (posl + 1) / a->ratio : 0L;
+    const int limit = (int)(reach > (long)C ? (long)C : reach);
+    const int nblocks = (limit + 7) >> 3;
+    device float* srow = sc + (ulong)l * (ulong)a->sr;
+
+    threadgroup ushort blist[2048];
+    threadgroup float e4[256];
+    threadgroup atomic_uint cnt;
+    e4[tid] = ds_e4m3(tid);
+    if (tid == 0u) atomic_store_explicit(&cnt, 0u, memory_order_relaxed);
+    /* Fill the whole score row -inf: unkept, unseen and invalid columns keep this value; kept
+     * and valid positions are overwritten by the tile scatter. Vectorised when scs == 1. */
+    if (a->scs == 1) {
+        const long aligned = (4L - (((long)l * a->sr) & 3L)) & 3L;
+        const long start = aligned < (long)C ? aligned : (long)C;
+        if ((long)tid < start) srow[(long)tid] = -INFINITY;
+        const long n4 = ((long)C - start) >> 2;
+        device float4* p4 = (device float4*)(srow + start);
+        for (long v = (long)tid; v < n4; v += 256)
+            p4[v] = float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+        for (long j = start + (n4 << 2) + (long)tid; j < C; j += 256)
+            srow[j] = -INFINITY;
+    } else {
+        for (int j = (int)tid; j < C; j += 256) srow[(long)j * a->scs] = -INFINITY;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    /* Kept block list of the row's keep mask (<= 2048 blocks, the slice 145 contract). */
+    const device int* krow = keep + (long)l * a->kr;
+    const int nwords = (nblocks + 31) >> 5;
+    for (int wi = (int)tid; wi < nwords; wi += 256) {
+        u32 word = (u32)krow[(long)wi * a->kcs];
+        if (wi == nwords - 1 && (nblocks & 31)) word &= (1u << (nblocks & 31)) - 1u;
+        if (word) {
+            u32 base = atomic_fetch_add_explicit(&cnt, (u32)__builtin_popcount(word), memory_order_relaxed);
+            while (word) {
+                const u32 bit = (u32)__builtin_ctz(word);
+                if (base < 2048u) blist[base] = (ushort)(wi * 32 + (int)bit);
+                ++base;
+                word &= word - 1u;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    u32 ns = atomic_load_explicit(&cnt, memory_order_relaxed);
+    if (ns > 2048u) ns = 2048u;
+    if (ns == 0u) return;
+    const int ntiles = ((int)ns + 3) >> 2;
+
+    const ushort qid = ushort(lane >> 2);
+    const short fm = short((qid & 4u) | ((lane >> 1) & 3u));
+    const short fn = short(((qid & 2u) | (lane & 1u)) * 4u);
+    const int fcol = (int)fn * 2;   /* 0, 8, 16, 24 dims */
+    const int ratio = a->ratio, cbs = (int)a->cbs;
+    const long btc = a->btc, slot = a->slot, nblk = a->nblk;
+    const int nbt = a->nbt;
+    const device uchar* kcb = (const device uchar*)kc;
+    const device ushort* wrow = w + (ulong)l * (ulong)a->wr;
+    const float wsc = a->wscale;
+    const float wh0 = RB(ds_bf(wrow[(long)fm * a->wc]) * wsc);
+    const float wh1 = RB(ds_bf(wrow[(long)(fm + 8) * a->wc]) * wsc);
+    const float wh2 = RB(ds_bf(wrow[(long)(fm + 16) * a->wc]) * wsc);
+    const float wh3 = RB(ds_bf(wrow[(long)(fm + 24) * a->wc]) * wsc);
+    const device bfloat* qr = (const device bfloat*)(q + (ulong)l * (ulong)a->qr);
+    const device bfloat* qh0 = qr + (long)fm * 128 + fcol;
+    const device bfloat* qh1 = qr + (long)(fm + 8) * 128 + fcol;
+    const device bfloat* qh2 = qr + (long)(fm + 16) * 128 + fcol;
+    const device bfloat* qh3 = qr + (long)(fm + 24) * 128 + fcol;
+
+    constexpr auto qk_desc = matmul2d_descriptor(
+        16, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<qk_desc, execution_simdgroup> qk_op;
+    auto qa_ct = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto kb_ct = qk_op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    using qa_t = metal::remove_addrspace_t<decltype(qa_ct)>;
+    using kb_t = metal::remove_addrspace_t<decltype(kb_ct)>;
+
+    for (int t = (int)sg; t < ntiles; t += 8) {
+        const int qb = (t << 2) + (int)(lane >> 3);
+        int jpos = -1;
+        if (qb < (int)ns) jpos = (int)blist[qb] * 8 + (int)(lane & 7u);
+        bool vis = jpos >= 0 && jpos < limit;
+        u32 koff = 0u;
+        if (vis) {
+            const long qj = (long)jpos * ratio;
+            const long col = qj / cbs;
+            if (col < (long)nbt) {
+                const long blk = (long)bt[col * btc];
+                if (blk >= 0 && blk < nblk)
+                    koff = (u32)((blk * cbs + (qj % cbs)) * slot);
+                else
+                    vis = false;
+            } else {
+                vis = false;
+            }
+        }
+        const uint vis_mask = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(vis)));
+        if (vis_mask == 0u) continue;
+        const device uchar* b0 = kcb + metal::simd_shuffle(koff, (ushort)fm);
+        const device uchar* b1 = kcb + metal::simd_shuffle(koff, (ushort)(fm + 8));
+        const device uchar* b2 = kcb + metal::simd_shuffle(koff, (ushort)(fm + 16));
+        const device uchar* b3 = kcb + metal::simd_shuffle(koff, (ushort)(fm + 24));
+        auto c0 = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>();
+        auto c1 = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>();
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 16; ++i) { c0[i] = 0.0f; c1[i] = 0.0f; }
+#pragma clang loop unroll(full)
+        for (int g = 0; g < 4; ++g) {
+            const int coff = g * 32 + fcol;
+            const uint2 w0 = *(const device uint2*)(b0 + coff);
+            const uint2 w1 = *(const device uint2*)(b1 + coff);
+            const uint2 w2 = *(const device uint2*)(b2 + coff);
+            const uint2 w3 = *(const device uint2*)(b3 + coff);
+            const float s0 = ds_ue8m0((u32)b0[128 + g]);
+            const float s1 = ds_ue8m0((u32)b1[128 + g]);
+            const float s2 = ds_ue8m0((u32)b2[128 + g]);
+            const float s3 = ds_ue8m0((u32)b3[128 + g]);
+            const B8 r0 = B8(bfloat(e4[w0.x & 0xffu] * s0), bfloat(e4[(w0.x >> 8) & 0xffu] * s0),
+                             bfloat(e4[(w0.x >> 16) & 0xffu] * s0), bfloat(e4[w0.x >> 24] * s0),
+                             bfloat(e4[w0.y & 0xffu] * s0), bfloat(e4[(w0.y >> 8) & 0xffu] * s0),
+                             bfloat(e4[(w0.y >> 16) & 0xffu] * s0), bfloat(e4[w0.y >> 24] * s0));
+            const B8 r1 = B8(bfloat(e4[w1.x & 0xffu] * s1), bfloat(e4[(w1.x >> 8) & 0xffu] * s1),
+                             bfloat(e4[(w1.x >> 16) & 0xffu] * s1), bfloat(e4[w1.x >> 24] * s1),
+                             bfloat(e4[w1.y & 0xffu] * s1), bfloat(e4[(w1.y >> 8) & 0xffu] * s1),
+                             bfloat(e4[(w1.y >> 16) & 0xffu] * s1), bfloat(e4[w1.y >> 24] * s1));
+            const B8 r2 = B8(bfloat(e4[w2.x & 0xffu] * s2), bfloat(e4[(w2.x >> 8) & 0xffu] * s2),
+                             bfloat(e4[(w2.x >> 16) & 0xffu] * s2), bfloat(e4[w2.x >> 24] * s2),
+                             bfloat(e4[w2.y & 0xffu] * s2), bfloat(e4[(w2.y >> 8) & 0xffu] * s2),
+                             bfloat(e4[(w2.y >> 16) & 0xffu] * s2), bfloat(e4[w2.y >> 24] * s2));
+            const B8 r3 = B8(bfloat(e4[w3.x & 0xffu] * s3), bfloat(e4[(w3.x >> 8) & 0xffu] * s3),
+                             bfloat(e4[(w3.x >> 16) & 0xffu] * s3), bfloat(e4[w3.x >> 24] * s3),
+                             bfloat(e4[w3.y & 0xffu] * s3), bfloat(e4[(w3.y >> 8) & 0xffu] * s3),
+                             bfloat(e4[(w3.y >> 16) & 0xffu] * s3), bfloat(e4[w3.y >> 24] * s3));
+#pragma clang loop unroll(full)
+            for (int j = 0; j < 4; ++j) {
+                kb_ct[j] = r0[j];
+                kb_ct[4 + j] = r1[j];
+                kb_ct[8 + j] = r2[j];
+                kb_ct[12 + j] = r3[j];
+                kb_ct[16 + j] = r0[4 + j];
+                kb_ct[20 + j] = r1[4 + j];
+                kb_ct[24 + j] = r2[4 + j];
+                kb_ct[28 + j] = r3[4 + j];
+            }
+            {
+                const B8 v0 = *(const device B8*)(qh0 + g * 32);
+                const B8 v1 = *(const device B8*)(qh1 + g * 32);
+#pragma clang loop unroll(full)
+                for (int j = 0; j < 4; ++j) {
+                    qa_ct[j] = v0[j];
+                    qa_ct[4 + j] = v1[j];
+                    qa_ct[8 + j] = v0[4 + j];
+                    qa_ct[12 + j] = v1[4 + j];
+                }
+                qk_op.run(qa_ct, kb_ct, c0);
+            }
+            {
+                const B8 v0 = *(const device B8*)(qh2 + g * 32);
+                const B8 v1 = *(const device B8*)(qh3 + g * 32);
+#pragma clang loop unroll(full)
+                for (int j = 0; j < 4; ++j) {
+                    qa_ct[j] = v0[j];
+                    qa_ct[4 + j] = v1[j];
+                    qa_ct[8 + j] = v0[4 + j];
+                    qa_ct[12 + j] = v1[4 + j];
+                }
+                qk_op.run(qa_ct, kb_ct, c1);
+            }
+        }
+#pragma clang loop unroll(full)
+        for (int u = 0; u < 2; ++u) {
+            float4 sv;
+#pragma clang loop unroll(full)
+            for (int j = 0; j < 4; ++j) {
+                const float d0 = c0[u * 8 + j];
+                const float d1 = c0[u * 8 + 4 + j];
+                const float d2 = c1[u * 8 + j];
+                const float d3 = c1[u * 8 + 4 + j];
+                const float b0v = RB(d0);
+                const float b1v = RB(d1);
+                const float b2v = RB(d2);
+                const float b3v = RB(d3);
+                float acc = RB((b0v < 0.0f ? 0.0f : b0v) * wh0)
+                          + RB((b1v < 0.0f ? 0.0f : b1v) * wh1)
+                          + RB((b2v < 0.0f ? 0.0f : b2v) * wh2)
+                          + RB((b3v < 0.0f ? 0.0f : b3v) * wh3);
+                acc += metal::simd_shuffle_xor(acc, (ushort)2);
+                acc += metal::simd_shuffle_xor(acc, (ushort)4);
+                acc += metal::simd_shuffle_xor(acc, (ushort)16);
+                sv[j] = RB(acc);
+            }
+            if (fm == 0) {
+                const int kk = u * 16 + (int)fn;
+                const uint nib = (vis_mask >> kk) & 15u;
+                if (nib) {
+                    const int base_col = (int)blist[(t << 2) + (kk >> 3)] * 8 + (kk & 7);
+                    const long out_off = (long)l * a->sr + (long)base_col * a->scs;
+                    if (nib == 15u && a->scs == 1 && (out_off & 3LL) == 0LL) {
+                        *(device float4*)(srow + base_col) = sv;
+                    } else {
+#pragma clang loop unroll(full)
+                        for (int j = 0; j < 4; ++j)
+                            if ((nib >> j) & 1u) srow[(long)(base_col + j) * a->scs] = sv[j];
+                    }
+                }
+            }
+        }
+    }
+}
+
 
 #define DSNX_KARGS \
     device const ushort* q [[buffer(0)]], device const ushort* wc [[buffer(1)]], \
