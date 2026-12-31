@@ -4,7 +4,9 @@ Status: proposal for review — requested to unblock P1.6 of the Harmonic Comput
 Revised 2026-12-30 on main (`ed60c377`, after `night/132-merge-all`): layer 1 (visibility) is the first slice and
 is committed as slice 132 (`night/132-prefix-kv-layer1`); layers 2/3 ride on it. Gateway side now
 sends a stable `session_id` label on every upstream request (body field preserved → `x-session-id`
-header → conversation fingerprint).
+header → conversation fingerprint). Slice 135 (`night/135-prefix-kv-layer2`, branch, gate
+`06a80d4ee88cf9e8` passed) implements the opt-in layer-2 HTTP export/import contract below;
+layer 3 is still proposal.
 
 ## Problem
 
@@ -94,6 +96,20 @@ reuse `prefix_file.cpp`'s versioned, checksummed format):
   cache as a stored conversation, validated against the layout fingerprint; exporting blocks only is
   not enough on hybrid models because there is then no resume point. Unknown/evicted conversations
   answer 404 as today.
+- **Slice 135 contract (branch `night/135-prefix-kv-layer2`, opt-in `--prefix-cache-share`)**: flag
+  off or host tier off (`--prefix-cache-mib` 0) answers 501 named `prefix_cache_share_off` /
+  `prefix_cache_host_tier_off`; keyless LAN boundary like `/prefix-cache/probe`.
+  `GET /sessions/<label>/export` → `200 application/vnd.radiance.prefix-kv.v1` body `RPKV` v1
+  little-endian: JSON header `{prefix_layout, block_size, slot_bytes, ck_bytes, label, n_tokens}`,
+  then the `prefix_file` entry/snapshot/session records without machine identity, then checksum.
+  Unknown label 404; hybrid with no snapshot 409 `snapshot_missing` (blocks only; no arbitrary
+  `from/to` sub-range in this slice). `POST /sessions/import` body is the export payload → `200`
+  JSON `{label, entries, tokens, snapshots, sessions, bytes, resume_tokens}`; malformed/checksum
+  400; layout mismatch 409 with `error.code` = named reject; import fills host tier + snapshot
+  store (off-device) and trims at the first missing block on a smaller receiver. Layout compare
+  normalizes capacities: `kv_groups[*].blocks` and `snapshot_store.checkpoint_slots` may differ;
+  `snapshot_store.bytes_each`, `checkpoint_interval`, all other group fields stay strict;
+  `tensor_parallel` is provenance-only in the engine comparator (gateway keeps its TP reject).
 - **Shared disk store**: `prefix-cache-dir: /path` — opt-in content-addressed store written when a
   conversation finishes or is evicted from VRAM/host tier, read on admission. Nodes that mount the
   same directory share prefixes with no network protocol. (Reusing the removed flag name is fine,
