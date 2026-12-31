@@ -1,6 +1,10 @@
 # 135 — P1.6 prefix-KV layer 2: layout-normalized HTTP export/import
 
-**Status:** ready · **Size:** L · **Base:** `main` (`0d3cdc2e`, after 134) · **Branch:** `night/135-prefix-kv-layer2` · **Date:** 2026-12-30
+**Status:** ready
+**Size:** L
+**Base:** `main` (`0d3cdc2e`, after 134)
+**Branch:** `night/135-prefix-kv-layer2`
+**Date:** 2026-12-30
 
 ## Why
 
