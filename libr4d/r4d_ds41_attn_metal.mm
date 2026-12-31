@@ -136,7 +136,7 @@ struct WalkA {
 enum { P_SCORE, P_CAND, P_TOPK, P_ATTN, P_ATTN_S, P_ATTN_MH, P_ATTN_MH8, P_ROPE, P_ROPE_RT, P_POOL, P_COLLAPSE, P_MIX,
        P_NORM, P_QUANT, P_POST, P_POSTN, P_WALK, P_TOKMAP, P_GATE, P_QRT, P_ENTB, P_ENTF, P_RTR,
        P_VIT, P_PACK, P_SPAN, P_EMB, P_SWIGLU, P_MIX_PART, P_MIX_PART_Q, P_MIX_FIN, P_MIX2,
-       P_MIX_QF, P_CNORM, P_PCN_MIX, P_PCN_MIX_QF, P_PCN_MIX_QFW, P_PCN_MIX_QFS4, P_NRR, P_NRS, P_TOPK_PART, P_TOPK_MERGE, P_SCORE_Q4, P_GBIAS, P_EMBED_ATTN, P_ACT_MUL, P_ADD, P_COUNT };
+       P_MIX_QF, P_CNORM, P_PCN_MIX, P_PCN_MIX_QF, P_PCN_MIX_QFW, P_PCN_MIX_QFS4, P_NRR, P_NRS, P_TOPK_PART, P_TOPK_MERGE, P_SCORE_Q4, P_GBIAS, P_EMBED_ATTN, P_ACT_MUL, P_ADD, P_SCORE_NAX, P_COUNT };
 static const char* const kPipeNames[P_COUNT] = {
     "ds_index_score", "ds_index_candidates", "ds_index_topk", "ds_attn_sparse_sink",
     "ds_attn_sparse_sink_768", "ds_attn_sparse_sink_mh4_768", "ds_attn_sparse_sink_mh8_640", "ds_rope_rows", "ds_rope_rows_roundtrip", "ds_softmax_pool",
@@ -154,6 +154,7 @@ static const char* const kPipeNames[P_COUNT] = {
     "ds_norm_rope_rows_roundtrip", "ds_norm_rope_store",
     "ds_index_topk_part", "ds_index_topk_merge", "ds_index_score_q4",
     "ds41_gemm_nt_bias_bf16", "ds41_embed_attn_bf16", "ds41_act_mul_bf16", "ds41_add_bf16",
+    "ds_index_score_nax_wide",
 };
 
 static id<MTLLibrary> g_lib = nil;
@@ -168,6 +169,7 @@ static id<MTLComputePipelineState> g_pipe_nax_lf8_wb = nil;
 static id<MTLComputePipelineState> g_pipe_widen_lf8 = nil;
 static id<MTLComputePipelineState> g_pipe_dec_sgmm = nil;
 static id<MTLComputePipelineState> g_pipe_dec_merge = nil;
+static id<MTLComputePipelineState> g_pipe_score_nax = nil;
 static std::once_flag g_init_once;
 static bool g_init_ok = false;
 
@@ -198,6 +200,7 @@ static void metal_init() {
             if (!g_lib) { mlog_err(err); return; }
             bool ok = true;
             for (int i = 0; i < P_COUNT; ++i) {
+                if (i == P_SCORE_NAX) continue;  /* optional: MSL 4 only, loaded after the core set */
                 id<MTLFunction> fn = [g_lib newFunctionWithName:
                     [NSString stringWithUTF8String:kPipeNames[i]]];
                 if (!fn) {
@@ -274,6 +277,12 @@ static void metal_init() {
                     g_pipe_dec_merge = [dev newComputePipelineStateWithFunction:fd error:&e3];
                     if (!g_pipe_dec_merge) mlog_err(e3);
                 }
+                e3 = nil;
+                id<MTLFunction> fs = [g_lib newFunctionWithName:@"ds_index_score_nax_wide"];
+                if (fs) {
+                    g_pipe_score_nax = [dev newComputePipelineStateWithFunction:fs error:&e3];
+                    if (!g_pipe_score_nax) mlog_err(e3);
+                }
             }
         }
     });
@@ -282,6 +291,7 @@ static void metal_init() {
 static id<MTLComputePipelineState> metal_pipe(int which) {
     if (!g_init_ok) metal_init();
     if (!g_init_ok) return nil;
+    if (which == P_SCORE_NAX) return g_pipe_score_nax;
     return g_pipes[which];
 }
 
@@ -410,6 +420,17 @@ static bool index_keep_on() {
     return on;
 }
 
+/* Slice 182: wide BF16 NAX full-scan index_score (32x32x128 matmul2d, 24 rows a threadgroup).
+ * Full scan only (block 0, S 1, H 32, kf8, Mv==M, M>=128, C>=32768); the gather path stays q4.
+ * RADIANCE_INDEX_SCORE_NAX=0 disables it (A/B arm and rollback), read once. */
+static bool index_score_nax_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_INDEX_SCORE_NAX");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    return on;
+}
+
 int index_score_m(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 7 || !a->t) return RAD_E_INVAL;
     const RadTensor *q = r4d_opt(a, 0), *w = r4d_opt(a, 1), *kc = r4d_opt(a, 2),
@@ -513,6 +534,16 @@ int index_score_m(const RadArgs* a, RadStream s) {
     if (parts > cols) parts = cols;
     if (parts < 1) parts = 1;
     args.parts = parts;
+    if (index_score_nax_on() && index_score_q4_on() && block == 0 && kf8 && H == 32 &&
+        args.S == 1 && args.M >= 128 && args.Mv == args.M && sc->shape[1] >= 32768 &&
+        metal_pipe(P_SCORE_NAX)) {
+        const int it_n = 4;
+        args.parts = it_n;
+        const long long gx = ((long long)args.C + (long long)it_n * 32 - 1) / ((long long)it_n * 32);
+        const long long gy = ((long long)args.M + 23) / 24;
+        return mrun(P_SCORE_NAX, "index_score_nax", s, bufs, offs, 8, &args, sizeof args,
+                    true, (uint32_t)gx, (uint32_t)gy, 256);
+    }
     return mrun(index_score_q4_on() ? P_SCORE_Q4 : P_SCORE, "index_score", s, bufs, offs, 8, &args,
                 sizeof args, true, M, (uint32_t)parts, 256);
 }

@@ -5578,7 +5578,216 @@ inline void ds_attn_sparse_sink_nax_impl(device const ushort* q, device const us
     }
 }
 
+/* Slice 182: wide BF16 NAX full-scan index_score (STRML #1574 shape: 32 heads x128 dims x32 keys
+ * matmul2d, 8 simdgroups x3 rows = 24 rows a threadgroup). A kf8 key entry is 128 E4M3 codes
+ * plus 4 UE8M0 scale bytes; code times a power-of-two scale is exact in bf16, so the 32 decoded
+ * keys are staged as threadgroup bf16. Full scan only: host gates S==1, block 0, Mv==M, M>=128,
+ * C>=32768, H==32, kf8, Dm==128; RADIANCE_INDEX_SCORE_NAX=0 rolls back. */
+inline void nax_stage_keys(threadgroup bfloat* kt, threadgroup uchar* kv,
+                           const device uchar* kcb, const device int* bt,
+                           int n0, int nb, int ratio, int cbs, int nbt, int nblk,
+                           long slot, long btc, int k_local, int c_sub) {
+    const int kn = n0 + k_local;
+    int valid = 0;
+    const device uchar* b = kcb;
+    if (kn < nb) {
+        const long col = ((long)kn * (long)ratio) / (long)cbs;
+        if (col < (long)nbt) {
+            const long blk = (long)bt[col * btc];
+            if (blk >= 0 && blk < (long)nblk) {
+                const long rem = ((long)kn * (long)ratio) % (long)cbs;
+                b = kcb + (blk * (long)cbs + rem) * slot;
+                valid = 1;
+            }
+        }
+    }
+    threadgroup bfloat* dst = kt + k_local * 128 + c_sub * 16;
+    if (valid) {
+        const device uint2* kp = (const device uint2*)(b + c_sub * 16);
+        const uint2 lo = kp[0], hi = kp[1];
+        const u32 s4 = *(const device u32*)(b + 128);
+        const float ksc = ds_ue8m0(s4 >> (8 * (c_sub >> 1)));
+        const u32 w0 = lo.x, w1 = lo.y, w2 = hi.x, w3 = hi.y;
+        *(threadgroup bfloat4*)(dst + 0) = bfloat4(
+            bfloat(e4a(w0 & 0xffu) * ksc), bfloat(e4a((w0 >> 8) & 0xffu) * ksc),
+            bfloat(e4a((w0 >> 16) & 0xffu) * ksc), bfloat(e4a(w0 >> 24) * ksc));
+        *(threadgroup bfloat4*)(dst + 4) = bfloat4(
+            bfloat(e4a(w1 & 0xffu) * ksc), bfloat(e4a((w1 >> 8) & 0xffu) * ksc),
+            bfloat(e4a((w1 >> 16) & 0xffu) * ksc), bfloat(e4a(w1 >> 24) * ksc));
+        *(threadgroup bfloat4*)(dst + 8) = bfloat4(
+            bfloat(e4a(w2 & 0xffu) * ksc), bfloat(e4a((w2 >> 8) & 0xffu) * ksc),
+            bfloat(e4a((w2 >> 16) & 0xffu) * ksc), bfloat(e4a(w2 >> 24) * ksc));
+        *(threadgroup bfloat4*)(dst + 12) = bfloat4(
+            bfloat(e4a(w3 & 0xffu) * ksc), bfloat(e4a((w3 >> 8) & 0xffu) * ksc),
+            bfloat(e4a((w3 >> 16) & 0xffu) * ksc), bfloat(e4a(w3 >> 24) * ksc));
+    } else {
+        *(threadgroup bfloat4*)(dst + 0) = bfloat4(bfloat(0.0f), bfloat(0.0f), bfloat(0.0f), bfloat(0.0f));
+        *(threadgroup bfloat4*)(dst + 4) = bfloat4(bfloat(0.0f), bfloat(0.0f), bfloat(0.0f), bfloat(0.0f));
+        *(threadgroup bfloat4*)(dst + 8) = bfloat4(bfloat(0.0f), bfloat(0.0f), bfloat(0.0f), bfloat(0.0f));
+        *(threadgroup bfloat4*)(dst + 12) = bfloat4(bfloat(0.0f), bfloat(0.0f), bfloat(0.0f), bfloat(0.0f));
+    }
+    if (c_sub == 0) kv[k_local] = (uchar)valid;
+}
+
 }  // namespace ds_nax
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void ds_index_score_nax_wide(
+    device const ushort* q [[buffer(0)]], device const ushort* w [[buffer(1)]],
+    device const ushort* kc [[buffer(2)]], device const int* bt [[buffer(3)]],
+    device const int* pos [[buffer(4)]], device const int* cu [[buffer(5)]],
+    device float* sc [[buffer(6)]], device const int* keep [[buffer(7)]],
+    constant DsScoreA* a [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    using namespace ds_nax;
+    using namespace mpp::tensor_ops;
+    constexpr int KN = 32, KSTR = 128, R_PER_SG = 3, RB = 24;
+    (void)keep; (void)cu;
+    const int L = a->M, nb = a->C;
+    const int l0 = (int)tg.y * RB;
+    if (l0 >= L) return;
+    const int l_max = metal::min(l0 + RB - 1, L - 1);
+    const int it_n = a->parts > 0 ? a->parts : 4;
+    const int tile0 = (int)tg.x * (it_n * KN);
+    const ushort qid = lane >> 2;
+    const short fm = short((qid & 4u) | ((lane >> 1) & 3u));
+    const short fn = short(((qid & 2u) | (lane & 1u)) * 4u);
+
+    threadgroup int seen_rows[RB];
+    if (tid < (uint)RB) {
+        const int l = l0 + (int)tid;
+        int sn = 0;
+        if (l < L && l < a->Mv) {
+            const long reach = ((long)pos[l * a->ps] + 1) / a->ratio;
+            sn = (int)(reach > (long)nb ? (long)nb : reach);
+        }
+        seen_rows[tid] = sn;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int max_seen = 0;
+#pragma clang loop unroll(full)
+    for (int i = 0; i < RB; ++i) max_seen = max(max_seen, seen_rows[i]);
+
+    if (tile0 >= max_seen) {
+        const int end = metal::min(nb, tile0 + it_n * KN);
+        for (int l = l0; l <= l_max; ++l) {
+            device float* srow = sc + (ulong)l * (ulong)a->sr;
+            for (int n = tile0 + (int)tid; n < end; n += 256) srow[(long)n * a->scs] = -INFINITY;
+        }
+        return;
+    }
+
+    int lr[R_PER_SG], seen[R_PER_SG];
+    float wh0[R_PER_SG], wh1[R_PER_SG], wh2[R_PER_SG], wh3[R_PER_SG];
+#pragma clang loop unroll(full)
+    for (int rr = 0; rr < R_PER_SG; ++rr) {
+        const int l = l0 + (int)sg + rr * 8;
+        lr[rr] = l;
+        if (l < L && l < a->Mv) {
+            seen[rr] = seen_rows[l - l0];
+            const device ushort* wrow = w + (ulong)l * (ulong)a->wr;
+            wh0[rr] = ds_round_bf16(ds_bf(wrow[(long)fm * a->wc]) * a->wscale);
+            wh1[rr] = ds_round_bf16(ds_bf(wrow[(long)(fm + 8) * a->wc]) * a->wscale);
+            wh2[rr] = ds_round_bf16(ds_bf(wrow[(long)(fm + 16) * a->wc]) * a->wscale);
+            wh3[rr] = ds_round_bf16(ds_bf(wrow[(long)(fm + 24) * a->wc]) * a->wscale);
+        } else {
+            seen[rr] = 0;
+            wh0[rr] = wh1[rr] = wh2[rr] = wh3[rr] = 0.0f;
+        }
+    }
+
+    using ext_t = metal::dextents<int, 2>;
+    using str_t = metal::array<int, 2>;
+    constexpr auto qk_desc = matmul2d_descriptor(
+        32, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<qk_desc, execution_simdgroup> qk_op;
+    alignas(16) threadgroup bfloat kt[2][KN * KSTR];
+    threadgroup uchar kvalid[2][KN];
+
+    const int k_local = (int)tid >> 3;
+    const int c_sub = (int)tid & 7;
+    const device uchar* kcb = (const device uchar*)kc;
+    nax_stage_keys(kt[0], kvalid[0], kcb, bt, tile0, nb, a->ratio, a->cbs, a->nbt, a->nblk,
+                   a->slot, a->btc, k_local, c_sub);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int it = 0; it < it_n; ++it) {
+        const int n0 = tile0 + it * KN;
+        if (n0 >= nb) break;
+        if (n0 >= max_seen) {
+            const int end = metal::min(nb, tile0 + it_n * KN);
+            for (int l = l0; l <= l_max; ++l) {
+                device float* srow = sc + (ulong)l * (ulong)a->sr;
+                for (int n = n0 + (int)tid; n < end; n += 256) srow[(long)n * a->scs] = -INFINITY;
+            }
+            break;
+        }
+        const int buf = it & 1;
+        const bool has_next = (it + 1 < it_n) && (n0 + KN < nb) && (n0 + KN < max_seen);
+        if (has_next)
+            nax_stage_keys(kt[buf ^ 1], kvalid[buf ^ 1], kcb, bt, n0 + KN, nb, a->ratio,
+                           a->cbs, a->nbt, a->nblk, a->slot, a->btc, k_local, c_sub);
+        tensor<threadgroup bfloat, ext_t, metal::tensor_inline> kt_t(
+            kt[buf], ext_t(128, 32), str_t{1, KSTR});
+        auto k0 = kt_t.template slice<128, 32>(0, 0);
+#pragma clang loop unroll(full)
+        for (int rr = 0; rr < R_PER_SG; ++rr) {
+            const int l = lr[rr];
+            if (l < L && l < a->Mv) {
+                if (n0 >= seen[rr]) {
+                    const int n = n0 + (int)lane;
+                    if (n < nb) sc[(ulong)l * (ulong)a->sr + (long)n * a->scs] = -INFINITY;
+                } else {
+                    tensor<device bfloat, ext_t, metal::tensor_inline> qt_t(
+                        (device bfloat*)(q + (ulong)l * (ulong)a->qr), ext_t(128, 32),
+                        str_t{1, 128});
+                    auto q0 = qt_t.template slice<128, 32>(0, 0);
+                    auto c = qk_op.template get_destination_cooperative_tensor<
+                        decltype(q0), decltype(k0), float>();
+                    qk_op.run(q0, k0, c);
+#pragma clang loop unroll(full)
+                    for (int u = 0; u < 2; ++u) {
+                        float sv[4];
+#pragma clang loop unroll(full)
+                        for (int j = 0; j < 4; ++j) {
+                            const float d0 = c[u * 8 + j];
+                            const float d1 = c[u * 8 + 4 + j];
+                            const float d2 = c[16 + u * 8 + j];
+                            const float d3 = c[16 + u * 8 + 4 + j];
+                            const float b0 = ds_round_bf16(d0);
+                            const float b1 = ds_round_bf16(d1);
+                            const float b2 = ds_round_bf16(d2);
+                            const float b3 = ds_round_bf16(d3);
+                            float acc = ds_round_bf16((b0 < 0.0f ? 0.0f : b0) * wh0[rr])
+                                      + ds_round_bf16((b1 < 0.0f ? 0.0f : b1) * wh1[rr])
+                                      + ds_round_bf16((b2 < 0.0f ? 0.0f : b2) * wh2[rr])
+                                      + ds_round_bf16((b3 < 0.0f ? 0.0f : b3) * wh3[rr]);
+                            acc += metal::simd_shuffle_xor(acc, (ushort)2);
+                            acc += metal::simd_shuffle_xor(acc, (ushort)4);
+                            acc += metal::simd_shuffle_xor(acc, (ushort)16);
+                            sv[j] = ds_round_bf16(acc);
+                        }
+                        if (fm == 0) {
+                            const int base_n = n0 + u * 16 + (int)fn;
+                            device float* srow = sc + (ulong)l * (ulong)a->sr;
+#pragma clang loop unroll(full)
+                            for (int j = 0; j < 4; ++j) {
+                                const int n = base_n + j;
+                                if (n < nb) {
+                                    const int kk = u * 16 + (int)fn + j;
+                                    const bool ok = (n < seen[rr]) && kvalid[buf][kk] != 0;
+                                    srow[(long)n * a->scs] = ok ? sv[j] : -INFINITY;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 
 #define DSNX_KARGS \
     device const ushort* q [[buffer(0)]], device const ushort* wc [[buffer(1)]], \
