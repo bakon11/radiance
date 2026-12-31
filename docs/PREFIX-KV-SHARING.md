@@ -96,8 +96,10 @@ reuse `prefix_file.cpp`'s versioned, checksummed format):
   cache as a stored conversation, validated against the layout fingerprint; exporting blocks only is
   not enough on hybrid models because there is then no resume point. Unknown/evicted conversations
   answer 404 as today.
-- **Slice 135 contract (branch `night/135-prefix-kv-layer2`, opt-in `--prefix-cache-share`)**: flag
-  off or host tier off (`--prefix-cache-mib` 0) answers 501 named `prefix_cache_share_off` /
+- **Slice 135 contract (branch `night/135-prefix-kv-layer2`, opt-in `--prefix-cache-share`)**:
+  needs `--prefix-cache-mib > 0` and a demotable host tier (unified-memory nodes need a forcing
+  option such as `--prefix-cache-save <scratch>` or `--handoff-pool-mib`); flag
+  off or host tier off answers 501 named `prefix_cache_share_off` /
   `prefix_cache_host_tier_off`; keyless LAN boundary like `/prefix-cache/probe`.
   `GET /sessions/<label>/export` → `200 application/vnd.radiance.prefix-kv.v1` body `RPKV` v1
   little-endian: JSON header `{prefix_layout, block_size, slot_bytes, ck_bytes, label, n_tokens}`,

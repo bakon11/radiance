@@ -50,9 +50,11 @@ AMD↔Mac layout still rejects on `checkpoint_interval` first (`12288` vs `6144`
 `snapshot_store.bytes_each` (`26,558,720` vs `6,639,680`), plus gateway `tensor_parallel`;
 `kv_groups[*].blocks` and `checkpoint_slots` differences now pass. Both current dailies report
 `prefix_cache_mib="0"` in metrics, so both need restart with `--prefix-cache-mib > 0` and
-`--prefix-cache-share` after a layer-2 build is deployed; until then endpoints answer `501`.
-A positive cross-node test needs two same-layout nodes (same TP + interval + snapshot bytes);
-the live pair is the negative/409 case.
+`--prefix-cache-share` after a layer-2 build is deployed; on a unified-memory node (the Mac),
+`--prefix-cache-mib` alone is inert because the host tier collapses — add
+`--prefix-cache-save <scratch>/prefix.save` or `--handoff-pool-mib` to force the host tier.
+Until then endpoints answer `501`. A positive cross-node test needs two same-layout nodes
+(same TP + interval + snapshot bytes); the live pair is the negative/409 case.
 
 ## What changed
 
