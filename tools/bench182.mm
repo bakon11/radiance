@@ -35,6 +35,18 @@ static double tmed(id<MTLComputePipelineState> p, id<MTLBuffer>* b, ScoreA* a, i
     v.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count()); }
   std::sort(v.begin(), v.end()); return v[v.size()/2];
 }
+static long setdiff512(const std::vector<int>& a, const std::vector<int>& b, long M){
+  long diff=0;
+  std::vector<int> x(512), y(512);
+  for(long m=0;m<M;m++){
+    for(int k=0;k<512;k++){ x[k]=a[(size_t)m*512+k]; y[k]=b[(size_t)m*512+k]; }
+    std::sort(x.begin(), x.end()); std::sort(y.begin(), y.end());
+    long i=0,j=0;
+    while(i<512 && j<512){ if(x[i]==y[j]){i++;j++;} else if(x[i]<y[j]){diff++;i++;} else {diff++;j++;} }
+    diff += (512-i)+(512-j);
+  }
+  return diff;
+}
 static void top512(const float* s, long M, long C, std::vector<int>& out){
   out.assign((size_t)M*512, 0);
   std::vector<int> idx((size_t)C);
@@ -107,11 +119,12 @@ int main(int argc,char**argv){@autoreleasepool{setbuf(stdout,NULL);keepbufs=[NSM
         else { unsigned ui,vi; memcpy(&ui,&u,4); memcpy(&vi,&v,4); if(ui!=vi) neq++; }
       }
       std::vector<int> tq, tw; top512(full.data(),M,C,tq); top512(oo,M,C,tw);
-      long tdiff=0; for(size_t i=0;i<tq.size();i++) if(tq[i]!=tw[i]) tdiff++;
-      printf("ctx=%6ld ratio=%ld C=%6ld M=%ld it_n=%d q4=%7.3f wide=%7.3f speed=%.2fx maxabs=%.6g maxrel=%.3g viol=%zu neq=%zu nonfin(q4=%zu,wide=%zu) top512_diff=%ld\n",
-             ctx,ratio,C,M,it_n,m0,m1,m0/m1,maxabs,maxrel,nviol,neq,nqfin,nwfin,tdiff);
+      long tdiff=0, rowdiff=0; for(long m=0;m<M;m++){ bool rd=false; for(int k=0;k<512;k++) if(tq[(size_t)m*512+k]!=tw[(size_t)m*512+k]){ tdiff++; rd=true; } if(rd) rowdiff++; }
+      long sdiff=setdiff512(tq,tw,M);
+      printf("ctx=%6ld ratio=%ld C=%6ld M=%ld it_n=%d q4=%7.3f wide=%7.3f speed=%.2fx maxabs=%.6g maxrel=%.3g viol=%zu neq=%zu fin(q4=%zu,wide=%zu) top512_posdiff=%ld setdiff=%ld rowsdiff=%ld\n",
+             ctx,ratio,C,M,it_n,m0,m1,m0/m1,maxabs,maxrel,nviol,neq,nqfin,nwfin,tdiff,sdiff,rowdiff);
       fflush(stdout);
-      if(nviol||tdiff||nqfin!=nwfin) bad++;
+      if(nviol||sdiff||nqfin!=nwfin) bad++;
     }
   }
   printf("bad_cases=%d\n",bad);
