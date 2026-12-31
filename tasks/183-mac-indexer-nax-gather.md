@@ -1,6 +1,6 @@
 # 183 — Mac `index_score` candidate-block gather on wide BF16 NAX
 
-**Status:** ready · **Size:** L · **Base:** `night/182-mac-indexer-nax` @ `cb2660c4` · **Branch:** `night/183-mac-indexer-nax-gather` · **Date:** 2026-12-31
+**Status:** done — row bench MET (2.08–2.31× vs 145 q4 gather; exact within 1e-3; top-512 sets equal); paired quiet A/B MISS (130k −1.52% vs −3% bar; 64k −1.18% vs −2% bar); gate PASS `a4fe2bef7ced6033` on `bb9e38d3`; no merge · **Size:** L · **Base:** `night/182-mac-indexer-nax` @ `cb2660c4` · **Branch:** `night/183-mac-indexer-nax-gather` · **Date:** 2026-12-31
 
 ## Objective
 
@@ -47,3 +47,23 @@ for smaller M / C / non-kf8 / non-S=1 paths.
 Bounded to: `libr4d/r4d_ds41_attn.metal`, `libr4d/r4d_ds41_attn_metal.mm`, `tools/bench183.mm`,
 `tasks/183-mac-indexer-nax-gather.md`, `docs/reports/183-indexer-nax-wide-gather.md`, `MEMORY.md`.
 Anything else needs a parent note. No deploy-config change.
+
+## Result
+
+- Code: `bb9e38d3` — `ds_index_score_nax_gather_wide` (+238 kernel lines) + host `P_SCORE_NAX_GATHER`
+  gate/env rollback (+31) + `tools/bench183.mm` (+158). Baseline gate **PASS `0d12524f968a73c9`**
+  (`6af96f34`); code gate **PASS `a4fe2bef7ced6033`** on `bb9e38d3`; docs follow-up after.
+- Row bench M=256 quiet: 64k r1 **2.31×** (2.020→0.874 ms), r2 **2.11×** (2.161→1.026); 130k r1
+  **2.20×** (2.070→0.939), r2 **2.08×** (2.184→1.049). maxabs ≤1.907e-6, maxrel ≤1.91e-6, viol 0,
+  unkept_bad 0, finite equal, naninf 0, top-512 setdiff 0, bad_cases=0. Row acceptance MET.
+- E2E paired quiet A/B (`~/m183/ab183_q4_quiet.out` / `ab183_wide_quiet.out`): 130k 37 466.4→
+  36 898.7 ms (**−1.52%**, bar −3% **MISS**; md5 `b4892c85…` same); 64k 18 699.5→18 478.3 ms
+  (**−1.18%**, bar −2% **MISS**; spec-ON drift q4 `Here's a continuation` md5 `67facdbc…` vs wide
+  `Here are 3` md5 `cc6c3a48…`). 130k block8 family profile = 1 048.5 ms over 788 calls (~2.8% of
+  prompt), so ~0.57 s max saving, matching measured 0.568 s. Localai MLX benchmark ran concurrently
+  (~90% CPU) during A/B; both arms share it.
+- Floors: rec145 **80/80 exact 0.0**, rec74 --op index **10/10 exact 0.0** default/NAX=0/NAX_GATHER=0,
+  rec74 all-rows 29/30 pre-existing, all other floors base-equal.
+- Daily `:8000` restored pid 5441 (`back online.`), Mistral `:8020` down at end (not touched),
+  shared tree untouched; boot wrapper `tf-dash-proxy.py` now waits when :8000 held; fork push done;
+  no merge. Artifacts `~/m183/`.
