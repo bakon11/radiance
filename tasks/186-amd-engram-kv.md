@@ -1,6 +1,6 @@
 # 186 — AMD prefill: engram_kv q6_K dense rows call cost (`gemm_nt_ggml`)
 
-**Status:** ready
+**Status:** done
 **Size:** M
 **Base:** `night/136-prefix-kv-layer3` @ `dd0fab47` (live daily source)
 **Branch:** `night/186-amd-engram-kv`
@@ -32,7 +32,9 @@ Do not touch anything else in the model path; keep generic any-world / TP4 rules
 
 - `arch/deepseek41/deepseek41.cpp` (if host placement)
 - `libr4d/...` dense gemm kernel/dispatch files (as needed)
-- `tools/bench186.*`
+- `tools/bench186.cpp`
+- `tests/arch_fakes.h` (rad_dev_props fake for NO_CORE arch tests)
+- `tests/config_test.cpp` (pre-existing red inventory for 136 prefix-cache flags)
 - `docs/reports/186-amd-engram-kv.md`
 - `tasks/186-amd-engram-kv.md`
 - `MEMORY.md`
@@ -48,3 +50,38 @@ Do not touch anything else in the model path; keep generic any-world / TP4 rules
 - Commit early and push your branch before calling done; Result into this file + one `MEMORY.md` line; no merge.
 
 ## Result
+
+**Result (2027-01-01): DONE — fix landed, not merged.**
+
+- Root cause: slice 171's PLE in-place default (`ple_overlap_on()` true for every device)
+  made the Engram `gemm_nt_ggml N=25600 K=6144 q6_K` read x from the mapped host arena on
+  discrete AMD. bench186 at M=12288: x device 56.5 ms/call (min 53.6) vs x mapped host
+  273.5 ms/call (min 271.6) = 4.84×, on both main136 (`81a2d6…` libr4d) and old112
+  (`…`) libs, bits equal (hash `6354865b9e4fdd6f`); GG_LOG pointer: 136 x host arena far from
+  y, 112 x next to device y. Profile-ops is NOT the cause: profiled−unprofiled wall is
+  +330 ms (+1.10 %) on main136 and +58 ms (+0.22 %) on 112; unprofiled main136 29,905.6 ms
+  vs old112 26,701.1 ms (still a real ~3.2 s regression).
+- Profile rows: main136 engram_kv 2,853.491 / 2,853.569 ms per shape (12 calls, 237.8 ms/call,
+  18.9 % wall) vs old112 581.235 / 594.669 ms (48.4 / 49.6 ms/call, 4.4 % wall).
+- Fix: `arch/deepseek41/deepseek41.cpp` `ple_overlap_on()` defaults to
+  `p.unified || p.is_host_backend` from `rad_dev_props(0,&p)`; discrete card → cast path
+  (`engram_rows_dev`), unified/host unchanged. Rollback `RADIANCE_PLE_OVERLAP=1` forces the
+  old in-place path; `=0` disables overlap. No libr4d / kernel change; bit-exact.
+- Engine A/B `:8011`, 130,013 tok spec OFF, `probe130k.py` (same fixed binary): env=1
+  (in-place) **29,904.9 ms** = base main136 29,905.6 ms; env unset (fix) **25,481.5 ms**
+  (repeat 25,487.9) → **−14.79 %** vs base (bar −3 %); old112 26,701.1 ms. All arms
+  `text_sha256 ff4bad565851cbeb9a22394e664180984d53a9d59f0e23b7e62fb015d55907e6`
+  (bit-exact), `req_sha256 0abe58c8…`, tokens 130013, completion 16, cached 0.
+- Fixed profile-ops (`fprof`, 25,817.5 ms): engram rows 589.029 / 601.869 ms
+  (49.1 / 50.2 ms/call, 4.79× less than base 5,707.1 ms); `gemm_nt_ggml` 10,645.7 → 6,138.3 ms
+  (−42.3 %); other 15 gemm shapes 4,938.7 → 4,947.4 ms (+0.18 % noise, worst +0.80 %, calls
+  same); `engram_kv_rows` decode not slower.
+- Tests: `ctest --test-dir build -R '^(ref_test|arch_test|deepseek41_test|config_test)$'`
+  4/4 PASS; fake `rad_dev_props` in `tests/arch_fakes.h`; `config_test` legal values for 136
+  `--prefix-cache-dir/--prefix-cache-disk-mib/--prefix-cache-peers` (pre-existing red on
+  `dd0fab47`). Gate `radiance-1214-hip-p186`: **PASS digest `53a7a2280fb55952`** on code commit
+  `1e2e20da` (incremental configure 545 ms / build 490 ms; evidence
+  `…/2027-01-01T08-24-00-779Z-radiance-1214-hip-53a7a2280fb55952.json`).
+- Report `docs/reports/186-amd-engram-kv.md`; branch pushed to fork `night/186-amd-engram-kv`
+  (ls-remote == HEAD); AMD daily `:8010` restored after every window (health ok
+  DeepSeek-V4.1-Flash resident, answers OK/391 PASS, `serve-watchdog.timer` active); no merge.
