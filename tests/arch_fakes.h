@@ -799,6 +799,12 @@ extern "C" void* rad_dev_alloc(int64_t bytes, int kind) {
     return kind == RAD_MEM_HOST_PINNED && bytes > 0 ? std::calloc(1, (size_t)bytes) : nullptr;
 }
 extern "C" void  rad_dev_free(void* p, int kind) { if (kind == RAD_MEM_HOST_PINNED) std::free(p); }
+/* The host test's machine is the host backend: no accelerator, device memory is host memory. */
+extern "C" int rad_dev_props(int device, RadDeviceProps* out) {
+    (void)device;
+    if (out) { *out = RadDeviceProps{}; out->is_host_backend = 1; }
+    return RAD_OK;
+}
 /* The device copies: nothing is copied. One into a buffer on a step's stream is recorded as a
  * write of that buffer before the next issue (RadCtx::copies). */
 extern "C" int rad_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream s) {
