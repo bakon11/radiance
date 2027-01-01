@@ -1,6 +1,6 @@
 # 185 — Mac prefill attention: 4-simdgroup shared-tensor tile (`attn_sparse_sink`)
 
-**Status:** ready
+**Status:** done — bench-only NO-CHANGE (no `libr4d/*` change)
 **Size:** L
 **Base:** `mac/metal` @ `9ea94749` (184 merged)
 **Branch:** `night/185-mac-attn-4sg`
@@ -54,3 +54,19 @@ Do not touch decode slots, 136 wide read, 164 K=32 fallback kernel, 182/183 inde
 - Commit early and push your branch before calling done; Result into this file + one MEMORY.md line; no merge.
 
 ## Result
+
+**Result (2027-01-01): DONE — bench-only NO-CHANGE.**
+
+- Two 4-simdgroup shared-tensor attention tile designs built and benched on
+  `tools/bench185.mm` (repo metal sha256 `5d1982a9…`) against the current
+  `ds_attn_sparse_sink_nax_lf8_ws`: A (split 32 keys 16/16, cross-sgroup reduce)
+  and B (16 KiB chunked keys; `tools/arm185_b.metal`); C = B+16-key tile.
+- Row M=6144: quiet B 18.73 / 17.69 ms vs base 7.55 / 8.10 ms (2.48×/2.18× slower);
+  busy B 21.77 / 20.54 ms vs base 9.11 / 9.81 ms (2.39×/2.09×); A 17.51 ms vs 7.51
+  (2.33×); C 29.32 / 26.83 ms vs 9.33 / 9.93 (3.14×/2.70×). Best is ~0.48× of base,
+  nowhere near the 1.20× row bar. B/C exactness `bitdiff 106187` / `rel_l2 3.055e-38`
+  / `maxabs 1.280e+02`, zero non-finite; A same.
+- No `libr4d/*` or host code changed; tree stays at `9ea94749`; no kbench re-run
+  needed (tree unchanged); bench+report committed; fork branch pushed, no merge.
+- Report: `docs/reports/185-mac-attn-4sg.md`. Next Metal lever: 8-row MoE tail (184
+  audit pad8 recover 4.36%) or dense/indexer follow-up, not another attention retry.
