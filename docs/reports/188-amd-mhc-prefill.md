@@ -6,7 +6,7 @@
 `90b4e9c27bd2dc3e`** (`radiance-1214-hip-p188`, incremental configure 714 ms / build
 22,608 ms on commit `6c609e9b`, evidence
 `.../2027-01-01T14-16-53-691Z-radiance-1214-hip-90b4e9c27bd2dc3e.json`); docs-tip re-gate
-**PASS `DOCS_GATE_DIGEST` on `DOCS_COMMIT`**; pushed to fork, left unmerged.
+**PASS `d2492e96db65fa19` on `6c289219`**; pushed to fork, left unmerged.
 **Date:** 2027-01-01 · **Size:** L.
 
 ## Result
@@ -128,7 +128,7 @@ Combined pair family: base **10734.10 ms** → `mix_wv4` 9024.35 ms (1.1895×), 
   --repo "$PWD"`: **PASS `90b4e9c27bd2dc3e`** on code commit `6c609e9b` (configure 714 ms /
   build 22,608 ms; evidence
   `/home/don/llms/research/harbor/.harbor/evidence/2027-01-01T14-16-53-691Z-radiance-1214-hip-90b4e9c27bd2dc3e.json`);
-  docs-tip re-gate **PASS `DOCS_GATE_DIGEST` on `DOCS_COMMIT`**.
+  docs-tip re-gate **PASS `d2492e96db65fa19` on `6c289219`**.
 
 ## Files
 

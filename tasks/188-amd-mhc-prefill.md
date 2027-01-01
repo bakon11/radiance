@@ -155,7 +155,7 @@ the 138 decode `ds_mhc_mix_qf` path unless the prefill forms require a guarded d
   **4/4 PASS**. Gate `radiance-1214-hip-p188`: **PASS `90b4e9c27bd2dc3e`** on code commit
   `6c609e9b` (configure 714 ms / build 22,608 ms, evidence
   `.../2027-01-01T14-16-53-691Z-radiance-1214-hip-90b4e9c27bd2dc3e.json`); docs-tip re-gate
-  **PASS `DOCS_GATE_DIGEST` on `DOCS_COMMIT`**.
+  **PASS `d2492e96db65fa19` on `6c289219`**.
 - Report `docs/reports/188-amd-mhc-prefill.md`; published branch pushed to fork
   `night/188-amd-mhc-prefill` (ls-remote == HEAD); AMD daily `:8010` restored after every
   window (health resident `DeepSeek-V4.1-Flash`, `OK`/`391` PASS, timer active); no merge.
