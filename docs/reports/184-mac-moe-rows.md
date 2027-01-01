@@ -1,6 +1,6 @@
 # 184 — Mac prefill MoE: staging-load rework + hot-first expert dispatch (`moe_gemm_ggml`)
 
-**Status:** done — row bench MET (gate_up iq2 real **1.064×** ≥5 %, every other shape ≥1.015×, bit-identical diff 0), paired quiet A/B MET (130k **−2.09 %** vs −2.0 % bar, 64k **−1.29 %** ≤ base), kbench floors same as base, final gate PASS `8bc1d3849c0a75ae` on `d1f41e79` + docs; stretch (−10..−15 % family) not met (MoE kernels ~1.03–1.064×). No merge.
+**Status:** done — row bench MET (gate_up iq2 real **1.064×** ≥5 %, every other shape ≥1.015×, bit-identical diff 0), paired quiet A/B MET (130k **−2.09 %** vs −2.0 % bar, 64k **−1.29 %** ≤ base), kbench floors same as base, code gate PASS `8bc1d3849c0a75ae` on `d1f41e79`, docs-tip gate PASS `6b42428fae1e356d` on `32bbe040` (final tip re-gate recorded in final answer); stretch (−10..−15 % family) not met (MoE kernels ~1.03–1.064×). No merge.
 **Size:** L · **Base:** `night/183-mac-indexer-nax-gather` @ `315ca342` · **Branch:** `night/184-mac-moe-rows` · **Date:** 2026-12-31
 
 ## 1. What changed
@@ -107,9 +107,7 @@ fixtures have M≤65 so they do not reach the prefill q128w band).
 ## 6. Gate, isolation, daily restore
 
 - Baseline tip `315ca342` already carries gate PASS `cdf3600c1515ee97` (did not rerun).
-- Code/final gate: `CCACHE_BASEDIR=$PWD CCACHE_NOHASHDIR=1 CMAKE_ARGS="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache" bun …/cli.ts gate radiance-mac-184 --repo "$PWD"` → **PASS `8bc1d3849c0a75ae`** (build-host all tests, build-mac `radiance-on-mac-ok`, smoke-mac pass);
-  evidence `/home/don/llms/research/harbor/.harbor/evidence/2027-01-01T03-32-18-631Z-radiance-mac-184-8bc1d3849c0a75ae.json`
-  on `d1f41e79` (code commit) + docs; a pre-run build-host failure from stale ccache `__FILE__` test
+- Code/final gate: `CCACHE_BASEDIR=$PWD CCACHE_NOHASHDIR=1 CMAKE_ARGS="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache" bun …/cli.ts gate radiance-mac-184 --repo "$PWD"` → code gate **PASS `8bc1d3849c0a75ae`** on `d1f41e79` (build-host all tests, build-mac `radiance-on-mac-ok`, smoke-mac pass; evidence `…/2027-01-01T03-32-18-631Z-radiance-mac-184-8bc1d3849c0a75ae.json`); docs-only tip `32bbe040` gate **PASS `6b42428fae1e356d`** (evidence `…/2027-01-01T03-35-09-877Z-radiance-mac-184-6b42428fae1e356d.json`); final re-gate after quoting these digests recorded in final answer; a pre-run build-host failure from stale ccache `__FILE__` test
   objects (`text_test`, `quant_test`, `recipe_test`) was fixed by rebuilding those 3 `.o` with
   `CCACHE_DISABLE=1` (no test edits).
 - Mac isolation: build only in `MAC_SRC=ai/src/radiance-mac-184`; daily 183 snapshot `~/ai/src/radiance-mac-183`
