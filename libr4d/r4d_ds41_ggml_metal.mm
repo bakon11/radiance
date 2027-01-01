@@ -80,6 +80,7 @@ static id<MTLComputePipelineState> g_pipe_moe_dev_m2[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_moe_dev_hot[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_moe_dev_q128[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_moe_dev_q128w[2] = {nil, nil};
+static id<MTLComputePipelineState> g_pipe_moe_dev_q128w2[2] = {nil, nil};
 static id<MTLComputePipelineState> g_pipe_moe_qm = nil;
 static id<MTLComputePipelineState> g_pipe_unpack[3] = {nil, nil, nil};
 static id<MTLComputePipelineState> g_pipe_unp128[3] = {nil, nil, nil};
@@ -245,6 +246,8 @@ static void metal_init() {
             g_pipe_moe_dev_q128[1] = make_pipe_i8(dev, @"gg_nax_moe_dev_iq3_q128");
             g_pipe_moe_dev_q128w[0] = make_pipe_i8(dev, @"gg_nax_moe_dev_iq2_q128w");
             g_pipe_moe_dev_q128w[1] = make_pipe_i8(dev, @"gg_nax_moe_dev_iq3_q128w");
+            g_pipe_moe_dev_q128w2[0] = make_pipe_i8(dev, @"gg_nax_moe_dev_iq2_q128w2");
+            g_pipe_moe_dev_q128w2[1] = make_pipe_i8(dev, @"gg_nax_moe_dev_iq3_q128w2");
             g_pipe_moe_qm = make_pipe_i8(dev, @"gg_quant_moesort_i8");
             g_pipe_unpack[0] = make_pipe(dev, @"gg_unpack_i8_q8");
             g_pipe_unpack[1] = make_pipe(dev, @"gg_unpack_i8_q5");
@@ -1274,14 +1277,24 @@ int gg_moe_m(const RadArgs* a, RadStream s, bool gated = false) {
                 const char* e = std::getenv("RADIANCE_MOE_Q128W");
                 return !(e && e[0] == '0' && e[1] == 0);
             }();
+            /* Slice 184: 256-thread staging-load rework + hot-first expert dispatch (stage64c +
+             * reversed expert y). Bit-identical to slice-146 q128w; RADIANCE_MOE_Q128W2=0
+             * restores it; RADIANCE_MOE_Q128W=0 / RADIANCE_MOE_Q128=0 still roll back further. */
+            static const bool moe_q128w2 = [] {
+                const char* e = std::getenv("RADIANCE_MOE_Q128W2");
+                return !(e && e[0] == '0' && e[1] == 0);
+            }();
+            const bool use_w2 = moe_q128w2 && moe_q128w && moe_q128 && g_pipe_moe_dev_q128w2[mt] &&
+                                (N % 64) == 0 && (K % 128) == 0;
             const bool use_w = moe_q128w && moe_q128 && g_pipe_moe_dev_q128w[mt] &&
                                (N % 64) == 0 && (K % 128) == 0;
-            id<MTLComputePipelineState> pmoe = use_w ? g_pipe_moe_dev_q128w[mt]
+            id<MTLComputePipelineState> pmoe = use_w2 ? g_pipe_moe_dev_q128w2[mt]
+                                          : use_w ? g_pipe_moe_dev_q128w[mt]
                                           : (moe_q128 && g_pipe_moe_dev_q128[mt]) ? g_pipe_moe_dev_q128[mt]
                                           : (moe_hot && g_pipe_moe_dev_hot[mt]) ? g_pipe_moe_dev_hot[mt]
                                           : (moe_m2 && g_pipe_moe_dev_m2[mt]) ? g_pipe_moe_dev_m2[mt]
                                                                               : g_pipe_moe_dev[mt];
-            const long long ngrid = use_w ? (N / 64) : nb;
+            const long long ngrid = (use_w2 || use_w) ? (N / 64) : nb;
             const bool useq = moe_qxq && pq && pmoe &&
                               (long long)((Tp + 7) / 8) * nb <= 0xffffffffLL;
             if (useq) {
