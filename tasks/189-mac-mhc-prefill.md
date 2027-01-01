@@ -1,6 +1,6 @@
 # 189 — Mac prefill mhc family fast paths (`ds_mhc_mix` / `mhc_post_collapse_rmsnorm_fold`)
 
-**Status:** pending
+**Status:** done — landed on `night/189-mac-mhc-prefill` (row+A/B MET, stretch pair 1.25 missed); see Result.
 **Size:** L
 **Base:** `mac/metal` @ `9ea94749` (184 merged)
 **Branch:** `night/189-mac-mhc-prefill`
@@ -118,4 +118,34 @@ path (no `libr4d/*` change, report numbers).
 
 ## Result
 
-Pending.
+Done — both guarded prefill mhc fast paths landed on branch `night/189-mac-mhc-prefill` (base
+`mac/metal` @ `9ea94749`, code commit `aa538050`; no merge).
+
+- `libr4d/r4d_ds41_attn.metal` (final sha256
+  `9fee95590edca08bfceb4f64c33b6f026989169f129941fe9b76b04811d9d14a`): `ds_mhc_mix_wv4` +
+  `ds_mhc_mix_wv4_fin` (WV4 4-wave 1024-col split, R=4 rows/block, explicit FMA, 4-row fin) and
+  `ds_mhc_post_collapse_norm_v` (128-thread 8-col uint4 vector with 16 KiB threadgroup x stage,
+  virtual 256-lane sumsq fold = old bits); `r4d_ds41_attn_metal.mm` pipes/launch/env
+  `RADIANCE_MHC_PREFILL` (0 off / 1 pcn / 2 mix / 3 default both) and guards `hc==4 &&
+  rows>=128` (+ pcn `n%8==0 && n<=8192`, strides %8, offsets 16B aligned), scratch hook
+  `max(8, chunks)` planes; decode `ds_mhc_mix_qf`/`ds_pcn_mix_qfw/_qfs4` and generic HC 2..8
+  untouched; `libr4d.so` strings carry the 3 kernels + env.
+- Row bench `tools/bench189.mm` (sha256 `06818b1884fc95311c504b70d3dabf43e23782e557d4b061e0df81906a07d067`,
+  M5 Ultra reps=9 quiet): mix 12288 4.7026→2.1943 **2.1431×**, weighted 53.213→26.664
+  **1.9957×**; pcn 12288 1.8356→1.5982 **1.1486×**, weighted **1.1272×**, bitdiff 0 all rows
+  (hashes equal); fold 12288 4.9212→3.8507 **1.2780×**, weighted **1.2373×** (band 1.1049×);
+  pair family 3224.090→2642.800 **1.2200×** (≥1.10× MET; stretch 1.25× MISS). Mix FMA maxabs
+  ≤4.113e-6, rel_l2 ≤5.972e-7, nonfin 0; fold out/x/y bitdiff 0; rows 29/1 unchanged 1.000×.
+- Paired quiet `:8021` same-binary A/B (spec ON, greedy 4, fresh `cache_n=0`; Mac daily `:8000`
+  held/restored under global lease; AMD `:8010` stayed up): 130k 38 436.6→37 618.7 ms
+  **−2.128 %** (bar ≤−0.8 % MET; md5 `b4892c85…`→`c35d2b67…` pre-existing spec-ON drift),
+  64k 18 014.9→17 647.3 ms **−2.040 %** (bar ≤−0.5 % MET; md5 `757acf6a…` same). HE **4/4** both
+  (raw records 4/4 identical), GSM **8/8** both (7/8 preds identical).
+- kbench floors equal base: rec93b 16/16, rec97 4/4, rows_ggml 22/22, rec78 40/40, rec91c_m3
+  56/56, rec91c_attn 144/144, rec113 8/8, rec116 8/8, rec121 8/8, rec138_pcn_hc3 4/4,
+  rec140 12/12, rec141 14/14, rec74 all-rows 29/30 (pre-existing hc=8), rec74 index 10/10 exact.
+- Gate code **PASS `02350c4e9f5825a4`** on `aa538050` (stale ccache text/quant/recipe `.o`
+  rebuilt CCACHE_DISABLE=1; build-host + build-mac + smoke-mac); docs follow-up re-gated on
+  final tip (digest in final answer). Daily `:8000` restored answering `back online.`; shared
+  `~/ai/src/radiance-mac` and Mistral `:8020` untouched. Branch pushed to fork; no merge.
+- Report `docs/reports/189-mac-mhc-prefill.md`; artifacts `~/m189/` + host scratch `m189/`.
