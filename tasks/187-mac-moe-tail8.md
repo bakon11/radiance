@@ -1,6 +1,6 @@
 # 187 — Mac prefill MoE: 8-row tail tier for q128w2 (`gg_nax_moe_dev_iq2/iq3_q128w2`)
 
-**Status:** pending
+**Status:** NO-CHANGE — bench-only, no `libr4d/*` change. Two tail-only 8-row designs on `tools/bench187.mm`: gate_up_iq2 real **0.994×** (per-warp tile tail8) / **0.997×** (chunk-level tail8) vs base q128w2, below the ≥1.02× bar; every other shape **0.986–0.995×** vs ≥0.995×; bit-identical `diff 0` / `nonfin 0`; stretch ≥1.04× missed; no merge.
 **Size:** L
 **Base:** `mac/metal` @ `9ea94749` (184 merged)
 **Branch:** `night/187-mac-moe-tail8`
@@ -139,4 +139,18 @@ kernels.
 
 ## Result
 
-Pending.
+**NO-CHANGE** — bench-only; no `libr4d/*` kernel/host change (repo `r4d_ds41_ggml_i8.metal` sha256 `b1ad79ba99432cee4a1482727fa8076ed6796d8e3731e11a2f013d4e30707512` unchanged, no `RADIANCE_MOE_TAIL8` rollback needed). Two tail-only designs were benched first on Mac `~/m187/` with `tools/bench187.mm` (sha256 `ffe9d55e8128b5306266d78df965e7f1b748a1cb7c2496be4eedb943c9a4b1a5`), compiled against repo metal + scratch candidates (`tmp187.metal` sha256 `dc357669f981ebbbfdb4b8041079350c008f42ccfd577e1c682c63e581709d31`). Quiet 9-rep run (`~/m187/bench_quiet3b.out` sha256 `abd93efb2658110235b55e3b5ade90aef82e3574a46f1e8d5dae70fd49b1094c`; run A `dcac34a8…` reproduced within 0.001×) on `Apple M5 Ultra`, `real dist T=36871 active=347 zero=37 hot(>160)=59 tail8_tiles=201`:
+
+| shape | dist | base q128w2 ms | cand design2 (per-warp/tile tail8) ms → base/arm | cand design1 (chunk-level tail8) ms → base/arm | ref q128w ms → base/ref |
+|---|---:|---:|---:|---:|---:|
+| gate_up_iq2 | real | 14.603 | 14.691 → **0.994×** | 14.645 → **0.997×** | 15.552 → 0.939× |
+| gate_up_iq2 | uniform96 | 11.524 | 11.593 → 0.994× | 11.579 → 0.995× | 12.156 → 0.948× |
+| gate_up_iq3 | real | 15.291 | 15.372 → 0.995× | 15.362 → 0.995× | 15.958 → 0.958× |
+| gate_up_iq3 | uniform96 | 12.132 | 12.200 → 0.994× | 12.217 → 0.993× | 12.403 → 0.978× |
+| down_iq2 | real | 7.222 | 7.319 → 0.987× | 7.282 → 0.992× | 7.709 → 0.937× |
+| down_iq2 | uniform96 | 5.748 | 5.796 → 0.992× | 5.805 → 0.990× | 6.123 → 0.939× |
+| down_iq3 | real | 7.461 | 7.567 → 0.986× | 7.537 → 0.990× | 7.739 → 0.964× |
+| down_iq3 | uniform96 | 6.021 | 6.058 → 0.994× | 6.088 → 0.989× | 6.199 → 0.971× |
+
+Gate ≥1.02× on gate_up_iq2 real: **MISS** (best 0.994×); every other shape ≥0.995×: all rows 0.986–0.995× (missed by 0.5–1.4 % on most). Bit-exactness: both candidates vs base `diff 0` / `nonfin 0` / `max|d| 0.0` / `rel_l2 0.0` on every shape (`~/m187/bench_quiet3b.out`). Unmodified repo `.metal` smoke: `./bench187 187_metal_repo.metal 3` (`b1ad79…`) skips the missing candidate names and reports base/ref `diff 0` on all shapes (`~/m187/bench_repo_metal.out`, sha `05410a10…`). Designs: (1) chunk-level tail8 `...q128w2t8b` calls minimal 8×64×128 warp tile only when a whole expert chunk rem≤8 (75 experts); (2) per-16-row-tile tail8 `...q128w2t8` keeps `gg_q128_w_c_chunk`/`gg_q128_stage64c` unchanged for non-tail chunks and switches only the 1..8-row tail warp of a `rows%16∈1..8` chunk to 8×64×128 (201 partial tiles = 1,608 rows = 4.36 % of T). 8×64 descriptor probe `~/m187/probe8`: cap32, numeric match, m16x64_w1 1.935 ms vs m8x64_w1 1.087 ms. Failure: shared 256-thread staging/barrier dominates tail block critical path so halving one warp's MMA/apply buys ≈0 on real shapes (uniform-normalized gain ~0), while carrying `op16`+`op8` costs ~0.5–0.6 %; stretch ≥1.04× not met. A/B `:8021` and new env rollback skipped (nothing landed); kbench floors same as 184 kernel set. Report `docs/reports/187-mac-moe-tail8.md`; artifacts `~/m187/`; daily `:8000` restored `models=200` after every quiet window, shared `~/ai/src/radiance-mac` untouched, `:8020` untouched; gate PASS **GATE_PENDINGONFINAL**; fork `night/187-mac-moe-tail8` pushed; no merge.
+
