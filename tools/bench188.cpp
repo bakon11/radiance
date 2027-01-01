@@ -134,16 +134,44 @@ static void time_launch(F f, int iters, double& min_us, double& avg_us) {
     min_us = best; avg_us = sum / iters;
 }
 
+struct Err { double maxabs, rel_l2; };
+static Err err_f32(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+    const size_t n = a.size() / 4;
+    const float* x = (const float*)a.data(); const float* y = (const float*)b.data();
+    double mx = 0.0, l2 = 0.0, ref = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double d = std::fabs((double)x[i] - (double)y[i]);
+        if (d > mx) mx = d;
+        l2 += d * d; ref += (double)x[i] * (double)x[i];
+    }
+    return { mx, ref > 0 ? std::sqrt(l2 / ref) : 0.0 };
+}
+static double bf_to_f(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16; float f = 0.0f; std::memcpy(&f, &u, 4); return (double)f;
+}
+static Err err_bf16(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+    const size_t n = a.size() / 2;
+    const uint16_t* x = (const uint16_t*)a.data(); const uint16_t* y = (const uint16_t*)b.data();
+    double mx = 0.0, l2 = 0.0, ref = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double xv = bf_to_f(x[i]), d = std::fabs(xv - bf_to_f(y[i]));
+        if (d > mx) mx = d;
+        l2 += d * d; ref += xv * xv;
+    }
+    return { mx, ref > 0 ? std::sqrt(l2 / ref) : 0.0 };
+}
+
 struct ArmOut {
     double min_us = 0.0, avg_us = 0.0;
     uint64_t hash = 0;
     long nonfin = 0, bitdiff = 0;
+    double maxabs = 0.0, rel_l2 = 0.0;
 };
 
 static void report(const char* form, long rows, const char* arm, const ArmOut& r) {
-    std::printf("BENCH188 form=%s rows=%ld arm=%s min_ms=%.4f avg_ms=%.4f nonfin=%ld bitdiff=%ld hash=%016llx\n",
+    std::printf("BENCH188 form=%s rows=%ld arm=%s min_ms=%.4f avg_ms=%.4f nonfin=%ld bitdiff=%ld maxabs=%.3e rel_l2=%.3e hash=%016llx\n",
                 form, rows, arm, r.min_us / 1000.0, r.avg_us / 1000.0, r.nonfin, r.bitdiff,
-                (unsigned long long)r.hash);
+                r.maxabs, r.rel_l2, (unsigned long long)r.hash);
     std::fflush(stdout);
 }
 
@@ -202,7 +230,11 @@ static void run_mix_shape(Fn mix_fn, ScratchFn scr_fn, long M, int iters,
         out[ai].nonfin = nonfin_f32(cur.data(), (size_t)preN) * 2 + nonfin_f32(
             cur.data() + 2 * preBytes, combN);
         if (ai == 0) base_all = cur;
-        else out[ai].bitdiff = out[ai].hash == out[0].hash ? 0 : bitdiff32(base_all, cur);
+        else if (out[ai].hash != out[0].hash) {
+            out[ai].bitdiff = bitdiff32(base_all, cur);
+            const Err e = err_f32(base_all, cur);
+            out[ai].maxabs = e.maxabs; out[ai].rel_l2 = e.rel_l2;
+        }
         report("mhc_mix", M, names[ai], out[ai]);
     }
     setenv("RADIANCE_MHC_PREFILL", "3", 1);
@@ -271,7 +303,11 @@ static void run_pcn_shape(Fn pcn_fn, long M, int iters, bool wf32, const char* f
         out[ai].nonfin = nonfin_bf16(cur.data(), (size_t)hN) +
                          nonfin_bf16(cur.data() + outB, xiN) * 2;
         if (ai == 0) base_all = cur;
-        else out[ai].bitdiff = out[ai].hash == out[0].hash ? 0 : bitdiff16(base_all, cur);
+        else if (out[ai].hash != out[0].hash) {
+            out[ai].bitdiff = bitdiff16(base_all, cur);
+            const Err e = err_bf16(base_all, cur);
+            out[ai].maxabs = e.maxabs; out[ai].rel_l2 = e.rel_l2;
+        }
         report(form, M, names[ai], out[ai]);
     }
     setenv("RADIANCE_MHC_PREFILL", "3", 1);
