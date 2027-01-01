@@ -136,7 +136,8 @@ struct WalkA {
 enum { P_SCORE, P_CAND, P_TOPK, P_ATTN, P_ATTN_S, P_ATTN_MH, P_ATTN_MH8, P_ROPE, P_ROPE_RT, P_POOL, P_COLLAPSE, P_MIX,
        P_NORM, P_QUANT, P_POST, P_POSTN, P_WALK, P_TOKMAP, P_GATE, P_QRT, P_ENTB, P_ENTF, P_RTR,
        P_VIT, P_PACK, P_SPAN, P_EMB, P_SWIGLU, P_MIX_PART, P_MIX_PART_Q, P_MIX_FIN, P_MIX2,
-       P_MIX_QF, P_CNORM, P_PCN_MIX, P_PCN_MIX_QF, P_PCN_MIX_QFW, P_PCN_MIX_QFS4, P_NRR, P_NRS, P_TOPK_PART, P_TOPK_MERGE, P_SCORE_Q4, P_GBIAS, P_EMBED_ATTN, P_ACT_MUL, P_ADD, P_SCORE_NAX, P_SCORE_NAX_GATHER, P_COUNT };
+       P_MIX_QF, P_CNORM, P_PCN_MIX, P_PCN_MIX_QF, P_PCN_MIX_QFW, P_PCN_MIX_QFS4, P_NRR, P_NRS, P_TOPK_PART, P_TOPK_MERGE, P_SCORE_Q4, P_GBIAS, P_EMBED_ATTN, P_ACT_MUL, P_ADD, P_SCORE_NAX, P_SCORE_NAX_GATHER,
+       P_MIX_WV4, P_MIX_WV4_FIN, P_POSTN_V, P_COUNT };
 static const char* const kPipeNames[P_COUNT] = {
     "ds_index_score", "ds_index_candidates", "ds_index_topk", "ds_attn_sparse_sink",
     "ds_attn_sparse_sink_768", "ds_attn_sparse_sink_mh4_768", "ds_attn_sparse_sink_mh8_640", "ds_rope_rows", "ds_rope_rows_roundtrip", "ds_softmax_pool",
@@ -156,6 +157,9 @@ static const char* const kPipeNames[P_COUNT] = {
     "ds41_gemm_nt_bias_bf16", "ds41_embed_attn_bf16", "ds41_act_mul_bf16", "ds41_add_bf16",
     "ds_index_score_nax_wide",
     "ds_index_score_nax_gather_wide",
+    "ds_mhc_mix_wv4",
+    "ds_mhc_mix_wv4_fin",
+    "ds_mhc_post_collapse_norm_v",
 };
 
 static id<MTLLibrary> g_lib = nil;
@@ -850,6 +854,16 @@ static bool dec_fuse2_on() {
     const char* e = std::getenv("RADIANCE_DEC_FUSE2");
     return !(e && e[0] == '0' && e[1] == 0);
 }
+/* Slice 189: prefill mhc fast paths, bit mask 1 = pcn vector kernel, 2 = mix WV4 kernel;
+ * RADIANCE_MHC_PREFILL=0 rolls both back, unset / any other value enables both. */
+static unsigned mhc_prefill_mode() {
+    const char* v = std::getenv("RADIANCE_MHC_PREFILL");
+    if (!v || !v[0] || v[1]) return 3u;
+    if (v[0] == '0') return 0u;
+    if (v[0] == '1') return 1u;
+    if (v[0] == '2') return 2u;
+    return 3u;
+}
 /* Zeroed atomic counters for ds_mhc_mix_qf, one per row; the last warp of a row resets its own
  * counter before returning, so the stream's next call sees zeros. */
 struct MixCntScr { void* buf = nullptr; long cap = 0; };
@@ -1267,10 +1281,24 @@ int mhc_mix_m(const RadArgs* a, RadStream s) {
     args.width = (int32_t)width; args.hc = (int32_t)hc; args.iters = (int32_t)iters;
     args.eps = eps; args.heps = heps;
     const int64_t split_need = rows * 8 * (mix + 1) * 4;
+    const long long chunks = (width + 1023) / 1024;
+    const int64_t wv_need = rows * chunks * (mix + 1) * 4;
     /* Split arm engages iff the caller passes a->scratch with scratch_bytes >= split_need and it
      * resolves to a Metal buffer via mspan; otherwise the fused single-launch kernel below runs. */
     if (a->scratch && a->scratch_bytes >= split_need &&
         mspan(a->scratch, split_need, &bufs[7], &offs[7], "mhc_mix scratch")) {
+        if ((mhc_prefill_mode() & 2u) && hc == 4 && rows >= 128 && a->scratch_bytes >= wv_need &&
+            metal_pipe(P_MIX_WV4) && metal_pipe(P_MIX_WV4_FIN)) {
+            void* pb[3] = {bufs[0], bufs[1], bufs[7]};
+            int64_t po[3] = {offs[0], offs[1], offs[7]};
+            int rc = mrun(P_MIX_WV4, "mhc_mix", s, pb, po, 3, &args, sizeof args, true,
+                          (uint32_t)chunks, (uint32_t)((rows + 3) / 4), 128);
+            if (rc != RAD_OK) return rc;
+            void* fb[6] = {bufs[7], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6]};
+            int64_t fo[6] = {offs[7], offs[2], offs[3], offs[4], offs[5], offs[6]};
+            return mrun(P_MIX_WV4_FIN, "mhc_mix", s, fb, fo, 6, &args, sizeof args, true,
+                        (uint32_t)((rows + 3) / 4), 1, 128);
+        }
         if (dec_fuse_on() && hc <= 4 && rows <= 16 && width > 1024) {
             if (void* cnt = mix_cnt_buf(s, rows)) {
                 void* qb[9] = {bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
@@ -1614,6 +1642,21 @@ int mhc_collapse_norm_m(const RadArgs* a, RadStream s) {
 }
 
 /* ---------------------------------------------------------------- mhc_post_collapse_rmsnorm */
+/* Slice 189: vector pcn needs hc 4 large rows, n multiple of 8 (8 bf16 a vector load, n <= 8192
+ * for the 16 KiB threadgroup x stage), 8-aligned row strides and 16-byte aligned slices. */
+static bool pcn_vec_ok(long long n, long long hc, long long rows, const RadTensor* xi,
+                       const RadTensor* h, const RadTensor* o, const RadTensor* x,
+                       const RadTensor* w, long long y_ld, void* const* bufs, const int64_t* offs) {
+    (void)w;
+    if (!(mhc_prefill_mode() & 1u) || hc != 4 || rows < 128 || n > 8192 || (n & 7)) return false;
+    if ((xi->stride[0] & 7) || (h->stride[0] & 7) || (o->stride[0] & 7) ||
+        (x->stride[0] & 7) || (y_ld & 7)) return false;
+    if (!bufs[0] || !bufs[1] || !bufs[4] || !bufs[6] || !bufs[7] || !bufs[8]) return false;
+    if ((offs[0] & 15) || (offs[1] & 15) || (offs[4] & 15) || (offs[6] & 15) ||
+        (offs[7] & 15) || (offs[8] & 15)) return false;
+    return true;
+}
+
 int mhc_post_collapse_norm_m(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 9) return RAD_E_INVAL;
     const long long n = r4d_geti_or(a, "n", 0), hc = r4d_geti_or(a, "hc", 0);
@@ -1742,8 +1785,11 @@ int mhc_post_collapse_norm_m(const RadArgs* a, RadStream s) {
                     wpa.rows = rows; wpa.n = (int)n; wpa.hc = (int)hc;
                     wpa.wf32 = w->dtype == RAD_F32 ? 1 : 0;
                     wpa.eps = eps; wpa.wadd = wadd; wpa.mult = mult;
-                    int rc = mrun(P_POSTN, "mhc_post_collapse_rmsnorm", s, qb, qo, 9, &wpa,
-                                  sizeof wpa, true, (uint32_t)rows, 1, 256);
+                    const bool vecpcn = pcn_vec_ok(n, hc, rows, xi, h, o, x, w, y_ld, qb, qo) &&
+                                        metal_pipe(P_POSTN_V);
+                    int rc = mrun(vecpcn ? P_POSTN_V : P_POSTN,
+                                  "mhc_post_collapse_rmsnorm", s, qb, qo, 9, &wpa,
+                                  sizeof wpa, true, (uint32_t)rows, 1, vecpcn ? 128 : 256);
                     if (rc != RAD_OK) return rc;
                     const long need = (long)rows * 8 * (mix + 1) * 4;
                     void* sbuf = nullptr;
@@ -1761,6 +1807,23 @@ int mhc_post_collapse_norm_m(const RadArgs* a, RadStream s) {
                     mi.cp = cb_out->stride[0]; mi.cs = cb_out->stride[1];
                     mi.rows = rows; mi.width = (int32_t)width;
                     mi.hc = (int32_t)hc; mi.iters = (int32_t)iters; mi.eps = eps; mi.heps = heps;
+                    if ((mhc_prefill_mode() & 2u) && hc == 4 && rows >= 128 &&
+                        metal_pipe(P_MIX_WV4) && metal_pipe(P_MIX_WV4_FIN)) {
+                        const long long chunks = (width + 1023) / 1024;
+                        const int64_t wv_need = rows * chunks * (mix + 1) * 4;
+                        if (a->scratch && a->scratch_bytes >= wv_need &&
+                            mspan(a->scratch, wv_need, &sbuf, &soff, "pcn_mix scratch")) {
+                            void* pb[3] = {qb[4], qb[9], sbuf};
+                            int64_t poff[3] = {qo[4], qo[9], soff};
+                            rc = mrun(P_MIX_WV4, "mhc_post_collapse_rmsnorm", s, pb, poff, 3, &mi,
+                                      sizeof mi, true, (uint32_t)chunks, (uint32_t)((rows + 3) / 4), 128);
+                            if (rc != RAD_OK) return rc;
+                            void* fb[6] = {sbuf, qb[10], qb[11], qb[12], qb[13], qb[14]};
+                            int64_t foff[6] = {soff, qo[10], qo[11], qo[12], qo[13], qo[14]};
+                            return mrun(P_MIX_WV4_FIN, "mhc_post_collapse_rmsnorm", s, fb, foff, 6, &mi,
+                                        sizeof mi, true, (uint32_t)((rows + 3) / 4), 1, 128);
+                        }
+                    }
                     /* Slice 160: the wide-row mix takes the 2-rows-per-threadgroup kernel (fn is
                      * loaded once for two rows, same lane chains/wave order -> bit-equal), instead
                      * of 8 warps per row re-reading fn for every row. Rollback RADIANCE_MHC_WIDE_R2=0. */
@@ -1808,8 +1871,10 @@ int mhc_post_collapse_norm_m(const RadArgs* a, RadStream s) {
     pa.y_ld = y_ld; pa.rows = rows;
     pa.n = (int)n; pa.hc = (int)hc; pa.wf32 = w->dtype == RAD_F32 ? 1 : 0;
     pa.eps = eps; pa.wadd = wadd; pa.mult = mult;
-    return mrun(P_POSTN, "mhc_post_collapse_rmsnorm", s, bufs, offs, 9, &pa, sizeof pa,
-                true, (uint32_t)rows, 1, 256);
+    const bool vecpcn = pcn_vec_ok(n, hc, rows, xi, h, o, x, w, y_ld, bufs, offs) &&
+                        metal_pipe(P_POSTN_V);
+    return mrun(vecpcn ? P_POSTN_V : P_POSTN, "mhc_post_collapse_rmsnorm", s, bufs, offs,
+                9, &pa, sizeof pa, true, (uint32_t)rows, 1, vecpcn ? 128 : 256);
 }
 
 /* ---------------------------------------------------------------- dspark_walk_step */
@@ -1945,7 +2010,10 @@ extern "C" int64_t r4d_rad_mhc_mix_scratch(const RadArgs* a) {
     const long long M = r4d_geti_or(a, "M", 0), n = r4d_geti_or(a, "n", 0);
     const long long hc = r4d_geti_or(a, "hc", 0);
     if (M < 1 || n < 1 || hc < 2 || hc > 8 || hc * n > (1LL << 30)) return 0;
-    return (int64_t)(M * 8 * (hc * (hc + 2) + 1) * (long long)sizeof(float));
+    /* Slice 189: mix WV4 partials are [row][dot][1024-col chunk] for prefill; keep >= 8 planes. */
+    const long long chunks = (hc * n + 1023) / 1024;
+    const long long planes = chunks > 8 ? chunks : 8;
+    return (int64_t)(M * planes * (hc * (hc + 2) + 1) * (long long)sizeof(float));
 }
 extern "C" int r4d_rad_mhc_collapse(const RadArgs* a, RadStream s) {
     return mhc_collapse_m(a, s);
