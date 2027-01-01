@@ -1,6 +1,6 @@
 # 184 — Mac prefill MoE: staging-overlap tile + row/padding audit (`moe_gemm_ggml`)
 
-**Status:** done — row bench MET (gate_up iq2 real 1.064× ≥1.05, other shapes ≥1.015×, diff 0 bit-exact), paired quiet A/B MET (130k −2.094% vs −2.0% bar, 64k −1.285% ≤ base), kbench floors same base, code gate PASS `8bc1d3849c0a75ae`, docs-tip gate PASS `6b42428fae1e356d`; stretch −10..−15% family MISS (MoE kernels ~1.03–1.064×). No merge.
+**Status:** merged — review `2027-01-01T04-16-32-562Z-night-184-mac-moe-rows-1798774831214.json` verdict merge; reviewed tip `c13f7054`; base `night/183-mac-indexer-nax-gather`; landed `mac/metal`; stretch −10..−15% family MISS (row bench 1.03–1.064×, 130k prompt −2.094%).
 **Size:** L
 **Base:** `night/183-mac-indexer-nax-gather` @ `315ca342`
 **Branch:** `night/184-mac-moe-rows`
