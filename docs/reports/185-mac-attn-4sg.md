@@ -1,6 +1,7 @@
 # 185 — Mac prefill attention: 4-simdgroup shared-tensor tile (`attn_sparse_sink`) — NO-CHANGE
 
-**Status:** done — bench-only NO-CHANGE (no `libr4d/*` change)
+**Status:** done — bench-only NO-CHANGE (no `libr4d/*` change); gate PASS `89fbda8a4269ee2d`
+on tip `99f3764e` (build-host + build-mac + smoke-mac); pushed fork, no merge
 **Branch:** `night/185-mac-attn-4sg` (base `mac/metal` @ `9ea94749`)
 **Date:** 2027-01-01
 

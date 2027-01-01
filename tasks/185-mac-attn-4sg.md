@@ -68,5 +68,7 @@ Do not touch decode slots, 136 wide read, 164 K=32 fallback kernel, 182/183 inde
   / `maxabs 1.280e+02`, zero non-finite; A same.
 - No `libr4d/*` or host code changed; tree stays at `9ea94749`; no kbench re-run
   needed (tree unchanged); bench+report committed; fork branch pushed, no merge.
+- Gate PASS `89fbda8a4269ee2d` on tip `99f3764e` (build-host + build-mac + smoke-mac;
+  after host rebuild of stale ccache text/quant/recipe objects; 172.6 s).
 - Report: `docs/reports/185-mac-attn-4sg.md`. Next Metal lever: 8-row MoE tail (184
   audit pad8 recover 4.36%) or dense/indexer follow-up, not another attention retry.
