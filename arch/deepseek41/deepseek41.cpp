@@ -1445,7 +1445,13 @@ static bool engram_split = true;
 static bool ple_overlap_on() {
     static const bool on = [] {
         const char* e = std::getenv("RADIANCE_PLE_OVERLAP");
-        return !e || std::strcmp(e, "0") != 0;
+        if (e) return std::strcmp(e, "0") != 0;
+        /* The gathered rows sit in the mapped host arena: on a discrete card the GEMM's in-place
+         * read pays a host crossing per column block (the copy path keeps them on the card).
+         * Unified and host memory keep the in-place form; RADIANCE_PLE_OVERLAP=1 forces it. */
+        RadDeviceProps p{};
+        if (rad_dev_props(0, &p) < 0) return false;
+        return p.unified || p.is_host_backend;
     }();
     return on;
 }
