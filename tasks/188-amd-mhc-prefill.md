@@ -1,6 +1,6 @@
 # 188 — AMD prefill: mhc family kernel/fold (`mhc_mix` + `mhc_post_collapse_rmsnorm`)
 
-**Status:** pending
+**Status:** done — landed on branch `night/188-amd-mhc-prefill` (unmerged); mix WV4 FMA 1.418× @12288, weighted mix family 1.4101×, pcn vector 1.0183× bit-exact, pair family 1.1984×; 130k A/B −2.18%, 64k −1.81%, text_sha equal.
 **Size:** L
 **Base:** `night/186-amd-engram-kv` @ `4ad02a67` (live daily source = main186 freeze)
 **Branch:** `night/188-amd-mhc-prefill`
@@ -113,4 +113,49 @@ the 138 decode `ds_mhc_mix_qf` path unless the prefill forms require a guarded d
 
 ## Result
 
-Pending.
+**Result (2027-01-01): DONE — both prefill mhc fast paths landed, not merged.**
+
+- Bench `tools/bench188.cpp` sha256
+  `eab41f818045e33b75536715b94da43fdf17eb5c41fe967a0dbd486b8fb2fa0e` (commits `bd8ec367`
+  + `6c609e9b`); quiet daily-down run `n=5120 hc=4 iterations=20`, rows
+  `12288,7104,2560,29,1`, lib `build/radiance_home/kernels/libr4d.so`, log
+  `/home/don/.hermes/cache/scratch/bench188-p188-fma.log`.
+  - `mhc_mix`: WV4 `mix_split_kernel<HC,RB,4,2,CH,true>` with `__fmaf_rn` under
+    `RADIANCE_MHC_PREFILL` bit 2, `HC<=4 && rows>=128`: rows 12288 **2.5825 → 1.8207 ms
+    = 1.4184×** (both arms 1.7819 ms = 1.4493×); weighted 4-rank family **5559.42 →
+    3942.63 ms = 1.4101×** (both 3874.34 = 1.4349×); rows 7104 1.3833×, 2560 1.4684×,
+    29/1 bitdiff 0 unchanged old path. Exactness recorded (not bit-identical): bitdiff
+    119568 words, maxabs 2.384e-7, rel_l2 4.784e-8 @12288; nonfinite 0 all arms.
+  - `mhc_post_collapse_rmsnorm`: 128-thread 8-col vector kernel + guarded dispatch
+    (`bit 1, hc<=4, rows>=128, n%8==0`, 8-aligned strides): rows 12288 **2.5599 → 2.5158 ms
+    = 1.0175×** (w16 1.0145×); family **5174.68 → 5081.72 ms = 1.0183×**; every shape and
+    w32/w16 arm **bitdiff 0**, same hash (`b5b88c3b6a935f95` / `67ebe64f8d57cf6f`); other
+    forms ≥1.003× (floor 0.995×).
+  - Pair family **10734.10 → 8957.38 ms = 1.1984×** (`mix_wv4`-only 1.1895×); ≥1.10×
+    acceptance PASS; stretch 1.25× missed; both-forms ≥1.20× missed (pcn 1.018×).
+  - Rollback `RADIANCE_MHC_PREFILL=0` (bits 1=pcn, 2=mix, default 3/unset); decode 138
+    `ds_mhc_mix_qf` and non-mhc kernels untouched; generic TP4/host ABI unchanged.
+- Engine A/B `:8011`, same slice binary env off (`=0`) vs default unset, config
+  `arm-unprof136.yaml` (spec OFF, `profile-ops: false`, 12288 batched), fresh boot each arm,
+  daily down leased/restored each arm (`window-down.sh`/`restore-daily.sh`, health ok,
+  `OK`/`391`, timer active; Mac `:8000` checked up):
+  - 130k `probe130k.py` (`req_sha256 0abe58c8…`, 130013 tok, completion 16, cached 0):
+    off reps 25468.1/25326.4/25339.0 mean **25377.8 ms**; on reps 24825.4/24817.9/24832.5
+    mean **24825.3 ms** = **−2.177 %** (bar −0.8 %) PASS; `text_sha256 ff4bad56…` equal.
+  - 64k `probe64k.py` (`req_sha256 ea65d05c…`, 64083 tok, completion 16, cached 0): off
+    reps 12604.3/12691.0/12647.8 mean **12647.7 ms**; on reps 12429.1/12390.3/12438.2 mean
+    **12419.2 ms** = **−1.807 %** (bar −0.5 %) PASS; `text_sha256 04f55498…` equal (all 7
+    boots).
+  - Spec-ON quality quick check (`arm-188-spec.yaml`: num-speculative-tokens 5,
+    profile-ops false, fresh env off vs on boots): GSM **8/8 both**, HE **4/4 both**
+    (holding); outputs not all bit-identical (GSM 7/8 identical preds, HE 3/4 identical
+    prefix/len; 1 differing pred/1 differing code_len both pass) — spec-ON greedy drift +
+    small FMA rounding; recorded.
+- Host ctests `ctest --test-dir build -R '^(ref_test|arch_test|deepseek41_test|config_test)$'`
+  **4/4 PASS**. Gate `radiance-1214-hip-p188`: **PASS `90b4e9c27bd2dc3e`** on code commit
+  `6c609e9b` (configure 714 ms / build 22,608 ms, evidence
+  `.../2027-01-01T14-16-53-691Z-radiance-1214-hip-90b4e9c27bd2dc3e.json`); docs-tip re-gate
+  **PASS `DOCS_GATE_DIGEST` on `DOCS_COMMIT`**.
+- Report `docs/reports/188-amd-mhc-prefill.md`; published branch pushed to fork
+  `night/188-amd-mhc-prefill` (ls-remote == HEAD); AMD daily `:8010` restored after every
+  window (health resident `DeepSeek-V4.1-Flash`, `OK`/`391` PASS, timer active); no merge.
