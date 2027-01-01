@@ -81,7 +81,9 @@ Do not touch anything else in the model path; keep generic any-world / TP4 rules
   `--prefix-cache-dir/--prefix-cache-disk-mib/--prefix-cache-peers` (pre-existing red on
   `dd0fab47`). Gate `radiance-1214-hip-p186`: **PASS digest `53a7a2280fb55952`** on code commit
   `1e2e20da` (incremental configure 545 ms / build 490 ms; evidence
-  `…/2027-01-01T08-24-00-779Z-radiance-1214-hip-53a7a2280fb55952.json`).
+  `…/2027-01-01T08-24-00-779Z-radiance-1214-hip-53a7a2280fb55952.json`); final docs-tip
+  re-gate **PASS `65f12e68bf95b5c5` on `9be022ff`** (evidence
+  `…/2027-01-01T08-42-41-947Z-radiance-1214-hip-65f12e68bf95b5c5.json`).
 - Report `docs/reports/186-amd-engram-kv.md`; branch pushed to fork `night/186-amd-engram-kv`
   (ls-remote == HEAD); AMD daily `:8010` restored after every window (health ok
   DeepSeek-V4.1-Flash resident, answers OK/391 PASS, `serve-watchdog.timer` active); no merge.

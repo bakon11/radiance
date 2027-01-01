@@ -4,7 +4,8 @@
 `night/136-prefix-kv-layer3` @ `dd0fab47`), code commits `72307033` (fix + bench186) and
 `1e2e20da` (host fake + config_test inventory); gate **PASS digest `53a7a2280fb55952`**
 (`radiance-1214-hip`, incremental configure 545 ms / build 490 ms on top of the full
-`-j8` build of tree + tests); pushed to fork, left unmerged.
+`-j8` build of tree + tests), docs-tip re-gate **PASS `65f12e68bf95b5c5` on `9be022ff`**
+(configure 681 ms / build 75 ms); pushed to fork, left unmerged.
 **Date:** 2027-01-01 · **Size:** M.
 
 ## Result
