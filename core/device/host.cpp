@@ -1073,6 +1073,7 @@ int h_vmem_swap(void* a, void* b, int64_t bytes) {
         g_used[dev_b].fetch_sub(diff, std::memory_order_relaxed);
     }
 #endif
+    return RAD_OK;
 }
 
 /* Commit already maps read/write, so this is a no-op mprotect. It is implemented anyway so the
