@@ -108,7 +108,7 @@ healthy; never leave daily down.
   **4/4 PASS** (4.18 s). kbench rec145_index_gather base + candidate **80/80 exact** worst
   `rel_l2 0.000e+00`, coverage ratchet pass. Gate `radiance-1214-hip-p190`: code commit
   `c94241cf` **PASS `064c92e42dac5f25`** (configure 560 ms / build 524 ms); docs-tip re-gate
-  **PASS `DOCS_GATE_DIGEST` on `DOCS_COMMIT`**.
+  **PASS `270be6e5e1164a8a` on `e2bbcba0`**.
 - E2E `:8011` spec-OFF `arm-unprof136.yaml`, base 188 build vs 190 build, 3 paired fresh
   boots each: 130k `prompt_ms` 24977.90 → 24492.20 mean **−1.945%** (bar −1.5%) PASS,
   tok/s eff 5205.1 → 5308.3; 64k 12480.53 → 12392.93 mean **−0.702%** (bar −0.8%) MISS,

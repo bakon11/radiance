@@ -3,7 +3,7 @@
 **Status:** parked — kernel KEEP **1.163835×** SNR **87.20 dB** allclose True, ported + gated;
 e2e spec-OFF 130k **−1.945 %** PASS, 64k **−0.702 %** MISS (bar −0.8 %) → **PARK** (kernel KEEP
 stands, daily untouched, no merge). Gate **PASS `064c92e42dac5f25`** (`radiance-1214-hip-p190`,
-code commit `c94241cf`) then docs-tip re-gate **PASS `DOCS_GATE_DIGEST` on `DOCS_COMMIT`**;
+code commit `c94241cf`) then docs-tip re-gate **PASS `270be6e5e1164a8a` on `e2bbcba0`**;
 pushed to fork, left unmerged.
 **Branch:** `night/190-amd-index2` · **Base:** `night/188-amd-mhc-prefill` @ `0fe6d1d7`
 (live daily main188 line; 114's branchless bf16 helpers already an ancestor) · **Date:**
@@ -41,7 +41,7 @@ pushed to fork, left unmerged.
   (worst `rel_l2 = 0.000e+00`, coverage ratchet pass). Gate `radiance-1214-hip-p190`:
   code commit `c94241cf` **PASS `064c92e42dac5f25`** (configure 560 ms / build 524 ms,
   evidence `/home/don/llms/research/harbor/.harbor/evidence/2027-01-02T03-36-17-929Z-radiance-1214-hip-064c92e42dac5f25.json`);
-  docs-tip re-gate **PASS `DOCS_GATE_DIGEST` on `DOCS_COMMIT`**.
+  docs-tip re-gate **PASS `270be6e5e1164a8a` on `e2bbcba0`**.
 - Report `docs/reports/190-amd-index2.md`; branch pushed to fork `night/190-amd-index2` with
   `ls-remote == HEAD`; no merge. Daily `:8010` health resident `DeepSeek-V4.1-Flash`,
   answers `OK`/`391` PASS, `serve-watchdog.timer` active, CURRENT still
@@ -92,7 +92,7 @@ then `cmake --build build -j8` (full gfx1201 Release to completion; products
   `config_test` 0.04 s, `deepseek41_test` 0.11 s).
 - Gate (`bun /home/don/llms/research/harbor/workflow/src/cli.ts gate radiance-1214-hip-p190
   --repo "$PWD"`): **PASS `064c92e42dac5f25`** on code commit `c94241cf` (configure 560 ms /
-  build 524 ms); docs-tip re-gate **PASS `DOCS_GATE_DIGEST` on `DOCS_COMMIT`**.
+  build 524 ms); docs-tip re-gate **PASS `270be6e5e1164a8a` on `e2bbcba0`**.
 - `kbench`: `rad-kbench --home build/radiance_home --kernels libr4d,libref --fixture
   data/kbench_rows/rec145_index_gather.rkb --all-rows --coverage data/kbench_rows` on base
   188 build and candidate 190 build both **80 checked, 80 passed, 0 failed, 0 skipped,
