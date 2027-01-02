@@ -1,6 +1,6 @@
 # 190 — AMD `index_score` no-block round 2 (Hyperloom/KernelForge campaign + slice)
 
-**Status:** pending
+**Status:** parked — kernel KEEP 1.163835× SNR 87.20 allclose True ported + gated; e2e 130k −1.945% PASS, 64k −0.702% MISS (bar −0.8%) → PARK, no merge; daily untouched.
 **Size:** XL
 **Base:** `night/188-amd-mhc-prefill` @ `0fe6d1d7` (daily main188 line; 114/115 index-score port is already an ancestor)
 **Branch:** `night/190-amd-index2`
@@ -85,4 +85,38 @@ healthy; never leave daily down.
 
 ## Result
 
-Pending.
+**Result (2027-01-01): PARK — kernel KEEP 1.163835× stands, e2e 64k misses −0.8% bar; not merged.**
+
+- Campaign (Hyperloom/KernelForge round 2 on clean 188-base study `forge-index-score`, pack
+  `9f45e242` + round-2 note `581bdf2e`; old experiments archived;
+  `agent-env-router4000.sh` `deepseek-v4.1-flash`; tmux `hl190` inside `with-daily-down.sh`
+  under lease; Mac `:8000` up; ~79 min wall): result JSON
+  `/home/don/llms/research/hyperloom-study/pilot-index-score-190-result.json` — baseline
+  `2.2521 ms` (r1 3.001875 / r2 1.500456), best `1.9372 ms` (r1 2.586536 / r2 1.287888),
+  **`mean_case_speedup 1.1638354377680145×`** (3 measurements 1.16861 / 1.16281 / 1.16008),
+  SNR **87.20 dB**, allclose True, `KEEP`, experiment `afdb7761`, iteration 1, coverage
+  complete; candidate commit **`8d099f722889ed5293ba4c31fa39f0eccf7aa15b`** (+95/−9 one file).
+  Analysis attempts timed out twice at 120 s (180k context); loop continued; final KEEP from
+  implementer lane; intermediate epilogue dedup reverted.
+- Port onto `night/190-amd-index2`: `git apply` clean (base blob `3827209e...` == parent),
+  applied blob `7af3dc9b...`, commit `c94241cf`; full-head prologue specialization
+  (`H == HT*16`) + `!a.keep && a.cbs == a.ratio` fast path in
+  `ds41_index_score_wm_kernel`/`index_score_body`; generic fallback and block-8 gather path
+  unchanged; no rounding/ABI change.
+- Build gfx1201 Release complete (`build/bin/radiance`, arch/kernel plugins present); host
+  ctests `ctest --test-dir build -R '^(ref_test|arch_test|deepseek41_test|config_test)$'`
+  **4/4 PASS** (4.18 s). kbench rec145_index_gather base + candidate **80/80 exact** worst
+  `rel_l2 0.000e+00`, coverage ratchet pass. Gate `radiance-1214-hip-p190`: code commit
+  `c94241cf` **PASS `064c92e42dac5f25`** (configure 560 ms / build 524 ms); docs-tip re-gate
+  **PASS `DOCS_GATE_DIGEST` on `DOCS_COMMIT`**.
+- E2E `:8011` spec-OFF `arm-unprof136.yaml`, base 188 build vs 190 build, 3 paired fresh
+  boots each: 130k `prompt_ms` 24977.90 → 24492.20 mean **−1.945%** (bar −1.5%) PASS,
+  tok/s eff 5205.1 → 5308.3; 64k 12480.53 → 12392.93 mean **−0.702%** (bar −0.8%) MISS,
+  tok/s eff 5134.6 → 5170.9 (64k server timings tps 5250.28 → 5288.30); `cached 0` all;
+  `text_sha` exact all reps (`ff4bad56...` 130k, `04f55498...` 64k); req hashes
+  `0abe58c8...` / `ea65d05c...`; quality spec-ON HE **4/4** GSM **8/8** both arms (details
+  sha identical); daily restored after every arm (`RESTORE_RC=0`, health resident
+  `DeepSeek-V4.1-Flash`, `OK`/`391` PASS, timer active).
+- Report `docs/reports/190-amd-index2.md`; branch pushed to fork `night/190-amd-index2`
+  (ls-remote == HEAD); no merge. Daily `:8010` healthy on
+  `ds41-1214-v2140-main188-20270101`; Mac `:8000` untouched 200; lease free.
