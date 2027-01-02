@@ -1,6 +1,7 @@
 # 191 — Mac mainline: merge Radiance v2.14.0 line into 189 `mac/metal` (keep 189 kernels)
 
-**Status:** pending
+**Status:** done — merged v2.14.0 line (`night/118-metal-2140-decode` @ `715e169d`) into 189
+`mac/metal` (189/184/182/183 Metal kernels kept byte-identical); gate PASS, A/B parity; see Result.
 **Size:** L
 **Base:** `mac/metal` @ `bae4c810` (189 landed + live on `:8000`, but CMake `VERSION 2.13.0`)
 **Merge:** `night/118-metal-2140-decode` (`715e169d`; v2.14.0 merge `b83ae04a` + 116/117 fixes + 118 engine.cpp decode fix; CMake says `2.14.0`)
@@ -80,4 +81,39 @@ night/191-mac-2140-merge`; **no merge to mac/metal, no daily swap yet** (parent/
 
 ## Result
 
-Pending.
+Done — merge commit `f84fb068` (`night/118-metal-2140-decode` @ `715e169d` into 189 `mac/metal`
+`bae4c810`) + host fix `7501b72f` on branch `night/191-mac-2140-merge` (base/task commit
+`48513113`); **no merge to `mac/metal`, no daily swap**.
+
+- Conflicts: only `MEMORY.md` content conflict at EOF; resolved as union (2.14 116/117/118 lines
+  placed before our 182/183/184/189 lines; no markers/drops). 189 files (`libr4d/r4d_ds41_attn.metal`,
+  `r4d_ds41_attn_metal.mm`, `r4d_ds41_ggml_i8.metal`, `r4d_ds41_ggml_metal.mm`, `deploy/mac/mac-daily.yaml`,
+  `tools/bench182/183/184/189.mm`) blob-identical to `bae4c810`; `CMakeLists.txt` `project(radiance
+  VERSION 2.14.0)`.
+- Host merge bug: 116's `core/device/host.cpp` resolution dropped upstream's `return RAD_OK;` in
+  `h_vmem_swap` (non-Apple path) → 3 fast tests aborted `double free` (`engine_base_refill_test`,
+  `device_test`, `paging_fence_test`). Restored the return in `7501b72f`; all 3 green.
+- Merge tree verification Mac snapshot `~/ai/src/radiance-mac-191`: bin sha256
+  `4afdba6518a017ceffe7a3a3b75152abe10486d999d588ef63ae664f4dcc827e`, `strings` `2.14.0`;
+  `libr4d.so` sha256 `732e8d551d23f2dbcd89a7ea20171442977fd86240132f99670afee740ed8ae4` carries
+  `ds_mhc_mix_wv4`/`_fin`, `ds_mhc_post_collapse_norm_v`, `ds_mhc_mix_qf`, `ds_pcn_mix_qfs4`,
+  `ds_index_score_nax_wide`, `ds_index_score_nax_gather_wide`, `gg_nax_moe_dev_iq2_q128w2`,
+  `RADIANCE_MHC_PREFILL`; smoke `radiance-on-mac-ok`.
+- Gate `radiance-mac-191` **PASS `27e3294a33023f19`** on code tip `7501b72f` (build-host 220
+  tests: 100 % pass, 0 failed, 6 skipped in 24.1 s; build-mac 159.8 s; smoke-mac 0.46 s);
+  evidence `2027-01-02T05-10-49-515Z-radiance-mac-191-27e3294a33023f19.json`. Docs-tip re-gate
+  digest in final answer.
+- Paired quiet `:8021` A/B vs current 189 base (same 4-slot mac-daily config; spec ON greedy,
+  fresh `cache_n=0`; `:8000` held under global lease with both launchd stubs parked; AMD `:8010`
+  up throughout): 130k 37 830.7 → **37 637.4 ms = −0.511 %** (bar ≤ base +0.5 % MET; md5
+  `c35d2b67…` → `b4892c85…`, pre-existing spec-ON boot drift); 64k 17 626.9 → **17 629.7 ms =
+  +0.016 %** (MET; md5 `757acf6a…` identical). 48-token decode ×3: 86.20→86.33 (+0.157 %),
+  48.03→48.12 (+0.176 %), 85.02→85.08 (+0.077 %) — all ±1 %; all 3 content md5s identical.
+  HE **4/4** both, GSM **8/8** both (HE records 4/4 identical; GSM 7/8 preds identical).
+- Daily `:8000` restored on 189 shared build (`pid 43461`, binary
+  `/Users/hlabs1/ai/src/radiance-mac/build/bin/radiance`, `2.13.0`): `/health` 200, `/v1/models`
+  resident, `Reply with exactly: OK` → `OK`, `system_fingerprint radiance-2.13.0`; stubs
+  restored; lease released; AMD `:8010` 200.
+- Report `docs/reports/191-mac-2140-merge.md`; artifacts `~/m191/` on Mac and
+  `/home/don/.hermes/cache/scratch/m191/` on host. Fork `night/191-mac-2140-merge` pushed;
+  `ls-remote` == `rev-parse HEAD`.
