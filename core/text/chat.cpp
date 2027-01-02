@@ -15,6 +15,10 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace rad {
 
@@ -22,8 +26,20 @@ using ojson = Json;
 
 /* The 1214 contract's spellings, as bytes rather than literals: the image marker's vertical bar
  * is U+FF5C, which the model API this repo is developed against rejects in message text. */
+static const char kImgMarker[] = "<\xEF\xBD\x9C" "deepseek_image" "\xEF\xBD\x9C>";
+/* Same length as kImgMarker. Substituted for a caller-text occurrence of the picture marker so
+ * the 1214 template's `IMG in ...` checks do not fire, then put back after pictures have been
+ * rewritten to the server marker. ASCII, JSON-stable (no quote/backslash/control), and not a
+ * substring of the template. */
+static const char kImgLiteralSentinel[] = "<|rad_img_literal_sn|>";
+static_assert(sizeof kImgMarker == sizeof kImgLiteralSentinel);
+
 static const std::string& img_marker() {
-    static const std::string s = "<\xEF\xBD\x9C" "deepseek_image" "\xEF\xBD\x9C>";
+    static const std::string s = kImgMarker;
+    return s;
+}
+static const std::string& img_literal_sentinel() {
+    static const std::string s = kImgLiteralSentinel;
     return s;
 }
 /* The server's own picture marker (`RAD_MEDIA_MARKER`, core/server/iface.h); the media path
@@ -37,6 +53,70 @@ static const std::string& media_marker() {
 static const std::string& img_marker_alias() {
     static const std::string s = "\xC2\xAB" "IMG" "\xC2\xBB";
     return s;
+}
+
+/* True if any string value in `j` contains `needle`. */
+static bool json_has_string(const ojson& j, const std::string& needle) {
+    if (needle.empty()) return false;
+    if (j.is_string())
+        return j.get_ref<const std::string&>().find(needle) != std::string::npos;
+    if (j.is_array() || j.is_object()) {
+        for (auto it = j.begin(); it != j.end(); ++it)
+            if (json_has_string(*it, needle)) return true;
+    }
+    return false;
+}
+
+/* Same-length replace of `from` with `to` in every string value. Length is kept so input_spans
+ * recorded during the template render still name the restored marker. */
+static void json_replace_string(ojson& j, const std::string& from, const std::string& to) {
+    if (from.empty() || from.size() != to.size()) return;
+    if (j.is_string()) {
+        const std::string& src = j.get_ref<const std::string&>();
+        if (src.find(from) == std::string::npos) return;
+        std::string s = src;
+        for (size_t at = 0; (at = s.find(from, at)) != std::string::npos; at += to.size())
+            s.replace(at, from.size(), to);
+        j = std::move(s);
+        return;
+    }
+    if (j.is_array() || j.is_object()) {
+        for (auto it = j.begin(); it != j.end(); ++it) json_replace_string(*it, from, to);
+    }
+}
+
+/* A sentinel that does not already occur in the request, so restoring it cannot rewrite caller
+ * text that happened to spell the default. The family is `<|rad_img_literal_XX|>` (22 bytes). */
+static std::string v41_literal_sentinel(const ojson& shaped, const ojson& tools,
+                                        const ChatOptions& opt) {
+    auto taken = [&](const std::string& cand) {
+        if (json_has_string(shaped, cand) || json_has_string(tools, cand)) return true;
+        if (!opt.json_schema.empty() && opt.json_schema.find(cand) != std::string::npos)
+            return true;
+        for (const auto& kv : opt.template_kwargs) {
+            if (kv.first.find(cand) != std::string::npos) return true;
+            if (kv.second.find(cand) != std::string::npos) return true;
+        }
+        return false;
+    };
+    std::string s = img_literal_sentinel();
+    if (!taken(s)) return s;
+    static const char kAlpha[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    for (int i = 0; i < 36; ++i) {
+        for (int k = 0; k < 36; ++k) {
+            s[18] = kAlpha[i];
+            s[19] = kAlpha[k];
+            if (!taken(s)) return s;
+        }
+    }
+    return img_literal_sentinel();
+}
+
+static void v41_restore_literal_markers(std::string* prompt, const std::string& sentinel) {
+    if (!prompt || sentinel.empty() || sentinel.size() != img_marker().size()) return;
+    const std::string& img = img_marker();
+    for (size_t at = 0; (at = prompt->find(sentinel, at)) != std::string::npos; at += img.size())
+        prompt->replace(at, sentinel.size(), img);
 }
 
 /* Whether a template is 1214's: it works on content blocks, writes the numeric reasoning effort,
@@ -83,6 +163,7 @@ struct ChatTemplate::Impl {
     std::vector<std::string>  ctrl;
     /* The template compiled for the contract render, which needs the source itself. */
     std::unique_ptr<common_chat_template> tpl;
+    bool                      names_results = false;   /* finds_result_names() */
 };
 
 /* The template's own words: the lifted autoparser wraps whatever the render threw in a sentence
@@ -93,6 +174,79 @@ static std::string template_words(const char* what) {
     std::string w = what ? what : "";
     if (w.compare(0, sizeof kWrap - 1, kWrap) == 0) w.erase(0, sizeof kWrap - 1);
     return w;
+}
+
+/* Give each tool result the name of the call it answers, where the client sent only the call's
+ * id. A result is left alone when no earlier call has its id, when more than one call has it (some
+ * clients count from zero every turn), or when its call is not on an assistant's message. What a
+ * template prints then is its own business: Muse Glimmer's takes the last such call's name,
+ * Inkling's joins the names of them all. */
+static void name_tool_results(std::vector<common_chat_msg>* msgs) {
+    std::unordered_map<std::string, const std::string*> name_of;   /* null: leave it */
+    for (const common_chat_msg& m : *msgs)
+        for (const common_chat_tool_call& tc : m.tool_calls) {
+            if (tc.id.empty()) continue;
+            const auto [it, fresh] =
+                name_of.emplace(tc.id, m.role == "assistant" ? &tc.name : nullptr);
+            if (!fresh) it->second = nullptr;
+        }
+    if (name_of.empty()) return;
+    std::unordered_set<std::string> made;
+    for (common_chat_msg& m : *msgs) {
+        for (const common_chat_tool_call& tc : m.tool_calls) made.insert(tc.id);
+        if (m.role != "tool" || !m.tool_name.empty() || !made.count(m.tool_call_id)) continue;
+        const auto it = name_of.find(m.tool_call_id);
+        if (it != name_of.end() && it->second) m.tool_name = *it->second;
+    }
+}
+
+/* Whether the template prints a tool result's name and, for a result without one, finds the same
+ * name by the call's id. Muse Glimmer's does, by a loop over the whole conversation per result:
+ * its cost grows with the square of the number of calls, to seconds a request at a few hundred
+ * and past the renderer's step budget soon after. For such a template name_tool_results() changes
+ * the cost and not one byte of the prompt. Probed: without names, with the right ones, and with
+ * wrong ones, which a template that never reads the name ignores. */
+static bool finds_result_names(const common_chat_templates* tmpls, const std::string& src) {
+    if (src.find("tool_call_id") == std::string::npos) return false;
+    auto say = [](const char* role, const char* text) {
+        common_chat_msg m;
+        m.role = role;
+        m.content = text;
+        return m;
+    };
+    auto call = [&](std::initializer_list<std::pair<const char*, const char*>> calls) {
+        common_chat_msg m = say("assistant", "");
+        for (const auto& [id, name] : calls) {
+            common_chat_tool_call tc;
+            tc.id = id;
+            tc.name = name;
+            tc.arguments = "{}";
+            m.tool_calls.push_back(std::move(tc));
+        }
+        return m;
+    };
+    auto result = [&](const char* id, const char* text) {
+        common_chat_msg m = say("tool", text);
+        m.tool_call_id = id;
+        return m;
+    };
+    common_chat_templates_inputs in;
+    in.messages = { say("user", "q"),
+                    call({ { "probe0001", "first_tool" }, { "probe0002", "second_tool" } }),
+                    result("probe0001", "r1"), result("probe0002", "r2"),
+                    call({ { "probe0003", "third_tool" } }), result("probe0003", "r3"),
+                    say("assistant", "a"), say("user", "q2") };
+    try {
+        const common_chat_params bare = common_chat_templates_apply(tmpls, in);
+        name_tool_results(&in.messages);
+        const common_chat_params named = common_chat_templates_apply(tmpls, in);
+        if (bare.prompt != named.prompt || bare.input_spans != named.input_spans) return false;
+        for (common_chat_msg& m : in.messages)
+            if (m.role == "tool") m.tool_name = "another_tool";
+        return common_chat_templates_apply(tmpls, in).prompt != bare.prompt;
+    } catch (const std::exception&) {
+        return false;   /* it refuses one of the three: leave its input as the client sent it */
+    }
 }
 
 ChatTemplate::ChatTemplate() : impl_(std::make_unique<Impl>()) {}
@@ -207,10 +361,14 @@ int ChatTemplate::load(const std::string& jinja_source, const std::string& bos,
         impl_->tmpls.reset();
         return RAD_E_FORMAT;
     }
-    RAD_INFO("chat: template loaded (%zu bytes)%s; tools=%d tool_calls=%d system=%d thinking=%d%s",
+    impl_->names_results =
+        impl_->caps.tool_calls && finds_result_names(impl_->tmpls.get(), impl_->src);
+    RAD_INFO("chat: template loaded (%zu bytes)%s; tools=%d tool_calls=%d system=%d thinking=%d "
+             "names_results=%d%s",
              impl_->src.size(), fallback ? " [ChatML fallback]" : "",
              (int)impl_->caps.tools, (int)impl_->caps.tool_calls,
-             (int)impl_->caps.system_role, (int)thinking, impl_->v41 ? " [1214 contract]" : "");
+             (int)impl_->caps.system_role, (int)thinking, (int)impl_->names_results,
+             impl_->v41 ? " [1214 contract]" : "");
     return RAD_OK;
 }
 
@@ -309,10 +467,12 @@ static bool lead_system(const ojson& messages, ojson* out) {
  * defaults. Returns false when nothing needed changing. */
 static bool alias_reasoning(const ojson& messages, ojson* out) {
     if (!messages.is_array()) return false;
-    auto str_of = [](const ojson& o, const char* k) -> std::string {
-        if (!o.is_object()) return "";
+    auto str_view_of = [](const ojson& o, const char* k) -> std::string_view {
+        if (!o.is_object()) return {};
         const auto it = o.find(k);
-        return it != o.end() && it->is_string() ? it->get<std::string>() : "";
+        return it != o.end() && it->is_string()
+                   ? std::string_view(it->get_ref<const std::string&>())
+                   : std::string_view{};
     };
     auto details_text = [&](const ojson& m) -> std::string {
         const auto it = m.find("reasoning_details");
@@ -320,44 +480,81 @@ static bool alias_reasoning(const ojson& messages, ojson* out) {
         std::string text, summary;
         auto take = [&](const ojson& d) {
             if (!d.is_object()) return;
-            const std::string type = str_of(d, "type");
-            if (type.find("summary") != std::string::npos) summary += str_of(d, "summary");
-            else if (type.find("encrypted") == std::string::npos) text += str_of(d, "text");
+            const std::string_view type = str_view_of(d, "type");
+            if (type.find("summary") != std::string_view::npos) summary.append(str_view_of(d, "summary"));
+            else if (type.find("encrypted") == std::string_view::npos) text.append(str_view_of(d, "text"));
         };
         if (it->is_array()) for (const ojson& d : *it) take(d);
         else take(*it);
         return !text.empty() ? text : summary;
     };
-    auto is_reasoning_part = [](const std::string& type) {
+    auto has_details_text = [&](const ojson& m) -> bool {
+        const auto it = m.find("reasoning_details");
+        if (it == m.end()) return false;
+        auto has = [&](const ojson& d) -> bool {
+            if (!d.is_object()) return false;
+            const std::string_view type = str_view_of(d, "type");
+            if (type.find("summary") != std::string_view::npos) return !str_view_of(d, "summary").empty();
+            if (type.find("encrypted") == std::string_view::npos) return !str_view_of(d, "text").empty();
+            return false;
+        };
+        if (it->is_array()) {
+            for (const ojson& d : *it)
+                if (has(d)) return true;
+            return false;
+        }
+        return has(*it);
+    };
+    auto is_reasoning_part = [](std::string_view type) {
         return type == "thinking" || type == "reasoning" || type == "reasoning_text" ||
                type == "redacted_thinking";
     };
     auto part_text = [&](const ojson& p) -> std::string {
         for (const char* k : { "thinking", "text", "reasoning", "reasoning_content", "summary" }) {
-            const std::string v = str_of(p, k);
-            if (!v.empty()) return v;
+            const std::string_view v = str_view_of(p, k);
+            if (!v.empty()) return std::string(v);
         }
         const auto c = p.find("content");
         if (c != p.end() && c->is_string()) return c->get<std::string>();
         if (c != p.end() && c->is_array()) {
             std::string t;
-            for (const ojson& q : *c) t += str_of(q, "text");
+            for (const ojson& q : *c) t.append(str_view_of(q, "text"));
             return t;
         }
         return "";
     };
+    auto has_part_text = [&](const ojson& p) -> bool {
+        for (const char* k : { "thinking", "text", "reasoning", "reasoning_content", "summary" })
+            if (!str_view_of(p, k).empty()) return true;
+        const auto c = p.find("content");
+        if (c != p.end() && c->is_string()) return !c->get_ref<const std::string&>().empty();
+        if (c != p.end() && c->is_array())
+            for (const ojson& q : *c)
+                if (!str_view_of(q, "text").empty()) return true;
+        return false;
+    };
     auto alias_of = [&](const ojson& m) -> std::string {
         if (!m.is_object()) return "";
-        std::string v = str_of(m, "reasoning");
-        if (v.empty()) v = str_of(m, "thinking");
-        if (v.empty()) v = details_text(m);
+        if (const std::string_view v = str_view_of(m, "reasoning"); !v.empty()) return std::string(v);
+        if (const std::string_view v = str_view_of(m, "thinking"); !v.empty()) return std::string(v);
+        std::string v = details_text(m);
         if (v.empty()) {
             const auto c = m.find("content");
             if (c != m.end() && c->is_array())
                 for (const ojson& p : *c)
-                    if (is_reasoning_part(str_of(p, "type"))) v += part_text(p);
+                    if (is_reasoning_part(str_view_of(p, "type"))) v += part_text(p);
         }
         return v;
+    };
+    auto has_alias = [&](const ojson& m) -> bool {
+        if (!m.is_object()) return false;
+        if (!str_view_of(m, "reasoning").empty() || !str_view_of(m, "thinking").empty()) return true;
+        if (has_details_text(m)) return true;
+        const auto c = m.find("content");
+        if (c != m.end() && c->is_array())
+            for (const ojson& p : *c)
+                if (is_reasoning_part(str_view_of(p, "type")) && has_part_text(p)) return true;
+        return false;
     };
     /* A call that takes no arguments, as clients replay it: null, or the empty or blank string a
      * client stores from a stream that sent none. */
@@ -372,11 +569,11 @@ static bool alias_reasoning(const ojson& messages, ojson* out) {
         const bool canonical = rc != m.end() && rc->is_string() &&
                                !rc->get_ref<const std::string&>().empty();
         if (rc != m.end() && rc->is_null()) return true;
-        if (!canonical && !alias_of(m).empty()) return true;
+        if (!canonical && has_alias(m)) return true;
         const auto c = m.find("content");
         if (c != m.end() && c->is_array())
             for (const ojson& p : *c) {
-                const std::string type = str_of(p, "type");
+                const std::string_view type = str_view_of(p, "type");
                 if (type == "input_text" || type == "output_text" || is_reasoning_part(type))
                     return true;
             }
@@ -391,17 +588,20 @@ static bool alias_reasoning(const ojson& messages, ojson* out) {
             }
         return false;
     };
-    bool any = false;
-    for (const ojson& m : messages) any = any || needs(m);
-    if (!any) return false;
+    size_t first_dirty = messages.size();
+    for (size_t i = 0; i < messages.size(); ++i) {
+        if (needs(messages[i])) { first_dirty = i; break; }
+    }
+    if (first_dirty == messages.size()) return false;
     *out = messages;
-    for (ojson& m : *out) {
-        if (!m.is_object() || !needs(m)) continue;
+    for (size_t i = first_dirty; i < out->size(); ++i) {
+        ojson& m = (*out)[i];
+        if (!m.is_object() || (i > first_dirty && !needs(m))) continue;
         std::string extracted;
         if (auto c = m.find("content"); c != m.end() && c->is_array()) {
             ojson parts = ojson::array();
             for (const ojson& p : *c) {
-                const std::string type = str_of(p, "type");
+                const std::string_view type = str_view_of(p, "type");
                 if (is_reasoning_part(type)) {
                     extracted += part_text(p);
                     continue;
@@ -418,8 +618,8 @@ static bool alias_reasoning(const ojson& messages, ojson* out) {
         if (rc != m.end() && rc->is_null()) m.erase("reasoning_content");
         if (!canonical) {
             std::string v = alias_of(m);
-            if (v.empty()) v = extracted;
-            if (!v.empty()) m["reasoning_content"] = v;
+            if (v.empty()) v = std::move(extracted);
+            if (!v.empty()) m["reasoning_content"] = std::move(v);
         }
         if (auto tc = m.find("tool_calls"); tc != m.end() && tc->is_array())
             for (ojson& call : *tc) {
@@ -431,10 +631,8 @@ static bool alias_reasoning(const ojson& messages, ojson* out) {
                     if (call.contains("name") && call.at("name").is_string()) {
                         ojson f = ojson::object();
                         f["name"] = call.at("name");
-                        f["arguments"] = call.contains("arguments") &&
-                                                !call.at("arguments").is_null()
-                                            ? call.at("arguments")
-                                            : ojson("{}");
+                        const auto a = call.find("arguments");
+                        f["arguments"] = (a != call.end() && !no_arguments(*a)) ? *a : ojson("{}");
                         call["function"] = std::move(f);
                         call.erase("name");
                         call.erase("arguments");
@@ -674,8 +872,9 @@ static bool spans_hold(const std::vector<std::pair<size_t, size_t>>& spans, size
 }
 
 /* One block list in 1214's shapes (encoding._process_image_blocks): a picture becomes an image
- * block, a text block is checked for the picture marker, a tool_result's own block list recurses.
- * Anything else is left for the template, which writes it as unsupported. */
+ * block, a text block is kept as text (a literal picture-marker spelling is caller text, hidden
+ * from the template before render), a tool_result's own block list recurses. Anything else is
+ * left for the template, which writes it as unsupported. */
 static int v41_blocks(const ojson& blocks, ojson* out, std::string* why) {
     if (!blocks.is_array()) {
         *why = "content_blocks must be an array";
@@ -690,10 +889,6 @@ static int v41_blocks(const ojson& blocks, ojson* out, std::string* why) {
         if (type == "text") {
             const auto t = b.find("text");
             const std::string text = t != b.end() && t->is_string() ? t->get<std::string>() : "";
-            if (text.find(img_marker()) != std::string::npos) {
-                *why = "a text block contains the image placeholder; pictures are image blocks";
-                return RAD_E_INVAL;
-            }
             out->push_back(ojson{ { "type", "text" }, { "text", text } });
         } else if (type == "image" || type == "image_url" || type == "media_marker") {
             const auto t = b.find("text");
@@ -741,10 +936,6 @@ static int v41_content(const ojson& m, const std::string& role, ojson* out, std:
         }
         if (content->is_string()) {
             const std::string& s = content->get_ref<const std::string&>();
-            if (s.find(img_marker()) != std::string::npos) {
-                *why = "message content contains the image placeholder; pictures are image blocks";
-                return RAD_E_INVAL;
-            }
             *out = ojson::array({ ojson{ { "type", "text" }, { "text", s } } });
             return RAD_OK;
         }
@@ -774,11 +965,6 @@ static int v41_content(const ojson& m, const std::string& role, ojson* out, std:
         return RAD_OK;
     }
     if (content->is_string()) {
-        const std::string& s = content->get_ref<const std::string&>();
-        if (s.find(img_marker()) != std::string::npos) {
-            *why = "message content contains the image placeholder; pictures are image blocks";
-            return RAD_E_INVAL;
-        }
         *out = *content;
         return RAD_OK;
     }
@@ -830,13 +1016,6 @@ static int shape_v41(const ojson& messages, ojson* out, std::string* why) {
     for (const ojson& m : messages) {
         if (!m.is_object()) {
             *why = "a message must be an object";
-            return RAD_E_INVAL;
-        }
-        /* The marker is refused wherever a message keeps one as text, before merging can move it. */
-        if (const auto rc = m.find("reasoning_content");
-            rc != m.end() && rc->is_string() &&
-            rc->get_ref<const std::string&>().find(img_marker()) != std::string::npos) {
-            *why = "reasoning_content contains the image placeholder";
             return RAD_E_INVAL;
         }
         std::string role = m.value("role", "");
@@ -1190,7 +1369,7 @@ static void v41_to_media_markers(std::string* prompt,
 static int render_v41(const common_chat_template& tpl, const std::vector<std::string>& ctrl,
                       const std::string& src, const ojson& shaped, const ojson& tools,
                       const ChatOptions& opt, const common_chat_templates_inputs& in,
-                      ChatPrompt* out) {
+                      const std::string& lit_sentinel, ChatPrompt* out) {
     autoparser::generation_params gp;
     /* The template reads response_format off a system message; direct_apply ignores
      * gp.json_schema. Put the request schema on the leading system turn, or make an empty one to
@@ -1213,8 +1392,14 @@ static int render_v41(const common_chat_template& tpl, const std::vector<std::st
             }
         }
     }
+    const bool hide = lit_sentinel.size() == img_marker().size();
+    if (hide) json_replace_string(rendered, img_marker(), lit_sentinel);
     gp.messages              = std::move(rendered);
-    if (tools.is_array()) gp.tools = tools;
+    if (tools.is_array()) {
+        ojson tools_h = tools;
+        if (hide) json_replace_string(tools_h, img_marker(), lit_sentinel);
+        gp.tools = std::move(tools_h);
+    }
     gp.tool_choice           = in.tool_choice;
     gp.reasoning_format      = in.reasoning_format;
     gp.enable_thinking       = in.enable_thinking;
@@ -1222,11 +1407,15 @@ static int render_v41(const common_chat_template& tpl, const std::vector<std::st
     gp.add_bos               = in.add_bos;
     gp.add_eos               = in.add_eos;
     gp.parallel_tool_calls   = in.parallel_tool_calls;
-    if (!opt.json_schema.empty()) gp.json_schema = ojson::parse(opt.json_schema);
+    if (!opt.json_schema.empty()) {
+        gp.json_schema = ojson::parse(opt.json_schema);
+        if (hide) json_replace_string(gp.json_schema, img_marker(), lit_sentinel);
+    }
     if (!opt.template_kwargs.empty()) {
         gp.extra_context = ojson::object();
         for (const auto& [key, value] : opt.template_kwargs)
             gp.extra_context[key] = ojson::parse(value, nullptr, false);
+        if (hide) json_replace_string(gp.extra_context, img_marker(), lit_sentinel);
     }
 
     std::vector<std::pair<size_t, size_t>> in_spans;
@@ -1246,6 +1435,7 @@ static int render_v41(const common_chat_template& tpl, const std::vector<std::st
     }
     v41_special_spans(shaped, ctrl, src, out->prompt, &in_spans, &out->special_spans);
     v41_to_media_markers(&out->prompt, &in_spans, &out->special_spans);
+    v41_restore_literal_markers(&out->prompt, lit_sentinel);
     out->input_spans = std::move(in_spans);
     return RAD_OK;
 }
@@ -1285,12 +1475,235 @@ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOpt
                 RAD_WARN("chat: %s", out->error.c_str());
                 return RAD_E_INVAL;
             }
+            if (!schema.is_discarded()) {
+                auto validate_refs = [&](const ojson& root, std::string* rerr) -> bool {
+                    constexpr size_t kMaxTotalRefs = 4096;
+                    constexpr size_t kMaxDistinctRefs = 512;
+                    constexpr size_t kMaxRefNodes = 262144;
+                    size_t total_refs = 0, copied_nodes = 0;
+                    std::unordered_set<std::string> seen;
+                    auto count_nodes = [&](const ojson& sub) -> bool {
+                        std::vector<const ojson*> q{ &sub };
+                        while (!q.empty()) {
+                            const ojson* cur = q.back();
+                            q.pop_back();
+                            if (++copied_nodes > kMaxRefNodes) return false;
+                            if (cur->is_object()) {
+                                for (auto it = cur->begin(); it != cur->end(); ++it)
+                                    q.push_back(&it.value());
+                            } else if (cur->is_array()) {
+                                for (const auto& c : *cur) q.push_back(&c);
+                            }
+                        }
+                        return true;
+                    };
+                    std::vector<const ojson*> st{ &root };
+                    while (!st.empty()) {
+                        const ojson* n = st.back();
+                        st.pop_back();
+                        if (n->is_object()) {
+                            auto rit = n->find("$ref");
+                            if (rit != n->end() && rit->is_string()) {
+                                if (++total_refs > kMaxTotalRefs) {
+                                    *rerr = "the schema contains too many $ref entries";
+                                    return false;
+                                }
+                                const std::string& ref = rit->get_ref<const std::string&>();
+                                if (ref.size() >= 2 && ref[0] == '#' && ref[1] == '/') {
+                                    if (seen.insert(ref).second) {
+                                        if (seen.size() > kMaxDistinctRefs) {
+                                            *rerr = "the schema contains too many distinct $ref targets";
+                                            return false;
+                                        }
+                                        const ojson* target = &root;
+                                        size_t pos = 2;
+                                        for (;;) {
+                                            const size_t slash = ref.find('/', pos);
+                                            const std::string sel =
+                                                slash == std::string::npos
+                                                    ? ref.substr(pos)
+                                                    : ref.substr(pos, slash - pos);
+                                            if (target->is_object()) {
+                                                auto tit = target->find(sel);
+                                                if (tit == target->end()) {
+                                                    *rerr = "unresolved schema $ref: " + ref;
+                                                    return false;
+                                                }
+                                                target = &tit.value();
+                                            } else if (target->is_array()) {
+                                                if (sel.empty()) {
+                                                    *rerr = "unresolved schema $ref: " + ref;
+                                                    return false;
+                                                }
+                                                size_t idx = 0;
+                                                bool ok = true;
+                                                for (char ch : sel) {
+                                                    if (ch < '0' || ch > '9') { ok = false; break; }
+                                                    const size_t digit = (size_t)(ch - '0');
+                                                    if (idx > (~size_t(0) - digit) / 10) {
+                                                        ok = false;
+                                                        break;
+                                                    }
+                                                    idx = idx * 10 + digit;
+                                                    if (idx >= target->size()) {
+                                                        ok = false;
+                                                        break;
+                                                    }
+                                                }
+                                                if (!ok || idx >= target->size()) {
+                                                    *rerr = "unresolved schema $ref: " + ref;
+                                                    return false;
+                                                }
+                                                target = &(*target)[idx];
+                                            } else {
+                                                *rerr = "unresolved schema $ref: " + ref;
+                                                return false;
+                                            }
+                                            if (slash == std::string::npos) break;
+                                            pos = slash + 1;
+                                        }
+                                        if (!count_nodes(*target)) {
+                                            *rerr = "schema $ref expansion exceeds node limit";
+                                            return false;
+                                        }
+                                    }
+                                }
+                            } else {
+                                for (auto it = n->begin(); it != n->end(); ++it)
+                                    st.push_back(&it.value());
+                            }
+                        } else if (n->is_array()) {
+                            for (const auto& c : *n) st.push_back(&c);
+                        }
+                    }
+                    return true;
+                };
+                if (!validate_refs(schema, &out->error)) {
+                    RAD_WARN("chat: %s", out->error.c_str());
+                    return RAD_E_INVAL;
+                }
+            }
         }
         if (json_depth(tools) > kMaxSchemaDepth) {
             out->error = "a tool or response schema nests more than " +
                          std::to_string(kMaxSchemaDepth) + " levels deep";
             RAD_WARN("chat: %s", out->error.c_str());
             return RAD_E_INVAL;
+        }
+        if (tools.is_array()) {
+            for (const auto& tool : tools) {
+                if (!tool.is_object() || !tool.contains("function")) continue;
+                const auto& fn = tool.at("function");
+                if (!fn.is_object() || !fn.contains("parameters")) continue;
+                const ojson& params = fn.at("parameters");
+                if (!params.is_object()) continue;
+                constexpr size_t kMaxTotalRefs = 4096;
+                constexpr size_t kMaxDistinctRefs = 512;
+                constexpr size_t kMaxRefNodes = 262144;
+                size_t total_refs = 0, copied_nodes = 0;
+                std::unordered_set<std::string> seen;
+                auto count_nodes = [&](const ojson& sub) -> bool {
+                    std::vector<const ojson*> q{ &sub };
+                    while (!q.empty()) {
+                        const ojson* cur = q.back();
+                        q.pop_back();
+                        if (++copied_nodes > kMaxRefNodes) return false;
+                        if (cur->is_object()) {
+                            for (auto it = cur->begin(); it != cur->end(); ++it)
+                                q.push_back(&it.value());
+                        } else if (cur->is_array()) {
+                            for (const auto& c : *cur) q.push_back(&c);
+                        }
+                    }
+                    return true;
+                };
+                std::vector<const ojson*> st{ &params };
+                while (!st.empty()) {
+                    const ojson* n = st.back();
+                    st.pop_back();
+                    if (n->is_object()) {
+                        auto rit = n->find("$ref");
+                        if (rit != n->end() && rit->is_string()) {
+                            if (++total_refs > kMaxTotalRefs) {
+                                out->error = "a tool schema contains too many $ref entries";
+                                RAD_WARN("chat: %s", out->error.c_str());
+                                return RAD_E_INVAL;
+                            }
+                            const std::string& ref = rit->get_ref<const std::string&>();
+                            if (ref.size() >= 2 && ref[0] == '#' && ref[1] == '/') {
+                                if (seen.insert(ref).second) {
+                                    if (seen.size() > kMaxDistinctRefs) {
+                                        out->error = "a tool schema contains too many distinct $ref targets";
+                                        RAD_WARN("chat: %s", out->error.c_str());
+                                        return RAD_E_INVAL;
+                                    }
+                                    const ojson* target = &params;
+                                    size_t pos = 2;
+                                    for (;;) {
+                                        const size_t slash = ref.find('/', pos);
+                                        const std::string sel =
+                                            slash == std::string::npos
+                                                ? ref.substr(pos)
+                                                : ref.substr(pos, slash - pos);
+                                        if (target->is_object()) {
+                                            auto tit = target->find(sel);
+                                            if (tit == target->end()) {
+                                                out->error = "unresolved schema $ref: " + ref;
+                                                RAD_WARN("chat: %s", out->error.c_str());
+                                                return RAD_E_INVAL;
+                                            }
+                                            target = &tit.value();
+                                        } else if (target->is_array()) {
+                                            if (sel.empty()) {
+                                                out->error = "unresolved schema $ref: " + ref;
+                                                RAD_WARN("chat: %s", out->error.c_str());
+                                                return RAD_E_INVAL;
+                                            }
+                                            size_t idx = 0;
+                                            bool ok = true;
+                                            for (char ch : sel) {
+                                                if (ch < '0' || ch > '9') { ok = false; break; }
+                                                const size_t digit = (size_t)(ch - '0');
+                                                if (idx > (~size_t(0) - digit) / 10) {
+                                                    ok = false;
+                                                    break;
+                                                }
+                                                idx = idx * 10 + digit;
+                                                if (idx >= target->size()) {
+                                                    ok = false;
+                                                    break;
+                                                }
+                                            }
+                                            if (!ok || idx >= target->size()) {
+                                                out->error = "unresolved schema $ref: " + ref;
+                                                RAD_WARN("chat: %s", out->error.c_str());
+                                                return RAD_E_INVAL;
+                                            }
+                                            target = &(*target)[idx];
+                                        } else {
+                                            out->error = "unresolved schema $ref: " + ref;
+                                            RAD_WARN("chat: %s", out->error.c_str());
+                                            return RAD_E_INVAL;
+                                        }
+                                        if (slash == std::string::npos) break;
+                                        pos = slash + 1;
+                                    }
+                                    if (!count_nodes(*target)) {
+                                        out->error = "schema $ref expansion exceeds node limit";
+                                        RAD_WARN("chat: %s", out->error.c_str());
+                                        return RAD_E_INVAL;
+                                    }
+                                }
+                            }
+                        } else {
+                            for (auto it = n->begin(); it != n->end(); ++it)
+                                st.push_back(&it.value());
+                        }
+                    } else if (n->is_array()) {
+                        for (const auto& c : *n) st.push_back(&c);
+                    }
+                }
+            }
         }
     }
 
@@ -1302,17 +1715,23 @@ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOpt
      * which truncates and appends the final message itself. */
     const bool v41 = impl_->v41 && opt.continue_final.empty();
     ojson shaped, flat;
+    std::string lit_sentinel;
     if (v41) {
         if (const int r = shape_v41(msgs, &shaped, &out->error); r < 0) {
             RAD_WARN("chat: request did not parse: %s", out->error.c_str());
             return r;
         }
+        /* Hide caller-text markers before flatten/analysis: that path runs the same template and
+         * would raise on `IMG in content`. Real image blocks still emit the marker themselves. */
+        lit_sentinel = v41_literal_sentinel(shaped, tools, opt);
+        json_replace_string(shaped, img_marker(), lit_sentinel);
         flat = flatten_v41(shaped);
     }
 
     common_chat_templates_inputs in;
     auto parse_messages = [&](const ojson& input) {
         auto parsed = common_chat_msgs_parse_oaicompat(input);
+        if (impl_->names_results) name_tool_results(&parsed);
         // The DeepSeek template reserves IMG for structured image blocks.
         // Preserve quoted diagnostics in history without creating media slots.
         static const std::string marker = "<｜deepseek_image｜>";
@@ -1415,7 +1834,8 @@ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOpt
     }
 
     if (v41) {
-        const int rs = render_v41(*impl_->tpl, impl_->ctrl, impl_->src, shaped, tools, opt, in, out);
+        const int rs = render_v41(*impl_->tpl, impl_->ctrl, impl_->src, shaped, tools, opt, in,
+                                  lit_sentinel, out);
         if (rs < 0) return rs;
     } else {
         out->prompt      = std::move(p.prompt);
